@@ -4408,7 +4408,9 @@ class KQuantEventWait : public mx::Primitive {
 // runs the primitives otherwise. `level` orders the tape by depth from the
 // inputs in place of the walk's order (one branch to its end, then the
 // next): the same primitives on the same operands, with independent ones
-// next to each other.
+// next to each other. `bound` marks a record a bound session replays: its
+// direct list also takes the types listed for bound records in
+// kquant_fused_graph.cpp (Sign, Abs, Sqrt, Maximum, Sum, Convolution).
 //
 // Parameter block. `params` names one input, an int32 vector filled on the
 // host, whose slots hold the values that change between replays of one
@@ -4438,7 +4440,8 @@ std::shared_ptr<const FusedTape> fuse_graph(
     bool direct = false,
     int level = 0,
     int params = -1,
-    const std::vector<FusedParamRange>& param_ranges = {});
+    const std::vector<FusedParamRange>& param_ranges = {},
+    bool bound = false);
 std::vector<mx::array> fused_call(
     const std::shared_ptr<const FusedTape>& tape,
     const std::vector<mx::array>& inputs);
@@ -4571,6 +4574,11 @@ std::vector<bool> fused_commit_detached(
 // reader calls bound_wait first.
 //
 // bound_commit ends and commits the open buffer; false when none is open.
+// A command buffer of the session that ends in error (an out of memory or
+// page-in error, a GPU timeout) makes every later bound_call, bound_copy,
+// bound_commit and bound_wait throw std::runtime_error, worded as mlx words
+// its own, until the session is dropped: its outputs, and rows it was to
+// write in place, are not there.
 // Rules for the caller: one thread a session; bound_commit before any mlx
 // eval (mx::eval, mx::async_eval, a host read) while a buffer is open,
 // since the outputs of an open encoder are not in the map yet; inputs
@@ -4595,6 +4603,7 @@ struct BoundSessionInfo {
   uint64_t fence_waits{0}; // waits for an earlier encoder's fence
   uint64_t failed{0}; // command buffers that completed with an error
   size_t pool_bytes{0}; // the session's buffers between kernels
+  std::string error; // the first failure, as mlx words its own
 };
 // A session takes the stream of the first record it is called with.
 std::shared_ptr<BoundSession> bound_session();
@@ -4614,6 +4623,8 @@ int bound_copy(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs);
 bool bound_commit(BoundSession& session);
+// Test helper: the session as after a command buffer of it ended in error.
+void bound_session_fail(BoundSession& session, const std::string& what);
 // Returns once the buffer committed last has completed (any thread).
 void bound_wait(BoundSession& session);
 BoundSessionInfo bound_session_info(const BoundSession& session);

@@ -52,12 +52,12 @@ def _same(a, b):
     )
 
 
-def _check(build, inputs_of, name, calls=4):
+def _check(build, inputs_of, name, calls=4, **kw):
     """Record build(*inputs_of(0)), run it on inputs_of(1..calls) against
     the plain graph, then compare the call list with a second record of
     the same key learned on other inputs. Returns the first record's info."""
     ins = inputs_of(0)
-    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True, **kw)
     try:
         names = kq.fused_info(handle)[0]
         assert name in names, names
@@ -76,7 +76,7 @@ def _check(build, inputs_of, name, calls=4):
     finally:
         kq.fuse_release(handle)
     ins = inputs_of(100)
-    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True, **kw)
     try:
         for seed in (101, 102):
             again = inputs_of(seed)
@@ -528,4 +528,15 @@ def test_gate_and_conv(m, lever_cache):
     names = set(kq.fused_info(probe)[0])
     kq.fuse_release(probe)
     assert {"Sum", "Sign", "Abs", "Maximum", "Sqrt"} <= names, names
-    _check(build, inputs_of, "Convolution")
+    # Listed for a record a bound session replays alone: any other record
+    # runs these primitives, as before sessions.
+    plain = kq.fuse_graph(ins, build(*ins), direct=True)
+    try:
+        info = kq.fused_direct_info(plain)
+        assert info["state"] == "refused", info
+        assert {"Sum", "Sign", "Abs", "Maximum", "Sqrt", "Convolution"} <= set(
+            info["primitives"]
+        ), info
+    finally:
+        kq.fuse_release(plain)
+    _check(build, inputs_of, "Convolution", bound=True)

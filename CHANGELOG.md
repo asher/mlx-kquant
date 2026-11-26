@@ -6,6 +6,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `bound_session` and `bound_call` replay direct records onto a session's own command buffers with no
+  eval between them; a session raises `RuntimeError` once one of its buffers has failed.
+- `fuse_graph(bound=True)` lets a session's records replay `Sign`, `Abs`, `Sqrt`, `Maximum`, `Sum`
+  and `Convolution` direct; other records run those primitives as before.
+
 ## [0.5.15]
 
 ### Added

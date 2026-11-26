@@ -3625,14 +3625,15 @@ NB_MODULE(_ext, m) {
          bool direct,
          int level,
          int params,
-         const std::vector<std::tuple<int, int, int>>& param_ranges) {
+         const std::vector<std::tuple<int, int, int>>& param_ranges,
+         bool bound) {
         auto& tab = kq_fused_table();
         std::vector<mlx_kquant::FusedParamRange> ranges;
         for (auto& [slot, lo, hi] : param_ranges) {
           ranges.push_back({slot, lo, hi});
         }
         tab.push_back(mlx_kquant::fuse_graph(
-            inputs, outputs, serial, direct, level, params, ranges));
+            inputs, outputs, serial, direct, level, params, ranges, bound));
         return int(tab.size()) - 1;
       },
       "inputs"_a,
@@ -3642,6 +3643,7 @@ NB_MODULE(_ext, m) {
       "level"_a = 0,
       "params"_a = -1,
       "param_ranges"_a = std::vector<std::tuple<int, int, int>>{},
+      "bound"_a = false,
       R"(
         params=i: input i is the record's parameter block, an evaluated
         int32 vector whose slots hold the values that change between
@@ -3674,6 +3676,10 @@ NB_MODULE(_ext, m) {
         level=2: the record runs its primitives in barrier groups: every
         kernel that reads nothing written since the last memory barrier
         first, then the next group. Bits are unchanged.
+
+        bound=True: a record a bound session replays (bound_call). Its
+        direct list also takes Sign, Abs, Sqrt, Maximum, Sum and
+        Convolution, so it replays direct inside an eval too.
       )");
   m.def(
       "fused_call",
@@ -3902,7 +3908,22 @@ NB_MODULE(_ext, m) {
       },
       "session"_a,
       "End and commit the session's open command buffer. False when none "
-      "is open.");
+      "is open. Raises RuntimeError once a buffer of the session has "
+      "failed, as bound_call, bound_copy and bound_wait do.");
+  m.def(
+      "bound_session_fail",
+      [](int session, const std::string& what) {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument(
+              "[mlx_kquant.bound_session_fail] bad session.");
+        }
+        mlx_kquant::bound_session_fail(*st[session], what);
+      },
+      "session"_a,
+      "what"_a,
+      "Test helper: the session as after one of its command buffers ended "
+      "in error with message `what`.");
   m.def(
       "bound_wait",
       [](int session) {
@@ -3939,6 +3960,7 @@ NB_MODULE(_ext, m) {
         d["fence_waits"] = i.fence_waits;
         d["failed"] = i.failed;
         d["pool_bytes"] = i.pool_bytes;
+        d["error"] = i.error;
         return d;
       },
       "session"_a,

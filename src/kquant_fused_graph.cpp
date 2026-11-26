@@ -650,13 +650,14 @@ Class direct_proxy_class() {
 //   - RoPE: dims, base and scale are state; the offset is an array input
 //     the kernel reads as a buffer.
 //   - mlx elementwise and reductions, kernel picked by dtype and layout:
-//     Add, Multiply, Sigmoid, Sign, Abs, Sqrt, Maximum, Sum, RMSNorm, and
-//     Compiled bodies (a fixed kernel per traced body; scalar inputs are
-//     bound as buffers). Sum picks its passes and its temporary by shape
-//     and axes.
-//   - Convolution: the path, its padded and unfolded temporaries and the
-//     matmul behind it are picked by the shapes and the primitive's own
-//     stride, padding, dilation and groups.
+//     Add, Multiply, Sigmoid, RMSNorm, and Compiled bodies (a fixed kernel
+//     per traced body; scalar inputs are bound as buffers).
+//   - For a record made with `bound` (one a bound session replays) also
+//     Sign, Abs, Sqrt, Maximum, Sum (its passes and its temporary picked
+//     by shape and axes) and Convolution (the path, its padded and
+//     unfolded temporaries and the matmul behind it picked by the shapes
+//     and the primitive's stride, padding, dilation and groups), checked
+//     at the shapes of the records that use them.
 //   - Matmul: kernel and tile picked by shape and layout.
 //   - CustomKernel (mx.fast.metal_kernel): source, grid and group are
 //     state of the primitive.
@@ -669,7 +670,12 @@ Class direct_proxy_class() {
 //     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
 //     KQuantKVAppend (shape, layout, levers, their own state, and values of a
 //     parameter block they declare with kq_param_site).
-bool direct_listed(const std::string& name) {
+bool direct_listed(const std::string& name, bool bound) {
+  static const std::unordered_set<std::string> bound_only = {
+      "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
+  if (bound && bound_only.count(name) != 0) {
+    return true;
+  }
   static const std::unordered_set<std::string> listed = {
       "AsType",
       "Contiguous",
@@ -688,12 +694,6 @@ bool direct_listed(const std::string& name) {
       "Add",
       "Multiply",
       "Sigmoid",
-      "Sign",
-      "Abs",
-      "Sqrt",
-      "Maximum",
-      "Sum",
-      "Convolution",
       "RMSNorm",
       "Matmul",
       "CustomKernel",
@@ -1568,7 +1568,8 @@ std::shared_ptr<const FusedTape> fuse_graph(
     bool direct,
     int level,
     int params,
-    const std::vector<FusedParamRange>& param_ranges) {
+    const std::vector<FusedParamRange>& param_ranges,
+    bool bound) {
   const char* op = "[mlx_kquant.fuse_graph]";
   if (outputs.empty()) {
     throw std::invalid_argument(std::string(op) + " needs an output.");
@@ -1876,7 +1877,7 @@ std::shared_ptr<const FusedTape> fuse_graph(
     for (auto& n : t->nodes) {
       std::string name = n.prim->name();
       auto& u = t->dstate->unlisted;
-      if (!direct_listed(name) &&
+      if (!direct_listed(name, bound) &&
           std::find(u.begin(), u.end(), name) == u.end()) {
         u.push_back(name);
       }
@@ -2524,8 +2525,14 @@ struct BoundSession {
   std::shared_ptr<DirectPool> pool{std::make_shared<DirectPool>()};
   std::shared_ptr<Hold> hold;
   std::vector<uint8_t> patched;
-  std::shared_ptr<std::atomic<uint64_t>> failed{
-      std::make_shared<std::atomic<uint64_t>>(0)};
+  // Command buffers of the session that ended in error, set by their
+  // completion handlers: from then on the session raises.
+  struct Failure {
+    std::atomic<uint64_t> n{0};
+    std::mutex mtx;
+    std::string what;
+  };
+  std::shared_ptr<Failure> failed{std::make_shared<Failure>()};
   BoundSessionInfo info;
   ~BoundSession() {
     // An open buffer is dropped unsent; its outputs never become readable,
@@ -2637,6 +2644,32 @@ int bound_attach(BoundSession& b, mx::Stream s) {
   return b.ce->encoder_.get() != nullptr ? 10 : 0;
 }
 
+void bound_note_failure(BoundSession::Failure& f, const std::string& what) {
+  std::lock_guard lk(f.mtx);
+  if (f.what.empty()) {
+    f.what = what;
+  }
+  f.n.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::string bound_error_text(MTL::CommandBuffer* cbuf) {
+  auto* e = cbuf->error();
+  return std::string("[METAL] Command buffer execution failed: ") +
+      (e != nullptr ? e->localizedDescription()->utf8String() : "no error") +
+      " (a kq bound session buffer).";
+}
+
+// A session one of whose buffers failed raises at every call until it is
+// closed: the outputs of that buffer and the rows it was to write in place
+// are not there, and nothing replayed after it can be trusted.
+void bound_check(const BoundSession& b) {
+  if (b.failed->n.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  std::lock_guard lk(b.failed->mtx);
+  throw std::runtime_error(b.failed->what);
+}
+
 bool bound_open_buffer(BoundSession& b) {
   if (b.cb != nullptr) {
     return true;
@@ -2663,6 +2696,7 @@ int bound_call(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
 #ifdef _METAL_
+  bound_check(b);
   const FusedTape& t = *tape;
   auto refuse = [&](int code) {
     b.info.refused++;
@@ -2858,6 +2892,7 @@ int bound_copy(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
 #ifdef _METAL_
+  bound_check(b);
   auto refuse = [&](int code) {
     b.info.refused++;
     b.info.last_refusal = code;
@@ -2959,6 +2994,7 @@ int bound_copy(
 
 bool bound_commit(BoundSession& b) {
 #ifdef _METAL_
+  bound_check(b);
   if (b.cb == nullptr) {
     return false;
   }
@@ -2973,7 +3009,7 @@ bool bound_commit(BoundSession& b) {
   b.cb->addCompletedHandler(
       [hold = std::move(b.hold), failed = b.failed](MTL::CommandBuffer* cbuf) {
         if (cbuf->status() == MTL::CommandBufferStatusError) {
-          failed->fetch_add(1, std::memory_order_relaxed);
+          bound_note_failure(*failed, bound_error_text(cbuf));
         }
       });
   b.cb->commit();
@@ -2998,7 +3034,13 @@ void bound_wait(BoundSession& b) {
 #ifdef _METAL_
   if (b.last != nullptr) {
     b.last->waitUntilCompleted();
+    // Its handler may not have run yet.
+    if (b.last->status() == MTL::CommandBufferStatusError &&
+        b.failed->n.load(std::memory_order_relaxed) == 0) {
+      bound_note_failure(*b.failed, bound_error_text(b.last));
+    }
   }
+  bound_check(b);
 #else
   (void)b;
 #endif
@@ -3007,12 +3049,25 @@ void bound_wait(BoundSession& b) {
 BoundSessionInfo bound_session_info(const BoundSession& b) {
 #ifdef _METAL_
   BoundSessionInfo info = b.info;
-  info.failed = b.failed->load(std::memory_order_relaxed);
+  info.failed = b.failed->n.load(std::memory_order_relaxed);
+  if (info.failed != 0) {
+    std::lock_guard lk(b.failed->mtx);
+    info.error = b.failed->what;
+  }
   info.pool_bytes = b.pool->bytes;
   return info;
 #else
   (void)b;
   return {};
+#endif
+}
+
+void bound_session_fail(BoundSession& b, const std::string& what) {
+#ifdef _METAL_
+  bound_note_failure(*b.failed, what);
+#else
+  (void)b;
+  (void)what;
 #endif
 }
 
