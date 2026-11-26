@@ -32,6 +32,13 @@ using namespace mlx::steel;
 
 constant int gqa_splits [[function_constant(2)]];
 constant bool gqa_has_starts [[function_constant(4)]];
+// Per-row key ends of the fa_verify pass (buffer 17), set only by its host
+// path: row b's keys run below ends[b], its causal block ends there, and N
+// is the capacity. Compiled out when undefined.
+constant bool verify_has_ends_fc [[function_constant(14)]];
+constant bool verify_has_ends = is_function_constant_defined(verify_has_ends_fc)
+    ? verify_has_ends_fc
+    : false;
 
 namespace kq_sdpa_nax {
 
@@ -618,7 +625,8 @@ template <typename T>
 // N - q_len + (r % q_len). sdpa_decode_gqa runs it at head_dim 128 with
 // q_len 1 and the group as the rows. With starts, batch row b
 // attends keys [starts[b], N): its tiles begin at the start, so pad rows
-// are never read.
+// are never read. With ends, ends[b] (clamped to N) takes the place of N
+// for row b, and N only sizes the splits.
 //
 // One threadgroup per (kv head, batch row, key split), WM x WN simdgroups.
 // Simdgroup (row group, d group) owns query rows 16 * row group onward and
@@ -649,6 +657,7 @@ kq_sdpa_fa_verify_2pass_1_nax(
     const constant size_t& k_batch_stride [[buffer(14)]],
     const constant size_t& v_batch_stride [[buffer(15)]],
     const device int* starts [[buffer(16)]],
+    const device int* ends [[buffer(17)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -676,7 +685,8 @@ kq_sdpa_fa_verify_2pass_1_nax(
   const int tm = kU * row_group;
 
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
-  const int k1 = min(split_idx * chunk + chunk, N);
+  const int Ne = verify_has_ends ? clamp(ends[tid.y], 0, N) : N;
+  const int k1 = min(split_idx * chunk + chunk, Ne);
   const int k0 =
       max(split_idx * chunk, gqa_has_starts ? max(0, starts[tid.y]) : 0);
 
@@ -711,9 +721,9 @@ kq_sdpa_fa_verify_2pass_1_nax(
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
     max_score[i] = Limits<float>::finite_min;
-    lim[i] = N - q_len + ((tm + sm + i * 8) % q_len);
+    lim[i] = Ne - q_len + ((tm + sm + i * 8) % q_len);
   }
-  const int lim_min = N - q_len; // every row reaches it
+  const int lim_min = Ne - q_len; // every row reaches it
   const float scale2 = scale * M_LOG2E_F;
 
   for (int kt = k0; kt < k1; kt += BK) {
@@ -778,7 +788,7 @@ kq_sdpa_fa_verify_2pass_1_nax(
     for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {
       Stile.elems()[ii] *= scale2;
     }
-    // Only the split tail or a tile reaching past N - q_len masks.
+    // Only the split tail or a tile reaching past Ne - q_len masks.
     if (!full || kt + BK - 1 > lim_min) {
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {

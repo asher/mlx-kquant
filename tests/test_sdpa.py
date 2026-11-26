@@ -1455,6 +1455,28 @@ def test_sdpa_fa_verify_cascade_fold(D, G, fa_pass1):
     _check_fa(D, 1, kL=6144, dtype=mx.bfloat16, Hkv=2, G=G)
 
 
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize(
+    "lo,hi", [(7, 2062), (0, 2055), (3, 2058), (40, 1500), (None, 2050), (5, None)]
+)
+def test_sdpa_fa_verify_bounds(D, lo, hi, fa_pass1):
+    # A sliding-window draft over a ring buffer: the keys run [starts, ends)
+    # of a capacity view and the causal block ends at ends, both on the GPU.
+    # It matches the unbounded op's reference over the slice.
+    qL, G, N = 8, 4, 2062
+    q, k, v = _make(
+        1, 8, 8, G * qL, N, D, mx.bfloat16, seed=D + (lo or 0), strided=True
+    )
+    scale = 1.0 / (D**0.5)
+    starts = None if lo is None else mx.array([lo], dtype=mx.int32)
+    ends = None if hi is None else mx.array([hi], dtype=mx.int32)
+    got = kq.sdpa_fa_verify(q, k, v, scale, qL, starts=starts, ends=ends)
+    a, b = lo or 0, N if hi is None else hi
+    ref = _ref_sdpa_fold(q, k[:, :, a:b], v[:, :, a:b], scale, qL)
+    _eval_or_skip(got, ref)
+    assert _rel(got, ref) < REL_BOUND[mx.bfloat16]
+
+
 def test_sdpa_fa_verify_lazy_strided_q():
     # Regression: an UNEVALUATED strided q view (here a chunk of a folded
     # tile) must not be trusted as row-contiguous at op-build time; the op

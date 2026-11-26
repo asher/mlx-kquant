@@ -417,7 +417,10 @@ std::vector<mx::array> sdpa_decode_gqa_kvarn_lse(
 // the shared kq_sdpa_gqa 2-pass reduction. Requires B == 1, q heads == kv
 // heads (folded), G*qL <= 32, qL in [2, 8], head_dim 256, kL >= qL. k/v are
 // read in place via their head/seq strides (head_dim contiguous). `splits` 0
-// picks the default. Metal-only.
+// picks the default. Optional starts and ends (int32 [1]) bound the keys as
+// in sdpa_decode_gqa: row b attends [starts[b], ends[b]) with its causal
+// block ending at ends[b], and kL is the capacity (head_dim 64 to 256).
+// Metal-only.
 mx::array sdpa_fa_verify(
     mx::array q,
     mx::array k,
@@ -425,6 +428,8 @@ mx::array sdpa_fa_verify(
     float scale,
     int q_len,
     int splits = 0,
+    const std::optional<mx::array>& starts = std::nullopt,
+    const std::optional<mx::array>& ends = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // Index-gathered attention over a shared K/V latent (absorbed MLA decode
@@ -656,6 +661,8 @@ std::vector<mx::array> sdpa_fa_verify_lse(
     float scale,
     int q_len,
     int splits = 0,
+    const std::optional<mx::array>& starts = std::nullopt,
+    const std::optional<mx::array>& ends = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // sdpa_fa_verify over a KVarN-backed KV cache: the same GQA-folded query
@@ -1761,7 +1768,9 @@ class KQuantSDPAFAVerify : public mx::Primitive {
       int kvarn_v_bits = 0,
       int kvarn_n = 0,
       int kvarn_n_attend = 0,
-      bool kvarn_full_vis = false)
+      bool kvarn_full_vis = false,
+      bool has_starts = false,
+      bool has_ends = false)
       : mx::Primitive(stream),
         scale_(scale),
         q_len_(q_len),
@@ -1772,7 +1781,9 @@ class KQuantSDPAFAVerify : public mx::Primitive {
         kvarn_v_bits_(kvarn_v_bits),
         kvarn_n_(kvarn_n),
         kvarn_n_attend_(kvarn_n_attend),
-        kvarn_full_vis_(kvarn_full_vis) {}
+        kvarn_full_vis_(kvarn_full_vis),
+        has_starts_(has_starts),
+        has_ends_(has_ends) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -1800,6 +1811,9 @@ class KQuantSDPAFAVerify : public mx::Primitive {
   int kvarn_n_ = 0;
   int kvarn_n_attend_ = 0;
   bool kvarn_full_vis_ = false;
+  // Plain K/V only: inputs [q, k, v, starts?, ends?].
+  bool has_starts_ = false;
+  bool has_ends_ = false;
 };
 
 // Chunked KDA prefill: the per-key-channel gated delta rule

@@ -941,6 +941,8 @@ NB_MODULE(_ext, m) {
          float scale,
          int q_len,
          int splits,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
          bool return_lse,
          mx::StreamOrDevice s) -> nb::object {
         if (return_lse) {
@@ -951,11 +953,21 @@ NB_MODULE(_ext, m) {
               scale,
               q_len,
               splits,
+              starts,
+              ends,
               s);
           return nb::make_tuple(outs[0], outs[1]);
         }
         return nb::cast(mlx_kquant::sdpa_fa_verify(
-            std::move(q), std::move(k), std::move(v), scale, q_len, splits, s));
+            std::move(q),
+            std::move(k),
+            std::move(v),
+            scale,
+            q_len,
+            splits,
+            starts,
+            ends,
+            s));
       },
       "q"_a,
       "k"_a,
@@ -964,6 +976,8 @@ NB_MODULE(_ext, m) {
       "q_len"_a,
       "splits"_a = 0,
       nb::kw_only(),
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
       "return_lse"_a = false,
       "stream"_a = nb::none(),
       R"(
@@ -990,6 +1004,14 @@ NB_MODULE(_ext, m) {
                 row's causal clamp. q_len 1 is plain GQA decode on the
                 matrix units (every folded row attends the full KV).
             splits (int): key-axis split count; 0 picks the default.
+            starts (array, optional): int32 [1]; the keys begin at
+                starts[0]. Head dim 64 to 256.
+            ends (array, optional): int32 [1]; the keys end below ends[0]
+                (clamped to kL) and the causal clamp ends there, so folded
+                row r attends up to ends[0] - q_len + (r % q_len). kL is
+                then only the capacity. Both bounds stay on the GPU, so a
+                window whose place is still being computed reads the cache
+                in place. Head dim 64 to 256.
 
         Returns:
             array: attention output [1, n_kv_heads, G*q_len, D]. With
