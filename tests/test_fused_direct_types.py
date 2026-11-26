@@ -494,3 +494,39 @@ def test_less_equal(lever_cache):
         )
 
     _check(build, inputs_of, "LessEqual")
+
+
+def _row_keep_inputs(L, k):
+    # Expert ids of an L-row verify and the drafts it keeps, a lazy scalar
+    # that moves from round to round.
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        inds = rng.integers(0, E, size=(1, L, k)).astype(np.uint32)
+        return _evaled([mx.array(inds), mx.array(seed % L, dtype=mx.int32)])
+
+    return inputs_of
+
+
+@pytest.mark.parametrize("name", ["Arange", "Greater", "Select"])
+def test_row_keep_absent_ids(name, lever_cache):
+    # A cut verify's MoE: the rows past the keep name no expert.
+    L, k = 5, 8
+
+    def build(inds, keep):
+        gone = (mx.arange(L) > keep)[:, None]
+        return [mx.where(gone, mx.array(ABSENT, dtype=inds.dtype), inds)]
+
+    _check(build, _row_keep_inputs(L, k), name)
+
+
+@pytest.mark.parametrize("name", ["Minimum", "Gather"])
+def test_row_keep_cut_rows(name, lever_cache):
+    # A cut verify's MoE where the gathers take no absent ids: the rows
+    # past the keep read the ids of the last kept row.
+    L, k = 5, 8
+
+    def build(inds, keep):
+        src = mx.minimum(mx.arange(L, dtype=mx.int32), keep.astype(mx.int32))
+        return [mx.take(inds, src, axis=-2)]
+
+    _check(build, _row_keep_inputs(L, k), name)

@@ -657,8 +657,12 @@ Class direct_proxy_class() {
 //   - RoPE: dims, base and scale are state; the offset is an array input
 //     the kernel reads as a buffer.
 //   - mlx elementwise and reductions, kernel picked by dtype and layout:
-//     Add, Multiply, Sigmoid, RMSNorm, and Compiled bodies (a fixed kernel
-//     per traced body; scalar inputs are bound as buffers).
+//     Add, Multiply, Minimum, Greater, LessEqual, Select, Sigmoid, RMSNorm,
+//     and Compiled bodies (a fixed kernel per traced body; scalar inputs are
+//     bound as buffers).
+//   - Arange: start and step are state.
+//   - Gather: kernel picked by dtypes, shapes and the gathered axes; the
+//     indices stay on the GPU.
 //   - Matmul: kernel and tile picked by shape and layout.
 //   - CustomKernel (mx.fast.metal_kernel): source, grid and group are
 //     state of the primitive.
@@ -689,6 +693,11 @@ bool direct_listed(const std::string& name) {
       "Full",
       "Add",
       "Multiply",
+      "Minimum",
+      "Greater",
+      "Select",
+      "Arange",
+      "Gather",
       "Sigmoid",
       "RMSNorm",
       "Matmul",

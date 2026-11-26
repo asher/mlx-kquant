@@ -12,6 +12,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `fuse_graph` orders a record in barrier groups by default (`level=2`); `level=0` keeps the order of
   a walk from the outputs, which took more barriers. Same bits.
 - `fused_direct_info` reports `opened`, the replays that took a barrier ahead of the record.
+- Direct replay takes records with `Arange`, `Minimum`, `Greater`, `Select` and `Gather`, so a
+  record of a cut verify's expert ids replays instead of running plain.
 
 ## [0.5.15]
 
