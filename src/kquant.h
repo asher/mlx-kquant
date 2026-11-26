@@ -4575,8 +4575,16 @@ std::vector<bool> fused_commit_detached(
 //
 // bound_commit ends and commits the open buffer; false when none is open.
 // A command buffer of the session that ends in error (an out of memory or
-// page-in error, a GPU timeout) ends the process from its completion
-// handler, as a failed command buffer of mlx's does.
+// page-in error, a GPU timeout) is handled as mlx 0.32 handles its own: the
+// completion handler keeps the first error in mlx's words ("[METAL] Command
+// buffer execution failed: ...") and never throws; bound_wait raises it on
+// the caller's thread (std::runtime_error), and so does every later
+// bound_call, bound_copy, bound_commit and bound_wait of the session.
+// bound_commit first commits a buffer it holds open, as mlx commits what it
+// encoded before an error: the fences of its closed encoders are in the map.
+// Metal has no host call that updates an MTLFence, and mlx does nothing for
+// its own in a failed buffer; the session's entries leave the map when
+// their buffer completes, failed or not.
 // Rules for the caller: one thread a session; bound_commit before any mlx
 // eval (mx::eval, mx::async_eval, a host read) while a buffer is open,
 // since the outputs of an open encoder are not in the map yet; inputs
@@ -4619,9 +4627,17 @@ int bound_copy(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs);
 bool bound_commit(BoundSession& session);
-// Returns once the buffer committed last has completed (any thread).
+// Returns once every buffer the session committed has completed; raises the
+// session's failure (any thread).
 void bound_wait(BoundSession& session);
 BoundSessionInfo bound_session_info(const BoundSession& session);
+// Commits a buffer the session holds open (never raises), ahead of
+// dropping it.
+void bound_close(BoundSession& session);
+// Test hook (bindings: _bound_fail): with `next`, the next buffer the
+// session commits completes as failed with Metal's description `what`;
+// without, the session is as after such a buffer completed.
+void bound_fail(BoundSession& session, const std::string& what, bool next);
 
 // Turns the cache of KQ_* environment reads on or off for the process and
 // drops what it holds; returns the previous setting. Off by default: a

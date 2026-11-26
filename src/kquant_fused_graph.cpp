@@ -2508,7 +2508,6 @@ struct BoundSession {
   MTL::CommandQueue* queue{nullptr};
   MTL::CommandBuffer* cb{nullptr};
   MTL::ComputeCommandEncoder* enc{nullptr};
-  MTL::CommandBuffer* last{nullptr}; // the buffer committed last
   // mlx orders encoders by fences, not by commit order (its buffers are
   // untracked): an encoder waits for the fence of the encoder that last
   // wrote one of its inputs, found in the stream encoder's map. A session
@@ -2525,10 +2524,27 @@ struct BoundSession {
   std::shared_ptr<DirectPool> pool{std::make_shared<DirectPool>()};
   std::shared_ptr<Hold> hold;
   std::vector<uint8_t> patched;
+  // The first failure of a command buffer of the session, in mlx's words,
+  // kept by a completion handler or a wait: from then on the session
+  // raises it. Never thrown on Metal's thread, as mlx does for its own.
+  struct Failure {
+    std::atomic<bool> set{false};
+    std::mutex mtx;
+    std::string what;
+  };
+  std::shared_ptr<Failure> failed{std::make_shared<Failure>()};
+  // Committed buffers not yet seen complete; `forced` is the test hook's
+  // failure for one (_bound_fail).
+  struct Flight {
+    MTL::CommandBuffer* cb;
+    std::string forced;
+  };
+  std::vector<Flight> flight;
+  std::string fail_next;
   BoundSessionInfo info;
   ~BoundSession() {
-    // An open buffer is dropped unsent; its outputs never become readable,
-    // so the owner commits before it lets go of a session.
+    // At exit an open buffer is dropped unsent; bound_session_close
+    // commits it first.
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     if (enc != nullptr) {
       enc->endEncoding();
@@ -2537,8 +2553,8 @@ struct BoundSession {
     if (cb != nullptr) {
       cb->release();
     }
-    if (last != nullptr) {
-      last->release();
+    for (auto& f : flight) {
+      f.cb->release();
     }
   }
 #endif
@@ -2636,6 +2652,63 @@ int bound_attach(BoundSession& b, mx::Stream s) {
   return b.ce->encoder_.get() != nullptr ? 10 : 0;
 }
 
+// mlx's words for a failed command buffer (CommandEncoder::commit), so a
+// caller takes it as it takes mlx's; empty when it did not fail.
+std::string bound_failure(MTL::CommandBuffer* cbuf, const std::string& forced) {
+  std::string why;
+  if (!forced.empty()) {
+    why = forced;
+  } else if (
+      cbuf != nullptr && cbuf->status() == MTL::CommandBufferStatusError) {
+    auto* e = cbuf->error();
+    why = e != nullptr ? e->localizedDescription()->utf8String() : "unknown";
+  } else {
+    return why;
+  }
+  return "[METAL] Command buffer execution failed: " + why + ".";
+}
+
+void bound_note(BoundSession::Failure& f, std::string what) {
+  std::lock_guard lk(f.mtx);
+  if (!f.set.load(std::memory_order_relaxed)) {
+    f.what = std::move(what);
+    f.set.store(true, std::memory_order_release);
+  }
+}
+
+void bound_check(const BoundSession& b) {
+  if (!b.failed->set.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard lk(b.failed->mtx);
+  throw std::runtime_error(b.failed->what);
+}
+
+// Lets go of the committed buffers that have completed (with `wait`, of
+// all of them, in commit order), noting the first that failed. The status
+// is read here, not taken from the handler, which may not have run yet.
+void bound_reap(BoundSession& b, bool wait) {
+  size_t keep = 0;
+  for (size_t i = 0; i < b.flight.size(); ++i) {
+    auto& f = b.flight[i];
+    if (wait) {
+      f.cb->waitUntilCompleted();
+    }
+    if (f.cb->status() < MTL::CommandBufferStatusCompleted) {
+      if (keep != i) {
+        b.flight[keep] = std::move(f);
+      }
+      keep++;
+      continue;
+    }
+    if (auto what = bound_failure(f.cb, f.forced); !what.empty()) {
+      bound_note(*b.failed, std::move(what));
+    }
+    f.cb->release();
+  }
+  b.flight.resize(keep);
+}
+
 bool bound_open_buffer(BoundSession& b) {
   if (b.cb != nullptr) {
     return true;
@@ -2662,6 +2735,7 @@ int bound_call(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
 #ifdef _METAL_
+  bound_check(b);
   const FusedTape& t = *tape;
   auto refuse = [&](int code) {
     b.info.refused++;
@@ -2857,6 +2931,7 @@ int bound_copy(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
 #ifdef _METAL_
+  bound_check(b);
   auto refuse = [&](int code) {
     b.info.refused++;
     b.info.last_refusal = code;
@@ -2959,6 +3034,7 @@ int bound_copy(
 bool bound_commit(BoundSession& b) {
 #ifdef _METAL_
   if (b.cb == nullptr) {
+    bound_check(b);
     return false;
   }
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -2969,28 +3045,28 @@ bool bound_commit(BoundSession& b) {
   // each of its own; libmlx does not export that call, so a buffer of a
   // set made since is made resident by Metal's own tracking of what is
   // bound.
-  b.cb->addCompletedHandler(
-      [hold = std::move(b.hold)](MTL::CommandBuffer* cbuf) {
-        // What mlx's own handler does (check_error in mlx's Metal eval.cpp):
-        // a failed buffer ends the process. Its outputs, and rows it was to
-        // write in place, are not there for the readers already queued.
-        if (cbuf->status() == MTL::CommandBufferStatusError) {
-          throw std::runtime_error(
-              std::string("[METAL] Command buffer execution failed: ") +
-              cbuf->error()->localizedDescription()->utf8String());
-        }
-      });
+  std::string forced = std::move(b.fail_next);
+  b.fail_next.clear();
+  b.cb->addCompletedHandler([hold = std::move(b.hold),
+                             failed = b.failed,
+                             forced](MTL::CommandBuffer* cbuf) {
+    if (auto what = bound_failure(cbuf, forced); !what.empty()) {
+      bound_note(*failed, std::move(what));
+    }
+  });
+  // Committed after a failure too, as mlx commits what it encoded before
+  // an error: the fences of its closed encoders are in mlx's map, and an
+  // encoder that reads their outputs waits for them.
   b.cb->commit();
-  if (b.last != nullptr) {
-    b.last->release();
-  }
-  b.last = b.cb;
+  bound_reap(b, false);
+  b.flight.push_back({b.cb, std::move(forced)});
   b.enc = nullptr;
   b.cb = nullptr;
   b.hold.reset();
   b.info.commits++;
   b.info.open_calls = 0;
   b.info.open_dispatches = 0;
+  bound_check(b);
   return true;
 #else
   (void)b;
@@ -3000,11 +3076,39 @@ bool bound_commit(BoundSession& b) {
 
 void bound_wait(BoundSession& b) {
 #ifdef _METAL_
-  if (b.last != nullptr) {
-    b.last->waitUntilCompleted();
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  bound_reap(b, true);
+  bound_check(b);
+#else
+  (void)b;
+#endif
+}
+
+void bound_close(BoundSession& b) {
+#ifdef _METAL_
+  if (b.cb != nullptr) {
+    try {
+      bound_commit(b);
+    } catch (const std::runtime_error&) {
+      // The session's failure, raised by its calls.
+    }
   }
 #else
   (void)b;
+#endif
+}
+
+void bound_fail(BoundSession& b, const std::string& what, bool next) {
+#ifdef _METAL_
+  if (next) {
+    b.fail_next = what;
+  } else {
+    bound_note(*b.failed, bound_failure(nullptr, what));
+  }
+#else
+  (void)b;
+  (void)what;
+  (void)next;
 #endif
 }
 

@@ -3908,8 +3908,9 @@ NB_MODULE(_ext, m) {
       },
       "session"_a,
       "End and commit the session's open command buffer. False when none "
-      "is open. A committed buffer that fails ends the process, as a "
-      "failed mlx command buffer does.");
+      "is open. Raises RuntimeError, worded as mlx words a failed command "
+      "buffer, once a buffer of the session has failed (an open buffer is "
+      "committed first).");
   m.def(
       "bound_wait",
       [](int session) {
@@ -3922,8 +3923,11 @@ NB_MODULE(_ext, m) {
         mlx_kquant::bound_wait(*s);
       },
       "session"_a,
-      "Wait until the session's last committed command buffer has completed: "
-      "ahead of a host read of a bound output that no mlx eval precedes.");
+      "Wait until every command buffer the session committed has completed: "
+      "ahead of a host read of a bound output that no mlx eval precedes, and "
+      "after a host read that waited for the session's work, to learn whether "
+      "it ran. Raises RuntimeError, worded as mlx words a failed command "
+      "buffer, once a buffer of the session has failed.");
   m.def(
       "bound_session_info",
       [](int session) {
@@ -3950,15 +3954,33 @@ NB_MODULE(_ext, m) {
       "session"_a,
       "Counters of a bound session.");
   m.def(
+      "_bound_fail",
+      [](int session, const std::string& what, bool next) {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument("[mlx_kquant._bound_fail] bad session.");
+        }
+        mlx_kquant::bound_fail(
+            *st[session], what.empty() ? "test" : what, next);
+      },
+      "session"_a,
+      "what"_a,
+      "next"_a = true,
+      "Test hook: next=True, the next buffer the session commits completes "
+      "as failed with Metal's description `what`; next=False, the session is "
+      "as after such a buffer completed.");
+  m.def(
       "bound_session_close",
       [](int session) {
         auto& st = kq_session_table();
-        if (session >= 0 && session < int(st.size())) {
+        if (session >= 0 && session < int(st.size()) && st[session]) {
+          mlx_kquant::bound_close(*st[session]);
           st[session].reset();
         }
       },
       "session"_a,
-      "Drop a bound session. Commit first: an open buffer is dropped unsent.");
+      "Drop a bound session. A buffer it holds open is committed first, and "
+      "a failure of the session is not raised here.");
   m.def(
       "fused_binding_info",
       [](int binding) {

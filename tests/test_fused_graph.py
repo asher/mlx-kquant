@@ -1598,3 +1598,101 @@ def test_bound_call_waits_for_an_input_mlx_has_in_flight(lever_cache):
     finally:
         kq.bound_session_close(ses)
         kq.fuse_release(handle)
+
+
+_FAIL_WHY = "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+# mlx's words for a failed command buffer (CommandEncoder::commit in 0.32).
+_FAIL_TEXT = f"[METAL] Command buffer execution failed: {_FAIL_WHY}."
+
+
+@metal
+def test_a_failed_bound_buffer_raises_on_the_calling_thread_then_refuses(lever_cache):
+    # A buffer of the session that fails (the test hook marks it as it is
+    # committed). As mlx does for its own: the completion handler keeps the
+    # error and does not throw (that ends the process), the wait raises it
+    # on this thread in mlx's words, and the session refuses every later
+    # call with it. mlx's evals go on, the one queued behind the failed
+    # buffer included.
+    from mlx_kquant._ext import _bound_fail
+
+    n = 256
+    handle, f = _affine_record(n)
+    ses = kq.bound_session()
+    try:
+        x = _rand((n, n), 1)
+        a = kq.bound_call(ses, handle, [x])
+        _bound_fail(ses, _FAIL_WHY)
+        assert kq.bound_commit(ses)
+        mx.eval(a[0] + 0)
+        with pytest.raises(RuntimeError) as e:
+            kq.bound_wait(ses)
+        assert str(e.value) == _FAIL_TEXT
+        for refused in (
+            lambda: kq.bound_call(ses, handle, [x]),
+            lambda: kq.bound_copy(ses, [x]),
+            lambda: kq.bound_commit(ses),
+            lambda: kq.bound_wait(ses),
+        ):
+            with pytest.raises(RuntimeError) as e:
+                refused()
+            assert str(e.value) == _FAIL_TEXT
+        info = kq.bound_session_info(ses)
+        assert info["calls"] == 1 and info["commits"] == 1
+        want = f(x)
+        mx.eval(want)
+        ses2 = kq.bound_session()
+        try:
+            b = kq.bound_call(ses2, handle, [x])
+            assert kq.bound_commit(ses2)
+            kq.bound_wait(ses2)
+            assert _same(b[0], want)
+        finally:
+            kq.bound_session_close(ses2)
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_a_bound_buffer_open_at_a_failure_is_still_committed(lever_cache):
+    # The failure is known while the session holds an open buffer whose
+    # encoders are closed: their outputs are in mlx's map under fences of
+    # that buffer. bound_commit raises and commits it all the same, as mlx
+    # commits what it encoded before an error; an mlx eval that reads those
+    # outputs would otherwise wait for fences nothing updates. Closing a
+    # session with a buffer open commits it too.
+    from mlx_kquant._ext import _bound_fail
+
+    n = 256
+    handle, f = _affine_record(n)
+    x = _rand((n, n), 1)
+    want = f(x)
+    mx.eval(want)
+    try:
+        ses = kq.bound_session()
+        try:
+            a = kq.bound_call(ses, handle, [x])
+            c = kq.bound_copy(ses, [a[0]])
+            _bound_fail(ses, _FAIL_WHY, next=False)
+            with pytest.raises(RuntimeError) as e:
+                kq.bound_call(ses, handle, [x])
+            assert str(e.value) == _FAIL_TEXT
+            with pytest.raises(RuntimeError) as e:
+                kq.bound_commit(ses)
+            assert str(e.value) == _FAIL_TEXT
+            y = c[0] + 0
+            mx.eval(y)
+            assert _same(y, want)
+        finally:
+            kq.bound_session_close(ses)
+        ses = kq.bound_session()
+        try:
+            a = kq.bound_call(ses, handle, [x])
+            c = kq.bound_copy(ses, [a[0]])
+        finally:
+            kq.bound_session_close(ses)
+        y = c[0] + 0
+        mx.eval(y)
+        assert _same(y, want)
+    finally:
+        kq.fuse_release(handle)

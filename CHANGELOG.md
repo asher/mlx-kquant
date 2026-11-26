@@ -8,7 +8,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - `bound_session` and `bound_call` replay direct records onto a session's own command buffers with no
-  eval between them; a failed session buffer ends the process, as a failed mlx buffer does.
+  eval between them; a failed session buffer raises at `bound_wait` and the session's later calls.
 - `fuse_graph(bound=True)` lets a session's records replay `Sign`, `Abs`, `Sqrt`, `Maximum`, `Sum`
   and `Convolution` direct; other records run those primitives as before.
 
