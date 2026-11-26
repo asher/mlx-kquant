@@ -4405,10 +4405,10 @@ class KQuantEventWait : public mx::Primitive {
 // serial compute encoder. `direct` lets a tape on a GPU stream replay the
 // Metal calls of its primitives from its second eval on; it needs the
 // lever cache on (kq_env_cache) and primitives of the listed types, and
-// runs the primitives otherwise. `level` orders the tape by depth from the
-// inputs in place of the walk's order (one branch to its end, then the
-// next): the same primitives on the same operands, with independent ones
-// next to each other.
+// runs the primitives otherwise. `level` 2 (the default) orders the tape
+// in barrier groups, 1 by depth from the inputs, 0 in the walk's order (one
+// branch to its end, then the next): the same primitives on the same
+// operands, with independent ones next to each other at 1 and 2.
 //
 // Parameter block. `params` names one input, an int32 vector filled on the
 // host, whose slots hold the values that change between replays of one
@@ -4436,7 +4436,7 @@ std::shared_ptr<const FusedTape> fuse_graph(
     const std::vector<mx::array>& outputs,
     bool serial = false,
     bool direct = false,
-    int level = 0,
+    int level = 2,
     int params = -1,
     const std::vector<FusedParamRange>& param_ranges = {});
 std::vector<mx::array> fused_call(
@@ -4455,6 +4455,10 @@ struct FusedDirectInfo {
   std::vector<std::string> primitives;
   uint64_t replays{0};
   uint64_t plain_runs{0};
+  // Replays that opened with a barrier (mlx's rule found their first
+  // barrier group reading or writing what the encoder wrote or read since
+  // its last barrier).
+  uint64_t opened{0};
   int calls_recorded{0};
   int calls{0};
   int dispatches{0};

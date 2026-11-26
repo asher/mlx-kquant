@@ -312,6 +312,49 @@ def test_direct_among_other_ops_and_across_command_buffers(caps, lever_cache):
 
 
 @metal
+def test_a_replay_takes_a_barrier_only_where_mlx_would(lever_cache):
+    # mlx puts a memory barrier ahead of a kernel that reads what a kernel
+    # wrote since the last one, or writes what one read. A replay opens by
+    # the same rule: after an independent record it opens with none, ahead
+    # of one that reads the record before it it opens with one.
+    c1, c2, m = "q4_k", "q8_0", 8
+    two, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)
+    x0 = _x(m, mx.bfloat16, 0)
+    one = kq.fuse_graph([x0], [mx.sigmoid(x0) * 2], direct=True)
+    try:
+        _learn(two, w1, c1, w2, c2, m, mx.bfloat16)
+        for seed in (1, 2):
+            mx.eval(kq.fused_call(one, [_x(m, mx.bfloat16, seed)]))
+        xs = [_x(m, mx.bfloat16, s) for s in (60, 61)]
+        mx.eval(xs)
+
+        def opened():
+            return (
+                kq.fused_direct_info(one)["opened"],
+                kq.fused_direct_info(two)["opened"],
+            )
+
+        before = opened()
+        ya, yb = (kq.fused_call(one, [x])[0] for x in xs)
+        ga, gb = (kq.fused_call(two, [x]) for x in xs)
+        mx.eval(ya, yb, ga, gb)
+        assert opened() == before
+        for y, g, x in ((ya, ga, xs[0]), (yb, gb, xs[1])):
+            assert _same(y, mx.sigmoid(x) * 2)
+            want = _layer(x, w1, c1, w2, c2)
+            assert _same(g[0], want[0])
+            assert _same(g[1], want[1])
+        before = opened()
+        yc = kq.fused_call(one, [kq.fused_call(one, [xs[0]])[0]])[0]
+        mx.eval(yc)
+        assert opened() == (before[0] + 1, before[1])
+        assert _same(yc, mx.sigmoid(mx.sigmoid(xs[0]) * 2) * 2)
+    finally:
+        kq.fuse_release(one)
+        kq.fuse_release(two)
+
+
+@metal
 def test_direct_input_views_and_layouts(lever_cache):
     c1, c2, m = "q4_k", "q8_0", 8
     handle, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)
@@ -662,10 +705,13 @@ def test_level_order_runs_the_same_kernels_with_fewer_barriers(m, direct, lever_
     w1, w2 = _weight(c1, 1), _weight(c2, 2)
     x0 = _x(m, mx.bfloat16, 0)
     y0 = _branches(x0, w1, c1, w2, c2)
-    walk = kq.fuse_graph([x0], [y0], direct=direct)
+    walk = kq.fuse_graph([x0], [y0], direct=direct, level=0)
     level = kq.fuse_graph([x0], [y0], direct=direct, level=True)
     group = kq.fuse_graph([x0], [y0], direct=direct, level=2)
+    default = kq.fuse_graph([x0], [y0], direct=direct)
     try:
+        # A record runs in barrier groups unless asked otherwise.
+        assert kq.fused_info(default)[0] == kq.fused_info(group)[0]
         assert sorted(kq.fused_info(walk)[0]) == sorted(kq.fused_info(level)[0])
         assert sorted(kq.fused_info(walk)[0]) == sorted(kq.fused_info(group)[0])
         for seed in range(1, 5):
@@ -685,6 +731,7 @@ def test_level_order_runs_the_same_kernels_with_fewer_barriers(m, direct, lever_
         kq.fuse_release(walk)
         kq.fuse_release(level)
         kq.fuse_release(group)
+        kq.fuse_release(default)
 
 
 @metal

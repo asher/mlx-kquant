@@ -6,6 +6,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- A direct replay puts a memory barrier ahead of a record only where mlx would put one ahead of its
+  first kernels, and none after it: replayed decode steps take no more GPU time than an eval.
+- `fuse_graph` orders a record in barrier groups by default (`level=2`); `level=0` keeps the order of
+  a walk from the outputs, which took more barriers. Same bits.
+- `fused_direct_info` reports `opened`, the replays that took a barrier ahead of the record.
+
 ## [0.5.15]
 
 ### Added

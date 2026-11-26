@@ -416,10 +416,17 @@ struct DirectProgram {
   mutable std::atomic<bool> settled{false};
   mutable std::atomic<uint64_t> replays{0};
   mutable std::atomic<uint64_t> plain{0};
+  // Replays that opened with a barrier.
+  mutable std::atomic<uint64_t> opened{0};
   int n_dispatch{0};
   int n_barrier{0};
   int n_calls_recorded{0};
   int n_barrier_recorded{0};
+  // The buffers the first and the last barrier group of the program bind
+  // (refs), and of those the ones a dispatch of the program may write: the
+  // replay orders itself against the encoder by mlx's own rule with them.
+  std::vector<int> first_bound, first_written, last_bound, last_written;
+  bool one_group{true};
   size_t sizes{0};
   size_t scratch_bytes{0};
   size_t kept_bytes{0};
@@ -1164,7 +1171,64 @@ std::shared_ptr<const DirectProgram> direct_compile(
   };
   std::unordered_map<int, Bound> bound;
   bool dispatched = false;
-  p->n_barrier = 1;
+  p->n_barrier = 0;
+  {
+    // Barrier groups of the recording. A buffer counts as bound by a
+    // dispatch when bound since the last pipeline set or the dispatch
+    // before; one the record writes (a buffer between nodes, an output, an
+    // input or constant a dispatch wrote) counts as written by every group
+    // that binds it.
+    auto may_write = [&](int r) {
+      auto& rf = tr.refs[r];
+      return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.written;
+    };
+    std::unordered_map<int, int> table;
+    std::vector<uint8_t> in_group(tr.refs.size(), 0);
+    std::vector<int> group;
+    bool dispatched = false;
+    int groups = 0;
+    auto close = [&]() {
+      std::vector<int> b, w;
+      for (int r : group) {
+        b.push_back(r);
+        if (may_write(r)) {
+          w.push_back(r);
+        }
+        in_group[r] = 0;
+      }
+      group.clear();
+      if (groups++ == 0) {
+        p->first_bound = b;
+        p->first_written = w;
+      }
+      p->last_bound = std::move(b);
+      p->last_written = std::move(w);
+    };
+    for (auto& o : tr.ops) {
+      if (o.kind == D_PSO) {
+        table.clear();
+      } else if (o.kind == D_BUF) {
+        table[o.idx] = o.ref;
+      } else if (o.kind == D_BARRIER) {
+        if (dispatched) {
+          close();
+          dispatched = false;
+        }
+      } else if (o.kind == D_DTG || o.kind == D_DT) {
+        dispatched = true;
+        for (auto& [idx, r] : table) {
+          if (!in_group[r]) {
+            in_group[r] = 1;
+            group.push_back(r);
+          }
+        }
+      }
+    }
+    if (dispatched) {
+      close();
+    }
+    p->one_group = groups <= 1;
+  }
   std::unordered_map<int, std::vector<const DirectSite*>> sites_of;
   for (auto& st : tr.sites) {
     sites_of[st.op].push_back(&st);
@@ -1384,11 +1448,31 @@ void direct_replay(
     ce.all_inputs_.insert(rep);
     ce.all_outputs_.insert(rep);
   }
-  // The barrier orders the replay after whatever wrote its inputs in this
-  // encoder and after the last replay, which used the pool.
-  enc->memoryBarrier(MTL::BarrierScopeBuffers);
+  // Ordering inside the encoder follows mlx's own rule: a barrier goes
+  // ahead of the first barrier group of the program when that group binds
+  // a buffer written since the encoder's last barrier, or binds for writing
+  // one read since then (pool buffers too, shared with the last replay).
+  // After the program the encoder's sets are those of its last group, as
+  // after an mlx dispatch, so the next op takes a barrier only if it needs
+  // one.
+  auto res = [&](int r) {
+    return static_cast<MTL::Resource*>(const_cast<MTL::Buffer*>(cur[r]));
+  };
+  bool open = ce.needs_barrier_;
+  for (size_t i = 0; !open && i < d.first_bound.size(); ++i) {
+    open = ce.prev_outputs_.count(res(d.first_bound[i])) != 0;
+  }
+  for (size_t i = 0; !open && i < d.first_written.size(); ++i) {
+    open = ce.prev_inputs_.count(res(d.first_written[i])) != 0;
+  }
+  if (open) {
+    enc->memoryBarrier(MTL::BarrierScopeBuffers);
+    ce.prev_inputs_.clear();
+    ce.prev_outputs_.clear();
+    d.opened.fetch_add(1, std::memory_order_relaxed);
+  }
   ce.needs_barrier_ = false;
-  ce.prev_outputs_.clear();
+  ce.next_inputs_.clear();
   ce.next_outputs_.clear();
   const uint8_t* blob = d.blob.data();
   if (!d.sites.empty()) {
@@ -1398,20 +1482,21 @@ void direct_replay(
     blob = patched.data();
   }
   direct_emit(enc, d, blob, cur, adj);
-  for (size_t j = 0; j < d.fresh.size(); ++j) {
-    ce.prev_outputs_.insert(
-        static_cast<MTL::Resource*>(static_cast<MTL::Buffer*>(fresh[j])));
+  if (!d.one_group) {
+    ce.prev_inputs_.clear();
+    ce.prev_outputs_.clear();
+  }
+  for (int r : d.last_bound) {
+    ce.prev_inputs_.insert(res(r));
+  }
+  for (int r : d.last_written) {
+    ce.prev_outputs_.insert(res(r));
   }
   // An input the record wrote in place is an output to mlx: a later
   // encoder gets its fence.
   for (int i : d.in_written) {
     ce.all_outputs_.insert(inputs[i].buffer().ptr());
   }
-  // The next dispatch in this encoder follows a barrier, as after a kernel
-  // whose outputs it reads: whatever it reads or writes (an output, an
-  // input or constant the record wrote, a buffer the record read), the
-  // replay is over first.
-  ce.needs_barrier_ = true;
   ce.buffer_ops_ += d.n_dispatch;
   ce.buffer_sizes_ += d.sizes;
   ce.get_command_buffer()->addCompletedHandler(
@@ -1969,6 +2054,7 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   if (s.prog) {
     auto& p = *s.prog;
     info.replays = p.replays.load();
+    info.opened = p.opened.load();
     info.calls_recorded = p.n_calls_recorded;
     info.calls = int(p.ops.size()) + 1;
     info.dispatches = p.n_dispatch;
