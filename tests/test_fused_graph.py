@@ -1482,7 +1482,7 @@ def test_bound_session_runs_a_chain_with_no_eval(lever_cache):
             buf, ref, off = b[0], wb[0], off + 2 * m
         info = kq.bound_session_info(ses)
         assert info["calls"] == 6 and info["commits"] == 3
-        assert info["failed"] == 0 and info["encoders"] >= 3
+        assert info["encoders"] >= 3
         assert info["pool_bytes"] > 0
     finally:
         kq.bound_session_close(ses)
@@ -1541,7 +1541,7 @@ def test_bound_copy_gives_a_record_its_own_buffer(lever_cache):
             assert _same(a[0], keep)
             buf, ref, off = b[0], wb[0], off + 2 * m
         info = kq.bound_session_info(ses)
-        assert info["copies"] == 3 and info["failed"] == 0
+        assert info["copies"] == 3
     finally:
         kq.bound_session_close(ses)
         kq.fuse_release(handle)
@@ -1595,43 +1595,6 @@ def test_bound_call_waits_for_an_input_mlx_has_in_flight(lever_cache):
         mx.eval(want)
         assert _same(got[0], want[0])
         assert _same(want[0], f(p))
-    finally:
-        kq.bound_session_close(ses)
-        kq.fuse_release(handle)
-
-
-@metal
-def test_a_failed_buffer_makes_the_session_raise(lever_cache):
-    # A buffer of the session that ended in error: every later call raises
-    # with the error until the session is dropped; a new session runs.
-    n = 256
-    handle, f = _affine_record(n)
-    x = _rand((n, n), 2)
-    ses = kq.bound_session()
-    try:
-        assert isinstance(kq.bound_call(ses, handle, [x]), list)
-        assert kq.bound_commit(ses)
-        kq.bound_wait(ses)
-        assert kq.bound_session_info(ses)["error"] == ""
-        kq.bound_session_fail(ses, "[METAL] Command buffer execution failed: test")
-        info = kq.bound_session_info(ses)
-        assert info["failed"] == 1 and info["error"].endswith("failed: test")
-        for call in (
-            lambda: kq.bound_call(ses, handle, [x]),
-            lambda: kq.bound_copy(ses, [x]),
-            lambda: kq.bound_commit(ses),
-            lambda: kq.bound_wait(ses),
-        ):
-            with pytest.raises(RuntimeError, match="failed: test"):
-                call()
-    finally:
-        kq.bound_session_close(ses)
-    ses = kq.bound_session()
-    try:
-        got = kq.bound_call(ses, handle, [x])
-        assert kq.bound_commit(ses)
-        kq.bound_wait(ses)
-        assert _same(got[0], f(x))
     finally:
         kq.bound_session_close(ses)
         kq.fuse_release(handle)

@@ -3908,22 +3908,8 @@ NB_MODULE(_ext, m) {
       },
       "session"_a,
       "End and commit the session's open command buffer. False when none "
-      "is open. Raises RuntimeError once a buffer of the session has "
-      "failed, as bound_call, bound_copy and bound_wait do.");
-  m.def(
-      "bound_session_fail",
-      [](int session, const std::string& what) {
-        auto& st = kq_session_table();
-        if (session < 0 || session >= int(st.size()) || !st[session]) {
-          throw std::invalid_argument(
-              "[mlx_kquant.bound_session_fail] bad session.");
-        }
-        mlx_kquant::bound_session_fail(*st[session], what);
-      },
-      "session"_a,
-      "what"_a,
-      "Test helper: the session as after one of its command buffers ended "
-      "in error with message `what`.");
+      "is open. A committed buffer that fails ends the process, as a "
+      "failed mlx command buffer does.");
   m.def(
       "bound_wait",
       [](int session) {
@@ -3958,9 +3944,7 @@ NB_MODULE(_ext, m) {
         d["encoders"] = i.encoders;
         d["copies"] = i.copies;
         d["fence_waits"] = i.fence_waits;
-        d["failed"] = i.failed;
         d["pool_bytes"] = i.pool_bytes;
-        d["error"] = i.error;
         return d;
       },
       "session"_a,

@@ -2525,14 +2525,6 @@ struct BoundSession {
   std::shared_ptr<DirectPool> pool{std::make_shared<DirectPool>()};
   std::shared_ptr<Hold> hold;
   std::vector<uint8_t> patched;
-  // Command buffers of the session that ended in error, set by their
-  // completion handlers: from then on the session raises.
-  struct Failure {
-    std::atomic<uint64_t> n{0};
-    std::mutex mtx;
-    std::string what;
-  };
-  std::shared_ptr<Failure> failed{std::make_shared<Failure>()};
   BoundSessionInfo info;
   ~BoundSession() {
     // An open buffer is dropped unsent; its outputs never become readable,
@@ -2644,32 +2636,6 @@ int bound_attach(BoundSession& b, mx::Stream s) {
   return b.ce->encoder_.get() != nullptr ? 10 : 0;
 }
 
-void bound_note_failure(BoundSession::Failure& f, const std::string& what) {
-  std::lock_guard lk(f.mtx);
-  if (f.what.empty()) {
-    f.what = what;
-  }
-  f.n.fetch_add(1, std::memory_order_relaxed);
-}
-
-std::string bound_error_text(MTL::CommandBuffer* cbuf) {
-  auto* e = cbuf->error();
-  return std::string("[METAL] Command buffer execution failed: ") +
-      (e != nullptr ? e->localizedDescription()->utf8String() : "no error") +
-      " (a kq bound session buffer).";
-}
-
-// A session one of whose buffers failed raises at every call until it is
-// closed: the outputs of that buffer and the rows it was to write in place
-// are not there, and nothing replayed after it can be trusted.
-void bound_check(const BoundSession& b) {
-  if (b.failed->n.load(std::memory_order_relaxed) == 0) {
-    return;
-  }
-  std::lock_guard lk(b.failed->mtx);
-  throw std::runtime_error(b.failed->what);
-}
-
 bool bound_open_buffer(BoundSession& b) {
   if (b.cb != nullptr) {
     return true;
@@ -2696,7 +2662,6 @@ int bound_call(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
 #ifdef _METAL_
-  bound_check(b);
   const FusedTape& t = *tape;
   auto refuse = [&](int code) {
     b.info.refused++;
@@ -2892,7 +2857,6 @@ int bound_copy(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
 #ifdef _METAL_
-  bound_check(b);
   auto refuse = [&](int code) {
     b.info.refused++;
     b.info.last_refusal = code;
@@ -2994,7 +2958,6 @@ int bound_copy(
 
 bool bound_commit(BoundSession& b) {
 #ifdef _METAL_
-  bound_check(b);
   if (b.cb == nullptr) {
     return false;
   }
@@ -3007,9 +2970,14 @@ bool bound_commit(BoundSession& b) {
   // set made since is made resident by Metal's own tracking of what is
   // bound.
   b.cb->addCompletedHandler(
-      [hold = std::move(b.hold), failed = b.failed](MTL::CommandBuffer* cbuf) {
+      [hold = std::move(b.hold)](MTL::CommandBuffer* cbuf) {
+        // What mlx's own handler does (check_error in mlx's Metal eval.cpp):
+        // a failed buffer ends the process. Its outputs, and rows it was to
+        // write in place, are not there for the readers already queued.
         if (cbuf->status() == MTL::CommandBufferStatusError) {
-          bound_note_failure(*failed, bound_error_text(cbuf));
+          throw std::runtime_error(
+              std::string("[METAL] Command buffer execution failed: ") +
+              cbuf->error()->localizedDescription()->utf8String());
         }
       });
   b.cb->commit();
@@ -3034,13 +3002,7 @@ void bound_wait(BoundSession& b) {
 #ifdef _METAL_
   if (b.last != nullptr) {
     b.last->waitUntilCompleted();
-    // Its handler may not have run yet.
-    if (b.last->status() == MTL::CommandBufferStatusError &&
-        b.failed->n.load(std::memory_order_relaxed) == 0) {
-      bound_note_failure(*b.failed, bound_error_text(b.last));
-    }
   }
-  bound_check(b);
 #else
   (void)b;
 #endif
@@ -3049,25 +3011,11 @@ void bound_wait(BoundSession& b) {
 BoundSessionInfo bound_session_info(const BoundSession& b) {
 #ifdef _METAL_
   BoundSessionInfo info = b.info;
-  info.failed = b.failed->n.load(std::memory_order_relaxed);
-  if (info.failed != 0) {
-    std::lock_guard lk(b.failed->mtx);
-    info.error = b.failed->what;
-  }
   info.pool_bytes = b.pool->bytes;
   return info;
 #else
   (void)b;
   return {};
-#endif
-}
-
-void bound_session_fail(BoundSession& b, const std::string& what) {
-#ifdef _METAL_
-  bound_note_failure(*b.failed, what);
-#else
-  (void)b;
-  (void)what;
 #endif
 }
 
