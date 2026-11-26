@@ -494,3 +494,38 @@ def test_less_equal(lever_cache):
         )
 
     _check(build, inputs_of, "LessEqual")
+
+
+@pytest.mark.parametrize("m", [1, 3, 8])
+def test_gate_and_conv(m, lever_cache):
+    # The PLE block of a verify: a signed square root gate, a sum over the
+    # last axis and a dilated depthwise conv over a state window.
+    k, groups = 512, 16
+    w = _normal(np.random.default_rng(77), (groups, 3, 1), mx.float32)
+    mx.eval(w)
+
+    def build(x, y, state):
+        g = (x.astype(mx.float32) * y.astype(mx.float32)).reshape(1, m, groups, -1)
+        g = g.sum(axis=-1, keepdims=True) * 0.25
+        g = mx.sign(g) * mx.sqrt(mx.maximum(mx.abs(g), 1e-6))
+        gated = mx.sigmoid(g) * x.astype(mx.float32).reshape(1, m, groups, -1)
+        win = mx.concatenate([state, gated.sum(axis=-1)], axis=1)
+        conv = mx.conv1d(win, w, dilation=2, groups=groups)
+        return [gated.reshape(m, k) + 1.0, conv, mx.contiguous(win[:, -4:])]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled(
+            [
+                _normal(rng, (m, k), mx.bfloat16),
+                _normal(rng, (m, k), mx.bfloat16),
+                _normal(rng, (1, 4, groups), mx.float32),
+            ]
+        )
+
+    ins = inputs_of(0)
+    probe = kq.fuse_graph(ins, build(*ins))
+    names = set(kq.fused_info(probe)[0])
+    kq.fuse_release(probe)
+    assert {"Sum", "Sign", "Abs", "Maximum", "Sqrt"} <= names, names
+    _check(build, inputs_of, "Convolution")

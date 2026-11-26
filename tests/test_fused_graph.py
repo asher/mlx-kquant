@@ -1418,3 +1418,130 @@ def test_bound_replays_hold_their_own_buffers_between_kernels(lever_cache):
         assert kq.fused_direct_info(handle)["pool_bytes"] == before
     finally:
         kq.fuse_release(handle)
+
+
+@metal
+def test_bound_session_runs_a_chain_with_no_eval(lever_cache):
+    # Records encoded as they are called, onto command buffers of the
+    # session: a chain of two calls (the second reads the first's outputs)
+    # and a commit between rounds, against the same calls through an eval.
+    w = _weight("q4_k", 0)
+    dtype, m = mx.bfloat16, 2
+    buf, ref = _buf(dtype), _buf(dtype)
+    x0, p0 = _x(m, dtype, 0), _p(7, 0)
+    out = _append_layer(x0, buf, p0, 0, w, "q4_k")
+    handle = kq.fuse_graph(
+        [x0, buf, p0], list(out), direct=True, params=2, param_ranges=[(1, 0, CAP - m)]
+    )
+    ses = kq.bound_session()
+    try:
+        mx.eval(out)
+        buf = out[0]
+        ref = _append_layer(x0, ref, None, 0, w, "q4_k")[0]
+        mx.eval(ref)
+        # No program yet: refused, nothing open.
+        assert kq.bound_call(ses, handle, [x0, buf, p0]) == 4
+        assert not kq.bound_commit(ses)
+        x = _x(m, dtype, 1)
+        got = kq.fused_call(handle, [x, buf, _p(7, 2)])
+        ref = _append_layer(x, ref, None, 2, w, "q4_k")[0]
+        mx.eval(got, ref)
+        buf = got[0]
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        off = 4
+        for rnd in range(3):
+            xa, xb = _x(m, dtype, 10 + rnd), _x(m, dtype, 20 + rnd)
+            mx.eval(xa, xb)
+            # A lazy input is refused with its own code.
+            assert kq.bound_call(ses, handle, [xa + 0, buf, _p(7, off)]) == 3
+            # A parameter outside its range.
+            assert kq.bound_call(ses, handle, [xa, buf, _p(7, CAP)]) == 7
+            a = kq.bound_call(ses, handle, [xa, buf, _p(7, off)])
+            assert isinstance(a, list)
+            # The second call reads the first's output with no eval between.
+            b = kq.bound_call(ses, handle, [xb, a[0], _p(7, off + m)])
+            assert isinstance(b, list)
+            assert kq.bound_session_info(ses)["open_calls"] == 2
+            assert kq.bound_commit(ses)
+            assert not kq.bound_commit(ses)
+            # An mlx eval after the commit reads the bound outputs in order.
+            total = (b[1].astype(mx.float32) + a[1].astype(mx.float32)).sum()
+            mx.eval(total)
+            # The reference one append at a time: the second writes the
+            # buffer the first's read is taken from.
+            wa = _append_layer(xa, ref, None, off, w, "q4_k")
+            mx.eval(wa)
+            wb = _append_layer(xb, wa[0], None, off + m, w, "q4_k")
+            want = (wb[1].astype(mx.float32) + wa[1].astype(mx.float32)).sum()
+            mx.eval(wb, want)
+            assert total.item() == want.item()
+            kq.bound_wait(ses)
+            assert _same(a[1], wa[1])
+            assert _same(b[1], wb[1])
+            assert _same(b[0], wb[0])
+            buf, ref, off = b[0], wb[0], off + 2 * m
+        info = kq.bound_session_info(ses)
+        assert info["calls"] == 6 and info["commits"] == 3
+        assert info["failed"] == 0 and info["encoders"] >= 3
+        assert info["pool_bytes"] > 0
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_bound_copy_gives_a_record_its_own_buffer(lever_cache):
+    # A record that appends in place into a copy made on the session's
+    # buffer leaves the source as it was, and reads what the source held.
+    w = _weight("q4_k", 0)
+    dtype, m = mx.bfloat16, 2
+    buf, ref = _buf(dtype), _buf(dtype)
+    x0, p0 = _x(m, dtype, 0), _p(7, 0)
+    out = _append_layer(x0, buf, p0, 0, w, "q4_k")
+    handle = kq.fuse_graph(
+        [x0, buf, p0], list(out), direct=True, params=2, param_ranges=[(1, 0, CAP - m)]
+    )
+    ses = kq.bound_session()
+    try:
+        mx.eval(out)
+        buf = out[0]
+        ref = _append_layer(x0, ref, None, 0, w, "q4_k")[0]
+        off = m
+        for i in range(2):
+            x = _x(m, dtype, 1 + i)
+            got = kq.fused_call(handle, [x, buf, _p(7, off)])
+            ref = _append_layer(x, ref, None, off, w, "q4_k")[0]
+            mx.eval(got, ref)
+            buf, off = got[0], off + m
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        assert kq.bound_copy(ses, [buf + 0]) == 3
+        half = buf[:, :, ::2]
+        mx.eval(half)
+        assert kq.bound_copy(ses, [half]) == 2
+        for rnd in range(3):
+            xa, xb = _x(m, dtype, 10 + rnd), _x(m, dtype, 20 + rnd)
+            mx.eval(xa, xb)
+            # The first call writes rows in place into buf's buffer; the
+            # copy is taken from its output while that is in flight.
+            a = kq.bound_call(ses, handle, [xa, buf, _p(7, off)])
+            c = kq.bound_copy(ses, [a[0]])
+            assert isinstance(c, list) and c[0].shape == a[0].shape
+            b = kq.bound_call(ses, handle, [xb, c[0], _p(7, off + m)])
+            assert isinstance(b, list)
+            assert kq.bound_commit(ses)
+            wa = _append_layer(xa, ref, None, off, w, "q4_k")
+            mx.eval(wa)
+            keep = wa[0] + 0
+            mx.eval(keep)
+            wb = _append_layer(xb, wa[0], None, off + m, w, "q4_k")
+            mx.eval(wb)
+            kq.bound_wait(ses)
+            assert _same(b[0], wb[0]) and _same(b[1], wb[1])
+            # The source of the copy does not hold the second append.
+            assert _same(a[0], keep)
+            buf, ref, off = b[0], wb[0], off + 2 * m
+        info = kq.bound_session_info(ses)
+        assert info["copies"] == 3 and info["failed"] == 0
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
