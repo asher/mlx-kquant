@@ -3737,10 +3737,10 @@ NB_MODULE(_ext, m) {
         primitives make them and as replayed, barriers_recorded and
         barriers the memory barriers among them. opened counts the replays
         that took a barrier ahead of the record, by mlx's rule for a
-        dispatch. scratch_bytes is what the
-        record needs of the buffer pool its thread shares between records,
-        pool_bytes the size of all pools of the process (those of bindings
-        too), kept_bytes what the record holds itself.
+        dispatch: each sent one call more than calls. scratch_bytes is
+        what the record needs of the buffer pool its thread shares between
+        records, pool_bytes the size of all pools of the process (those of
+        bindings too), kept_bytes what the record holds itself.
       )");
   m.def(
       "fused_direct_calls",

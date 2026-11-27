@@ -58,7 +58,9 @@ def _layer(x, w1, c1, w2, c2):
 
 def _bits(a):
     mx.eval(a)
-    return a.view({2: mx.uint16, 4: mx.uint32}[a.dtype.size])
+    if a.dtype == mx.bool_:
+        return a.astype(mx.uint8)
+    return a.view({1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[a.dtype.size])
 
 
 def _same(a, b):
@@ -256,7 +258,7 @@ def test_direct_bits_match_the_plain_graph(mix, dtype, m, lever_cache):
         assert info["state"] == "replay"
         assert info["replays"] == 4
         assert info["dispatches"] >= 2
-        assert 0 < info["calls"] <= info["calls_recorded"] + 1
+        assert 0 < info["calls"] <= info["calls_recorded"]
     finally:
         kq.fuse_release(handle)
 
@@ -352,6 +354,126 @@ def test_a_replay_takes_a_barrier_only_where_mlx_would(lever_cache):
     finally:
         kq.fuse_release(one)
         kq.fuse_release(two)
+    _barrier_after_an_mlx_write()
+    _barrier_after_a_pool_read()
+    _barrier_after_a_cache_read()
+    _barrier_after_one_group_replays()
+
+
+def _f32(n, seed):
+    x = mx.random.normal((n,), key=mx.random.key(seed))
+    mx.eval(x)
+    return x
+
+
+def _learned(handle, inputs_of):
+    for seed in (500, 501):
+        mx.eval(kq.fused_call(handle, inputs_of(seed)))
+    assert kq.fused_direct_info(handle)["state"] == "replay"
+
+
+def _barrier_after_an_mlx_write():
+    # A replay whose first group reads what an mlx kernel just wrote.
+    x0 = _f32(1 << 16, 50)
+    one = kq.fuse_graph([x0], [mx.sigmoid(x0) * 2], direct=True)
+    try:
+        _learned(one, lambda seed: [_f32(1 << 16, seed)])
+        x = _f32(1 << 16, 51)
+        before = kq.fused_direct_info(one)["opened"]
+        y = kq.fused_call(one, [x * 3])[0]
+        mx.eval(y)
+        assert kq.fused_direct_info(one)["opened"] == before + 1
+        assert _same(y, mx.sigmoid(x * 3) * 2)
+    finally:
+        kq.fuse_release(one)
+
+
+def _barrier_after_a_pool_read():
+    # Records share the pool's buffers between nodes, and a group that
+    # binds one counts as writing it. P's last group reads its buffer
+    # between nodes. R's first group writes one three times the size, on a
+    # pool buffer of its own, and Q's one of the same size, on the same pool
+    # buffer: whichever of P and Q runs second opens.
+    n = 1 << 16
+
+    def cmp(n, lo, hi, seed):
+        a = _f32(n, seed)
+        t = mx.sigmoid(a)
+        return kq.fuse_graph([a], [t > lo, t > hi], direct=True)
+
+    p, q, r = cmp(n, 0.5, 0.7, 10), cmp(n, 0.3, 0.9, 11), cmp(3 * n, 0.3, 0.9, 12)
+    try:
+        _learned(p, lambda s: [_f32(n, s)])
+        _learned(q, lambda s: [_f32(n, s)])
+        _learned(r, lambda s: [_f32(3 * n, s)])
+        for other, m, opens in ((r, 3 * n, 0), (q, n, 1)):
+            before = [kq.fused_direct_info(x)["opened"] for x in (p, other)]
+            xp, xo = _f32(n, 20), _f32(m, 21)
+            gp = kq.fused_call(p, [xp])
+            go = kq.fused_call(other, [xo])
+            mx.eval(gp, go)
+            after = [kq.fused_direct_info(x)["opened"] for x in (p, other)]
+            assert after[0] - before[0] + after[1] - before[1] == opens
+            assert _same(gp[0], mx.sigmoid(xp) > 0.5)
+            assert _same(gp[1], mx.sigmoid(xp) > 0.7)
+            assert _same(go[0], mx.sigmoid(xo) > 0.3)
+    finally:
+        for x in (p, q, r):
+            kq.fuse_release(x)
+
+
+def _barrier_after_a_cache_read():
+    # A write into a buffer read since the last barrier takes one too: a
+    # record appends to its cache input in place after an mlx kernel read
+    # the cache (the third input, read by no kernel of the record, runs that
+    # read ahead of the append).
+    hb, h, cap, d = 1, 2, 64, 32
+
+    def k_ins(seed):
+        buf = mx.zeros((hb, h, cap, d), mx.float16)
+        x = mx.full((hb, h, 4, d), float(seed % 7), mx.float16)
+        mx.eval(buf, x)
+        return [buf, x, mx.zeros((4,), mx.float16)]
+
+    k0 = k_ins(0)
+    k = kq.fuse_graph(k0, [kq.kv_append(k0[0], k0[1], 8)], direct=True)
+    try:
+        _learned(k, k_ins)
+        buf, x, _ = k_ins(3)
+        before = kq.fused_direct_info(k)["opened"]
+        out = kq.fused_call(k, [buf, x, buf[0, 0, 0, :4] * 1])[0]
+        mx.eval(out)
+        assert kq.fused_direct_info(k)["opened"] == before + 1
+        assert _same(out[:, :, 8:12], x)
+    finally:
+        kq.fuse_release(k)
+
+
+def _barrier_after_one_group_replays():
+    # A replay of one barrier group leaves the encoder's sets as an mlx
+    # dispatch does, with the group added to them: a replay after two such
+    # replays takes a barrier ahead of reading what the first one wrote.
+    s0, a0, b0 = _f32(1 << 16, 30), _f32(1 << 16, 31), _f32(1 << 16, 32)
+    s = kq.fuse_graph([s0], [mx.sigmoid(s0)], direct=True)
+    ra = kq.fuse_graph([a0, b0], [mx.sigmoid(a0) * 3], direct=True)
+    rb = kq.fuse_graph([a0, b0], [mx.sigmoid(b0) * 3], direct=True)
+    two_ins = lambda seed: [_f32(1 << 16, seed), _f32(1 << 16, seed + 1)]  # noqa: E731
+    try:
+        _learned(s, lambda seed: [_f32(1 << 16, seed)])
+        _learned(ra, two_ins)
+        _learned(rb, two_ins)
+        for rec, pick in ((ra, 0), (rb, 1)):
+            x1, x2 = _f32(1 << 16, 40), _f32(1 << 16, 41)
+            before = kq.fused_direct_info(rec)["opened"]
+            y1 = kq.fused_call(s, [x1])[0]
+            y2 = kq.fused_call(s, [x2])[0]
+            z = kq.fused_call(rec, [y1, y2])[0]
+            mx.eval(z)
+            assert kq.fused_direct_info(rec)["opened"] == before + 1
+            assert _same(z, mx.sigmoid(mx.sigmoid((x1, x2)[pick])) * 3)
+    finally:
+        for x in (s, ra, rb):
+            kq.fuse_release(x)
 
 
 @metal
@@ -515,6 +637,38 @@ def test_direct_runs_the_primitives_of_a_type_off_the_list(monkeypatch):
         info = run(handle)
         assert info["state"] == "replay"
         assert info["replays"] == 2
+    finally:
+        kq.fuse_release(handle)
+        kq.env_cache(was)
+
+
+@metal
+def test_a_kernel_bound_before_its_pipeline_takes_mlx_s_barrier(monkeypatch):
+    # mlx's quantize kernels bind their buffers before they set their
+    # pipeline, and mlx counts every buffer bound since the dispatch
+    # before. A replay of one (off the direct list, under the probing
+    # lever) opens with a barrier when an mlx kernel of the same eval wrote
+    # its input.
+    monkeypatch.setenv("KQ_FUSED_DIRECT_ANY", "1")
+    was = kq.env_cache(True)
+    wf = mx.random.normal((512, 512), key=mx.random.key(1))
+    w, sc, bi = mx.quantize(wf, group_size=64, bits=4)
+    mx.eval(w, sc, bi)
+    want = mx.dequantize(w, sc, bi, group_size=64, bits=4)
+    handle = kq.fuse_graph(
+        [w, sc, bi], [mx.dequantize(w, sc, bi, group_size=64, bits=4)], direct=True
+    )
+    try:
+        assert any("Quantize" in n for n in kq.fused_info(handle)[0])
+        for _ in range(2):
+            assert _same(kq.fused_call(handle, [w, sc, bi])[0], want)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay"
+        zero = mx.array(0, dtype=mx.uint32)
+        for _ in range(4):
+            y = kq.fused_call(handle, [w + zero, sc, bi])[0]
+            assert _same(y, want)
+        assert kq.fused_direct_info(handle)["opened"] == info["opened"] + 4
     finally:
         kq.fuse_release(handle)
         kq.env_cache(was)

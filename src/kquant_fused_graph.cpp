@@ -287,22 +287,29 @@ void run_tape(
 // Buffers. Call inputs and held constants are bound in place. Each call
 // output gets a new buffer per call, so an output of one call is never
 // rewritten by a later one. Buffers between nodes come from a pool shared
-// by every program of the thread and stream: a replay is over, in encode
-// order, before the next one starts, a barrier ahead of each replay orders
-// them inside an encoder, and one pool buffer entered in mlx's fence sets
-// orders them across encoders. A buffer a primitive fills on the host is
-// kept by the program with the content of the recording. The program, the tape
-// and the pool are held by a completion handler of every command buffer a
-// replay encodes into.
+// by every program of the thread and stream: inside an encoder a replay
+// orders itself against what ran before by mlx's barrier rule, with the
+// pool buffers its first barrier group binds among the buffers it checks,
+// and one pool buffer entered in mlx's fence sets orders replays across
+// encoders. A buffer a primitive fills on the host is kept by the program
+// with the content of the recording. The program, the tape and the pool
+// are held by a completion handler of every command buffer a replay
+// encodes into.
 //
 // mlx bookkeeping. A replay enters its inputs and outputs in the encoder's
 // fence sets (an input or held constant a dispatch writes counts as an
-// output), asks for a barrier ahead of the next dispatch, and adds the
-// recorded dispatch count and buffer size to the commit counters, so
-// needs_commit and the ordering of later ops are those of the per-primitive
-// loop. A held constant is fixed for the record: past the first command
-// buffer only the constants the record writes itself enter the fence sets,
-// so nothing outside the record may write one.
+// output). It opens with a barrier when mlx would put one ahead of its
+// first barrier group (the encoder owes one, or the group binds a buffer
+// written since the encoder's last barrier, or binds for writing one read
+// since then), and leaves the encoder's sets as an mlx dispatch would: the
+// buffers of its last group, added to the sets it found when the program
+// is one group that took no barrier. The next dispatch so decides its own
+// barrier as after an mlx dispatch. A replay adds the recorded dispatch
+// count and buffer size to the commit counters, so needs_commit and the
+// ordering of later ops are those of the per-primitive loop. A held
+// constant is fixed for the record: past the first command buffer only the
+// constants the record writes itself enter the fence sets, so nothing
+// outside the record may write one.
 // ---------------------------------------------------------------------------
 
 enum : uint8_t { D_PSO, D_BUF, D_BYTES, D_TGMEM, D_BARRIER, D_DTG, D_DT };
@@ -1170,7 +1177,8 @@ std::shared_ptr<const DirectProgram> direct_compile(
   }
   // A pipeline, a bind or bytes already in place from an earlier call of
   // the same replay are not sent again, and a barrier with no dispatch
-  // since the last one is dropped: the replay opens with a barrier.
+  // since the last one is dropped: whether the replay opens with one is
+  // decided at each replay, by mlx's rule (direct_replay).
   const void* pso = nullptr;
   struct Bound {
     int kind{0};
@@ -1182,16 +1190,19 @@ std::shared_ptr<const DirectProgram> direct_compile(
   bool dispatched = false;
   p->n_barrier = 0;
   {
-    // Barrier groups of the recording. A buffer counts as bound by a
-    // dispatch when bound since the last pipeline set or the dispatch
-    // before; one the record writes (a buffer between nodes, an output, an
-    // input or constant a dispatch wrote) counts as written by every group
-    // that binds it.
+    // Barrier groups of the recording, split at the barriers that order
+    // buffers. A buffer counts as bound by a dispatch when bound since the
+    // dispatch before (what mlx's encoder counts for its barrier, whatever
+    // the order of the pipeline set) or since the last pipeline set (a
+    // binding a pipeline keeps across its dispatches); one the record
+    // writes (a buffer between nodes, an output, an input or constant a
+    // dispatch wrote) counts as written by every group that binds it.
     auto may_write = [&](int r) {
       auto& rf = tr.refs[r];
       return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.written;
     };
     std::unordered_map<int, int> table;
+    std::vector<int> since;
     std::vector<uint8_t> in_group(tr.refs.size(), 0);
     std::vector<int> group;
     bool dispatched = false;
@@ -1213,24 +1224,32 @@ std::shared_ptr<const DirectProgram> direct_compile(
       p->last_bound = std::move(b);
       p->last_written = std::move(w);
     };
+    auto join = [&](int r) {
+      if (!in_group[r]) {
+        in_group[r] = 1;
+        group.push_back(r);
+      }
+    };
     for (auto& o : tr.ops) {
       if (o.kind == D_PSO) {
         table.clear();
       } else if (o.kind == D_BUF) {
         table[o.idx] = o.ref;
+        since.push_back(o.ref);
       } else if (o.kind == D_BARRIER) {
-        if (dispatched) {
+        if (dispatched && (o.len & MTL::BarrierScopeBuffers)) {
           close();
           dispatched = false;
         }
       } else if (o.kind == D_DTG || o.kind == D_DT) {
         dispatched = true;
         for (auto& [idx, r] : table) {
-          if (!in_group[r]) {
-            in_group[r] = 1;
-            group.push_back(r);
-          }
+          join(r);
         }
+        for (int r : since) {
+          join(r);
+        }
+        since.clear();
       }
     }
     if (dispatched) {
@@ -2065,7 +2084,7 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
     info.replays = p.replays.load();
     info.opened = p.opened.load();
     info.calls_recorded = p.n_calls_recorded;
-    info.calls = int(p.ops.size()) + 1;
+    info.calls = int(p.ops.size());
     info.dispatches = p.n_dispatch;
     info.barriers = p.n_barrier;
     info.barriers_recorded = p.n_barrier_recorded;
