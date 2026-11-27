@@ -264,9 +264,11 @@ void run_tape(
 //   - shapes and dtypes of the inputs: fused_call refuses others.
 //   - strides, flags, data size, 64-byte alignment and buffer sharing of
 //     the inputs (inputs that shared a buffer at recording share it at the
-//     same distance, and an input the record writes in place shares none
-//     with another): checked on every call; a call that differs runs the
-//     per-primitive loop.
+//     same distance; an input the record writes in place shares none with
+//     an input that had a buffer of its own at recording, nor with an array
+//     the record holds; no input is on the buffer of an array the record
+//     holds and writes): checked on every call; a call that differs runs
+//     the per-primitive loop.
 //   - the stream: fixed by the tape.
 //   - KQ_* levers: a program is made and used only while the lever cache is
 //     on (kq_env_cache), when a lever is read once; any kq_env_cache call
@@ -1358,13 +1360,27 @@ bool direct_inputs_match(
     }
   }
   // An input the record writes in place must not share its buffer with an
-  // input that had a buffer of its own at recording: the recorded barriers
-  // order the two only as separate buffers.
+  // input that had a buffer of its own at recording, nor with an array the
+  // record holds, and no input may be on the buffer of an array the record
+  // holds and writes. The recording had these on separate buffers (it
+  // refuses an input on a held buffer), so its barriers do not order them.
   for (int w : p.in_written) {
     const void* wp = inputs[w].buffer().ptr();
     const int wg = p.ins[w].group;
     for (size_t i = 0; i < p.ins.size(); ++i) {
       if (p.ins[i].group != wg && inputs[i].buffer().ptr() == wp) {
+        return false;
+      }
+    }
+    for (const void* c : p.const_ptrs) {
+      if (c == wp) {
+        return false;
+      }
+    }
+  }
+  for (const void* c : p.const_written) {
+    for (auto& a : inputs) {
+      if (a.buffer().ptr() == c) {
         return false;
       }
     }

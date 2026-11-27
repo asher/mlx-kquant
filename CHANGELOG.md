@@ -19,6 +19,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - A direct record that appends to an input in place, called with that buffer as another input too,
   runs plain instead of replaying without the barrier between the write and the read.
+- A direct record that appends into an array it holds, called with that array as an input, or with
+  a held array as the input it appends to, runs plain instead of replaying with wrong bits.
 
 ## [0.5.15]
 

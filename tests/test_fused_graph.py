@@ -714,6 +714,70 @@ def test_a_cache_input_given_as_another_input_too_runs_plain(lever_cache):
         kq.fuse_release(plain)
 
 
+@metal
+@pytest.mark.parametrize("held", ["written", "read"])
+def test_a_held_array_given_as_an_input_runs_plain(lever_cache, held):
+    # A record that appends into an array it holds is given that array as
+    # the input it reads ("written"), or a record that appends into an input
+    # is given an array it holds as that input ("read"). It runs its
+    # primitives one by one: the recording refuses an input on a held
+    # buffer, so the recorded barriers never order the two.
+    hb, h, cap, d = 1, 2, 64, 32
+
+    def f16(seed):
+        a = mx.random.normal((hb, h, cap, d), key=mx.random.key(seed))
+        a = a.astype(mx.float16)
+        mx.eval(a)
+        return a
+
+    def x_of(seed):
+        x = mx.full((hb, h, 4, d), float(seed % 7 + 1), mx.float16)
+        mx.eval(x)
+        return x
+
+    def arm(direct):
+        kept = f16(900)
+        if held == "written":
+
+            def ins(seed):
+                return [x_of(seed), f16(seed)]
+
+            k0 = ins(0)
+            graph = [kq.kv_append(kept, k0[0], 8), k0[1] * 2]
+            aliased = [x_of(3), kept]
+        else:
+
+            def ins(seed):
+                return [f16(seed), x_of(seed)]
+
+            k0 = ins(0)
+            graph = [kq.kv_append(k0[0], k0[1], 8), kept * 2]
+            aliased = [kept, x_of(3)]
+        return kq.fuse_graph(k0, graph, direct=direct), ins, aliased
+
+    k, ins, aliased = arm(True)
+    plain, plain_ins, plain_aliased = arm(False)
+    try:
+        _learned(k, ins)
+        for seed in (500, 501):
+            mx.eval(kq.fused_call(plain, plain_ins(seed)))
+        before = kq.fused_direct_info(k)
+        got = kq.fused_call(k, aliased)
+        mx.eval(got)
+        after = kq.fused_direct_info(k)
+        assert after["replays"] == before["replays"]
+        assert after["plain_runs"] == before["plain_runs"] + 1
+        want = kq.fused_call(plain, plain_aliased)
+        assert _same(got[0], want[0])
+        assert _same(got[1], want[1])
+        # Inputs on buffers of their own again: the record replays.
+        mx.eval(kq.fused_call(k, ins(4)))
+        assert kq.fused_direct_info(k)["replays"] == after["replays"] + 1
+    finally:
+        kq.fuse_release(k)
+        kq.fuse_release(plain)
+
+
 def _calls_of(build, inputs_of, seeds):
     """The call list of one record per seed, each made and learned on its
     own inputs."""
