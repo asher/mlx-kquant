@@ -58,6 +58,12 @@ kq_binding_table() {
   return tab;
 }
 
+static std::vector<std::shared_ptr<mlx_kquant::BoundSession>>&
+kq_session_table() {
+  static std::vector<std::shared_ptr<mlx_kquant::BoundSession>> table;
+  return table;
+}
+
 NB_MODULE(_ext, m) {
   m.doc() =
       "mlx-kquant: standalone GGUF K-quant ops for MLX (custom Metal kernels).";
@@ -3619,14 +3625,15 @@ NB_MODULE(_ext, m) {
          bool direct,
          int level,
          int params,
-         const std::vector<std::tuple<int, int, int>>& param_ranges) {
+         const std::vector<std::tuple<int, int, int>>& param_ranges,
+         bool bound) {
         auto& tab = kq_fused_table();
         std::vector<mlx_kquant::FusedParamRange> ranges;
         for (auto& [slot, lo, hi] : param_ranges) {
           ranges.push_back({slot, lo, hi});
         }
         tab.push_back(mlx_kquant::fuse_graph(
-            inputs, outputs, serial, direct, level, params, ranges));
+            inputs, outputs, serial, direct, level, params, ranges, bound));
         return int(tab.size()) - 1;
       },
       "inputs"_a,
@@ -3636,6 +3643,7 @@ NB_MODULE(_ext, m) {
       "level"_a = 0,
       "params"_a = -1,
       "param_ranges"_a = std::vector<std::tuple<int, int, int>>{},
+      "bound"_a = false,
       R"(
         params=i: input i is the record's parameter block, an evaluated
         int32 vector whose slots hold the values that change between
@@ -3668,6 +3676,10 @@ NB_MODULE(_ext, m) {
         level=2: the record runs its primitives in barrier groups: every
         kernel that reads nothing written since the last memory barrier
         first, then the next group. Bits are unchanged.
+
+        bound=True: a record a bound session replays (bound_call). Its
+        direct list also takes Sign, Abs, Sqrt, Maximum, Sum and
+        Convolution, so it replays direct inside an eval too.
       )");
   m.def(
       "fused_call",
@@ -3820,6 +3832,155 @@ NB_MODULE(_ext, m) {
       "Test helper: encode the bindings in order into one command buffer on "
       "a new thread without the GIL, commit and wait. Call mx.synchronize() "
       "first. Returns one bool a binding (False: a slot was out of range).");
+  m.def(
+      "bound_session",
+      []() {
+        auto& st = kq_session_table();
+        st.push_back(mlx_kquant::bound_session());
+        return int(st.size()) - 1;
+      },
+      R"(
+        A session of bound replays (see kquant.h, bound session). It takes
+        the GPU stream of the first record it is called with. One thread a
+        session.
+      )");
+  m.def(
+      "bound_call",
+      [](int session,
+         int handle,
+         const std::vector<mx::array>& inputs) -> nb::object {
+        auto& st = kq_session_table();
+        auto& tab = kq_fused_table();
+        if (session < 0 || session >= int(st.size()) || !st[session] ||
+            handle < 0 || handle >= int(tab.size()) || !tab[handle]) {
+          throw std::invalid_argument("[mlx_kquant.bound_call] bad handle.");
+        }
+        std::vector<mx::array> outputs;
+        int rc =
+            mlx_kquant::bound_call(*st[session], tab[handle], inputs, outputs);
+        if (rc != 0) {
+          return nb::int_(rc);
+        }
+        return nb::cast(outputs);
+      },
+      "session"_a,
+      "handle"_a,
+      "inputs"_a,
+      R"(
+        Encode one replay of a direct record onto the session's open command
+        buffer. Returns the outputs (arrays mlx takes for evaluated, read by
+        an mlx eval; see bound_wait for host reads), or an int code when the
+        record cannot be replayed now and nothing was encoded (3: an input
+        is lazy; see kquant.h). Call bound_commit before any mlx eval or
+        host read.
+      )");
+  m.def(
+      "bound_copy",
+      [](int session, const std::vector<mx::array>& inputs) -> nb::object {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument("[mlx_kquant.bound_copy] bad session.");
+        }
+        std::vector<mx::array> outputs;
+        int rc = mlx_kquant::bound_copy(
+            *st[session], mx::default_stream(mx::Device::gpu), inputs, outputs);
+        if (rc != 0) {
+          return nb::int_(rc);
+        }
+        return nb::cast(outputs);
+      },
+      "session"_a,
+      "inputs"_a,
+      R"(
+        Copies of row contiguous arrays (evaluated or in flight) into new
+        buffers, as one blit encoder on the session's open command buffer.
+        Returns the copies, or an int code and nothing encoded (2: not row
+        contiguous, 3: an input is lazy).
+      )");
+  m.def(
+      "bound_commit",
+      [](int session) {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument("[mlx_kquant.bound_commit] bad session.");
+        }
+        return mlx_kquant::bound_commit(*st[session]);
+      },
+      "session"_a,
+      "End and commit the session's open command buffer. False when none "
+      "is open. Raises RuntimeError, worded as mlx words a failed command "
+      "buffer, once a buffer of the session has failed (an open buffer is "
+      "committed first).");
+  m.def(
+      "bound_wait",
+      [](int session) {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument("[mlx_kquant.bound_wait] bad session.");
+        }
+        auto s = st[session];
+        nb::gil_scoped_release release;
+        mlx_kquant::bound_wait(*s);
+      },
+      "session"_a,
+      "Wait until every command buffer the session committed has completed: "
+      "ahead of a host read of a bound output that no mlx eval precedes, and "
+      "after a host read that waited for the session's work, to learn whether "
+      "it ran. Raises RuntimeError, worded as mlx words a failed command "
+      "buffer, once a buffer of the session has failed.");
+  m.def(
+      "bound_session_info",
+      [](int session) {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument(
+              "[mlx_kquant.bound_session_info] bad session.");
+        }
+        auto i = mlx_kquant::bound_session_info(*st[session]);
+        nb::dict d;
+        d["calls"] = i.calls;
+        d["commits"] = i.commits;
+        d["refused"] = i.refused;
+        d["last_refusal"] = i.last_refusal;
+        d["last_lazy_input"] = i.last_lazy_input;
+        d["open_calls"] = i.open_calls;
+        d["open_dispatches"] = i.open_dispatches;
+        d["encoders"] = i.encoders;
+        d["copies"] = i.copies;
+        d["fence_waits"] = i.fence_waits;
+        d["pool_bytes"] = i.pool_bytes;
+        return d;
+      },
+      "session"_a,
+      "Counters of a bound session.");
+  m.def(
+      "_bound_fail",
+      [](int session, const std::string& what, bool next) {
+        auto& st = kq_session_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument("[mlx_kquant._bound_fail] bad session.");
+        }
+        mlx_kquant::bound_fail(
+            *st[session], what.empty() ? "test" : what, next);
+      },
+      "session"_a,
+      "what"_a,
+      "next"_a = true,
+      "Test hook: next=True, the next buffer the session commits completes "
+      "as failed with Metal's description `what`; next=False, the session is "
+      "as after such a buffer completed.");
+  m.def(
+      "bound_session_close",
+      [](int session) {
+        auto& st = kq_session_table();
+        if (session >= 0 && session < int(st.size()) && st[session]) {
+          mlx_kquant::bound_close(*st[session]);
+          st[session].reset();
+        }
+      },
+      "session"_a,
+      "Drop a bound session. A buffer it holds open is committed first, and "
+      "a failure of the session is not raised here.");
   m.def(
       "fused_binding_info",
       [](int binding) {

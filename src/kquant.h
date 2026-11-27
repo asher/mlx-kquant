@@ -4408,7 +4408,9 @@ class KQuantEventWait : public mx::Primitive {
 // runs the primitives otherwise. `level` orders the tape by depth from the
 // inputs in place of the walk's order (one branch to its end, then the
 // next): the same primitives on the same operands, with independent ones
-// next to each other.
+// next to each other. `bound` marks a record a bound session replays: its
+// direct list also takes the types listed for bound records in
+// kquant_fused_graph.cpp (Sign, Abs, Sqrt, Maximum, Sum, Convolution).
 //
 // Parameter block. `params` names one input, an int32 vector filled on the
 // host, whose slots hold the values that change between replays of one
@@ -4438,7 +4440,8 @@ std::shared_ptr<const FusedTape> fuse_graph(
     bool direct = false,
     int level = 0,
     int params = -1,
-    const std::vector<FusedParamRange>& param_ranges = {});
+    const std::vector<FusedParamRange>& param_ranges = {},
+    bool bound = false);
 std::vector<mx::array> fused_call(
     const std::shared_ptr<const FusedTape>& tape,
     const std::vector<mx::array>& inputs);
@@ -4542,6 +4545,99 @@ FusedBindingInfo fused_binding_info(const FusedBinding& binding);
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
     mx::Stream s);
+
+// Bound session: direct records replayed one after another onto command
+// buffers the session owns, with no mlx graph and no mlx eval, for a caller
+// that runs a chain of records every round (a speculative verify) and
+// wants the host cost of a round to be the Metal calls alone. Unlike a
+// binding (fused_bind) a call takes new inputs and makes new outputs each
+// time, so a chain may read whatever the round before left, from any
+// layout of a record that has its program.
+//
+// bound_call encodes one replay of `tape` for `inputs` onto the session's
+// open command buffer (it opens one when none is) and returns 0, or a code
+// and nothing encoded when the record cannot be replayed now: 1 not a
+// direct record of the session's GPU stream and thread, 2 a shape or dtype
+// differs, 3 an input has no buffer yet (a lazy array: the caller commits,
+// evaluates it, calls again), 4 no program yet, 5 an input is laid out
+// differently, 6 the parameter block is not readable on the host, 7 a
+// parameter outside its range, 8 too many buffers, 9 no command buffer,
+// 10 mlx has an encoder open on the stream (a call from inside an eval).
+// Outputs are new arrays over new buffers (or views of an input the record
+// writes in place). mlx takes them for evaluated. Order on the GPU is by
+// fences, as between mlx's own encoders: a session encoder waits for the
+// encoder that last wrote one of its inputs and enters its outputs in the
+// stream encoder's map, so a later mlx eval that reads them waits for the
+// session's encoder. A host read with no mlx eval in front of it does not
+// wait for the session's buffer (libmlx does not export Event's
+// constructor, so the arrays cannot carry an event of their own): such a
+// reader calls bound_wait first.
+//
+// bound_commit ends and commits the open buffer; false when none is open.
+// A command buffer of the session that ends in error (an out of memory or
+// page-in error, a GPU timeout) is handled as mlx 0.32 handles its own: the
+// completion handler keeps the first error in mlx's words ("[METAL] Command
+// buffer execution failed: ...") and never throws; bound_wait raises it on
+// the caller's thread (std::runtime_error), and so does every later
+// bound_call, bound_copy, bound_commit and bound_wait of the session.
+// bound_commit first commits a buffer it holds open, as mlx commits what it
+// encoded before an error: the fences of its closed encoders are in the map.
+// Metal has no host call that updates an MTLFence, and mlx does nothing for
+// its own in a failed buffer; the session's entries leave the map when
+// their buffer completes, failed or not.
+// Rules for the caller: one thread a session; bound_commit before any mlx
+// eval (mx::eval, mx::async_eval, a host read) while a buffer is open,
+// since the outputs of an open encoder are not in the map yet; inputs
+// written by an mlx eval were submitted with mx::async_eval before the
+// call (mlx commits at the end of every eval).
+//
+// Shared with the replay inside an eval: the program (direct_emit,
+// direct_patch, direct_assign over the session's own pool) and a barrier
+// ahead of each replay. The session's encoders are its own; nothing of
+// mlx's open encoder is touched.
+struct BoundSession;
+struct BoundSessionInfo {
+  uint64_t calls{0};
+  uint64_t commits{0};
+  uint64_t refused{0};
+  int last_refusal{0};
+  int last_lazy_input{-1}; // input index of the last refusal with code 3
+  int open_calls{0};
+  int open_dispatches{0};
+  uint64_t encoders{0}; // encoders opened
+  uint64_t copies{0}; // arrays copied by bound_copy
+  uint64_t fence_waits{0}; // waits for an earlier encoder's fence
+  size_t pool_bytes{0}; // the session's buffers between kernels
+};
+// A session takes the stream of the first record it is called with.
+std::shared_ptr<BoundSession> bound_session();
+int bound_call(
+    BoundSession& session,
+    const std::shared_ptr<const FusedTape>& tape,
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs);
+// Copies of `inputs` (row contiguous arrays that are evaluated or in
+// flight) into new buffers, as one blit encoder on the session's open
+// command buffer: the copy a caller owes before a record writes an array
+// in place that another holder still reads, made without an mlx graph.
+// Returns 0 or a code of bound_call (2 not row contiguous, 3 lazy).
+int bound_copy(
+    BoundSession& session,
+    mx::Stream stream,
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs);
+bool bound_commit(BoundSession& session);
+// Returns once every buffer the session committed has completed; raises the
+// session's failure. Called on the session's thread, like every session call.
+void bound_wait(BoundSession& session);
+BoundSessionInfo bound_session_info(const BoundSession& session);
+// Commits a buffer the session holds open (never raises), ahead of
+// dropping it.
+void bound_close(BoundSession& session);
+// Test hook (bindings: _bound_fail): with `next`, the next buffer the
+// session commits completes as failed with Metal's description `what`;
+// without, the session is as after such a buffer completed.
+void bound_fail(BoundSession& session, const std::string& what, bool next);
 
 // Turns the cache of KQ_* environment reads on or off for the process and
 // drops what it holds; returns the previous setting. Off by default: a
