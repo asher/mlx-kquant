@@ -90,6 +90,18 @@ constant bool gqa_has_ends_fc [[function_constant(12)]];
 constant bool gqa_has_ends =
     is_function_constant_defined(gqa_has_ends_fc) ? gqa_has_ends_fc : false;
 
+// Key bounds of kq_sdpa_fa_verify_2pass_1 (buffers 22 and 23), set only by
+// the fa_verify host path; other users of that kernel leave them undefined,
+// which compiles them out.
+constant bool verify_has_starts_fc [[function_constant(13)]];
+constant bool verify_has_starts =
+    is_function_constant_defined(verify_has_starts_fc) ? verify_has_starts_fc
+                                                       : false;
+constant bool verify_has_ends_fc [[function_constant(14)]];
+constant bool verify_has_ends = is_function_constant_defined(verify_has_ends_fc)
+    ? verify_has_ends_fc
+    : false;
+
 // KVarN tile staging shared by the decode and FA verify kernels. C divides
 // 128 and every region bound is group-aligned or N itself, so a C-key tile
 // reads exactly one region: stage rows (sink or live, fp16 [token][dim]) or
@@ -1264,6 +1276,10 @@ METAL_FUNC void kq_fa_stage_rows_q8(
 // at finite_min and zeroes its P row (exp2(0) == 1 would otherwise poison the
 // sum); an empty split writes (O = 0, sum = 0, max = finite_min) partials
 // that merge with weight zero.
+//
+// With starts (buffer 22) row b's keys begin at starts[b]; with ends (buffer
+// 23) ends[b], clamped to kL, takes the place of kL for row b, and kL only
+// sizes the splits. Plain K/V only.
 template <typename T, int D, int BQ = 32>
 [[kernel]] void kq_sdpa_fa_verify_2pass_1(
     const device T* queries [[buffer(0)]],
@@ -1293,6 +1309,8 @@ template <typename T, int D, int BQ = 32>
     const device half* kvarn_stage_k [[buffer(26)]],
     const device half* kvarn_stage_v [[buffer(27)]],
     const constant KQKvarnMeta& kvm [[buffer(28)]],
+    const device int* starts [[buffer(22)]],
+    const device int* ends [[buffer(23)]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1319,8 +1337,10 @@ template <typename T, int D, int BQ = 32>
 
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
-  const int k0 = split_idx * chunk;
-  const int k1 = min(k0 + chunk, N);
+  const int Ne = verify_has_ends ? clamp(ends[batch_idx], 0, N) : N;
+  const int k0 =
+      max(split_idx * chunk, verify_has_starts ? max(0, starts[batch_idx]) : 0);
+  const int k1 = min(split_idx * chunk + chunk, Ne);
 
   // With gqa_kv_q8 the k/v buffers hold packed uint32 wire and the strides
   // arrive in WORDS (D/4 per row); otherwise they hold T elements.
@@ -1365,8 +1385,8 @@ template <typename T, int D, int BQ = 32>
   // full_vis (kvarn precision-tail body) lifts the clamp: every walked key
   // precedes every query.
   const bool full_vis = gqa_kv_kvarn && kvm.full_vis != 0;
-  const int lim = full_vis ? N - 1 : N - q_len + (row % q_len);
-  const int lim_min = full_vis ? N - 1 : N - q_len; // every row reaches it
+  const int lim = full_vis ? Ne - 1 : Ne - q_len + (row % q_len);
+  const int lim_min = full_vis ? Ne - 1 : Ne - q_len; // every row reaches it
 
   // Q tile in float32 fragments (one device read; rows past n_rows
   // zero-fill, so padding rows score 0 everywhere).
