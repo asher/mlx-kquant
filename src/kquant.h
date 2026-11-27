@@ -4628,7 +4628,7 @@ int bound_copy(
     std::vector<mx::array>& outputs);
 bool bound_commit(BoundSession& session);
 // Returns once every buffer the session committed has completed; raises the
-// session's failure (any thread).
+// session's failure. Called on the session's thread, like every session call.
 void bound_wait(BoundSession& session);
 BoundSessionInfo bound_session_info(const BoundSession& session);
 // Commits a buffer the session holds open (never raises), ahead of
