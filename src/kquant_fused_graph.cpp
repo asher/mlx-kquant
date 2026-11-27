@@ -263,7 +263,9 @@ void run_tape(
 //     value.
 //   - shapes and dtypes of the inputs: fused_call refuses others.
 //   - strides, flags, data size, 64-byte alignment and buffer sharing of
-//     the inputs: checked on every call; a call that differs runs the
+//     the inputs (inputs that shared a buffer at recording share it at the
+//     same distance, and an input the record writes in place shares none
+//     with another): checked on every call; a call that differs runs the
 //     per-primitive loop.
 //   - the stream: fixed by the tape.
 //   - KQ_* levers: a program is made and used only while the lever cache is
@@ -1351,6 +1353,18 @@ bool direct_inputs_match(
       auto& g = inputs[r.group];
       if (g.buffer().ptr() != a.buffer().ptr() ||
           a.offset() - g.offset() != r.off - p.ins[r.group].off) {
+        return false;
+      }
+    }
+  }
+  // An input the record writes in place must not share its buffer with an
+  // input that had a buffer of its own at recording: the recorded barriers
+  // order the two only as separate buffers.
+  for (int w : p.in_written) {
+    const void* wp = inputs[w].buffer().ptr();
+    const int wg = p.ins[w].group;
+    for (size_t i = 0; i < p.ins.size(); ++i) {
+      if (p.ins[i].group != wg && inputs[i].buffer().ptr() == wp) {
         return false;
       }
     }

@@ -16,6 +16,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Direct replay takes records with `Arange`, `Minimum`, `Greater`, `Select` and `Gather`, so a
   record of a cut verify's expert ids replays instead of running plain.
 
+### Fixed
+- A direct record that appends to an input in place, called with that buffer as another input too,
+  runs plain instead of replaying without the barrier between the write and the read.
+
 ## [0.5.15]
 
 ### Added

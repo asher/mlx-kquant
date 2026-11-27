@@ -674,6 +674,46 @@ def test_a_kernel_bound_before_its_pipeline_takes_mlx_s_barrier(monkeypatch):
         kq.env_cache(was)
 
 
+@metal
+def test_a_cache_input_given_as_another_input_too_runs_plain(lever_cache):
+    # A record appends to its cache input in place and reads another input.
+    # Given the cache as both, where the recording had two buffers, it runs
+    # its primitives one by one: the recorded barriers order the two only as
+    # separate buffers.
+    hb, h, cap, d = 1, 2, 64, 32
+
+    def ins(seed):
+        buf = mx.zeros((hb, h, cap, d), mx.float16)
+        x = mx.full((hb, h, 4, d), float(seed % 7 + 1), mx.float16)
+        s = mx.random.normal((hb, h, cap, d), key=mx.random.key(seed))
+        mx.eval(buf, x, s)
+        return [buf, x, s.astype(mx.float16)]
+
+    k0 = ins(0)
+    graph = [kq.kv_append(k0[0], k0[1], 8), k0[2] * 2]
+    k = kq.fuse_graph(k0, graph, direct=True)
+    plain = kq.fuse_graph(k0, graph)
+    try:
+        _learned(k, ins)
+        before = kq.fused_direct_info(k)
+        buf, x, _ = ins(3)
+        got = kq.fused_call(k, [buf, x, buf])
+        mx.eval(got)
+        after = kq.fused_direct_info(k)
+        assert after["replays"] == before["replays"]
+        assert after["plain_runs"] == before["plain_runs"] + 1
+        buf, x, _ = ins(3)
+        want = kq.fused_call(plain, [buf, x, buf])
+        assert _same(got[0], want[0])
+        assert _same(got[1], want[1])
+        # Separate buffers again: the record replays.
+        mx.eval(kq.fused_call(k, ins(4)))
+        assert kq.fused_direct_info(k)["replays"] == after["replays"] + 1
+    finally:
+        kq.fuse_release(k)
+        kq.fuse_release(plain)
+
+
 def _calls_of(build, inputs_of, seeds):
     """The call list of one record per seed, each made and learned on its
     own inputs."""
