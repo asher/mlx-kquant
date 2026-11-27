@@ -11,6 +11,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   eval between them; a failed session buffer raises at `bound_wait` and the session's later calls.
 - `fuse_graph(bound=True)` lets a session's records replay `Sign`, `Abs`, `Sqrt`, `Maximum`, `Sum`
   and `Convolution` direct; other records run those primitives as before.
+- `sdpa_fa_verify` takes `starts` and `ends`, key bounds held on the GPU, so a caller attends over a
+  window of a buffer in place without reading the bounds on the host.
 
 ### Changed
 - A direct replay puts a memory barrier ahead of a record only where mlx would put one ahead of its
