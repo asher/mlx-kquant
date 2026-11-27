@@ -3662,7 +3662,7 @@ NB_MODULE(_ext, m) {
       "outputs"_a,
       "serial"_a = false,
       "direct"_a = false,
-      "level"_a = 0,
+      "level"_a = 2,
       "params"_a = -1,
       "param_ranges"_a = std::vector<std::tuple<int, int, int>>{},
       "bound"_a = false,
@@ -3691,13 +3691,13 @@ NB_MODULE(_ext, m) {
         values (an offset, a length) holds them as recorded: make one
         record per value.
 
-        level=True: the record runs its primitives by depth from the
-        inputs, independent ones next to each other, in place of the
-        order a walk from the outputs gives. Bits are unchanged.
-
-        level=2: the record runs its primitives in barrier groups: every
-        kernel that reads nothing written since the last memory barrier
-        first, then the next group. Bits are unchanged.
+        level=2 (the default): the record runs its primitives in barrier
+        groups: every kernel that reads nothing written since the last
+        memory barrier first, then the next group. level=1: by depth from
+        the inputs, independent ones next to each other. level=0: in the
+        order a walk from the outputs gives (one branch to its end, then
+        the next), which puts a barrier after each step of a branch. Bits
+        are the same at every level.
 
         bound=True: a record a bound session replays (bound_call). Its
         direct list also takes Sign, Abs, Sqrt, Maximum, Sum and
@@ -3749,6 +3749,7 @@ NB_MODULE(_ext, m) {
         d["primitives"] = i.primitives;
         d["replays"] = i.replays;
         d["plain_runs"] = i.plain_runs;
+        d["opened"] = i.opened;
         d["calls_recorded"] = i.calls_recorded;
         d["calls"] = i.calls;
         d["dispatches"] = i.dispatches;
@@ -3768,10 +3769,12 @@ NB_MODULE(_ext, m) {
         reason and primitives say why a record was refused.
         calls_recorded and calls are the Metal calls per eval as the
         primitives make them and as replayed, barriers_recorded and
-        barriers the memory barriers among them. scratch_bytes is what the
-        record needs of the buffer pool its thread shares between records,
-        pool_bytes the size of all pools of the process (those of bindings
-        too), kept_bytes what the record holds itself.
+        barriers the memory barriers among them. opened counts the replays
+        that took a barrier ahead of the record, by mlx's rule for a
+        dispatch: each sent one call more than calls. scratch_bytes is
+        what the record needs of the buffer pool its thread shares between
+        records, pool_bytes the size of all pools of the process (those of
+        bindings too), kept_bytes what the record holds itself.
       )");
   m.def(
       "fused_direct_calls",

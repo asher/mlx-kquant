@@ -2000,7 +2000,9 @@ Tuning levers (defaults are right for normal use):
 `fuse_graph` records a lazy graph once and `fused_call` runs it on new inputs of the same shapes
 with the same bits. With `direct=True` and `env_cache(True)` a record whose primitives are all on
 the direct list replays its Metal calls from the second eval on; `fused_direct_info` reports its
-state. Debug levers:
+state. A record runs its kernels in barrier groups (`level=2`, the default), and a replay takes a
+memory barrier ahead of its kernels only where mlx would put one ahead of a kernel that reads or
+writes the same buffers. Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.
