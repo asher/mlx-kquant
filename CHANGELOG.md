@@ -6,6 +6,30 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `bound_session` and `bound_call` replay direct records onto a session's own command buffers with no
+  eval between them; a failed session buffer raises at `bound_wait` and the session's later calls.
+- `fuse_graph(bound=True)` lets a session's records replay `Sign`, `Abs`, `Sqrt`, `Maximum`, `Sum`
+  and `Convolution` direct; other records run those primitives as before.
+- `sdpa_fa_verify` takes `starts` and `ends`, key bounds held on the GPU, so a caller attends over a
+  window of a buffer in place without reading the bounds on the host.
+
+### Changed
+- A direct replay puts a memory barrier ahead of a record only where mlx would put one ahead of its
+  first kernels, and none after it, so a replayed step no longer waits on barriers an eval skips.
+- `fuse_graph` orders a record in barrier groups by default (`level=2`); `level=0` keeps the order of
+  a walk from the outputs, which took more barriers. Same bits.
+- `fused_direct_info` reports `opened`, the replays that took a barrier ahead of the record;
+  `calls` leaves that barrier out.
+- Direct replay takes records with `Arange`, `Minimum`, `Greater`, `Select` and `Gather`, so a
+  record of a cut verify's expert ids replays instead of running plain.
+
+### Fixed
+- A direct record that appends to an input in place, called with that buffer as another input too,
+  runs plain instead of replaying without the barrier between the write and the read.
+- A direct record that appends into an array it holds, called with that array as an input, or with
+  a held array as the input it appends to, runs plain instead of replaying with wrong bits.
+
 ## [0.5.15]
 
 ### Added

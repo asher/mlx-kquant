@@ -819,6 +819,10 @@ void KQuantSDPAFAVerify::eval_gpu(
   int D = q.shape(3);
   int kL = kvarn ? (kvarn_n_attend_ ? kvarn_n_attend_ : kvarn_n_) : k.shape(2);
   int q_len = q_len_;
+  // Key bounds (plain K/V only) follow q, k, v in the inputs.
+  const bool bounded = has_starts_ || has_ends_;
+  const mx::array& starts_arr = has_starts_ ? inputs[3] : q;
+  const mx::array& ends_arr = has_ends_ ? inputs[3 + int(has_starts_)] : q;
   // Pass 1 on the tensor-op units (kq_sdpa_fa_verify_2pass_1_nax) at
   // head_dim 128 and 256 on plain K/V: a 16-row strip of the fold per
   // simdgroup row group, the head dim split over WN simdgroups. It writes
@@ -861,24 +865,32 @@ void KQuantSDPAFAVerify::eval_gpu(
 
   std::string ts = kq_type_string(q.dtype());
   bool has_sinks = false;
-  bool no_starts = false;
+  bool has_starts = has_starts_;
   bool has_lse = write_lse;
   bool has_cascade = false;
   bool no_q8 = false;
   bool has_kvarn = kvarn;
   int kvarn_k_bits = kvarn_k_bits_;
   int kvarn_v_bits = kvarn_v_bits_;
+  bool has_ends = has_ends_;
   mx::metal::MTLFCList fc = {
       {&splits, MTL::DataType::DataTypeInt, 2},
       {&has_sinks, MTL::DataType::DataTypeBool, 3},
-      {&no_starts, MTL::DataType::DataTypeBool, 4},
+      {&has_starts, MTL::DataType::DataTypeBool, 4},
       {&no_q8, MTL::DataType::DataTypeBool, 5},
       {&has_lse, MTL::DataType::DataTypeBool, 6},
       {&has_cascade, MTL::DataType::DataTypeBool, 7},
       {&has_kvarn, MTL::DataType::DataTypeBool, 9},
       {&kvarn_k_bits, MTL::DataType::DataTypeInt, 10},
       {&kvarn_v_bits, MTL::DataType::DataTypeInt, 11},
+      {&has_starts, MTL::DataType::DataTypeBool, 13},
+      {&has_ends, MTL::DataType::DataTypeBool, 14},
   };
+  std::string bounds_tag;
+  if (bounded) {
+    bounds_tag = std::string("_st") + (has_starts ? "1" : "0") + "_en" +
+        (has_ends ? "1" : "0");
+  }
 
   // Pass 1: one threadgroup per (kv-head, batch, split) streams its key
   // chunk through the simdgroup-matrix tile. head_dim 256 runs a simdgroup
@@ -900,7 +912,7 @@ void KQuantSDPAFAVerify::eval_gpu(
     std::string kname = "kq_sdpa_fa_verify_2pass_1_nax_" + ts + "_" +
         std::to_string(D) + "_wm" + std::to_string(wm) + "_wn" +
         std::to_string(wn);
-    std::string hash = kname + "_s" + std::to_string(splits);
+    std::string hash = kname + "_s" + std::to_string(splits) + bounds_tag;
     auto kernel = kq_get_kernel(d, kname, hash, fc);
     ce.set_compute_pipeline_state(kernel);
     ce.set_input_array(q, 0);
@@ -920,8 +932,8 @@ void KQuantSDPAFAVerify::eval_gpu(
     const KQKvBatch kvb = kq_kv_batch(k, v);
     ce.set_bytes(kvb.k, 14);
     ce.set_bytes(kvb.v, 15);
-    // A dummy binding: the starts read is compiled out.
-    ce.set_input_array(sums, 16);
+    ce.set_input_array(has_starts ? starts_arr : sums, 16);
+    ce.set_input_array(has_ends ? ends_arr : sums, 17);
     MTL::Size group_dims(32, wm * wn, 1);
     MTL::Size grid_dims(n_kv_heads, B, splits);
     ce.dispatch_threadgroups(grid_dims, group_dims);
@@ -933,7 +945,8 @@ void KQuantSDPAFAVerify::eval_gpu(
     std::string hash = kname + "_s" + std::to_string(splits) +
         (kvarn ? "_kv" + std::to_string(kvarn_k_bits_) +
                  std::to_string(kvarn_v_bits_)
-               : "");
+               : "") +
+        bounds_tag;
     auto kernel = kq_get_kernel(d, kname, hash, fc);
     // Register-heavy pipeline: some GPUs cap it below the dispatch width, and
     // Metal turns an oversized dispatch into silent garbage, not an error.
@@ -1003,6 +1016,8 @@ void KQuantSDPAFAVerify::eval_gpu(
       }
     }
     ce.set_bytes(kvm, 28);
+    ce.set_input_array(has_starts ? starts_arr : sums, 22);
+    ce.set_input_array(has_ends ? ends_arr : sums, 23);
     MTL::Size group_dims(32, tg / 32, 1);
     MTL::Size grid_dims(n_kv_heads, B, splits);
     ce.dispatch_threadgroups(grid_dims, group_dims);
@@ -3244,7 +3259,8 @@ bool KQuantSDPAFAVerify::is_equivalent(const mx::Primitive& other) const {
       return_lse_ == o.return_lse_ && has_kvarn_ == o.has_kvarn_ &&
       kvarn_k_bits_ == o.kvarn_k_bits_ && kvarn_v_bits_ == o.kvarn_v_bits_ &&
       kvarn_n_ == o.kvarn_n_ && kvarn_n_attend_ == o.kvarn_n_attend_ &&
-      kvarn_full_vis_ == o.kvarn_full_vis_;
+      kvarn_full_vis_ == o.kvarn_full_vis_ && has_starts_ == o.has_starts_ &&
+      has_ends_ == o.has_ends_;
 }
 
 std::vector<mx::Shape> KQuantSDPAFAIndexed::output_shapes(
@@ -3611,6 +3627,8 @@ static std::vector<mx::array> sdpa_fa_verify_impl(
     float scale,
     int q_len,
     int splits,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
     mx::StreamOrDevice s_) {
   auto s = mx::to_stream(s_);
 
@@ -3669,6 +3687,21 @@ static std::vector<mx::array> sdpa_fa_verify_impl(
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_fa_verify] splits must be in [0, 128].");
   }
+  for (const auto* b : {&starts, &ends}) {
+    if (!b->has_value()) {
+      continue;
+    }
+    if (D == 512) {
+      throw std::invalid_argument(
+          "[mlx_kquant.sdpa_fa_verify] starts and ends need head_dim 64, 128 "
+          "or 256.");
+    }
+    if ((*b)->dtype() != mx::int32 || (*b)->ndim() != 1 ||
+        (*b)->shape(0) != 1) {
+      throw std::invalid_argument(
+          "[mlx_kquant.sdpa_fa_verify] starts and ends must be int32 [1].");
+    }
+  }
 
   // Unconditional: layout flags are undefined on unevaluated inputs (a
   // lazy strided view can read as row-contiguous here), and Contiguous
@@ -3677,11 +3710,28 @@ static std::vector<mx::array> sdpa_fa_verify_impl(
   auto k_c = k.strides().back() == 1 ? k : mx::contiguous(k, false, s);
   auto v_c = v.strides().back() == 1 ? v : mx::contiguous(v, false, s);
 
-  auto prim =
-      std::make_shared<KQuantSDPAFAVerify>(s, scale, q_len, splits, return_lse);
+  auto prim = std::make_shared<KQuantSDPAFAVerify>(
+      s,
+      scale,
+      q_len,
+      splits,
+      return_lse,
+      false,
+      0,
+      0,
+      0,
+      0,
+      false,
+      starts.has_value(),
+      ends.has_value());
   auto out_shape = q_c.shape();
   std::vector<mx::array> inputs = {
       std::move(q_c), std::move(k_c), std::move(v_c)};
+  for (const auto* b : {&starts, &ends}) {
+    if (b->has_value()) {
+      inputs.push_back(mx::contiguous(**b, false, s));
+    }
+  }
   if (return_lse) {
     mx::Shape lse_shape = {out_shape[0], out_shape[1], out_shape[2]};
     return mx::array::make_arrays(
@@ -3701,6 +3751,8 @@ mx::array sdpa_fa_verify(
     float scale,
     int q_len,
     int splits,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
     mx::StreamOrDevice s_) {
   return sdpa_fa_verify_impl(
       false,
@@ -3710,6 +3762,8 @@ mx::array sdpa_fa_verify(
       scale,
       q_len,
       splits,
+      starts,
+      ends,
       s_)[0];
 }
 
@@ -3720,9 +3774,20 @@ std::vector<mx::array> sdpa_fa_verify_lse(
     float scale,
     int q_len,
     int splits,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
     mx::StreamOrDevice s_) {
   return sdpa_fa_verify_impl(
-      true, std::move(q), std::move(k), std::move(v), scale, q_len, splits, s_);
+      true,
+      std::move(q),
+      std::move(k),
+      std::move(v),
+      scale,
+      q_len,
+      splits,
+      starts,
+      ends,
+      s_);
 }
 
 mx::array sdpa_fa_indexed(

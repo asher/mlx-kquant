@@ -263,8 +263,12 @@ void run_tape(
 //     value.
 //   - shapes and dtypes of the inputs: fused_call refuses others.
 //   - strides, flags, data size, 64-byte alignment and buffer sharing of
-//     the inputs: checked on every call; a call that differs runs the
-//     per-primitive loop.
+//     the inputs (inputs that shared a buffer at recording share it at the
+//     same distance; an input the record writes in place shares none with
+//     an input that had a buffer of its own at recording, nor with an array
+//     the record holds; no input is on the buffer of an array the record
+//     holds and writes): checked on every call; a call that differs runs
+//     the per-primitive loop.
 //   - the stream: fixed by the tape.
 //   - KQ_* levers: a program is made and used only while the lever cache is
 //     on (kq_env_cache), when a lever is read once; any kq_env_cache call
@@ -287,22 +291,29 @@ void run_tape(
 // Buffers. Call inputs and held constants are bound in place. Each call
 // output gets a new buffer per call, so an output of one call is never
 // rewritten by a later one. Buffers between nodes come from a pool shared
-// by every program of the thread and stream: a replay is over, in encode
-// order, before the next one starts, a barrier ahead of each replay orders
-// them inside an encoder, and one pool buffer entered in mlx's fence sets
-// orders them across encoders. A buffer a primitive fills on the host is
-// kept by the program with the content of the recording. The program, the tape
-// and the pool are held by a completion handler of every command buffer a
-// replay encodes into.
+// by every program of the thread and stream: inside an encoder a replay
+// orders itself against what ran before by mlx's barrier rule, with the
+// pool buffers its first barrier group binds among the buffers it checks,
+// and one pool buffer entered in mlx's fence sets orders replays across
+// encoders. A buffer a primitive fills on the host is kept by the program
+// with the content of the recording. The program, the tape and the pool
+// are held by a completion handler of every command buffer a replay
+// encodes into.
 //
 // mlx bookkeeping. A replay enters its inputs and outputs in the encoder's
 // fence sets (an input or held constant a dispatch writes counts as an
-// output), asks for a barrier ahead of the next dispatch, and adds the
-// recorded dispatch count and buffer size to the commit counters, so
-// needs_commit and the ordering of later ops are those of the per-primitive
-// loop. A held constant is fixed for the record: past the first command
-// buffer only the constants the record writes itself enter the fence sets,
-// so nothing outside the record may write one.
+// output). It opens with a barrier when mlx would put one ahead of its
+// first barrier group (the encoder owes one, or the group binds a buffer
+// written since the encoder's last barrier, or binds for writing one read
+// since then), and leaves the encoder's sets as an mlx dispatch would: the
+// buffers of its last group, added to the sets it found when the program
+// is one group that took no barrier. The next dispatch so decides its own
+// barrier as after an mlx dispatch. A replay adds the recorded dispatch
+// count and buffer size to the commit counters, so needs_commit and the
+// ordering of later ops are those of the per-primitive loop. A held
+// constant is fixed for the record: past the first command buffer only the
+// constants the record writes itself enter the fence sets, so nothing
+// outside the record may write one.
 // ---------------------------------------------------------------------------
 
 enum : uint8_t { D_PSO, D_BUF, D_BYTES, D_TGMEM, D_BARRIER, D_DTG, D_DT };
@@ -416,10 +427,17 @@ struct DirectProgram {
   mutable std::atomic<bool> settled{false};
   mutable std::atomic<uint64_t> replays{0};
   mutable std::atomic<uint64_t> plain{0};
+  // Replays that opened with a barrier.
+  mutable std::atomic<uint64_t> opened{0};
   int n_dispatch{0};
   int n_barrier{0};
   int n_calls_recorded{0};
   int n_barrier_recorded{0};
+  // The buffers the first and the last barrier group of the program bind
+  // (refs), and of those the ones a dispatch of the program may write: the
+  // replay orders itself against the encoder by mlx's own rule with them.
+  std::vector<int> first_bound, first_written, last_bound, last_written;
+  bool one_group{true};
   size_t sizes{0};
   size_t scratch_bytes{0};
   size_t kept_bytes{0};
@@ -650,8 +668,18 @@ Class direct_proxy_class() {
 //   - RoPE: dims, base and scale are state; the offset is an array input
 //     the kernel reads as a buffer.
 //   - mlx elementwise and reductions, kernel picked by dtype and layout:
-//     Add, Multiply, Sigmoid, RMSNorm, and Compiled bodies (a fixed kernel
-//     per traced body; scalar inputs are bound as buffers).
+//     Add, Multiply, Minimum, Greater, LessEqual, Select, Sigmoid, RMSNorm,
+//     and Compiled bodies (a fixed kernel per traced body; scalar inputs are
+//     bound as buffers).
+//   - Arange: start and step are state.
+//   - Gather: kernel picked by dtypes, shapes and the gathered axes; the
+//     indices stay on the GPU.
+//   - For a record made with `bound` (one a bound session replays) also
+//     Sign, Abs, Sqrt, Maximum, Sum (its passes and its temporary picked
+//     by shape and axes) and Convolution (the path, its padded and
+//     unfolded temporaries and the matmul behind it picked by the shapes
+//     and the primitive's stride, padding, dilation and groups), checked
+//     at the shapes of the records that use them.
 //   - Matmul: kernel and tile picked by shape and layout.
 //   - CustomKernel (mx.fast.metal_kernel): source, grid and group are
 //     state of the primitive.
@@ -664,7 +692,12 @@ Class direct_proxy_class() {
 //     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
 //     KQuantKVAppend (shape, layout, levers, their own state, and values of a
 //     parameter block they declare with kq_param_site).
-bool direct_listed(const std::string& name) {
+bool direct_listed(const std::string& name, bool bound) {
+  static const std::unordered_set<std::string> bound_only = {
+      "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
+  if (bound && bound_only.count(name) != 0) {
+    return true;
+  }
   static const std::unordered_set<std::string> listed = {
       "AsType",
       "Contiguous",
@@ -682,6 +715,11 @@ bool direct_listed(const std::string& name) {
       "Full",
       "Add",
       "Multiply",
+      "Minimum",
+      "Greater",
+      "Select",
+      "Arange",
+      "Gather",
       "Sigmoid",
       "RMSNorm",
       "Matmul",
@@ -1154,7 +1192,8 @@ std::shared_ptr<const DirectProgram> direct_compile(
   }
   // A pipeline, a bind or bytes already in place from an earlier call of
   // the same replay are not sent again, and a barrier with no dispatch
-  // since the last one is dropped: the replay opens with a barrier.
+  // since the last one is dropped: whether the replay opens with one is
+  // decided at each replay, by mlx's rule (direct_replay).
   const void* pso = nullptr;
   struct Bound {
     int kind{0};
@@ -1164,7 +1203,75 @@ std::shared_ptr<const DirectProgram> direct_compile(
   };
   std::unordered_map<int, Bound> bound;
   bool dispatched = false;
-  p->n_barrier = 1;
+  p->n_barrier = 0;
+  {
+    // Barrier groups of the recording, split at the barriers that order
+    // buffers. A buffer counts as bound by a dispatch when bound since the
+    // dispatch before (what mlx's encoder counts for its barrier, whatever
+    // the order of the pipeline set) or since the last pipeline set (a
+    // binding a pipeline keeps across its dispatches); one the record
+    // writes (a buffer between nodes, an output, an input or constant a
+    // dispatch wrote) counts as written by every group that binds it.
+    auto may_write = [&](int r) {
+      auto& rf = tr.refs[r];
+      return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.written;
+    };
+    std::unordered_map<int, int> table;
+    std::vector<int> since;
+    std::vector<uint8_t> in_group(tr.refs.size(), 0);
+    std::vector<int> group;
+    bool dispatched = false;
+    int groups = 0;
+    auto close = [&]() {
+      std::vector<int> b, w;
+      for (int r : group) {
+        b.push_back(r);
+        if (may_write(r)) {
+          w.push_back(r);
+        }
+        in_group[r] = 0;
+      }
+      group.clear();
+      if (groups++ == 0) {
+        p->first_bound = b;
+        p->first_written = w;
+      }
+      p->last_bound = std::move(b);
+      p->last_written = std::move(w);
+    };
+    auto join = [&](int r) {
+      if (!in_group[r]) {
+        in_group[r] = 1;
+        group.push_back(r);
+      }
+    };
+    for (auto& o : tr.ops) {
+      if (o.kind == D_PSO) {
+        table.clear();
+      } else if (o.kind == D_BUF) {
+        table[o.idx] = o.ref;
+        since.push_back(o.ref);
+      } else if (o.kind == D_BARRIER) {
+        if (dispatched && (o.len & MTL::BarrierScopeBuffers)) {
+          close();
+          dispatched = false;
+        }
+      } else if (o.kind == D_DTG || o.kind == D_DT) {
+        dispatched = true;
+        for (auto& [idx, r] : table) {
+          join(r);
+        }
+        for (int r : since) {
+          join(r);
+        }
+        since.clear();
+      }
+    }
+    if (dispatched) {
+      close();
+    }
+    p->one_group = groups <= 1;
+  }
   std::unordered_map<int, std::vector<const DirectSite*>> sites_of;
   for (auto& st : tr.sites) {
     sites_of[st.op].push_back(&st);
@@ -1259,6 +1366,32 @@ bool direct_inputs_match(
       auto& g = inputs[r.group];
       if (g.buffer().ptr() != a.buffer().ptr() ||
           a.offset() - g.offset() != r.off - p.ins[r.group].off) {
+        return false;
+      }
+    }
+  }
+  // An input the record writes in place must not share its buffer with an
+  // input that had a buffer of its own at recording, nor with an array the
+  // record holds, and no input may be on the buffer of an array the record
+  // holds and writes. The recording had these on separate buffers (it
+  // refuses an input on a held buffer), so its barriers do not order them.
+  for (int w : p.in_written) {
+    const void* wp = inputs[w].buffer().ptr();
+    const int wg = p.ins[w].group;
+    for (size_t i = 0; i < p.ins.size(); ++i) {
+      if (p.ins[i].group != wg && inputs[i].buffer().ptr() == wp) {
+        return false;
+      }
+    }
+    for (const void* c : p.const_ptrs) {
+      if (c == wp) {
+        return false;
+      }
+    }
+  }
+  for (const void* c : p.const_written) {
+    for (auto& a : inputs) {
+      if (a.buffer().ptr() == c) {
         return false;
       }
     }
@@ -1384,11 +1517,31 @@ void direct_replay(
     ce.all_inputs_.insert(rep);
     ce.all_outputs_.insert(rep);
   }
-  // The barrier orders the replay after whatever wrote its inputs in this
-  // encoder and after the last replay, which used the pool.
-  enc->memoryBarrier(MTL::BarrierScopeBuffers);
+  // Ordering inside the encoder follows mlx's own rule: a barrier goes
+  // ahead of the first barrier group of the program when that group binds
+  // a buffer written since the encoder's last barrier, or binds for writing
+  // one read since then (pool buffers too, shared with the last replay).
+  // After the program the encoder's sets are those of its last group, as
+  // after an mlx dispatch, so the next op takes a barrier only if it needs
+  // one.
+  auto res = [&](int r) {
+    return static_cast<MTL::Resource*>(const_cast<MTL::Buffer*>(cur[r]));
+  };
+  bool open = ce.needs_barrier_;
+  for (size_t i = 0; !open && i < d.first_bound.size(); ++i) {
+    open = ce.prev_outputs_.count(res(d.first_bound[i])) != 0;
+  }
+  for (size_t i = 0; !open && i < d.first_written.size(); ++i) {
+    open = ce.prev_inputs_.count(res(d.first_written[i])) != 0;
+  }
+  if (open) {
+    enc->memoryBarrier(MTL::BarrierScopeBuffers);
+    ce.prev_inputs_.clear();
+    ce.prev_outputs_.clear();
+    d.opened.fetch_add(1, std::memory_order_relaxed);
+  }
   ce.needs_barrier_ = false;
-  ce.prev_outputs_.clear();
+  ce.next_inputs_.clear();
   ce.next_outputs_.clear();
   const uint8_t* blob = d.blob.data();
   if (!d.sites.empty()) {
@@ -1398,20 +1551,21 @@ void direct_replay(
     blob = patched.data();
   }
   direct_emit(enc, d, blob, cur, adj);
-  for (size_t j = 0; j < d.fresh.size(); ++j) {
-    ce.prev_outputs_.insert(
-        static_cast<MTL::Resource*>(static_cast<MTL::Buffer*>(fresh[j])));
+  if (!d.one_group) {
+    ce.prev_inputs_.clear();
+    ce.prev_outputs_.clear();
+  }
+  for (int r : d.last_bound) {
+    ce.prev_inputs_.insert(res(r));
+  }
+  for (int r : d.last_written) {
+    ce.prev_outputs_.insert(res(r));
   }
   // An input the record wrote in place is an output to mlx: a later
   // encoder gets its fence.
   for (int i : d.in_written) {
     ce.all_outputs_.insert(inputs[i].buffer().ptr());
   }
-  // The next dispatch in this encoder follows a barrier, as after a kernel
-  // whose outputs it reads: whatever it reads or writes (an output, an
-  // input or constant the record wrote, a buffer the record read), the
-  // replay is over first.
-  ce.needs_barrier_ = true;
   ce.buffer_ops_ += d.n_dispatch;
   ce.buffer_sizes_ += d.sizes;
   ce.get_command_buffer()->addCompletedHandler(
@@ -1557,7 +1711,8 @@ std::shared_ptr<const FusedTape> fuse_graph(
     bool direct,
     int level,
     int params,
-    const std::vector<FusedParamRange>& param_ranges) {
+    const std::vector<FusedParamRange>& param_ranges,
+    bool bound) {
   const char* op = "[mlx_kquant.fuse_graph]";
   if (outputs.empty()) {
     throw std::invalid_argument(std::string(op) + " needs an output.");
@@ -1865,7 +2020,7 @@ std::shared_ptr<const FusedTape> fuse_graph(
     for (auto& n : t->nodes) {
       std::string name = n.prim->name();
       auto& u = t->dstate->unlisted;
-      if (!direct_listed(name) &&
+      if (!direct_listed(name, bound) &&
           std::find(u.begin(), u.end(), name) == u.end()) {
         u.push_back(name);
       }
@@ -1969,8 +2124,9 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   if (s.prog) {
     auto& p = *s.prog;
     info.replays = p.replays.load();
+    info.opened = p.opened.load();
     info.calls_recorded = p.n_calls_recorded;
-    info.calls = int(p.ops.size()) + 1;
+    info.calls = int(p.ops.size());
     info.dispatches = p.n_dispatch;
     info.barriers = p.n_barrier;
     info.barriers_recorded = p.n_barrier_recorded;
@@ -2476,6 +2632,639 @@ std::vector<bool> fused_commit_detached(
   (void)s;
 #endif
   return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Bound session: records replayed onto command buffers the session owns
+// ---------------------------------------------------------------------------
+
+struct BoundSession {
+#ifdef _METAL_
+  // What a command buffer of the session reads and writes, held until the
+  // buffer has completed (the buffer keeps no reference of its own).
+  struct Hold {
+    std::vector<std::shared_ptr<mx::array::Data>> data;
+    std::vector<std::shared_ptr<const DirectProgram>> progs;
+    std::vector<std::shared_ptr<const FusedTape>> tapes;
+    std::shared_ptr<DirectPool> pool;
+  };
+  mx::Stream stream{0, mx::Device::gpu};
+  MTL::CommandQueue* queue{nullptr};
+  MTL::CommandBuffer* cb{nullptr};
+  MTL::ComputeCommandEncoder* enc{nullptr};
+  // mlx orders encoders by fences, not by commit order (its buffers are
+  // untracked): an encoder waits for the fence of the encoder that last
+  // wrote one of its inputs, found in the stream encoder's map. A session
+  // encoder takes part: it waits for the writers of its inputs and leaves
+  // its own outputs in the map under its fence.
+  mx::metal::CommandEncoder* ce{nullptr};
+  NS::SharedPtr<MTL::Fence> fence;
+  std::vector<NS::SharedPtr<MTL::Fence>> waited;
+  std::vector<const void*> outs;
+  int enc_dispatches{0};
+  // Buffers between the kernels of a record, the session's own: its
+  // encoders run one after another, apart from mlx's evals and from other
+  // sessions.
+  std::shared_ptr<DirectPool> pool{std::make_shared<DirectPool>()};
+  std::shared_ptr<Hold> hold;
+  std::vector<uint8_t> patched;
+  // The first failure of a command buffer of the session, in mlx's words,
+  // kept by a completion handler or a wait: from then on the session
+  // raises it. Never thrown on Metal's thread, as mlx does for its own.
+  struct Failure {
+    std::atomic<bool> set{false};
+    std::mutex mtx;
+    std::string what;
+  };
+  std::shared_ptr<Failure> failed{std::make_shared<Failure>()};
+  // Committed buffers not yet seen complete; `forced` is the test hook's
+  // failure for one (_bound_fail).
+  struct Flight {
+    MTL::CommandBuffer* cb;
+    std::string forced;
+  };
+  std::vector<Flight> flight;
+  std::string fail_next;
+  BoundSessionInfo info;
+  ~BoundSession() {
+    // At exit an open buffer is dropped unsent; bound_session_close
+    // commits it first.
+    auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    if (enc != nullptr) {
+      enc->endEncoding();
+      enc->release();
+    }
+    if (cb != nullptr) {
+      cb->release();
+    }
+    for (auto& f : flight) {
+      f.cb->release();
+    }
+  }
+#endif
+};
+
+std::shared_ptr<BoundSession> bound_session() {
+  return std::make_shared<BoundSession>();
+}
+
+#ifdef _METAL_
+namespace {
+
+void bound_open_encoder(BoundSession& b) {
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  b.enc = b.cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+  b.enc->retain();
+  b.fence = NS::TransferPtr(b.queue->device()->newFence());
+  b.waited.clear();
+  b.outs.clear();
+  b.enc_dispatches = 0;
+}
+
+// Ends the open encoder: its outputs go into the stream encoder's map
+// under its fence, and leave it when the buffer has completed.
+void bound_close_encoder(BoundSession& b) {
+  auto* ce = b.ce;
+  {
+    std::lock_guard lk(ce->outputs_mtx_);
+    for (const void* o : b.outs) {
+      ce->prev_ce_outputs_[o] = b.fence;
+    }
+  }
+  b.enc->updateFence(b.fence.get());
+  b.cb->addCompletedHandler(
+      [ce,
+       fence = std::move(b.fence),
+       outs = std::move(b.outs),
+       waited = std::move(b.waited)](MTL::CommandBuffer*) mutable {
+        std::lock_guard lk(ce->outputs_mtx_);
+        for (const void* o : outs) {
+          if (auto it = ce->prev_ce_outputs_.find(o);
+              it != ce->prev_ce_outputs_.end() && it->second == fence) {
+            ce->prev_ce_outputs_.erase(it);
+          }
+        }
+      });
+  b.enc->endEncoding();
+  b.enc->release();
+  b.enc = nullptr;
+  b.fence.reset();
+  b.waited.clear();
+  b.outs.clear();
+  b.enc_dispatches = 0;
+}
+
+// The fences of the encoders that last wrote `ptrs`, less the ones the
+// open encoder already waits for.
+void bound_fences(
+    BoundSession& b,
+    const std::vector<const void*>& ptrs,
+    std::vector<NS::SharedPtr<MTL::Fence>>& need) {
+  need.clear();
+  std::lock_guard lk(b.ce->outputs_mtx_);
+  for (const void* p : ptrs) {
+    auto it = b.ce->prev_ce_outputs_.find(p);
+    if (it == b.ce->prev_ce_outputs_.end()) {
+      continue;
+    }
+    bool have = false;
+    for (auto& f : b.waited) {
+      have = have || f == it->second;
+    }
+    for (auto& f : need) {
+      have = have || f == it->second;
+    }
+    if (!have) {
+      need.push_back(it->second);
+    }
+  }
+}
+
+// The session's stream on its first use; 1 when `s` is another stream or
+// another thread's encoder (mlx keeps one a thread), 10 when mlx has an
+// encoder open on it (a call from inside an eval: its outputs have no
+// fence yet).
+int bound_attach(BoundSession& b, mx::Stream s) {
+  if (b.queue == nullptr) {
+    b.stream = s;
+    b.queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
+    b.ce = &mx::metal::get_command_encoder(s);
+  } else if (
+      s.index != b.stream.index || b.ce != &mx::metal::get_command_encoder(s)) {
+    return 1;
+  }
+  return b.ce->encoder_.get() != nullptr ? 10 : 0;
+}
+
+// mlx's words for a failed command buffer (CommandEncoder::commit), so a
+// caller takes it as it takes mlx's; empty when it did not fail.
+std::string bound_failure(MTL::CommandBuffer* cbuf, const std::string& forced) {
+  std::string why;
+  if (!forced.empty()) {
+    why = forced;
+  } else if (
+      cbuf != nullptr && cbuf->status() == MTL::CommandBufferStatusError) {
+    auto* e = cbuf->error();
+    why = e != nullptr ? e->localizedDescription()->utf8String() : "unknown";
+  } else {
+    return why;
+  }
+  return "[METAL] Command buffer execution failed: " + why + ".";
+}
+
+void bound_note(BoundSession::Failure& f, std::string what) {
+  std::lock_guard lk(f.mtx);
+  if (!f.set.load(std::memory_order_relaxed)) {
+    f.what = std::move(what);
+    f.set.store(true, std::memory_order_release);
+  }
+}
+
+void bound_check(const BoundSession& b) {
+  if (!b.failed->set.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard lk(b.failed->mtx);
+  throw std::runtime_error(b.failed->what);
+}
+
+// Lets go of the committed buffers that have completed (with `wait`, of
+// all of them, in commit order), noting the first that failed. The status
+// is read here, not taken from the handler, which may not have run yet.
+void bound_reap(BoundSession& b, bool wait) {
+  size_t keep = 0;
+  for (size_t i = 0; i < b.flight.size(); ++i) {
+    auto& f = b.flight[i];
+    if (wait) {
+      f.cb->waitUntilCompleted();
+    }
+    if (f.cb->status() < MTL::CommandBufferStatusCompleted) {
+      if (keep != i) {
+        b.flight[keep] = std::move(f);
+      }
+      keep++;
+      continue;
+    }
+    if (auto what = bound_failure(f.cb, f.forced); !what.empty()) {
+      bound_note(*b.failed, std::move(what));
+    }
+    f.cb->release();
+  }
+  b.flight.resize(keep);
+}
+
+bool bound_open_buffer(BoundSession& b) {
+  if (b.cb != nullptr) {
+    return true;
+  }
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  b.cb = b.queue->commandBufferWithUnretainedReferences();
+  if (b.cb == nullptr) {
+    return false;
+  }
+  b.cb->retain();
+  b.hold = std::make_shared<BoundSession::Hold>();
+  b.hold->pool = b.pool;
+  b.info.open_calls = 0;
+  b.info.open_dispatches = 0;
+  return true;
+}
+
+} // namespace
+#endif
+
+int bound_call(
+    BoundSession& b,
+    const std::shared_ptr<const FusedTape>& tape,
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+#ifdef _METAL_
+  bound_check(b);
+  const FusedTape& t = *tape;
+  auto refuse = [&](int code) {
+    b.info.refused++;
+    b.info.last_refusal = code;
+    return code;
+  };
+  if (!t.dstate || t.stream.device != mx::Device::gpu ||
+      int(inputs.size()) != t.n_inputs) {
+    return refuse(1);
+  }
+  if (int rc = bound_attach(b, t.stream); rc != 0) {
+    return refuse(rc);
+  }
+  for (int i = 0; i < t.n_inputs; ++i) {
+    if (inputs[i].shape() != t.in_shapes[i] ||
+        inputs[i].dtype() != t.in_dtypes[i]) {
+      return refuse(2);
+    }
+    if (inputs[i].status() == mx::array::Status::unscheduled) {
+      b.info.last_lazy_input = i;
+      return refuse(3);
+    }
+  }
+  std::shared_ptr<const DirectProgram> prog;
+  {
+    std::lock_guard lk(t.dstate->mtx);
+    if (t.dstate->epoch == kq_env_epoch() && kq_env_cache_on() &&
+        t.dstate->state == 2) {
+      prog = t.dstate->prog;
+    }
+  }
+  if (!prog) {
+    return refuse(4);
+  }
+  const DirectProgram& d = *prog;
+  if (!direct_inputs_match(d, inputs)) {
+    return refuse(5);
+  }
+  const int32_t* params = nullptr;
+  if (t.param_in >= 0) {
+    // The block is read on the host here: its bytes must be there.
+    const mx::array& pa = inputs[t.param_in];
+    if (!pa.is_available()) {
+      return refuse(6);
+    }
+    params = pa.data<int32_t>();
+    if (param_outside(t, params) >= 0) {
+      return refuse(7);
+    }
+  }
+  if (int(d.refs.size()) > kDirectMaxRefs ||
+      d.fresh.size() > size_t(kDirectMaxOutputs)) {
+    return refuse(8);
+  }
+  if (!bound_open_buffer(b)) {
+    return refuse(9);
+  }
+  BoundSession::Hold& h = *b.hold;
+  const auto& base = direct_assign(*b.pool, d, t);
+  // What this replay reads that an earlier encoder may have written: its
+  // inputs, the held constants until the recording's buffer has completed,
+  // the constants it writes, and one buffer of each scratch pool (the
+  // session's, and the one replays inside an eval use).
+  std::vector<const void*> reads;
+  reads.reserve(inputs.size() + d.const_written.size() + 2);
+  for (auto& a : inputs) {
+    reads.push_back(a.buffer().ptr());
+  }
+  if (!d.settled.load(std::memory_order_relaxed)) {
+    for (const void* p : d.const_ptrs) {
+      reads.push_back(p);
+    }
+  }
+  const size_t n_wr = reads.size();
+  for (const void* p : d.const_written) {
+    reads.push_back(p);
+  }
+  if (!b.pool->bufs.empty()) {
+    reads.push_back(b.pool->bufs[0].second.ptr());
+  }
+  if (auto& dp = direct_pool(t.stream.index); !dp->bufs.empty()) {
+    reads.push_back(dp->bufs[0].second.ptr());
+  }
+  std::vector<NS::SharedPtr<MTL::Fence>> need;
+  if (b.enc != nullptr) {
+    bound_fences(b, reads, need);
+    if (!need.empty() && b.enc_dispatches > 0) {
+      // A wait has to stand ahead of an encoder's first dispatch.
+      bound_close_encoder(b);
+    }
+  }
+  if (b.enc == nullptr) {
+    bound_open_encoder(b);
+    bound_fences(b, reads, need);
+    b.info.encoders++;
+  }
+  for (auto& f : need) {
+    b.enc->waitForFence(f.get());
+    b.waited.push_back(f);
+    b.info.fence_waits++;
+  }
+  // Written by this replay: the constants and inputs it writes in place,
+  // the pool buffers, its new outputs.
+  for (size_t i = n_wr; i < reads.size(); ++i) {
+    b.outs.push_back(reads[i]);
+  }
+  for (int i : d.in_written) {
+    b.outs.push_back(inputs[i].buffer().ptr());
+  }
+  const int nref = int(base.size());
+  const MTL::Buffer* cur[kDirectMaxRefs];
+  int64_t adj[kDirectMaxRefs];
+  std::memcpy(cur, base.data(), nref * sizeof(cur[0]));
+  std::memset(adj, 0, nref * sizeof(adj[0]));
+  for (auto& [r, i] : d.in_refs) {
+    auto& a = inputs[i];
+    cur[r] = static_cast<const MTL::Buffer*>(a.buffer().ptr());
+    adj[r] = a.offset();
+  }
+  for (auto& a : inputs) {
+    h.data.push_back(a.data_shared_ptr());
+  }
+  void* fresh[kDirectMaxOutputs];
+  for (size_t j = 0; j < d.fresh.size(); ++j) {
+    fresh[j] = mx::allocator::malloc(d.fresh[j].second).ptr();
+    cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j]);
+    b.outs.push_back(fresh[j]);
+  }
+  outputs.clear();
+  outputs.reserve(d.outs.size());
+  for (size_t i = 0; i < d.outs.size(); ++i) {
+    auto& o = d.outs[i];
+    mx::array::Flags f{o.contiguous, o.row_contiguous, o.col_contiguous};
+    mx::array a(t.out_shapes[i], t.out_dtypes[i], nullptr, {});
+    switch (o.kind) {
+      case 0:
+        a.set_data(
+            mx::allocator::Buffer(fresh[o.other]),
+            o.data_size,
+            o.strides,
+            f,
+            o.off);
+        break;
+      case 1:
+        a.copy_shared_buffer(
+            outputs[o.other], o.strides, f, o.data_size, o.off);
+        break;
+      case 2:
+        a.copy_shared_buffer(inputs[o.other], o.strides, f, o.data_size, o.off);
+        break;
+      default:
+        a.copy_shared_buffer(
+            t.constants[o.other], o.strides, f, o.data_size, o.off);
+        break;
+    }
+    // Available to mlx from birth: an encoder of a later eval that reads
+    // it waits for the session's fence. mlx has no event for it, so a host
+    // reader that no mlx eval stands in front of calls bound_wait first.
+    a.set_status(mx::array::Status::available);
+    h.data.push_back(a.data_shared_ptr());
+    outputs.push_back(std::move(a));
+  }
+  h.progs.push_back(prog);
+  h.tapes.push_back(tape);
+  const uint8_t* blob = d.blob.data();
+  if (!d.sites.empty()) {
+    b.patched.assign(d.blob.begin(), d.blob.end());
+    direct_patch(d, params, b.patched.data());
+    blob = b.patched.data();
+  }
+  // Orders the replay after whatever wrote its inputs earlier in this
+  // encoder and after the replay before it, which used the pool.
+  b.enc->memoryBarrier(MTL::BarrierScopeBuffers);
+  direct_emit(b.enc, d, blob, cur, adj);
+  d.replays.fetch_add(1, std::memory_order_relaxed);
+  b.info.calls++;
+  b.info.open_calls++;
+  b.info.open_dispatches += d.n_dispatch;
+  b.enc_dispatches += d.n_dispatch;
+  return 0;
+#else
+  (void)b;
+  (void)tape;
+  (void)inputs;
+  (void)outputs;
+  return 1;
+#endif
+}
+
+int bound_copy(
+    BoundSession& b,
+    mx::Stream stream,
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+#ifdef _METAL_
+  bound_check(b);
+  auto refuse = [&](int code) {
+    b.info.refused++;
+    b.info.last_refusal = code;
+    return code;
+  };
+  if (stream.device != mx::Device::gpu) {
+    return refuse(1);
+  }
+  if (int rc = bound_attach(b, stream); rc != 0) {
+    return refuse(rc);
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto& a = inputs[i];
+    if (a.status() == mx::array::Status::unscheduled) {
+      b.info.last_lazy_input = int(i);
+      return refuse(3);
+    }
+    if (!a.flags().row_contiguous || a.data_size() != a.size()) {
+      return refuse(2);
+    }
+  }
+  if (!bound_open_buffer(b)) {
+    return refuse(9);
+  }
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  if (b.enc != nullptr) {
+    bound_close_encoder(b);
+  }
+  // One blit encoder for the copies, ordered by fences as a compute
+  // encoder of the session is.
+  std::vector<const void*> reads;
+  reads.reserve(inputs.size());
+  for (auto& a : inputs) {
+    reads.push_back(a.buffer().ptr());
+  }
+  std::vector<NS::SharedPtr<MTL::Fence>> need;
+  bound_fences(b, reads, need);
+  auto* blit = b.cb->blitCommandEncoder();
+  auto fence = NS::TransferPtr(b.queue->device()->newFence());
+  for (auto& f : need) {
+    blit->waitForFence(f.get());
+    b.info.fence_waits++;
+  }
+  std::vector<const void*> outs;
+  outs.reserve(inputs.size());
+  outputs.clear();
+  outputs.reserve(inputs.size());
+  BoundSession::Hold& h = *b.hold;
+  for (auto& a : inputs) {
+    const size_t nbytes = a.nbytes();
+    auto dst = mx::allocator::malloc(nbytes);
+    blit->copyFromBuffer(
+        static_cast<const MTL::Buffer*>(a.buffer().ptr()),
+        NS::UInteger(a.offset()),
+        static_cast<const MTL::Buffer*>(dst.ptr()),
+        0,
+        nbytes);
+    mx::array o(a.shape(), a.dtype(), nullptr, {});
+    o.set_data(dst);
+    o.set_status(mx::array::Status::available);
+    outs.push_back(dst.ptr());
+    h.data.push_back(a.data_shared_ptr());
+    h.data.push_back(o.data_shared_ptr());
+    outputs.push_back(std::move(o));
+  }
+  auto* ce = b.ce;
+  {
+    std::lock_guard lk(ce->outputs_mtx_);
+    for (const void* o : outs) {
+      ce->prev_ce_outputs_[o] = fence;
+    }
+  }
+  blit->updateFence(fence.get());
+  b.cb->addCompletedHandler(
+      [ce,
+       fence = std::move(fence),
+       outs = std::move(outs),
+       need = std::move(need)](MTL::CommandBuffer*) mutable {
+        std::lock_guard lk(ce->outputs_mtx_);
+        for (const void* o : outs) {
+          if (auto it = ce->prev_ce_outputs_.find(o);
+              it != ce->prev_ce_outputs_.end() && it->second == fence) {
+            ce->prev_ce_outputs_.erase(it);
+          }
+        }
+      });
+  blit->endEncoding();
+  b.info.encoders++;
+  b.info.copies += inputs.size();
+  return 0;
+#else
+  (void)b;
+  (void)stream;
+  (void)inputs;
+  (void)outputs;
+  return 1;
+#endif
+}
+
+bool bound_commit(BoundSession& b) {
+#ifdef _METAL_
+  if (b.cb == nullptr) {
+    bound_check(b);
+    return false;
+  }
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  if (b.enc != nullptr) {
+    bound_close_encoder(b);
+  }
+  // mlx attaches the residency sets made since its last commit ahead of
+  // each of its own; libmlx does not export that call, so a buffer of a
+  // set made since is made resident by Metal's own tracking of what is
+  // bound.
+  std::string forced = std::move(b.fail_next);
+  b.fail_next.clear();
+  b.cb->addCompletedHandler([hold = std::move(b.hold),
+                             failed = b.failed,
+                             forced](MTL::CommandBuffer* cbuf) {
+    if (auto what = bound_failure(cbuf, forced); !what.empty()) {
+      bound_note(*failed, std::move(what));
+    }
+  });
+  // Committed after a failure too, as mlx commits what it encoded before
+  // an error: the fences of its closed encoders are in mlx's map, and an
+  // encoder that reads their outputs waits for them.
+  b.cb->commit();
+  bound_reap(b, false);
+  b.flight.push_back({b.cb, std::move(forced)});
+  b.enc = nullptr;
+  b.cb = nullptr;
+  b.hold.reset();
+  b.info.commits++;
+  b.info.open_calls = 0;
+  b.info.open_dispatches = 0;
+  bound_check(b);
+  return true;
+#else
+  (void)b;
+  return false;
+#endif
+}
+
+void bound_wait(BoundSession& b) {
+#ifdef _METAL_
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  bound_reap(b, true);
+  bound_check(b);
+#else
+  (void)b;
+#endif
+}
+
+void bound_close(BoundSession& b) {
+#ifdef _METAL_
+  if (b.cb != nullptr) {
+    try {
+      bound_commit(b);
+    } catch (const std::runtime_error&) {
+      // The session's failure, raised by its calls.
+    }
+  }
+#else
+  (void)b;
+#endif
+}
+
+void bound_fail(BoundSession& b, const std::string& what, bool next) {
+#ifdef _METAL_
+  if (next) {
+    b.fail_next = what;
+  } else {
+    bound_note(*b.failed, bound_failure(nullptr, what));
+  }
+#else
+  (void)b;
+  (void)what;
+  (void)next;
+#endif
+}
+
+BoundSessionInfo bound_session_info(const BoundSession& b) {
+#ifdef _METAL_
+  BoundSessionInfo info = b.info;
+  info.pool_bytes = b.pool->bytes;
+  return info;
+#else
+  (void)b;
+  return {};
+#endif
 }
 
 } // namespace mlx_kquant

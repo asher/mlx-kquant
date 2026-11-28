@@ -58,7 +58,9 @@ def _layer(x, w1, c1, w2, c2):
 
 def _bits(a):
     mx.eval(a)
-    return a.view({2: mx.uint16, 4: mx.uint32}[a.dtype.size])
+    if a.dtype == mx.bool_:
+        return a.astype(mx.uint8)
+    return a.view({1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[a.dtype.size])
 
 
 def _same(a, b):
@@ -256,7 +258,7 @@ def test_direct_bits_match_the_plain_graph(mix, dtype, m, lever_cache):
         assert info["state"] == "replay"
         assert info["replays"] == 4
         assert info["dispatches"] >= 2
-        assert 0 < info["calls"] <= info["calls_recorded"] + 1
+        assert 0 < info["calls"] <= info["calls_recorded"]
     finally:
         kq.fuse_release(handle)
 
@@ -309,6 +311,169 @@ def test_direct_among_other_ops_and_across_command_buffers(caps, lever_cache):
     finally:
         kq.set_cb_caps(int(held[0]), int(held[1]))
         kq.fuse_release(handle)
+
+
+@metal
+def test_a_replay_takes_a_barrier_only_where_mlx_would(lever_cache):
+    # mlx puts a memory barrier ahead of a kernel that reads what a kernel
+    # wrote since the last one, or writes what one read. A replay opens by
+    # the same rule: after an independent record it opens with none, ahead
+    # of one that reads the record before it it opens with one.
+    c1, c2, m = "q4_k", "q8_0", 8
+    two, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)
+    x0 = _x(m, mx.bfloat16, 0)
+    one = kq.fuse_graph([x0], [mx.sigmoid(x0) * 2], direct=True)
+    try:
+        _learn(two, w1, c1, w2, c2, m, mx.bfloat16)
+        for seed in (1, 2):
+            mx.eval(kq.fused_call(one, [_x(m, mx.bfloat16, seed)]))
+        xs = [_x(m, mx.bfloat16, s) for s in (60, 61)]
+        mx.eval(xs)
+
+        def opened():
+            return (
+                kq.fused_direct_info(one)["opened"],
+                kq.fused_direct_info(two)["opened"],
+            )
+
+        before = opened()
+        ya, yb = (kq.fused_call(one, [x])[0] for x in xs)
+        ga, gb = (kq.fused_call(two, [x]) for x in xs)
+        mx.eval(ya, yb, ga, gb)
+        assert opened() == before
+        for y, g, x in ((ya, ga, xs[0]), (yb, gb, xs[1])):
+            assert _same(y, mx.sigmoid(x) * 2)
+            want = _layer(x, w1, c1, w2, c2)
+            assert _same(g[0], want[0])
+            assert _same(g[1], want[1])
+        before = opened()
+        yc = kq.fused_call(one, [kq.fused_call(one, [xs[0]])[0]])[0]
+        mx.eval(yc)
+        assert opened() == (before[0] + 1, before[1])
+        assert _same(yc, mx.sigmoid(mx.sigmoid(xs[0]) * 2) * 2)
+    finally:
+        kq.fuse_release(one)
+        kq.fuse_release(two)
+    _barrier_after_an_mlx_write()
+    _barrier_after_a_pool_read()
+    _barrier_after_a_cache_read()
+    _barrier_after_one_group_replays()
+
+
+def _f32(n, seed):
+    x = mx.random.normal((n,), key=mx.random.key(seed))
+    mx.eval(x)
+    return x
+
+
+def _learned(handle, inputs_of):
+    for seed in (500, 501):
+        mx.eval(kq.fused_call(handle, inputs_of(seed)))
+    assert kq.fused_direct_info(handle)["state"] == "replay"
+
+
+def _barrier_after_an_mlx_write():
+    # A replay whose first group reads what an mlx kernel just wrote.
+    x0 = _f32(1 << 16, 50)
+    one = kq.fuse_graph([x0], [mx.sigmoid(x0) * 2], direct=True)
+    try:
+        _learned(one, lambda seed: [_f32(1 << 16, seed)])
+        x = _f32(1 << 16, 51)
+        before = kq.fused_direct_info(one)["opened"]
+        y = kq.fused_call(one, [x * 3])[0]
+        mx.eval(y)
+        assert kq.fused_direct_info(one)["opened"] == before + 1
+        assert _same(y, mx.sigmoid(x * 3) * 2)
+    finally:
+        kq.fuse_release(one)
+
+
+def _barrier_after_a_pool_read():
+    # Records share the pool's buffers between nodes, and a group that
+    # binds one counts as writing it. P's last group reads its buffer
+    # between nodes. R's first group writes one three times the size, on a
+    # pool buffer of its own, and Q's one of the same size, on the same pool
+    # buffer: whichever of P and Q runs second opens.
+    n = 1 << 16
+
+    def cmp(n, lo, hi, seed):
+        a = _f32(n, seed)
+        t = mx.sigmoid(a)
+        return kq.fuse_graph([a], [t > lo, t > hi], direct=True)
+
+    p, q, r = cmp(n, 0.5, 0.7, 10), cmp(n, 0.3, 0.9, 11), cmp(3 * n, 0.3, 0.9, 12)
+    try:
+        _learned(p, lambda s: [_f32(n, s)])
+        _learned(q, lambda s: [_f32(n, s)])
+        _learned(r, lambda s: [_f32(3 * n, s)])
+        for other, m, opens in ((r, 3 * n, 0), (q, n, 1)):
+            before = [kq.fused_direct_info(x)["opened"] for x in (p, other)]
+            xp, xo = _f32(n, 20), _f32(m, 21)
+            gp = kq.fused_call(p, [xp])
+            go = kq.fused_call(other, [xo])
+            mx.eval(gp, go)
+            after = [kq.fused_direct_info(x)["opened"] for x in (p, other)]
+            assert after[0] - before[0] + after[1] - before[1] == opens
+            assert _same(gp[0], mx.sigmoid(xp) > 0.5)
+            assert _same(gp[1], mx.sigmoid(xp) > 0.7)
+            assert _same(go[0], mx.sigmoid(xo) > 0.3)
+    finally:
+        for x in (p, q, r):
+            kq.fuse_release(x)
+
+
+def _barrier_after_a_cache_read():
+    # A write into a buffer read since the last barrier takes one too: a
+    # record appends to its cache input in place after an mlx kernel read
+    # the cache (the third input, read by no kernel of the record, runs that
+    # read ahead of the append).
+    hb, h, cap, d = 1, 2, 64, 32
+
+    def k_ins(seed):
+        buf = mx.zeros((hb, h, cap, d), mx.float16)
+        x = mx.full((hb, h, 4, d), float(seed % 7), mx.float16)
+        mx.eval(buf, x)
+        return [buf, x, mx.zeros((4,), mx.float16)]
+
+    k0 = k_ins(0)
+    k = kq.fuse_graph(k0, [kq.kv_append(k0[0], k0[1], 8)], direct=True)
+    try:
+        _learned(k, k_ins)
+        buf, x, _ = k_ins(3)
+        before = kq.fused_direct_info(k)["opened"]
+        out = kq.fused_call(k, [buf, x, buf[0, 0, 0, :4] * 1])[0]
+        mx.eval(out)
+        assert kq.fused_direct_info(k)["opened"] == before + 1
+        assert _same(out[:, :, 8:12], x)
+    finally:
+        kq.fuse_release(k)
+
+
+def _barrier_after_one_group_replays():
+    # A replay of one barrier group leaves the encoder's sets as an mlx
+    # dispatch does, with the group added to them: a replay after two such
+    # replays takes a barrier ahead of reading what the first one wrote.
+    s0, a0, b0 = _f32(1 << 16, 30), _f32(1 << 16, 31), _f32(1 << 16, 32)
+    s = kq.fuse_graph([s0], [mx.sigmoid(s0)], direct=True)
+    ra = kq.fuse_graph([a0, b0], [mx.sigmoid(a0) * 3], direct=True)
+    rb = kq.fuse_graph([a0, b0], [mx.sigmoid(b0) * 3], direct=True)
+    two_ins = lambda seed: [_f32(1 << 16, seed), _f32(1 << 16, seed + 1)]  # noqa: E731
+    try:
+        _learned(s, lambda seed: [_f32(1 << 16, seed)])
+        _learned(ra, two_ins)
+        _learned(rb, two_ins)
+        for rec, pick in ((ra, 0), (rb, 1)):
+            x1, x2 = _f32(1 << 16, 40), _f32(1 << 16, 41)
+            before = kq.fused_direct_info(rec)["opened"]
+            y1 = kq.fused_call(s, [x1])[0]
+            y2 = kq.fused_call(s, [x2])[0]
+            z = kq.fused_call(rec, [y1, y2])[0]
+            mx.eval(z)
+            assert kq.fused_direct_info(rec)["opened"] == before + 1
+            assert _same(z, mx.sigmoid(mx.sigmoid((x1, x2)[pick])) * 3)
+    finally:
+        for x in (s, ra, rb):
+            kq.fuse_release(x)
 
 
 @metal
@@ -475,6 +640,142 @@ def test_direct_runs_the_primitives_of_a_type_off_the_list(monkeypatch):
     finally:
         kq.fuse_release(handle)
         kq.env_cache(was)
+
+
+@metal
+def test_a_kernel_bound_before_its_pipeline_takes_mlx_s_barrier(monkeypatch):
+    # mlx's quantize kernels bind their buffers before they set their
+    # pipeline, and mlx counts every buffer bound since the dispatch
+    # before. A replay of one (off the direct list, under the probing
+    # lever) opens with a barrier when an mlx kernel of the same eval wrote
+    # its input.
+    monkeypatch.setenv("KQ_FUSED_DIRECT_ANY", "1")
+    was = kq.env_cache(True)
+    wf = mx.random.normal((512, 512), key=mx.random.key(1))
+    w, sc, bi = mx.quantize(wf, group_size=64, bits=4)
+    mx.eval(w, sc, bi)
+    want = mx.dequantize(w, sc, bi, group_size=64, bits=4)
+    handle = kq.fuse_graph(
+        [w, sc, bi], [mx.dequantize(w, sc, bi, group_size=64, bits=4)], direct=True
+    )
+    try:
+        assert any("Quantize" in n for n in kq.fused_info(handle)[0])
+        for _ in range(2):
+            assert _same(kq.fused_call(handle, [w, sc, bi])[0], want)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay"
+        zero = mx.array(0, dtype=mx.uint32)
+        for _ in range(4):
+            y = kq.fused_call(handle, [w + zero, sc, bi])[0]
+            assert _same(y, want)
+        assert kq.fused_direct_info(handle)["opened"] == info["opened"] + 4
+    finally:
+        kq.fuse_release(handle)
+        kq.env_cache(was)
+
+
+@metal
+def test_a_cache_input_given_as_another_input_too_runs_plain(lever_cache):
+    # A record appends to its cache input in place and reads another input.
+    # Given the cache as both, where the recording had two buffers, it runs
+    # its primitives one by one: the recorded barriers order the two only as
+    # separate buffers.
+    hb, h, cap, d = 1, 2, 64, 32
+
+    def ins(seed):
+        buf = mx.zeros((hb, h, cap, d), mx.float16)
+        x = mx.full((hb, h, 4, d), float(seed % 7 + 1), mx.float16)
+        s = mx.random.normal((hb, h, cap, d), key=mx.random.key(seed))
+        mx.eval(buf, x, s)
+        return [buf, x, s.astype(mx.float16)]
+
+    k0 = ins(0)
+    graph = [kq.kv_append(k0[0], k0[1], 8), k0[2] * 2]
+    k = kq.fuse_graph(k0, graph, direct=True)
+    plain = kq.fuse_graph(k0, graph)
+    try:
+        _learned(k, ins)
+        before = kq.fused_direct_info(k)
+        buf, x, _ = ins(3)
+        got = kq.fused_call(k, [buf, x, buf])
+        mx.eval(got)
+        after = kq.fused_direct_info(k)
+        assert after["replays"] == before["replays"]
+        assert after["plain_runs"] == before["plain_runs"] + 1
+        buf, x, _ = ins(3)
+        want = kq.fused_call(plain, [buf, x, buf])
+        assert _same(got[0], want[0])
+        assert _same(got[1], want[1])
+        # Separate buffers again: the record replays.
+        mx.eval(kq.fused_call(k, ins(4)))
+        assert kq.fused_direct_info(k)["replays"] == after["replays"] + 1
+    finally:
+        kq.fuse_release(k)
+        kq.fuse_release(plain)
+
+
+@metal
+@pytest.mark.parametrize("held", ["written", "read"])
+def test_a_held_array_given_as_an_input_runs_plain(lever_cache, held):
+    # A record that appends into an array it holds is given that array as
+    # the input it reads ("written"), or a record that appends into an input
+    # is given an array it holds as that input ("read"). It runs its
+    # primitives one by one: the recording refuses an input on a held
+    # buffer, so the recorded barriers never order the two.
+    hb, h, cap, d = 1, 2, 64, 32
+
+    def f16(seed):
+        a = mx.random.normal((hb, h, cap, d), key=mx.random.key(seed))
+        a = a.astype(mx.float16)
+        mx.eval(a)
+        return a
+
+    def x_of(seed):
+        x = mx.full((hb, h, 4, d), float(seed % 7 + 1), mx.float16)
+        mx.eval(x)
+        return x
+
+    def arm(direct):
+        kept = f16(900)
+        if held == "written":
+
+            def ins(seed):
+                return [x_of(seed), f16(seed)]
+
+            k0 = ins(0)
+            graph = [kq.kv_append(kept, k0[0], 8), k0[1] * 2]
+            aliased = [x_of(3), kept]
+        else:
+
+            def ins(seed):
+                return [f16(seed), x_of(seed)]
+
+            k0 = ins(0)
+            graph = [kq.kv_append(k0[0], k0[1], 8), kept * 2]
+            aliased = [kept, x_of(3)]
+        return kq.fuse_graph(k0, graph, direct=direct), ins, aliased
+
+    k, ins, aliased = arm(True)
+    plain, plain_ins, plain_aliased = arm(False)
+    try:
+        _learned(k, ins)
+        for seed in (500, 501):
+            mx.eval(kq.fused_call(plain, plain_ins(seed)))
+        before = kq.fused_direct_info(k)
+        got = kq.fused_call(k, aliased)
+        mx.eval(got)
+        after = kq.fused_direct_info(k)
+        assert after["replays"] == before["replays"]
+        assert after["plain_runs"] == before["plain_runs"] + 1
+        want = kq.fused_call(plain, plain_aliased)
+        assert _same(got[0], want[0])
+        assert _same(got[1], want[1])
+        # Inputs on buffers of their own again: the record replays.
+        mx.eval(kq.fused_call(k, ins(4)))
+        assert kq.fused_direct_info(k)["replays"] == after["replays"] + 1
+    finally:
+        kq.fuse_release(k)
+        kq.fuse_release(plain)
 
 
 def _calls_of(build, inputs_of, seeds):
@@ -662,10 +963,13 @@ def test_level_order_runs_the_same_kernels_with_fewer_barriers(m, direct, lever_
     w1, w2 = _weight(c1, 1), _weight(c2, 2)
     x0 = _x(m, mx.bfloat16, 0)
     y0 = _branches(x0, w1, c1, w2, c2)
-    walk = kq.fuse_graph([x0], [y0], direct=direct)
+    walk = kq.fuse_graph([x0], [y0], direct=direct, level=0)
     level = kq.fuse_graph([x0], [y0], direct=direct, level=True)
     group = kq.fuse_graph([x0], [y0], direct=direct, level=2)
+    default = kq.fuse_graph([x0], [y0], direct=direct)
     try:
+        # A record runs in barrier groups unless asked otherwise.
+        assert kq.fused_info(default)[0] == kq.fused_info(group)[0]
         assert sorted(kq.fused_info(walk)[0]) == sorted(kq.fused_info(level)[0])
         assert sorted(kq.fused_info(walk)[0]) == sorted(kq.fused_info(group)[0])
         for seed in range(1, 5):
@@ -685,6 +989,7 @@ def test_level_order_runs_the_same_kernels_with_fewer_barriers(m, direct, lever_
         kq.fuse_release(walk)
         kq.fuse_release(level)
         kq.fuse_release(group)
+        kq.fuse_release(default)
 
 
 @metal
@@ -1416,5 +1721,283 @@ def test_bound_replays_hold_their_own_buffers_between_kernels(lever_cache):
         kq.fused_unbind(ba)
         kq.fused_unbind(bb)
         assert kq.fused_direct_info(handle)["pool_bytes"] == before
+    finally:
+        kq.fuse_release(handle)
+
+
+@metal
+def test_bound_session_runs_a_chain_with_no_eval(lever_cache):
+    # Records encoded as they are called, onto command buffers of the
+    # session: a chain of two calls (the second reads the first's outputs)
+    # and a commit between rounds, against the same calls through an eval.
+    w = _weight("q4_k", 0)
+    dtype, m = mx.bfloat16, 2
+    buf, ref = _buf(dtype), _buf(dtype)
+    x0, p0 = _x(m, dtype, 0), _p(7, 0)
+    out = _append_layer(x0, buf, p0, 0, w, "q4_k")
+    handle = kq.fuse_graph(
+        [x0, buf, p0], list(out), direct=True, params=2, param_ranges=[(1, 0, CAP - m)]
+    )
+    ses = kq.bound_session()
+    try:
+        mx.eval(out)
+        buf = out[0]
+        ref = _append_layer(x0, ref, None, 0, w, "q4_k")[0]
+        mx.eval(ref)
+        # No program yet: refused, nothing open.
+        assert kq.bound_call(ses, handle, [x0, buf, p0]) == 4
+        assert not kq.bound_commit(ses)
+        x = _x(m, dtype, 1)
+        got = kq.fused_call(handle, [x, buf, _p(7, 2)])
+        ref = _append_layer(x, ref, None, 2, w, "q4_k")[0]
+        mx.eval(got, ref)
+        buf = got[0]
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        off = 4
+        for rnd in range(3):
+            xa, xb = _x(m, dtype, 10 + rnd), _x(m, dtype, 20 + rnd)
+            mx.eval(xa, xb)
+            # A lazy input is refused with its own code.
+            assert kq.bound_call(ses, handle, [xa + 0, buf, _p(7, off)]) == 3
+            # A parameter outside its range.
+            assert kq.bound_call(ses, handle, [xa, buf, _p(7, CAP)]) == 7
+            a = kq.bound_call(ses, handle, [xa, buf, _p(7, off)])
+            assert isinstance(a, list)
+            # The second call reads the first's output with no eval between.
+            b = kq.bound_call(ses, handle, [xb, a[0], _p(7, off + m)])
+            assert isinstance(b, list)
+            assert kq.bound_session_info(ses)["open_calls"] == 2
+            assert kq.bound_commit(ses)
+            assert not kq.bound_commit(ses)
+            # An mlx eval after the commit reads the bound outputs in order.
+            total = (b[1].astype(mx.float32) + a[1].astype(mx.float32)).sum()
+            mx.eval(total)
+            # The reference one append at a time: the second writes the
+            # buffer the first's read is taken from.
+            wa = _append_layer(xa, ref, None, off, w, "q4_k")
+            mx.eval(wa)
+            wb = _append_layer(xb, wa[0], None, off + m, w, "q4_k")
+            want = (wb[1].astype(mx.float32) + wa[1].astype(mx.float32)).sum()
+            mx.eval(wb, want)
+            assert total.item() == want.item()
+            kq.bound_wait(ses)
+            assert _same(a[1], wa[1])
+            assert _same(b[1], wb[1])
+            assert _same(b[0], wb[0])
+            buf, ref, off = b[0], wb[0], off + 2 * m
+        info = kq.bound_session_info(ses)
+        assert info["calls"] == 6 and info["commits"] == 3
+        assert info["encoders"] >= 3
+        assert info["pool_bytes"] > 0
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_bound_copy_gives_a_record_its_own_buffer(lever_cache):
+    # A record that appends in place into a copy made on the session's
+    # buffer leaves the source as it was, and reads what the source held.
+    w = _weight("q4_k", 0)
+    dtype, m = mx.bfloat16, 2
+    buf, ref = _buf(dtype), _buf(dtype)
+    x0, p0 = _x(m, dtype, 0), _p(7, 0)
+    out = _append_layer(x0, buf, p0, 0, w, "q4_k")
+    handle = kq.fuse_graph(
+        [x0, buf, p0], list(out), direct=True, params=2, param_ranges=[(1, 0, CAP - m)]
+    )
+    ses = kq.bound_session()
+    try:
+        mx.eval(out)
+        buf = out[0]
+        ref = _append_layer(x0, ref, None, 0, w, "q4_k")[0]
+        off = m
+        for i in range(2):
+            x = _x(m, dtype, 1 + i)
+            got = kq.fused_call(handle, [x, buf, _p(7, off)])
+            ref = _append_layer(x, ref, None, off, w, "q4_k")[0]
+            mx.eval(got, ref)
+            buf, off = got[0], off + m
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        assert kq.bound_copy(ses, [buf + 0]) == 3
+        half = buf[:, :, ::2]
+        mx.eval(half)
+        assert kq.bound_copy(ses, [half]) == 2
+        for rnd in range(3):
+            xa, xb = _x(m, dtype, 10 + rnd), _x(m, dtype, 20 + rnd)
+            mx.eval(xa, xb)
+            # The first call writes rows in place into buf's buffer; the
+            # copy is taken from its output while that is in flight.
+            a = kq.bound_call(ses, handle, [xa, buf, _p(7, off)])
+            c = kq.bound_copy(ses, [a[0]])
+            assert isinstance(c, list) and c[0].shape == a[0].shape
+            b = kq.bound_call(ses, handle, [xb, c[0], _p(7, off + m)])
+            assert isinstance(b, list)
+            assert kq.bound_commit(ses)
+            wa = _append_layer(xa, ref, None, off, w, "q4_k")
+            mx.eval(wa)
+            keep = wa[0] + 0
+            mx.eval(keep)
+            wb = _append_layer(xb, wa[0], None, off + m, w, "q4_k")
+            mx.eval(wb)
+            kq.bound_wait(ses)
+            assert _same(b[0], wb[0]) and _same(b[1], wb[1])
+            # The source of the copy does not hold the second append.
+            assert _same(a[0], keep)
+            buf, ref, off = b[0], wb[0], off + 2 * m
+        info = kq.bound_session_info(ses)
+        assert info["copies"] == 3
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+def _rand(shape, seed):
+    a = mx.array(np.random.default_rng(seed).standard_normal(shape).astype(np.float32))
+    mx.eval(a)
+    return a
+
+
+def _affine_record(n):
+    """A direct record of y = x @ w * 0.5 + 1 over x [n, n] float32."""
+    w = _rand((n, n), 3) / n
+    mx.eval(w)
+
+    def f(x):
+        return (x @ w) * 0.5 + 1.0
+
+    x = _rand((n, n), 49)
+    handle = kq.fuse_graph([x], [f(x)], direct=True)
+    for s in range(2):
+        mx.eval(kq.fused_call(handle, [_rand((n, n), 50 + s)]))
+    assert kq.fused_direct_info(handle)["state"] == "replay"
+    return handle, f
+
+
+@metal
+def test_bound_call_waits_for_an_input_mlx_has_in_flight(lever_cache):
+    # The producer's encoder is still running when the record is encoded:
+    # the session encoder waits for its fence (the path of a lazy input
+    # submitted with async_eval, then bound).
+    n = 1024
+    handle, f = _affine_record(n)
+    w2 = _rand((n, n), 9) / n
+    mx.eval(w2)
+    ses = kq.bound_session()
+    try:
+        x = _rand((n, n), 1)
+        p = x
+        for _ in range(8):
+            p = p @ w2 + x
+        mx.async_eval(p)
+        before = kq.bound_session_info(ses)["fence_waits"]
+        got = kq.bound_call(ses, handle, [p])
+        assert isinstance(got, list)
+        assert kq.bound_session_info(ses)["fence_waits"] > before
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        want = kq.fused_call(handle, [p])
+        mx.eval(want)
+        assert _same(got[0], want[0])
+        assert _same(want[0], f(p))
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+_FAIL_WHY = "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"
+# mlx's words for a failed command buffer (CommandEncoder::commit in 0.32).
+_FAIL_TEXT = f"[METAL] Command buffer execution failed: {_FAIL_WHY}."
+
+
+@metal
+def test_a_failed_bound_buffer_raises_on_the_calling_thread_then_refuses(lever_cache):
+    # A buffer of the session that fails (the test hook marks it as it is
+    # committed). As mlx does for its own: the completion handler keeps the
+    # error and does not throw (that ends the process), the wait raises it
+    # on this thread in mlx's words, and the session refuses every later
+    # call with it. mlx's evals go on, the one queued behind the failed
+    # buffer included.
+    from mlx_kquant._ext import _bound_fail
+
+    n = 256
+    handle, f = _affine_record(n)
+    ses = kq.bound_session()
+    try:
+        x = _rand((n, n), 1)
+        a = kq.bound_call(ses, handle, [x])
+        _bound_fail(ses, _FAIL_WHY)
+        assert kq.bound_commit(ses)
+        mx.eval(a[0] + 0)
+        with pytest.raises(RuntimeError) as e:
+            kq.bound_wait(ses)
+        assert str(e.value) == _FAIL_TEXT
+        for refused in (
+            lambda: kq.bound_call(ses, handle, [x]),
+            lambda: kq.bound_copy(ses, [x]),
+            lambda: kq.bound_commit(ses),
+            lambda: kq.bound_wait(ses),
+        ):
+            with pytest.raises(RuntimeError) as e:
+                refused()
+            assert str(e.value) == _FAIL_TEXT
+        info = kq.bound_session_info(ses)
+        assert info["calls"] == 1 and info["commits"] == 1
+        want = f(x)
+        mx.eval(want)
+        ses2 = kq.bound_session()
+        try:
+            b = kq.bound_call(ses2, handle, [x])
+            assert kq.bound_commit(ses2)
+            kq.bound_wait(ses2)
+            assert _same(b[0], want)
+        finally:
+            kq.bound_session_close(ses2)
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_a_bound_buffer_open_at_a_failure_is_still_committed(lever_cache):
+    # The failure is known while the session holds an open buffer whose
+    # encoders are closed: their outputs are in mlx's map under fences of
+    # that buffer. bound_commit raises and commits it all the same, as mlx
+    # commits what it encoded before an error; an mlx eval that reads those
+    # outputs would otherwise wait for fences nothing updates. Closing a
+    # session with a buffer open commits it too.
+    from mlx_kquant._ext import _bound_fail
+
+    n = 256
+    handle, f = _affine_record(n)
+    x = _rand((n, n), 1)
+    want = f(x)
+    mx.eval(want)
+    try:
+        ses = kq.bound_session()
+        try:
+            a = kq.bound_call(ses, handle, [x])
+            c = kq.bound_copy(ses, [a[0]])
+            _bound_fail(ses, _FAIL_WHY, next=False)
+            with pytest.raises(RuntimeError) as e:
+                kq.bound_call(ses, handle, [x])
+            assert str(e.value) == _FAIL_TEXT
+            with pytest.raises(RuntimeError) as e:
+                kq.bound_commit(ses)
+            assert str(e.value) == _FAIL_TEXT
+            y = c[0] + 0
+            mx.eval(y)
+            assert _same(y, want)
+        finally:
+            kq.bound_session_close(ses)
+        ses = kq.bound_session()
+        try:
+            a = kq.bound_call(ses, handle, [x])
+            c = kq.bound_copy(ses, [a[0]])
+        finally:
+            kq.bound_session_close(ses)
+        y = c[0] + 0
+        mx.eval(y)
+        assert _same(y, want)
     finally:
         kq.fuse_release(handle)
