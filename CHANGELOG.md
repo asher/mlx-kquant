@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.16]
+
 ### Added
 - `bound_session` and `bound_call` replay direct records onto a session's own command buffers with no
   eval between them; a failed session buffer raises at `bound_wait` and the session's later calls.
