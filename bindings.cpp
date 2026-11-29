@@ -4089,9 +4089,15 @@ NB_MODULE(_ext, m) {
       [](const mx::array& x) { return mlx_kquant::cb_probe(x); },
       "x"_a,
       R"(
-        x unchanged, as a node whose GPU eval logs the command buffer the
-        evaluating thread is encoding into. It encodes nothing, so it moves
-        no boundary. For tests of how an eval splits into command buffers.
+        x unchanged, as a node whose GPU eval logs the commits the
+        evaluating thread has made (cb_probe_log). It encodes nothing, so
+        it moves no boundary. For tests of how an eval splits into command
+        buffers.
+
+        The probe runs on the default stream, or on s when it is built
+        inside mx.stream(s). A probe on another stream than the work it
+        follows adds a fence between the two streams, and logs the commits
+        of its own stream.
       )");
   m.def(
       "cb_probe_log",
