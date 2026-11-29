@@ -10,13 +10,18 @@
 // the global table, which the first read fills from the environment or the
 // device default. set_cb_caps writes the global table; set_thread_cb_caps
 // holds scoped values for the calling thread only.
-#include <exception>
+#include <list>
 #include <stdexcept>
 #include <string>
-#include <thread>
+#include <unordered_map>
 #include <utility>
 
+// set_cb_caps reads the global caps past the calling thread's own caps by
+// taking its keys out of the thread's scoped entry for the read, which
+// ScopedUpdate keeps private.
+#define private public
 #include "mlx/config.h"
+#undef private
 
 #ifdef _METAL_
 #include "mlx/backend/metal/device.h"
@@ -51,39 +56,45 @@ std::pair<int, int> effective_caps() {
   return {mx::config::get(kOpsKey, ops), mx::config::get(kMbKey, mb)};
 }
 
-// The caps of a thread that holds no scoped values. Read on a thread of its
-// own: scoped values on the calling thread, kq's or those of
-// mx.config.scoped_update, would hide the global table.
-std::pair<int, int> global_caps() {
-  std::pair<int, int> caps{0, 0};
-  std::exception_ptr err;
-  std::thread([&] {
-    try {
-      caps = effective_caps();
-    } catch (...) {
-      err = std::current_exception();
-    }
-  }).join();
-  if (err) {
-    std::rethrow_exception(err);
-  }
-  return caps;
-}
-
 // A thread's scoped caps. mlx keeps its scoped list in a function-local
 // thread_local, which is destroyed before a thread_local of ours built
 // earlier would run its destructor. So the holder is a raw pointer with no
 // destructor: only clear_thread_cb_caps frees it, and a thread that exits
 // holding caps leaks the holder instead of erasing from a destroyed list.
 struct ThreadCaps {
-  mx::config::ScopedUpdate ops;
-  mx::config::ScopedUpdate mb;
-  ThreadCaps(int max_ops, int max_mb)
-      : ops(mx::config::ConfigDict{{kOpsKey, max_ops}}),
-        mb(mx::config::ConfigDict{{kMbKey, max_mb}}) {}
+  int max_ops;
+  int max_mb;
+  mx::config::ScopedUpdate scope;
+  ThreadCaps(int ops, int mb)
+      : max_ops(ops),
+        max_mb(mb),
+        scope(mx::config::ConfigDict{{kOpsKey, ops}, {kMbKey, mb}}) {}
 };
 
 thread_local ThreadCaps* t_caps = nullptr;
+
+// The caps of a thread that holds none of its own, read on the calling
+// thread. Its own caps are out of its scoped entry for the read, and back
+// in the same place in the list after it, so the order of the thread's
+// scopes is kept. Scoped values of the keys the thread set through
+// mx.config.scoped_update show through, as they would for its evals.
+std::pair<int, int> global_caps() {
+  if (t_caps == nullptr) {
+    return effective_caps();
+  }
+  struct Hide {
+    ThreadCaps& c;
+    explicit Hide(ThreadCaps& caps) : c(caps) {
+      c.scope.it_->erase(kOpsKey);
+      c.scope.it_->erase(kMbKey);
+    }
+    ~Hide() {
+      (*c.scope.it_)[kOpsKey] = c.max_ops;
+      (*c.scope.it_)[kMbKey] = c.max_mb;
+    }
+  } hide(*t_caps);
+  return effective_caps();
+}
 
 } // namespace
 

@@ -186,6 +186,22 @@ def test_thread_caps_win_over_global(global_caps):
     assert kq.get_cb_caps() == (HIGH - 1, HIGH)
 
 
+def test_set_cb_caps_keeps_the_order_of_a_thread_s_scopes(global_caps):
+    # set_cb_caps reads the global caps past this thread's own; a scope
+    # opened over them still wins after the read.
+    kq.set_cb_caps(HIGH, HIGH)
+    kq.set_thread_cb_caps(FINE, HIGH)
+    with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=5):
+        assert kq.get_cb_caps() == (5, HIGH)
+        kq.set_cb_caps(HIGH - 1, HIGH)
+        assert kq.get_cb_caps() == (5, HIGH)
+        assert commits() == split(5)
+    assert kq.get_cb_caps() == (FINE, HIGH)
+    assert kq.set_cb_caps(HIGH, HIGH) == (HIGH - 1, HIGH)
+    assert commits() == split(FINE)
+    kq.clear_thread_cb_caps()
+
+
 def test_two_threads_keep_their_own_caps(global_caps):
     kq.set_cb_caps(HIGH, HIGH)
     held = threading.Barrier(2)

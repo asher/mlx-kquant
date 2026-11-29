@@ -4122,7 +4122,9 @@ NB_MODULE(_ext, m) {
             max_mb (int): MB per command buffer, in [1, 2^30].
 
         Returns:
-            tuple: the previous global (max_ops, max_mb).
+            tuple: the previous global (max_ops, max_mb). An
+            mx.config.scoped_update of these keys on the calling thread
+            shows through.
       )");
   m.def(
       "set_thread_cb_caps",
