@@ -22,6 +22,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Importing mlx_kquant beside an mlx other than the one it was built against raises ImportError
   naming both versions. A source build without NDEBUG fails to compile.
 
+### Fixed
+- Direct records of one key that hold an mlx matmul list the same calls again: mlx 0.32.5 leaves 4
+  bytes of its GEMM parameters unset, and a record now zeroes them.
+
 ## [0.5.16]
 
 ### Added

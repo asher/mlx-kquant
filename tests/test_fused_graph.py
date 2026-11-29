@@ -883,6 +883,27 @@ def test_direct_call_list_of_the_listed_mlx_types(m, lever_cache, compile_on):
 
 
 @metal
+@pytest.mark.parametrize("m", [8, 64])
+def test_direct_records_of_a_matmul_carry_the_same_bytes(m, lever_cache):
+    # mlx binds its GEMM parameters with the struct's tail padding unset, so
+    # two evals of one key pass different bytes there. A record zeroes them.
+    w = _GLUE_W.astype(mx.bfloat16)
+    mx.eval(w)
+
+    def inputs_of(seed):
+        return [_x(m, mx.bfloat16, seed)]
+
+    lists = _calls_of(lambda x: [x @ w], inputs_of, range(16))
+    for other in lists[1:]:
+        assert other == lists[0]
+    for c in lists[0]:
+        h = c.split()[-1]
+        if " Matmul bytes 4 " in c and len(h) == 2 * 72:
+            # steel::GEMMParams: 68 bytes of fields, then 4 of padding.
+            assert h[2 * 68 :] == "00000000"
+
+
+@metal
 def test_direct_release_with_a_call_pending(lever_cache):
     c1, c2, m = "q4_k", "q8_0", 8
     handle, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)

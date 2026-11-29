@@ -194,3 +194,31 @@ died of SIGBUS.
   and then it would need more than INT32_MAX elements in one q, k or tile-sum call to misread.
   The per-tile counts are far below the limit.
 - Test: none, as no mlx-kquant path reaches it.
+
+## mlx binds its GEMM parameters with four bytes unset
+
+- Dependency: mlx 0.32.5, GPU streams, measured. The struct and its initializers are the same in
+  0.32.3, not measured there.
+- Affected: a matmul that mlx runs on its steel GEMM kernels, alone or behind a convolution,
+  which take `steel::GEMMParams` at buffer 4.
+- What goes wrong: mlx fills `steel::GEMMParams` with an aggregate initializer and binds it with
+  `setBytes`. The struct holds 68 bytes of fields and 4 of tail padding, which the initializer
+  leaves unset, so they carry whatever the stack held. No kernel reads them and every result is
+  right, but a direct record of `fuse_graph` keeps the bytes of each `setBytes`, so two records
+  of one key differ there, against what `fused_direct_calls` promises, and the debug check
+  `KQ_FUSED_DIRECT_CHECK=1`, which compares two recordings byte for byte, can refuse the record.
+- Not affected: the values of any eval; the split-K GEMMs and the mat-vec kernels, whose
+  parameters have no padding.
+
+Smallest repro: none from Python, as mlx gives no view of the bytes it binds. On a build without
+the guard, `test_direct_call_list_of_the_listed_mlx_types[8]` in `tests/test_fused_graph.py`
+failed in 3 of 21 runs, at the last 4 bytes of a `Matmul bytes 4` line: 0 in one record, 10 in
+another. `test_direct_records_of_a_matmul_carry_the_same_bytes` failed in 20 of 20, with the
+padding at 1 or 9.
+
+- Guard: `direct_clear_padding` in `src/kquant_fused_graph.cpp`. A recording zeroes the padding
+  of a `setBytes` at buffer 4 of a `Matmul` or `Convolution` whose length is that of the struct.
+  At the pinned mlx those primitives bind no other bytes of that length there.
+- Test: `test_direct_records_of_a_matmul_carry_the_same_bytes` in `tests/test_fused_graph.py`,
+  which holds 16 records of one matmul key to one call list and the padding to zero, and
+  `test_direct_call_list_of_the_listed_mlx_types`.

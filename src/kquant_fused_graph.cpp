@@ -22,6 +22,8 @@
 // Inference-only: no jvp, vjp or vmap.
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -41,7 +43,7 @@
 #ifdef _METAL_
 // The serial-encoder lever swaps the compute encoder mlx holds for one of
 // MTLDispatchTypeSerial, which needs CommandEncoder's private members. As
-// in kquant_cb_caps.cpp, the pinned wheel ships the header this compiles
+// in kquant_cb_mark.cpp, the pinned wheel ships the header this compiles
 // against, so the layout matches its libmlx.
 #define private public
 #include "mlx/backend/metal/device.h"
@@ -50,6 +52,7 @@
 #include <objc/runtime.h>
 
 #include "mlx/allocator.h"
+#include "mlx/backend/metal/kernels/steel/gemm/params.h"
 #endif
 
 namespace mlx_kquant {
@@ -767,6 +770,24 @@ bool direct_same_layout(const DirectInput& a, const DirectInput& b) {
       a.group == b.group && ((a.off ^ b.off) & 63) == 0;
 }
 
+// mlx binds its GEMM parameters (steel::GEMMParams, at buffer 4) from an
+// aggregate initializer, which leaves the struct's tail padding unset: it
+// holds whatever the stack held and differs between two evals of one key.
+// No kernel reads it. The recording zeroes it, so the records of one key
+// carry the same bytes. At the pinned mlx, a Matmul or Convolution binds no
+// other bytes of that length at buffer 4.
+void direct_clear_padding(
+    const std::string& prim,
+    const DirectRaw& r,
+    uint8_t* bytes) {
+  using P = mlx::steel::GEMMParams;
+  constexpr size_t used = offsetof(P, batch_ndim) + sizeof(P::batch_ndim);
+  if (used < sizeof(P) && r.b == 4 && r.bytes.size() == sizeof(P) &&
+      (prim == "Matmul" || prim == "Convolution")) {
+    std::memset(bytes + used, 0, sizeof(P) - used);
+  }
+}
+
 // One eval of the tape under the proxy, written down with buffers by role.
 std::unique_ptr<DirectTrace> direct_record(
     const std::shared_ptr<const FusedTape>& tape,
@@ -999,6 +1020,8 @@ std::unique_ptr<DirectTrace> direct_record(
         d.off = int64_t(tr->blob.size());
         d.len = r.bytes.size();
         tr->blob.insert(tr->blob.end(), r.bytes.begin(), r.bytes.end());
+        direct_clear_padding(
+            t.nodes[r.node].prim->name(), r, tr->blob.data() + d.off);
         break;
       case D_TGMEM:
         d.len = r.a;
