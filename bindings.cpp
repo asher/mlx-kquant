@@ -4101,8 +4101,9 @@ NB_MODULE(_ext, m) {
 
         Returns:
             list[int]: one entry per probe evaluated on the GPU, in order:
-            the number of command buffer commits between the first probe
-            and this one.
+            the number of command buffers this thread committed, on the
+            streams its probes ran on, between the first probe and this
+            one, however far apart the probes are.
       )");
   m.def(
       "set_cb_caps",

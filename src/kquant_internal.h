@@ -30,6 +30,12 @@ const char* kq_getenv(const char* name);
 bool kq_env_cache_on();
 unsigned kq_env_epoch();
 
+// The MTLCommandQueue behind `queue`: while cb_probe counts the commits of
+// a stream, its encoder holds a stand-in for its queue (kquant_cb_mark.cpp)
+// that lives only until cb_probe_log. A caller that keeps a queue keeps
+// this one.
+void* kq_queue_behind_probe(void* queue);
+
 // Parameter blocks of recorded graphs (kquant_fused_graph.cpp). A primitive
 // that takes a value from slot `slot` of the block `p` reads it with
 // kq_param_value in its eval (the block has to be evaluated; its builder

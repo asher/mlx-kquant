@@ -2766,7 +2766,7 @@ FusedBindingInfo fused_binding_info(const FusedBinding& b) {
 
 void* fused_command_queue(mx::Stream s) {
 #ifdef _METAL_
-  return mx::metal::get_command_encoder(s).queue_.get();
+  return kq_queue_behind_probe(mx::metal::get_command_encoder(s).queue_.get());
 #else
   (void)s;
   return nullptr;

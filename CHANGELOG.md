@@ -11,8 +11,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - `set_thread_cb_caps` sets command-buffer caps for the calling thread alone, over the global caps;
   `clear_thread_cb_caps` drops them.
-- `cb_probe` and `cb_probe_log` name the command buffer each probe of a thread's evals encoded into,
-  so a test can count the commits of an eval.
+- `cb_probe` and `cb_probe_log` count the command buffers a thread commits between its probes, so a
+  test can count the commits of an eval.
 
 ### Changed
 - Requires mlx 0.32.5 (was 0.32.3) and builds against nanobind 3.1.0 (was 3.0.1). Environments

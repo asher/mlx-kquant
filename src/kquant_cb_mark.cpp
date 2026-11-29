@@ -15,8 +15,10 @@
 // then ends and commits the buffer the way it does at a cap, with its task
 // accounting. Nothing is committed here.
 #include <atomic>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -24,6 +26,8 @@
 #define private public
 #include "mlx/backend/metal/device.h"
 #undef private
+#include <objc/message.h>
+#include <objc/runtime.h>
 #endif
 
 #include "mlx/array.h"
@@ -32,6 +36,7 @@
 #include "mlx/utils.h"
 
 #include "kquant.h"
+#include "kquant_internal.h"
 
 namespace mx = mlx::core;
 
@@ -73,8 +78,93 @@ class KQuantCbCommitMark : public mx::UnaryPrimitive {
   }
 };
 
-// The command buffers the probes of this thread's evals were encoded into.
-thread_local std::vector<const void*> t_probe_log;
+// The commits of this thread counted at each probe its evals ran.
+thread_local std::vector<uint64_t> t_probe_log;
+
+#ifdef _METAL_
+// Commits counted on this thread. mlx makes the next command buffer of a
+// stream as it commits the last (CommandEncoder::commit), so while a probe
+// log is open each stream a probe ran on has its queue behind a stand-in
+// that counts the buffers made on it, on the thread that makes them; every
+// other message goes to the queue untouched. cb_probe_log puts the queues
+// back.
+thread_local uint64_t t_commits = 0;
+// The streams whose queue this thread put behind a stand-in.
+thread_local std::vector<int> t_counted;
+
+id counted_queue(id self) {
+  return *static_cast<id*>(object_getIndexedIvars(self));
+}
+
+id imp_count_buffer(id self, SEL c) {
+  ++t_commits;
+  return ((id(*)(id, SEL))objc_msgSend)(counted_queue(self), c);
+}
+
+id imp_count_buffer_desc(id self, SEL c, id desc) {
+  ++t_commits;
+  return ((id(*)(id, SEL, id))objc_msgSend)(counted_queue(self), c, desc);
+}
+
+id imp_count_target(id self, SEL, SEL) {
+  return counted_queue(self);
+}
+
+void imp_count_dealloc(id self, SEL c) {
+  ((void (*)(id, SEL))objc_msgSend)(
+      counted_queue(self), sel_registerName("release"));
+  objc_super up{self, objc_getClass("NSObject")};
+  ((void (*)(objc_super*, SEL))objc_msgSendSuper)(&up, c);
+}
+
+Class counted_queue_class() {
+  static Class cls = [] {
+    Class c =
+        objc_allocateClassPair(objc_getClass("NSObject"), "KQCbProbeQueue", 0);
+    auto add = [&](const char* sel, IMP imp, const char* types) {
+      class_addMethod(c, sel_registerName(sel), imp, types);
+    };
+    add("commandBuffer", (IMP)imp_count_buffer, "@@:");
+    add("commandBufferWithUnretainedReferences", (IMP)imp_count_buffer, "@@:");
+    add("commandBufferWithDescriptor:", (IMP)imp_count_buffer_desc, "@@:@");
+    add("forwardingTargetForSelector:", (IMP)imp_count_target, "@@::");
+    add("dealloc", (IMP)imp_count_dealloc, "v@:");
+    objc_registerClassPair(c);
+    return c;
+  }();
+  return cls;
+}
+
+void count_commits(const mx::Stream& s, mx::metal::CommandEncoder& ce) {
+  id q = reinterpret_cast<id>(ce.queue_.get());
+  if (object_getClass(q) == counted_queue_class()) {
+    return;
+  }
+  // The stand-in holds the queue; the encoder holds the stand-in.
+  ((id(*)(id, SEL))objc_msgSend)(q, sel_registerName("retain"));
+  id stand = class_createInstance(counted_queue_class(), sizeof(id));
+  *static_cast<id*>(object_getIndexedIvars(stand)) = q;
+  ce.queue_ = NS::TransferPtr(reinterpret_cast<MTL::CommandQueue*>(stand));
+  t_counted.push_back(s.index);
+}
+
+void uncount_commits() {
+  for (int index : t_counted) {
+    try {
+      auto& ce =
+          mx::metal::get_command_encoder(mx::Stream(index, mx::Device::gpu));
+      id q = reinterpret_cast<id>(ce.queue_.get());
+      if (object_getClass(q) == counted_queue_class()) {
+        ce.queue_ = NS::RetainPtr(
+            reinterpret_cast<MTL::CommandQueue*>(counted_queue(q)));
+      }
+    } catch (const std::exception&) {
+      // The stream is gone, and its stand-in with it.
+    }
+  }
+  t_counted.clear();
+}
+#endif
 
 class KQuantCbProbe : public mx::UnaryPrimitive {
  public:
@@ -86,8 +176,8 @@ class KQuantCbProbe : public mx::UnaryPrimitive {
   void eval_gpu(const std::vector<mx::array>& inputs, mx::array& out) override {
     out.copy_shared_buffer(inputs[0]);
 #ifdef _METAL_
-    t_probe_log.push_back(
-        mx::metal::get_command_encoder(stream()).get_command_buffer());
+    count_commits(stream(), mx::metal::get_command_encoder(stream()));
+    t_probe_log.push_back(t_commits);
 #endif
   }
   const char* name() const override {
@@ -109,19 +199,15 @@ mx::array cb_probe(const mx::array& x, mx::StreamOrDevice s) {
 }
 
 std::vector<int> cb_probe_log() {
-  // A committed buffer stays alive until it completes and mlx makes the next
-  // one before it lets go of the last, so two buffers in a row never share
-  // an address: each change of address is one commit.
   std::vector<int> out;
   out.reserve(t_probe_log.size());
-  int n = 0;
-  for (size_t i = 0; i < t_probe_log.size(); ++i) {
-    if (i > 0 && t_probe_log[i] != t_probe_log[i - 1]) {
-      ++n;
-    }
-    out.push_back(n);
+  for (uint64_t c : t_probe_log) {
+    out.push_back(int(c - t_probe_log[0]));
   }
   t_probe_log.clear();
+#ifdef _METAL_
+  uncount_commits();
+#endif
   return out;
 }
 
@@ -135,6 +221,16 @@ mx::array cb_commit_mark(const mx::array& x, mx::StreamOrDevice s) {
 
 uint64_t cb_commit_marks() {
   return g_cb_marks.load(std::memory_order_relaxed);
+}
+
+void* kq_queue_behind_probe(void* queue) {
+#ifdef _METAL_
+  id q = static_cast<id>(queue);
+  if (q != nullptr && object_getClass(q) == counted_queue_class()) {
+    return counted_queue(q);
+  }
+#endif
+  return queue;
 }
 
 } // namespace mlx_kquant

@@ -88,6 +88,31 @@ def run_child(code, env_extra=None, drop=()):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+def sparse(at):
+    """The log of the same chain with a probe after the adds numbered in
+    `at` (from 1) alone."""
+    x = mx.zeros((256,), dtype=mx.float32)
+    mx.eval(x)
+    mx.synchronize()
+    kq.cb_probe_log()
+    h = x
+    for i in range(1, N_ADDS + 1):
+        h = h + 1.0
+        if i in at:
+            h = kq.cb_probe(h)
+    mx.eval(h)
+    assert mx.all(h == N_ADDS).item()
+    return kq.cb_probe_log()
+
+
+@pytest.mark.parametrize("at", [(1, 9), (2, 6, 12), (12,)], ids=str)
+def test_sparse_probes_count_every_commit(global_caps, at):
+    # Two or more commits between two probes count as that many.
+    kq.set_cb_caps(FINE, HIGH)
+    dense = split(FINE)
+    assert sparse(at) == [dense[i - 1] - dense[at[0] - 1] for i in at]
+
+
 def test_roundtrip(global_caps):
     ops, mb = global_caps
     assert ops > 0 and mb > 0
