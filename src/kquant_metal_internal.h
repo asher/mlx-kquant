@@ -8,6 +8,13 @@
 // decode-only qmv/qmv_fast kernels are the exception (see KQuantQmvBias).
 #pragma once
 
+// The mlx wheel is built with NDEBUG, which leaves debug-only members out of
+// CommandEncoder and the allocator. Without it this extension would read
+// those structs at the wrong offsets.
+#ifndef NDEBUG
+#error "mlx_kquant must be built with NDEBUG (a Release build), as mlx is."
+#endif
+
 #ifdef _METAL_
 
 #include <algorithm>

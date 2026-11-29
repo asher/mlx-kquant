@@ -4664,10 +4664,14 @@ void bound_fail(BoundSession& session, const std::string& what, bool next);
 bool kq_env_cache(bool on);
 
 // Runtime read/write of MLX's command-buffer split caps (ops, MB per
-// buffer). set returns the previous pair. GPU-only; see
-// kquant_cb_caps.cpp for the phase-flip rationale.
+// buffer). get reads the calling thread's effective caps; set writes the
+// global caps and returns the previous global pair; set_thread holds caps
+// for the calling thread only and returns its previous effective pair;
+// clear_thread drops them. GPU-only; see kquant_cb_caps.cpp.
 std::pair<int, int> get_cb_caps();
 std::pair<int, int> set_cb_caps(int max_ops, int max_mb);
+std::pair<int, int> set_thread_cb_caps(int max_ops, int max_mb);
+void clear_thread_cb_caps();
 
 // A commit boundary carried by the graph: an identity on x whose GPU eval
 // makes mlx end and commit the command buffer encoded so far (a no-op when

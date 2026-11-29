@@ -10,6 +10,7 @@
 #include "kquant_codec.h"
 #include "kquant_cpu_neon.h"
 #include "kquant_gguf.h"
+#include "mlx/version.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -69,6 +70,15 @@ NB_MODULE(_ext, m) {
       "mlx-kquant: standalone GGUF K-quant ops for MLX (custom Metal kernels).";
 
   // --- toolchain self-checks ---
+  m.def(
+      "_mlx_build_version",
+      []() {
+        return std::make_tuple(
+            MLX_VERSION_MAJOR, MLX_VERSION_MINOR, MLX_VERSION_PATCH);
+      },
+      "The (major, minor, patch) of the mlx headers this extension was "
+      "built against.");
+
   m.def(
       "codecs",
       &mlx_kquant::codec_names,
@@ -3631,7 +3641,9 @@ NB_MODULE(_ext, m) {
       "get_cb_caps",
       &mlx_kquant::get_cb_caps,
       R"(
-        Read MLX's live command-buffer split caps.
+        Read the command-buffer split caps the calling thread encodes
+        with: its own caps from set_thread_cb_caps if it holds any, else
+        the global caps.
 
         Returns:
             tuple: (max_ops_per_buffer, max_mb_per_buffer).
@@ -4076,16 +4088,45 @@ NB_MODULE(_ext, m) {
       "max_ops"_a,
       "max_mb"_a,
       R"(
-        Set MLX's command-buffer split caps at runtime. The env knobs
-        latch at device init; decode wants coarse buffers, deep prefill
-        fine ones, so servers flip these per phase.
+        Set MLX's global command-buffer split caps at runtime, over
+        MLX_MAX_OPS_PER_BUFFER and MLX_MAX_MB_PER_BUFFER. Decode wants
+        coarse buffers, deep prefill fine ones, so servers flip these per
+        phase. A thread that holds caps of its own (set_thread_cb_caps)
+        keeps them.
 
         Args:
             max_ops (int): ops per command buffer, in [1, 2^30].
             max_mb (int): MB per command buffer, in [1, 2^30].
 
         Returns:
-            tuple: the previous (max_ops, max_mb).
+            tuple: the previous global (max_ops, max_mb).
+      )");
+  m.def(
+      "set_thread_cb_caps",
+      &mlx_kquant::set_thread_cb_caps,
+      "max_ops"_a,
+      "max_mb"_a,
+      R"(
+        Set command-buffer split caps for the calling thread only. They
+        replace the thread's earlier caps from this call, win over the
+        global caps, and apply to every eval the thread runs until
+        clear_thread_cb_caps. A thread that exits holding caps leaks a
+        few bytes and does not crash.
+
+        Args:
+            max_ops (int): ops per command buffer, in [1, 2^30].
+            max_mb (int): MB per command buffer, in [1, 2^30].
+
+        Returns:
+            tuple: the caps the thread encoded with before the call.
+      )");
+  m.def(
+      "clear_thread_cb_caps",
+      &mlx_kquant::clear_thread_cb_caps,
+      R"(
+        Drop the calling thread's caps from set_thread_cb_caps, so it
+        encodes with the global caps again. A no-op on a thread that holds
+        none.
       )");
 
   m.def(

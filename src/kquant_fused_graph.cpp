@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -416,7 +417,7 @@ struct DirectProgram {
   // Inputs a dispatch of the record writes (an in-place append).
   std::vector<int> in_written;
   std::vector<std::pair<int, size_t>> fresh; // (ref, bytes)
-  std::vector<mx::allocator::Buffer> kept;
+  std::vector<mx::allocator::Data> kept;
   std::vector<DirectSite> sites;
   std::vector<const void*> const_ptrs;
   // Held constants a dispatch of the record writes (an in-place append).
@@ -441,11 +442,6 @@ struct DirectProgram {
   size_t sizes{0};
   size_t scratch_bytes{0};
   size_t kept_bytes{0};
-  ~DirectProgram() {
-    for (auto& b : kept) {
-      mx::allocator::free(b);
-    }
-  }
 };
 
 struct DirectState {
@@ -467,13 +463,11 @@ std::atomic<size_t> g_direct_pool_bytes{0};
 // Buffers between nodes, shared by the programs of one thread and stream,
 // or held by one binding.
 struct DirectPool {
-  std::vector<std::pair<size_t, mx::allocator::Buffer>> bufs;
+  std::vector<std::pair<size_t, mx::allocator::Data>> bufs;
   std::unordered_map<uint64_t, std::vector<const MTL::Buffer*>> assigned;
   size_t bytes{0};
   ~DirectPool() {
-    for (auto& b : bufs) {
-      mx::allocator::free(b.second);
-    }
+    bufs.clear();
     g_direct_pool_bytes -= bytes;
   }
 };
@@ -503,7 +497,8 @@ direct_assign(DirectPool& pool, const DirectProgram& prog, const FusedTape& t) {
       base[r] = static_cast<const MTL::Buffer*>(
           t.constants[ref.index].buffer().ptr());
     } else if (ref.cls == R_KEPT) {
-      base[r] = static_cast<const MTL::Buffer*>(prog.kept[ref.index].ptr());
+      base[r] =
+          static_cast<const MTL::Buffer*>(prog.kept[ref.index].buffer().ptr());
     } else if (ref.cls == R_SCRATCH) {
       need.push_back(int(r));
     }
@@ -526,15 +521,17 @@ direct_assign(DirectPool& pool, const DirectProgram& prog, const FusedTape& t) {
     }
     if (best < 0) {
       auto b = mx::allocator::malloc(len);
-      const size_t have = static_cast<MTL::Buffer*>(b.ptr())->length();
-      pool.bufs.emplace_back(have, b);
+      const size_t have =
+          static_cast<const MTL::Buffer*>(b.buffer().ptr())->length();
+      pool.bufs.emplace_back(have, std::move(b));
       pool.bytes += have;
       g_direct_pool_bytes += have;
       used.push_back(0);
       best = int(pool.bufs.size()) - 1;
     }
     used[best] = 1;
-    base[r] = static_cast<const MTL::Buffer*>(pool.bufs[best].second.ptr());
+    base[r] =
+        static_cast<const MTL::Buffer*>(pool.bufs[best].second.buffer().ptr());
   }
   return pool.assigned.emplace(prog.id, std::move(base)).first->second;
 }
@@ -1186,8 +1183,10 @@ std::shared_ptr<const DirectProgram> direct_compile(
   for (auto& c : tr.kept) {
     auto b = mx::allocator::malloc(c.size());
     std::memcpy(
-        static_cast<MTL::Buffer*>(b.ptr())->contents(), c.data(), c.size());
-    p->kept.push_back(b);
+        static_cast<MTL::Buffer*>(b.buffer().ptr())->contents(),
+        c.data(),
+        c.size());
+    p->kept.push_back(std::move(b));
     p->kept_bytes += c.size();
   }
   // A pipeline, a bind or bytes already in place from an earlier call of
@@ -1478,11 +1477,12 @@ void direct_replay(
     ce.all_inputs_.insert(p);
     ce.all_outputs_.insert(p);
   }
-  void* fresh[kDirectMaxOutputs];
+  std::optional<mx::allocator::Data> fresh[kDirectMaxOutputs];
   for (size_t j = 0; j < d.fresh.size(); ++j) {
-    fresh[j] = mx::allocator::malloc(d.fresh[j].second).ptr();
-    cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j]);
-    ce.all_outputs_.insert(fresh[j]);
+    fresh[j].emplace(mx::allocator::malloc(d.fresh[j].second));
+    const void* p = fresh[j]->buffer().ptr();
+    cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(p);
+    ce.all_outputs_.insert(p);
   }
   for (size_t i = 0; i < outputs.size(); ++i) {
     auto& o = d.outs[i];
@@ -1490,11 +1490,7 @@ void direct_replay(
     switch (o.kind) {
       case 0:
         outputs[i].set_data(
-            mx::allocator::Buffer(fresh[o.other]),
-            o.data_size,
-            o.strides,
-            f,
-            o.off);
+            std::move(*fresh[o.other]), o.data_size, o.strides, f, o.off);
         break;
       case 1:
         outputs[i].copy_shared_buffer(
@@ -1513,7 +1509,7 @@ void direct_replay(
   // One pool buffer stands for the pool in mlx's ordering between
   // encoders: an encoder that replays waits for the last one that did.
   if (!pool->bufs.empty()) {
-    const void* rep = pool->bufs[0].second.ptr();
+    const void* rep = pool->bufs[0].second.buffer().ptr();
     ce.all_inputs_.insert(rep);
     ce.all_outputs_.insert(rep);
   }
@@ -2481,10 +2477,12 @@ std::shared_ptr<FusedBinding> fused_bind(
     b->cur[r] = static_cast<const MTL::Buffer*>(inputs[i].buffer().ptr());
     b->adj[r] = inputs[i].offset();
   }
-  std::vector<mx::allocator::Buffer> fresh;
+  std::vector<mx::allocator::Data> fresh;
+  fresh.reserve(d.fresh.size());
   for (size_t j = 0; j < d.fresh.size(); ++j) {
     fresh.push_back(mx::allocator::malloc(d.fresh[j].second));
-    b->cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j].ptr());
+    b->cur[d.fresh[j].first] =
+        static_cast<const MTL::Buffer*>(fresh[j].buffer().ptr());
     b->output_bytes += d.fresh[j].second;
   }
   outputs.clear();
@@ -2494,7 +2492,7 @@ std::shared_ptr<FusedBinding> fused_bind(
     mx::array a(t.out_shapes[i], t.out_dtypes[i], nullptr, {});
     switch (o.kind) {
       case 0:
-        a.set_data(fresh[o.other], o.data_size, o.strides, f, o.off);
+        a.set_data(std::move(fresh[o.other]), o.data_size, o.strides, f, o.off);
         break;
       case 1:
         a.copy_shared_buffer(
@@ -2958,10 +2956,10 @@ int bound_call(
     reads.push_back(p);
   }
   if (!b.pool->bufs.empty()) {
-    reads.push_back(b.pool->bufs[0].second.ptr());
+    reads.push_back(b.pool->bufs[0].second.buffer().ptr());
   }
   if (auto& dp = direct_pool(t.stream.index); !dp->bufs.empty()) {
-    reads.push_back(dp->bufs[0].second.ptr());
+    reads.push_back(dp->bufs[0].second.buffer().ptr());
   }
   std::vector<NS::SharedPtr<MTL::Fence>> need;
   if (b.enc != nullptr) {
@@ -3002,11 +3000,12 @@ int bound_call(
   for (auto& a : inputs) {
     h.data.push_back(a.data_shared_ptr());
   }
-  void* fresh[kDirectMaxOutputs];
+  std::optional<mx::allocator::Data> fresh[kDirectMaxOutputs];
   for (size_t j = 0; j < d.fresh.size(); ++j) {
-    fresh[j] = mx::allocator::malloc(d.fresh[j].second).ptr();
-    cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j]);
-    b.outs.push_back(fresh[j]);
+    fresh[j].emplace(mx::allocator::malloc(d.fresh[j].second));
+    const void* p = fresh[j]->buffer().ptr();
+    cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(p);
+    b.outs.push_back(p);
   }
   outputs.clear();
   outputs.reserve(d.outs.size());
@@ -3017,11 +3016,7 @@ int bound_call(
     switch (o.kind) {
       case 0:
         a.set_data(
-            mx::allocator::Buffer(fresh[o.other]),
-            o.data_size,
-            o.strides,
-            f,
-            o.off);
+            std::move(*fresh[o.other]), o.data_size, o.strides, f, o.off);
         break;
       case 1:
         a.copy_shared_buffer(
@@ -3127,16 +3122,17 @@ int bound_copy(
   for (auto& a : inputs) {
     const size_t nbytes = a.nbytes();
     auto dst = mx::allocator::malloc(nbytes);
+    const void* dst_ptr = dst.buffer().ptr();
     blit->copyFromBuffer(
         static_cast<const MTL::Buffer*>(a.buffer().ptr()),
         NS::UInteger(a.offset()),
-        static_cast<const MTL::Buffer*>(dst.ptr()),
+        static_cast<const MTL::Buffer*>(dst_ptr),
         0,
         nbytes);
     mx::array o(a.shape(), a.dtype(), nullptr, {});
-    o.set_data(dst);
+    o.set_data(std::move(dst));
     o.set_status(mx::array::Status::available);
-    outs.push_back(dst.ptr());
+    outs.push_back(dst_ptr);
     h.data.push_back(a.data_shared_ptr());
     h.data.push_back(o.data_shared_ptr());
     outputs.push_back(std::move(o));

@@ -306,24 +306,27 @@ std::optional<mx::array> try_zero_copy_array(
   zc_register(addr, nbytes, dtype);
   // The captured ctx_holder is the mapping hold: it drops when MLX destroys
   // this deleter, right after the call below releases the buffer.
-  mx::Deleter del = [ctx_holder, addr, untracked](mx::allocator::Buffer b) {
-    zc_unregister(addr);
-    if (untracked) {
-      release_untracked_buffer(b);
-    } else {
-      mx::allocator::release(b);
-    }
-  };
+  mx::allocator::Deleter del =
+      [ctx_holder, addr, untracked](mx::allocator::Buffer b) {
+        zc_unregister(addr);
+        if (untracked) {
+          release_untracked_buffer(b);
+        } else {
+          mx::allocator::release(b);
+        }
+      };
+  mx::allocator::Data data(buf, std::move(del));
   if (win_row_bytes != 0) {
     const auto row_elems = static_cast<int>(win_row_bytes / isz);
     const auto rows = static_cast<int>(buf_bytes / win_row_bytes);
     const auto first = static_cast<int>(buf_off / win_row_bytes);
-    mx::array window(buf, mx::Shape{rows, row_elems}, win_dtype, del);
+    mx::array window(std::move(data), mx::Shape{rows, row_elems}, win_dtype);
     return mx::reshape(
         mx::slice(window, mx::Shape{first, 0}, mx::Shape{rows, row_elems}),
         shape);
   }
-  mx::array window(buf, mx::Shape{static_cast<int>(win_elems)}, win_dtype, del);
+  mx::array window(
+      std::move(data), mx::Shape{static_cast<int>(win_elems)}, win_dtype);
   mx::array view = mx::slice(
       window,
       mx::Shape{static_cast<int>(off_elems)},

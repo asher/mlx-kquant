@@ -1,20 +1,23 @@
 // cb_commit_mark: a commit boundary a graph carries with it.
 //
 // mlx ends a command buffer after the primitive whose encode took the
-// buffer past the device caps (ops or MB), so a caller shapes the buffers
-// of one eval only through those two numbers. A speculative round wants a
+// buffer past the caps (ops or MB), so a caller shapes the buffers of one
+// eval only through those two numbers. A speculative round wants a
 // different shape: a short first buffer, so the GPU starts while the host
 // still encodes, then everything else in one buffer, so the host is never
 // held at mlx's limit on command buffers in flight. With the caps set high
-// for the eval (set_cb_caps), each mark in the graph is one boundary.
+// for the eval (set_cb_caps or set_thread_cb_caps), each mark in the graph
+// is one boundary.
 //
 // The mark is an identity on its input (the output shares the buffer). On
-// the GPU its eval sets the encoder's op count past the cap when the
-// buffer holds work, and mlx's own eval loop then ends and commits the
-// buffer the way it does at a cap, with its task accounting. Nothing is
-// committed here.
+// the GPU its eval sets the encoder's op count past the cap the evaluating
+// thread encodes with, when the buffer holds work, and mlx's own eval loop
+// then ends and commits the buffer the way it does at a cap, with its task
+// accounting. Nothing is committed here.
 #include <atomic>
+#include <limits>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 #ifdef _METAL_
@@ -24,6 +27,7 @@
 #endif
 
 #include "mlx/array.h"
+#include "mlx/config.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -50,8 +54,11 @@ class KQuantCbCommitMark : public mx::UnaryPrimitive {
     auto& d = mx::metal::device(stream().device);
     auto& ce = mx::metal::get_command_encoder(stream());
     if (ce.buffer_ops_ > 0) {
-      auto [ops, mb] = d.get_max_ops_mb_per_buffer();
-      if (ce.buffer_ops_ <= ops) {
+      // The cap CommandEncoder::needs_commit reads on this thread.
+      const int ops = mx::config::get(
+          "MLX_MAX_OPS_PER_BUFFER",
+          std::get<0>(d.get_default_max_ops_mb_per_buffer()));
+      if (ops < std::numeric_limits<int>::max() && ce.buffer_ops_ <= ops) {
         ce.buffer_ops_ = ops + 1;
       }
       g_cb_marks.fetch_add(1, std::memory_order_relaxed);
