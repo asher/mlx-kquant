@@ -4680,6 +4680,13 @@ void clear_thread_cb_caps();
 mx::array cb_commit_mark(const mx::array& x, mx::StreamOrDevice s = {});
 uint64_t cb_commit_marks();
 
+// A probe of command buffer boundaries: an identity on x whose GPU eval logs
+// the command buffer the evaluating thread is encoding into. cb_probe_log
+// returns and clears the calling thread's log as buffer ordinals: entry i is
+// the number of commits between the first probe and probe i.
+mx::array cb_probe(const mx::array& x, mx::StreamOrDevice s = {});
+std::vector<int> cb_probe_log();
+
 // Sparse decode attention over a window [B, 1, W, D] read whole plus pool
 // [B, P, D] rows listed per query in idx [B, L, N] (int32/uint32; a negative
 // or out-of-range entry is skipped). K == V. Optional per-head sinks [H]

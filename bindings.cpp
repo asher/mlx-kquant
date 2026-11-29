@@ -4083,6 +4083,26 @@ NB_MODULE(_ext, m) {
       []() { return mlx_kquant::cb_commit_marks(); },
       "Boundaries cb_commit_mark has made in this process.");
   m.def(
+      "cb_probe",
+      [](const mx::array& x) { return mlx_kquant::cb_probe(x); },
+      "x"_a,
+      R"(
+        x unchanged, as a node whose GPU eval logs the command buffer the
+        evaluating thread is encoding into. It encodes nothing, so it moves
+        no boundary. For tests of how an eval splits into command buffers.
+      )");
+  m.def(
+      "cb_probe_log",
+      &mlx_kquant::cb_probe_log,
+      R"(
+        Return and clear the calling thread's cb_probe log.
+
+        Returns:
+            list[int]: one entry per probe evaluated on the GPU, in order:
+            the number of command buffer commits between the first probe
+            and this one.
+      )");
+  m.def(
       "set_cb_caps",
       &mlx_kquant::set_cb_caps,
       "max_ops"_a,

@@ -73,7 +73,57 @@ class KQuantCbCommitMark : public mx::UnaryPrimitive {
   }
 };
 
+// The command buffers the probes of this thread's evals were encoded into.
+thread_local std::vector<const void*> t_probe_log;
+
+class KQuantCbProbe : public mx::UnaryPrimitive {
+ public:
+  explicit KQuantCbProbe(mx::Stream stream) : mx::UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<mx::array>& inputs, mx::array& out) override {
+    out.copy_shared_buffer(inputs[0]);
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, mx::array& out) override {
+    out.copy_shared_buffer(inputs[0]);
+#ifdef _METAL_
+    t_probe_log.push_back(
+        mx::metal::get_command_encoder(stream()).get_command_buffer());
+#endif
+  }
+  const char* name() const override {
+    return "KQuantCbProbe";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+};
+
 } // namespace
+
+mx::array cb_probe(const mx::array& x, mx::StreamOrDevice s) {
+  return mx::array(
+      x.shape(),
+      x.dtype(),
+      std::make_shared<KQuantCbProbe>(mx::to_stream(s)),
+      {x});
+}
+
+std::vector<int> cb_probe_log() {
+  // A committed buffer stays alive until it completes and mlx makes the next
+  // one before it lets go of the last, so two buffers in a row never share
+  // an address: each change of address is one commit.
+  std::vector<int> out;
+  out.reserve(t_probe_log.size());
+  int n = 0;
+  for (size_t i = 0; i < t_probe_log.size(); ++i) {
+    if (i > 0 && t_probe_log[i] != t_probe_log[i - 1]) {
+      ++n;
+    }
+    out.push_back(n);
+  }
+  t_probe_log.clear();
+  return out;
+}
 
 mx::array cb_commit_mark(const mx::array& x, mx::StreamOrDevice s) {
   return mx::array(

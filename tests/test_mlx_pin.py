@@ -11,6 +11,8 @@ import itertools
 import mlx.core as mx
 import pytest
 
+import mlx_kquant as kq
+
 GROUP, BITS = 64, 8
 
 
@@ -30,6 +32,16 @@ def test_mlx_pin_version():
     assert mx.__version__ == "0.32.5", (
         f"mlx {mx.__version__}: package is certified against the 0.32.5 pin"
     )
+
+
+def test_import_refuses_another_mlx():
+    major, minor, patch = kq._ext._mlx_build_version()
+    built = f"{major}.{minor}.{patch}"
+    kq._check_mlx_version(mx.__version__)
+    for other in (f"{major}.{minor}.{patch + 1}", f"{major}.{minor + 1}.0"):
+        with pytest.raises(ImportError) as e:
+            kq._check_mlx_version(other)
+        assert built in str(e.value) and other in str(e.value)
 
 
 @pytest.mark.parametrize(
