@@ -7,7 +7,8 @@ defect.
 
 ## `mx.addmm` misreads a first argument of one column on the GPU
 
-- Dependency: mlx 0.32.2 and 0.32.3, GPU streams. The CPU stream is right.
+- Dependency: mlx 0.32.2, 0.32.3 and 0.32.5, GPU streams, measured on 0.32.3 and 0.32.5. The
+  CPU stream is right.
 - Affected: `mx.addmm(c, a, b)` whose result has one column and more than one row, so c is
   [..., M, 1] with M above 1, when c is a view whose M values are not consecutive in memory: a
   column of a wider array, every second row of a taller one, reversed rows, a transposed row.
@@ -44,7 +45,8 @@ print(mx.addmm(mx.contiguous(c), a, b).reshape(-1))  # GPU: [3, 10, 17]
 ## `mx.take` misreads a strided view that spans more than INT32_MAX elements on the GPU
 
 - Dependency: mlx 0.32.3, GPU streams, measured. The size rule below is the same in the source of
-  0.32.1 and 0.32.2. The CPU stream is right.
+  0.32.1 and 0.32.2. The CPU stream is right. Fixed in mlx 0.32.5, measured with the repro below:
+  the gather now also takes 64-bit offsets when the span of x passes INT32_MAX. The guard is kept.
 - Affected: `mx.take(x, indices, axis=...)` and the other gathers (`x[indices]`, `x[0]` on an
   array) when x is a strided view of at most INT32_MAX elements whose elements span more than
   INT32_MAX elements of its buffer: a band of columns of a wide array, or one part of a split of
@@ -88,7 +90,8 @@ print((got != want).sum())  # 0
 
 ## `mx.pad` and `mx.concatenate` misplace an input past INT32_MAX output elements on the GPU
 
-- Dependency: mlx 0.32.3, GPU streams, measured. The CPU stream is right.
+- Dependency: mlx 0.32.3, GPU streams, measured. The CPU stream is right. Fixed in mlx 0.32.5,
+  measured with the repro below. Both guards are kept.
 - Affected: `mx.pad`, and `mx.concatenate` on any axis but the first, when an input holds at most
   INT32_MAX elements and its place in the output reaches past element INT32_MAX: a padded or
   joined axis inside an output of more than INT32_MAX elements, such as [B, T, H, D] padded on T
@@ -149,7 +152,8 @@ print((out[:, 0] != want).sum())  # 0
 
 ## A reduction on the CPU misreads past INT32_MAX element offsets
 
-- Dependency: mlx 0.32.3, CPU streams, measured. The GPU stream is right.
+- Dependency: mlx 0.32.3, CPU streams, measured. The GPU stream is right. Fixed in mlx 0.32.5,
+  measured with the repro below: offsets and the element count are 64-bit.
 - Affected: `mx.sum`, `mx.prod`, `mx.max`, `mx.min`, `mx.any`, `mx.all` and the ops built on them,
   on a CPU stream, in two cases. One: an input that is a strided view, is dense in another axis
   order, or is reduced over axes that do not merge into one run, when an element offset passes
