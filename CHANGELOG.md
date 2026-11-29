@@ -6,6 +6,22 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0]
+
+### Added
+- `set_thread_cb_caps` sets command-buffer caps for the calling thread alone, over the global caps;
+  `clear_thread_cb_caps` drops them.
+- `cb_probe` and `cb_probe_log` name the command buffer each probe of a thread's evals encoded into,
+  so a test can count the commits of an eval.
+
+### Changed
+- Requires mlx 0.32.5 (was 0.32.3) and builds against nanobind 3.1.0 (was 3.0.1). Environments
+  pinned to mlx 0.32.3 stay on mlx-kquant 0.5.x.
+- `set_cb_caps` sets mlx's global caps, and `get_cb_caps` returns the caps the calling thread
+  encodes with. `cb_commit_mark` reads the same caps.
+- Importing mlx_kquant beside an mlx other than the one it was built against raises ImportError
+  naming both versions. A source build without NDEBUG fails to compile.
+
 ## [0.5.16]
 
 ### Added
