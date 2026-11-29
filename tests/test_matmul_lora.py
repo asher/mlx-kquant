@@ -615,7 +615,7 @@ def test_lora_rank_zero_and_empty_inputs():
     assert not _f64(y).any()
 
 
-def _check_views(views, call, state):
+def _check_views(views, call, state, rounded=None):
     """call(view) against call(dense copy of the view). On the GPU the two
     have the same bits. On the CPU stream the bound is one rounding of the
     activation dtype (R1), not bit equality: the stock matmul there sums a
@@ -624,7 +624,13 @@ def _check_views(views, call, state):
     against the exact sum, the dense order with about 1.3 times the error
     of the other. That is the accuracy of the stock op on bfloat16 and
     float16, so the two calls may differ by a rounding. A view read with
-    the wrong strides differs by its whole size."""
+    the wrong strides differs by its whole size.
+
+    rounded maps the names of views whose call takes another stock kernel
+    on the GPU than the call on the copy to a check of that view: the two
+    are held to R1 of each other, and the check holds the view's call to
+    the composition on the same view and to the float64 sum."""
+    rounded = rounded or {}
     for name, make in views.items():
         want = call(_dense(make()))
         view = make()
@@ -632,10 +638,12 @@ def _check_views(views, call, state):
             mx.eval(view)
         got = call(view)
         mx.eval(got, want)
-        if force_cpu():
+        if force_cpu() or name in rounded:
             assert _rel(_f64(got), _f64(want)) <= R1[mx.bfloat16], (name, state)
         else:
             assert mx.array_equal(got, want).item(), (name, state)
+        if name in rounded:
+            rounded[name](view)
 
 
 def _weight_views(w):
@@ -658,7 +666,8 @@ def _weight_views(w):
 @pytest.mark.parametrize("state", ["lazy", "evaluated"])
 def test_lora_operand_views(state, m, codec):
     """A view of any operand gives the bits of its dense copy, lazy or
-    evaluated, on both sides of the row bound."""
+    evaluated, on both sides of the row bound. A transposed x below the
+    bound on NAX gives the bits of the composition on the view instead."""
     n, r = 96, 16
     w, wd = _weight(codec, n, K)
     a, b = _ab(K, n, r, mx.bfloat16)
@@ -669,8 +678,21 @@ def test_lora_operand_views(state, m, codec):
     def call(x_=x, w_=w, a_=a, b_=b, s_=s):
         return kq.quantized_matmul_lora(x_, w_, codec, a_, b_, strength=s_, bands=bands)
 
+    # Below the row bound the op builds the composition, whose x @ A mlx
+    # runs on its thin NAX GEMM only for a first operand it does not read
+    # transposed: a transposed x takes the general GEMM there and its dense
+    # copy the thin one, a rounding apart. GPUs without NAX run both on the
+    # general GEMM, bit for bit.
+    rounded = {}
+    if _nax() and m < MIN_ROWS:
+        rounded["transposed"] = lambda v: _check(
+            v, w, wd, a, b, codec, strength=s, bands=bands
+        )
     _check_views(
-        _strided(_x([2 * m, 2 * K], mx.bfloat16, 53)), lambda v: call(x_=v), state
+        _strided(_x([2 * m, 2 * K], mx.bfloat16, 53)),
+        lambda v: call(x_=v),
+        state,
+        rounded,
     )
     _check_views(
         _strided(_x([2 * K, 2 * r], mx.bfloat16, 59)), lambda v: call(a_=v), state
