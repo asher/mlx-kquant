@@ -947,13 +947,13 @@ def test_a_held_array_given_as_an_input_runs_plain(lever_cache, held):
         kq.fuse_release(plain)
 
 
-def _calls_of(build, inputs_of, seeds):
+def _calls_of(build, inputs_of, seeds, **kw):
     """The call list of one record per seed, each made and learned on its
     own inputs."""
     lists = []
     for seed in seeds:
         ins = inputs_of(seed)
-        handle = kq.fuse_graph(ins, build(*ins), direct=True)
+        handle = kq.fuse_graph(ins, build(*ins), direct=True, **kw)
         try:
             for k in (0, 1):
                 again = inputs_of(1000 + 7 * seed + k)
@@ -1070,6 +1070,69 @@ def test_direct_records_of_a_matmul_carry_the_same_bytes(m, lever_cache):
         if " Matmul bytes 4 " in c and len(h) == 2 * 72:
             # steel::GEMMParams: 68 bytes of fields, then 4 of padding.
             assert h[2 * 68 :] == "00000000"
+
+
+# The padding of MLXConvParams<1>, <2> and <3> by struct length: the byte
+# ranges no field holds.
+_CONV_PADDING = {120: [(117, 120)], 176: [(68, 72), (173, 176)], 224: [(221, 224)]}
+
+
+def _other_kernels(i):
+    # Evals between two records, so mlx builds the next record's parameters
+    # over other values.
+    rng = np.random.default_rng(500 + i)
+    a = mx.array(rng.standard_normal((2, 9, 8)).astype(np.float32))
+    b = mx.array(rng.standard_normal((8, 3, 8)).astype(np.float32))
+    c = mx.array(rng.standard_normal((33, 70)).astype(np.float16))
+    mx.eval(mx.conv1d(a, b, padding=1), c @ c.T, mx.softmax(c, axis=-1))
+
+
+@metal
+@pytest.mark.parametrize(
+    ("x_shape", "w_shape", "conv", "size"),
+    [
+        # explicit GEMM: MLXConvParams<1> at buffer 2
+        ((1, 20, 6), (5, 3, 6), lambda x, w: mx.conv1d(x, w), 120),
+        # depthwise, dilated: MLXConvParams<2> at buffer 3
+        (
+            (1, 7, 16),
+            (16, 3, 1),
+            lambda x, w: mx.conv1d(x, w, dilation=2, groups=16),
+            176,
+        ),
+        # implicit GEMM: MLXConvParams<2> at buffer 3
+        ((1, 9, 9, 16), (16, 3, 3, 16), lambda x, w: mx.conv2d(x, w, stride=2), 176),
+        # implicit GEMM, two batches (one would run per-frame 2D convs):
+        # MLXConvParams<3> at buffer 3
+        ((2, 4, 6, 6, 16), (16, 3, 3, 3, 16), lambda x, w: mx.conv3d(x, w), 224),
+    ],
+    ids=["conv1d", "conv1d-depthwise", "conv2d", "conv3d"],
+)
+def test_direct_records_of_a_conv_carry_the_same_bytes(
+    x_shape, w_shape, conv, size, lever_cache
+):
+    w = mx.random.normal(w_shape, key=mx.random.key(9)) * 0.2
+    mx.eval(w)
+
+    def inputs_of(seed):
+        x = mx.random.normal(x_shape, key=mx.random.key(seed))
+        mx.eval(x)
+        return [x]
+
+    lists = []
+    for seed in range(8):
+        _other_kernels(seed)
+        lists += _calls_of(lambda x: [conv(x, w)], inputs_of, [seed], bound=True)
+    for other in lists[1:]:
+        assert other == lists[0]
+    seen = 0
+    for c in lists[0]:
+        h = c.split()[-1]
+        if " Convolution bytes " in c and len(h) // 2 in _CONV_PADDING:
+            for lo, hi in _CONV_PADDING[len(h) // 2]:
+                assert h[2 * lo : 2 * hi] == "00" * (hi - lo), c
+            seen += len(h) // 2 == size
+    assert seen, lists[0]
 
 
 @metal

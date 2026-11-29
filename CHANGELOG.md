@@ -25,8 +25,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
 
 ### Fixed
-- Direct records of one key that hold an mlx matmul list the same calls again: mlx 0.32.5 leaves 4
-  bytes of its GEMM parameters unset, and a record now zeroes them.
+- Direct records of one key that hold an mlx matmul or convolution list the same calls again: mlx
+  0.32.5 leaves the padding of their parameters unset, and a record now zeroes it.
 - A direct replay no longer gives the bits of an earlier mlx config after `mx.config` changes
   TF32 or an SDPA or conv key, for the process or for one thread: the record learns again.
 

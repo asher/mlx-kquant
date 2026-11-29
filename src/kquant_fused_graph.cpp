@@ -52,6 +52,7 @@
 #include <objc/runtime.h>
 
 #include "mlx/allocator.h"
+#include "mlx/backend/metal/kernels/steel/conv/params.h"
 #include "mlx/backend/metal/kernels/steel/gemm/params.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/config.h"
@@ -885,21 +886,64 @@ bool direct_same_layout(const DirectInput& a, const DirectInput& b) {
       a.group == b.group && ((a.off ^ b.off) & 63) == 0;
 }
 
-// mlx binds its GEMM parameters (steel::GEMMParams, at buffer 4) from an
-// aggregate initializer, which leaves the struct's tail padding unset: it
-// holds whatever the stack held and differs between two evals of one key.
-// No kernel reads it. The recording zeroes it, so the records of one key
-// carry the same bytes. At the pinned mlx, a Matmul or Convolution binds no
-// other bytes of that length at buffer 4.
+// mlx binds the parameter structs of its GEMM and convolution kernels from
+// aggregate initializers, which leave a struct's padding unset: it holds
+// whatever the stack held and differs between two evals of one key. No
+// kernel reads it. The recording zeroes it, so the records of one key carry
+// the same bytes. The structs with padding, at mlx 0.32.5:
+//   - steel::GEMMParams (steel/gemm/params.h), bound at buffer 4 by a
+//     Matmul and by a Convolution that runs a GEMM: 4 bytes after
+//     batch_ndim.
+//   - MLXConvParams<1>, <2> and <3> (steel/conv/params.h), bound at buffer
+//     2 or 3 by a Convolution: the bytes after flip, and for <2> the 4
+//     between idil and in_strides.
+// At the pinned mlx, those primitives bind no other bytes of those lengths
+// at those buffers: their other bytes there are ints and stride triples,
+// and the shape and stride vectors of their copies hold 5 dims at most. The
+// other conv structs (ImplicitGemmConv2DParams, ImplicitGemmConv3DParams,
+// Conv2DGeneralJumpParams, Conv2DGeneralBaseInfo) have no padding.
+using GemmP = mlx::steel::GEMMParams;
+constexpr size_t kGemmUsed =
+    offsetof(GemmP, batch_ndim) + sizeof(GemmP::batch_ndim);
+static_assert(kGemmUsed == 68 && sizeof(GemmP) == 72);
+
+template <int N>
+struct ConvPad {
+  using P = MLXConvParams<N>;
+  static constexpr size_t gap_at = offsetof(P, idil) + sizeof(P::idil);
+  static constexpr size_t gap_end = offsetof(P, in_strides);
+  static constexpr size_t tail_at = offsetof(P, flip) + sizeof(P::flip);
+
+  static bool clear(size_t len, uint8_t* bytes) {
+    if (len != sizeof(P)) {
+      return false;
+    }
+    std::memset(bytes + gap_at, 0, gap_end - gap_at);
+    std::memset(bytes + tail_at, 0, sizeof(P) - tail_at);
+    return true;
+  }
+};
+static_assert(sizeof(MLXConvParams<1>) == 120);
+static_assert(ConvPad<1>::gap_at == ConvPad<1>::gap_end);
+static_assert(ConvPad<1>::tail_at == 117);
+static_assert(sizeof(MLXConvParams<2>) == 176);
+static_assert(ConvPad<2>::gap_at == 68 && ConvPad<2>::gap_end == 72);
+static_assert(ConvPad<2>::tail_at == 173);
+static_assert(sizeof(MLXConvParams<3>) == 224);
+static_assert(ConvPad<3>::gap_at == ConvPad<3>::gap_end);
+static_assert(ConvPad<3>::tail_at == 221);
+
 void direct_clear_padding(
     const std::string& prim,
     const DirectRaw& r,
     uint8_t* bytes) {
-  using P = mlx::steel::GEMMParams;
-  constexpr size_t used = offsetof(P, batch_ndim) + sizeof(P::batch_ndim);
-  if (used < sizeof(P) && r.b == 4 && r.bytes.size() == sizeof(P) &&
+  const size_t n = r.bytes.size();
+  if (r.b == 4 && n == sizeof(GemmP) &&
       (prim == "Matmul" || prim == "Convolution")) {
-    std::memset(bytes + used, 0, sizeof(P) - used);
+    std::memset(bytes + kGemmUsed, 0, sizeof(GemmP) - kGemmUsed);
+  } else if (prim == "Convolution" && (r.b == 2 || r.b == 3)) {
+    ConvPad<1>::clear(n, bytes) || ConvPad<2>::clear(n, bytes) ||
+        ConvPad<3>::clear(n, bytes);
   }
 }
 
