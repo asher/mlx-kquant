@@ -67,14 +67,22 @@ std::vector<mx::array> glu_silu(const std::vector<mx::array>& in) {
 }
 
 std::vector<mx::array> glu_gelu_tanh(const std::vector<mx::array>& in) {
-  // 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x ** 3)))
+  // t = clip(x, -10, 10)
+  // u = 1 + tanh(sqrt(2 / pi) * (t + 0.044715 * t ** 3))
+  // v = stop_gradient(u)
+  // 0.5 * x * v + 0.5 * t * (u - v)
   const auto& x = in[0];
   const auto dt = x.dtype();
-  auto x3 = mx::power(x, mx::array(3, dt));
-  auto sum = mx::add(x, mx::multiply(mx::array(0.044715f, dt), x3));
-  auto t = mx::tanh(mx::multiply(mx::array(0.7978845608028654f, dt), sum));
-  return {mx::multiply(
-      mx::multiply(mx::array(0.5f, dt), x), mx::add(mx::array(1, dt), t))};
+  auto t = mx::clip(x, mx::array(-10, dt), mx::array(10, dt));
+  auto t3 = mx::power(t, mx::array(3, dt));
+  auto sum = mx::add(t, mx::multiply(t3, mx::array(0.044715f, dt)));
+  auto th = mx::tanh(mx::multiply(sum, mx::array(0.7978845608028654f, dt)));
+  auto u = mx::add(th, mx::array(1, dt));
+  auto v = mx::stop_gradient(u);
+  auto a = mx::multiply(mx::multiply(x, mx::array(0.5f, dt)), v);
+  auto b =
+      mx::multiply(mx::multiply(t, mx::array(0.5f, dt)), mx::subtract(u, v));
+  return {mx::add(a, b)};
 }
 
 mx::array glu_activation(const mx::array& g, int act, mx::Stream s) {

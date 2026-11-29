@@ -21,6 +21,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   encodes with. `cb_commit_mark` reads the same caps.
 - Importing mlx_kquant beside an mlx other than the one it was built against raises ImportError
   naming both versions. A source build without NDEBUG fails to compile.
+- `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, builds the activation as
+  mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
 
 ### Fixed
 - Direct records of one key that hold an mlx matmul list the same calls again: mlx 0.32.5 leaves 4
