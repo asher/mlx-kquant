@@ -53,6 +53,10 @@
 
 #include "mlx/allocator.h"
 #include "mlx/backend/metal/kernels/steel/gemm/params.h"
+#include "mlx/backend/metal/metal.h"
+#include "mlx/config.h"
+#include "mlx/fast_primitives.h"
+#include "mlx/utils.h"
 #endif
 
 namespace mlx_kquant {
@@ -277,6 +281,10 @@ void run_tape(
 //   - KQ_* levers: a program is made and used only while the lever cache is
 //     on (kq_env_cache), when a lever is read once; any kq_env_cache call
 //     drops the program and the tape learns again.
+//   - the mlx config the primitives read when encoded (direct_config): read
+//     on the calling thread at every call; a call that reads other values
+//     than the program was learned under drops it, and the tape learns
+//     again.
 // and nothing else. That last part holds per primitive type, by review:
 // only a tape whose primitives are all on the list in direct_listed()
 // gets a program; any other tape runs the per-primitive loop for good.
@@ -447,12 +455,26 @@ struct DirectProgram {
   size_t kept_bytes{0};
 };
 
+// The mlx config keys a tape's primitives read when they are encoded
+// (direct_config): set at fuse_graph, fixed for the tape.
+enum : unsigned {
+  kCfgTf32 = 1, // MLX_ENABLE_TF32
+  kCfgSdpa = 2, // MLX_SDPA_BLOCKS
+  kCfgConv = 4, // the MLX_CONV_* keys
+};
+
 struct DirectState {
   std::mutex mtx;
   int state{0}; // 0 nothing learned, 1 one recording, 2 program, 3 refused
   // Primitive types of the tape that are not on the direct list.
   std::vector<std::string> unlisted;
   unsigned epoch{0};
+  unsigned cfg_keys{0};
+  // The default each SDPA node that reads MLX_SDPA_PAD_HEAD_DIM reads it
+  // with, in node order.
+  std::vector<int> pad_defaults;
+  // The values of those keys the state was learned under.
+  std::vector<int> cfg;
   std::unique_ptr<DirectTrace> first;
   std::shared_ptr<const DirectProgram> prog;
   std::string reason;
@@ -760,6 +782,99 @@ void direct_reset(DirectState& s) {
     s.state = 3;
     s.reason = "a primitive type is not on the direct list";
     s.prims = s.unlisted;
+  }
+}
+
+// mlx config read when a primitive on the direct list is encoded (mlx
+// 0.32.5). Each is a config::get in eval_gpu, so it can change between two
+// calls, for the process (config::update) or for one thread
+// (ScopedUpdate), and a program learned under one value would replay the
+// kernels of another. The values a call reads on its own thread are part
+// of the key:
+//   MLX_ENABLE_TF32: the float32 kernels of Matmul, Convolution and SDPA.
+//   MLX_SDPA_BLOCKS: the partials of the two-pass vector SDPA.
+//   MLX_SDPA_PAD_HEAD_DIM: SDPA of head dim 72 or 80 padded to 96.
+//   MLX_CONV_WINOGRAD, MLX_CONV_WINOGRAD_WORKING_SET,
+//   MLX_CONV_WINOGRAD_TILE_BATCH, MLX_CONV_UNFOLD_TILE_ROWS: the path of a
+//   Convolution and its tiles.
+// Left out:
+//   MLX_MAX_OPS_PER_BUFFER and MLX_MAX_MB_PER_BUFFER decide where mlx
+//   commits a command buffer. No kernel and no result depends on them, and
+//   they change per thread (set_thread_cb_caps) and between the phases of
+//   one caller: keyed, they would drop programs for nothing.
+//   MLX_SDPA_D512_MIN_KL and the TF32 read of SDPA's use_fallback are read
+//   when the graph is built, so the tape fixes them.
+//   MLX_BFS_MAX_WIDTH orders the eval walk, outside any primitive.
+//   MLX_GATED_DELTA_* and MLX_SDPA_VJP_* belong to primitives off the list.
+//   MLX_METAL_FAST_SYNCH, MLX_METAL_RUNTIME_COMPILE and the residency keys
+//   choose no kernel.
+// No kq primitive on the list reads mlx config; kq's levers are keyed by
+// kq_env_epoch.
+//
+// Each key is read with the default mlx reads it with: config::get stores
+// the value it returns for a key nobody set, so another default would
+// change what mlx reads later. For the same reason the pad key is read
+// only for the nodes mlx reads it for, with each node's default, in node
+// order, as a plain run reads it.
+void direct_config(const DirectState& s, std::vector<int>& v) {
+  v.clear();
+  if (s.cfg_keys & kCfgTf32) {
+    v.push_back(mx::env::enable_tf32());
+  }
+  if (s.cfg_keys & kCfgSdpa) {
+    v.push_back(mx::config::get("MLX_SDPA_BLOCKS", 0));
+  }
+  for (int d : s.pad_defaults) {
+    v.push_back(mx::config::get("MLX_SDPA_PAD_HEAD_DIM", d));
+  }
+  if (s.cfg_keys & kCfgConv) {
+    v.push_back(mx::config::get("MLX_CONV_WINOGRAD", 1));
+    v.push_back(mx::config::get("MLX_CONV_WINOGRAD_WORKING_SET", 0));
+    v.push_back(mx::config::get("MLX_CONV_WINOGRAD_TILE_BATCH", 0));
+    v.push_back(mx::config::get("MLX_CONV_UNFOLD_TILE_ROWS", 0));
+  }
+}
+
+// The default an SDPA node reads MLX_SDPA_PAD_HEAD_DIM with, or -1 when its
+// eval does not read it. mlx 0.32.5 reads it for full attention (more than
+// 8 queries) of head dim 72 or 80 in half precision on NAX with no
+// logsumexp output (ScaledDotProductAttention::eval_gpu, then
+// sdpa_full_self_attention_metal), with a default of 1 for 512 queries and
+// keys or more, no mask, no sinks and no causal mask, else 0.
+int sdpa_pad_default(const mx::array& a) {
+  // By name: libmlx exports no typeinfo for the class to dynamic_cast with.
+  if (std::strcmp(a.primitive().name(), "ScaledDotProductAttention") != 0) {
+    return -1;
+  }
+  const auto& p =
+      static_cast<const mx::fast::ScaledDotProductAttention&>(a.primitive());
+  const auto& in = a.inputs();
+  if (in.size() < 3 || a.outputs().size() != 1 || a.size() == 0 ||
+      !mx::metal::is_nax_available()) {
+    return -1;
+  }
+  const mx::array& q = in[0];
+  const mx::array& k = in[1];
+  if (q.ndim() != 4 || k.ndim() != 4 || q.shape(2) <= 8 ||
+      (q.shape(3) != 72 && q.shape(3) != 80) ||
+      (q.dtype() != mx::float16 && q.dtype() != mx::bfloat16)) {
+    return -1;
+  }
+  const auto st = p.state();
+  const bool causal = std::get<2>(st);
+  const bool sinks = std::get<3>(st);
+  const bool mask = in.size() > size_t(3 + sinks);
+  return q.shape(2) >= 512 && k.shape(2) >= 512 && !causal && !mask && !sinks;
+}
+
+// Learned state against the levers and the mlx config this thread reads
+// now: a change of either drops what was learned. Holds s.mtx.
+void direct_sync(DirectState& s, const std::vector<int>& cfg) {
+  const unsigned epoch = kq_env_epoch();
+  if (s.epoch != epoch || s.cfg != cfg) {
+    s.epoch = epoch;
+    s.cfg = cfg;
+    direct_reset(s);
   }
 }
 
@@ -1618,14 +1733,11 @@ void run_direct(
   DirectState& s = *t.dstate;
   std::shared_ptr<const DirectProgram> prog;
   int state;
+  std::vector<int> cfg;
+  direct_config(s, cfg);
   {
     std::lock_guard lk(s.mtx);
-    const unsigned epoch = kq_env_epoch();
-    if (s.epoch != epoch) {
-      // A lever may have changed: whatever was learned is dropped.
-      s.epoch = epoch;
-      direct_reset(s);
-    }
+    direct_sync(s, cfg);
     state = kq_env_cache_on() ? s.state : 3;
     prog = s.prog;
     if (state == 3 || (state == 2 && !direct_inputs_match(*prog, inputs))) {
@@ -1642,8 +1754,13 @@ void run_direct(
     return;
   }
   auto tr = direct_record(tape, inputs, outputs);
+  // A value another thread changed while this one recorded may have reached
+  // only some of the primitives: that recording is dropped.
+  std::vector<int> after;
+  direct_config(s, after);
   std::lock_guard lk(s.mtx);
-  if (s.state >= 2 || s.epoch != kq_env_epoch()) {
+  if (s.state >= 2 || s.epoch != kq_env_epoch() || s.cfg != cfg ||
+      after != cfg) {
     return;
   }
   if (!tr->refuse.empty()) {
@@ -1793,6 +1910,11 @@ std::shared_ptr<const FusedTape> fuse_graph(
   std::vector<std::pair<mx::array, size_t>> stack;
   int next_node_slot = 0;
   std::unordered_map<std::uintptr_t, int> node_slot;
+#ifdef _METAL_
+  // The mlx config the nodes read when encoded (direct_config).
+  unsigned cfg_keys = 0;
+  std::vector<int> pad_defaults;
+#endif
   auto leaf = [&](const mx::array& a) {
     return !a.has_primitive() || a.status() != mx::array::Status::unscheduled;
   };
@@ -1856,6 +1978,21 @@ std::shared_ptr<const FusedTape> fuse_graph(
             " reads its parameter block from an input other than params; "
             "name that input with params.");
       }
+#ifdef _METAL_
+      if (direct) {
+        const std::string name = n.prim->name();
+        if (name == "Matmul") {
+          cfg_keys |= kCfgTf32;
+        } else if (name == "Convolution") {
+          cfg_keys |= kCfgTf32 | kCfgConv;
+        } else if (name == "ScaledDotProductAttention") {
+          cfg_keys |= kCfgTf32 | kCfgSdpa;
+          if (const int d = sdpa_pad_default(a); d >= 0) {
+            pad_defaults.push_back(d);
+          }
+        }
+      }
+#endif
       for (auto& out : a.outputs()) {
         node_slot.emplace(out.id(), next_node_slot);
         n.out.push_back((1 << 30) + next_node_slot++);
@@ -2036,6 +2173,9 @@ std::shared_ptr<const FusedTape> fuse_graph(
   if (direct && t->stream.device == mx::Device::gpu) {
     t->dstate = std::make_shared<DirectState>();
     t->dstate->epoch = kq_env_epoch();
+    // The values come with the first call, on the thread that makes it.
+    t->dstate->cfg_keys = cfg_keys;
+    t->dstate->pad_defaults = std::move(pad_defaults);
     for (auto& n : t->nodes) {
       std::string name = n.prim->name();
       auto& u = t->dstate->unlisted;
@@ -2124,11 +2264,11 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
     return info;
   }
   DirectState& s = *t->dstate;
+  // As a call on this thread would see it.
+  std::vector<int> cfg;
+  direct_config(s, cfg);
   std::lock_guard lk(s.mtx);
-  if (s.epoch != kq_env_epoch()) {
-    s.epoch = kq_env_epoch();
-    direct_reset(s);
-  }
+  direct_sync(s, cfg);
   static const char* names[] = {"new", "recorded", "replay", "refused"};
   info.state = names[s.state];
   if (s.state != 3 && !kq_env_cache_on()) {
@@ -2467,9 +2607,13 @@ std::shared_ptr<FusedBinding> fused_bind(
   }
   std::shared_ptr<const DirectProgram> prog;
   {
+    // The binding keeps the program as it was learned: the mlx config this
+    // thread reads now must be the one it was learned under.
+    std::vector<int> cfg;
+    direct_config(*t.dstate, cfg);
     std::lock_guard lk(t.dstate->mtx);
-    if (t.dstate->epoch == kq_env_epoch() && kq_env_cache_on() &&
-        t.dstate->state == 2) {
+    if (t.dstate->epoch == kq_env_epoch() && t.dstate->cfg == cfg &&
+        kq_env_cache_on() && t.dstate->state == 2) {
       prog = t.dstate->prog;
     }
   }
@@ -2926,9 +3070,11 @@ int bound_call(
   }
   std::shared_ptr<const DirectProgram> prog;
   {
+    std::vector<int> cfg;
+    direct_config(*t.dstate, cfg);
     std::lock_guard lk(t.dstate->mtx);
-    if (t.dstate->epoch == kq_env_epoch() && kq_env_cache_on() &&
-        t.dstate->state == 2) {
+    if (t.dstate->epoch == kq_env_epoch() && t.dstate->cfg == cfg &&
+        kq_env_cache_on() && t.dstate->state == 2) {
       prog = t.dstate->prog;
     }
   }

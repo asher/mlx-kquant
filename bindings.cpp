@@ -3701,7 +3701,9 @@ NB_MODULE(_ext, m) {
         lists as safe to replay; any other record keeps running its
         primitives (see fused_direct_info). A graph built from Python
         values (an offset, a length) holds them as recorded: make one
-        record per value.
+        record per value. A call that reads other mlx config values than
+        the replay was learned under (mx.config on the calling thread:
+        the TF32, SDPA and conv keys) learns again.
 
         level=2 (the default): the record runs its primitives in barrier
         groups: every kernel that reads nothing written since the last

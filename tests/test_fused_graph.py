@@ -9,6 +9,8 @@ a dtype round trip and a residual between them, at 1 and 8 rows.
 
 from __future__ import annotations
 
+import threading
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -563,6 +565,173 @@ def test_direct_learns_again_after_a_lever_cache_call(lever_cache):
         assert info["state"] == "waiting"
         assert info["plain_runs"] == 1
     finally:
+        kq.fuse_release(handle)
+
+
+# mlx config a listed primitive reads each time it is encoded: a replay
+# learned under one value must not stand in for the kernels of another.
+# Each graph returns (build, inputs_of, fuse_graph keywords).
+
+
+def _cfg_matmul():
+    # float32: TF32 picks the kernel.
+    w = mx.random.normal((K, 256), key=mx.random.key(3))
+    mx.eval(w)
+
+    def inputs_of(seed):
+        x = mx.random.normal((64, K), key=mx.random.key(seed))
+        mx.eval(x)
+        return [x]
+
+    return (lambda x: [x @ w]), inputs_of, {}
+
+
+def _cfg_sdpa():
+    # One query, four query heads a KV head, 4096 keys: the two-pass vector
+    # kernel on any GPU, whose partial count MLX_SDPA_BLOCKS sets.
+    k = mx.random.normal((1, 2, 4096, 128), key=mx.random.key(4)).astype(mx.float16)
+    v = mx.random.normal((1, 2, 4096, 128), key=mx.random.key(5)).astype(mx.float16)
+    mx.eval(k, v)
+
+    def inputs_of(seed):
+        q = mx.random.normal((1, 8, 1, 128), key=mx.random.key(seed))
+        q = q.astype(mx.float16)
+        mx.eval(q)
+        return [q]
+
+    def build(q):
+        return [mx.fast.scaled_dot_product_attention(q, k, v, scale=128**-0.5)]
+
+    return build, inputs_of, {}
+
+
+def _cfg_sdpa_pad():
+    # Full attention of head dim 80 in half precision: on NAX, padded to 96
+    # while MLX_SDPA_PAD_HEAD_DIM is 1. Its default for 16 queries is 0.
+    k = mx.random.normal((1, 4, 64, 80), key=mx.random.key(7)).astype(mx.float16)
+    v = mx.random.normal((1, 4, 64, 80), key=mx.random.key(8)).astype(mx.float16)
+    mx.eval(k, v)
+
+    def inputs_of(seed):
+        q = mx.random.normal((1, 4, 16, 80), key=mx.random.key(seed))
+        q = q.astype(mx.float16)
+        mx.eval(q)
+        return [q]
+
+    def build(q):
+        return [mx.fast.scaled_dot_product_attention(q, k, v, scale=80**-0.5)]
+
+    return build, inputs_of, {}
+
+
+def _cfg_conv():
+    # A 3x3 conv of stride one over 64x64 with 128 channels in and out: the
+    # Winograd path while MLX_CONV_WINOGRAD allows it.
+    w = mx.random.normal((128, 3, 3, 128), key=mx.random.key(6)) * 0.05
+    w = w.astype(mx.float16)
+    mx.eval(w)
+
+    def inputs_of(seed):
+        x = mx.random.normal((1, 64, 64, 128), key=mx.random.key(seed))
+        x = x.astype(mx.float16)
+        mx.eval(x)
+        return [x]
+
+    return (lambda x: [mx.conv2d(x, w, padding=1)]), inputs_of, {"bound": True}
+
+
+@metal
+@pytest.mark.parametrize(
+    ("key", "default", "other", "graph", "name"),
+    [
+        ("MLX_ENABLE_TF32", 1, 0, _cfg_matmul, "Matmul"),
+        ("MLX_SDPA_BLOCKS", 0, 96, _cfg_sdpa, "ScaledDotProductAttention"),
+        pytest.param(
+            "MLX_SDPA_PAD_HEAD_DIM",
+            0,
+            1,
+            _cfg_sdpa_pad,
+            "ScaledDotProductAttention",
+            marks=pytest.mark.skipif(
+                force_cpu() or not kq.nax_available(),
+                reason="mlx pads head dims on NAX GPUs only",
+            ),
+        ),
+        ("MLX_CONV_WINOGRAD", 1, 0, _cfg_conv, "Convolution"),
+    ],
+    ids=["tf32", "sdpa", "sdpa-pad", "conv"],
+)
+def test_direct_follows_an_mlx_config_change(
+    key, default, other, graph, name, lever_cache
+):
+    build, inputs_of, kw = graph()
+    was = mx.config.get(key, default)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True, **kw)
+    try:
+        assert name in kq.fused_info(handle)[0]
+        for value in (default, other, default):
+            mx.config.update(key, value)
+            for seed in (1, 2, 3):
+                again = inputs_of(seed)
+                got = kq.fused_call(handle, again)
+                assert _same(got[0], build(*again)[0]), (value, seed)
+            assert kq.fused_direct_info(handle)["state"] == "replay"
+    finally:
+        mx.config.update(key, was)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_an_mlx_config_scope_stays_on_its_thread(lever_cache):
+    # A ScopedUpdate holds on its own thread: a replay learned there under
+    # TF32 off is not what another thread replays, nor the reverse.
+    s = mx.new_thread_unsafe_stream(mx.gpu)
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    with mx.stream(s):
+        ins = inputs_of(0)
+        handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    learned, main_done = threading.Event(), threading.Event()
+    errors = []
+
+    def calls(seeds):
+        with mx.stream(s):
+            for seed in seeds:
+                again = inputs_of(seed)
+                got = kq.fused_call(handle, again)
+                assert _same(got[0], build(*again)[0]), seed
+            assert kq.fused_direct_info(handle)["state"] == "replay"
+            mx.synchronize(s)
+
+    def scoped():
+        try:
+            with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+                calls((3, 4, 5))
+                learned.set()
+                assert main_done.wait(timeout=120)
+                calls((8, 9))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+            learned.set()
+
+    try:
+        calls((1, 2))
+        worker = threading.Thread(target=scoped)
+        worker.start()
+        try:
+            assert learned.wait(timeout=120)
+            # The worker holds its scope: this thread still reads TF32 on.
+            if not errors:
+                calls((6, 7))
+        finally:
+            main_done.set()
+            worker.join(timeout=120)
+        assert not errors, errors
+        calls((10, 11))
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
         kq.fuse_release(handle)
 
 

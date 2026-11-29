@@ -4515,8 +4515,10 @@ std::vector<bool> fused_used_inputs(
 // has completed; nothing in mlx waits for that buffer, so a host reader
 // waits on the caller's own completion. An output that is a view of an
 // input (an in-place write) shares the input's buffer. The record must
-// have its program (fused_direct_info state "replay") and the inputs the
-// recorded layout; otherwise fused_bind throws. Each binding owns a pool of
+// have its program (fused_direct_info state "replay"), learned under the
+// mlx config the binding thread reads, and the inputs the recorded layout;
+// otherwise fused_bind throws. A binding keeps the program it bound: after
+// an mlx config change, bind again. Each binding owns a pool of
 // the buffers between the record's kernels, scratch_bytes in all
 // (fused_binding_info), so stages in flight on separate command buffers
 // share none; the pool is freed with the binding.
