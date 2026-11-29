@@ -39,12 +39,18 @@ def test_gpu_core_count_override(monkeypatch):
 
 
 def test_fine_ceiling_calibrated_unless_opted_in(monkeypatch):
+    # Unset, a GPU with 40 cores or fewer keeps the calibrated ceiling, and
+    # a larger one scales it as KQ_GPU_CORES at its count does.
     if sys.platform != "darwin":
         return
     monkeypatch.delenv("KQ_GPU_CORES", raising=False)
-    assert kq.qmv_fine_max_n("q6_k") == 16384
-    assert kq.qmv_fine_max_n("q8_0") == 2048
-    assert kq.qmv_fine_max_n("nvfp4") == 32768
+    cores = kq.gpu_core_count()
+    got = {c: kq.qmv_fine_max_n(c) for c in ("q6_k", "q8_0", "nvfp4")}
+    if cores <= 40:
+        assert got == {"q6_k": 16384, "q8_0": 2048, "nvfp4": 32768}
+    else:
+        monkeypatch.setenv("KQ_GPU_CORES", str(cores))
+        assert got == {c: kq.qmv_fine_max_n(c) for c in got}
 
 
 def test_fine_ceiling_scales_with_cores(monkeypatch):

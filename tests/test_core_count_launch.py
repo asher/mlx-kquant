@@ -1,0 +1,624 @@
+"""Launch shapes by GPU core count (kq_fill_scaled in src/kquant_internal.h).
+
+The decode and verify launches that size a grid to fill the GPU were tuned
+on a 40-core GPU. On a GPU with more cores their fill targets follow the
+core count; at 40 cores or fewer they keep the tuned values. Each case
+here runs one op under KQ_GPU_CORES at 40, 20, 10 and 80 and checks the
+kq kernels it launches, with their grids and threadgroups, against pins:
+the shapes of the build before the core-count rules at 40, 20 and 10, and
+the shapes of the 80-core rules at 80. Unset or 0, the probed count
+decides, so on a GPU of a pinned count above 40 the pins of that count
+hold. A count the probe cannot read (0, in a virtual machine) keeps the
+tuned values, as 40 or fewer does.
+
+The ops pinned here read the core count, NAX and the M5 generation and no
+other property of the GPU, so the pins hold on any M5 NAX GPU. The
+sdpa_fa_verify and sdpa_fa_indexed cases also read the architecture class
+and run on the s, c and d classes only.
+"""
+
+from __future__ import annotations
+
+import os
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+import mlx_kquant as kq
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+pytestmark = pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not kq.nax_available(),
+    reason="NAX GPU launch shapes",
+)
+
+SETTINGS = ("40", "20", "10", "80")
+Z1 = mx.zeros((1,), dtype=mx.uint8)
+
+
+def _wire(codec, *dims, seed=0):
+    *lead, k = dims
+    _, _, bpb, wpb = CODEC_GEOMETRY[codec]
+    r = np.random.default_rng(seed)
+    return mx.array(r.integers(0, 256, size=(*lead, (k // wpb) * bpb), dtype=np.uint8))
+
+
+def _act(*shape, dtype=mx.bfloat16, seed=1):
+    return (mx.random.normal(shape, key=mx.random.key(seed)) * 0.1).astype(dtype)
+
+
+def _ids(t, s=8, e=64, seed=2):
+    r = np.random.default_rng(seed)
+    rows = [r.choice(e, s, replace=False) for _ in range(t)]
+    return mx.array(np.stack(rows).astype(np.uint32))
+
+
+def _sparse(L, total, W):
+    r = np.random.default_rng(3)
+    pool = _act(1, 4096 + L, 576)
+    win = pool[:, -max(W, 1) :][:, None]
+    idx = mx.array(np.sort(r.choice(4096, (1, L, total)), axis=-1).astype(np.int32))
+    wm = mx.zeros((L, 1), dtype=mx.bool_) if W == 0 else None
+    sinks = mx.zeros((64,), dtype=mx.float32)
+    q = _act(1, 64, L, 576)
+    return lambda: kq.sdpa_sparse_decode(
+        q, win, pool, idx, 0.06, sinks=sinks, win_mask=wm, score_tail=64
+    )
+
+
+def _score(H, L, d, wf):
+    keys = _act(1, d + L, 128)
+    w = _act(1, L, H, dtype=mx.float32 if wf else mx.bfloat16)
+    q = _act(1, H, L, 128)
+    return lambda: kq.dsa_indexer_score_decode(q, keys, w, d, 1)
+
+
+def _topk(L, d):
+    s = _act(1, 1, L, d)
+    return lambda: kq.dsa_topk_indices(s, 2048, True)
+
+
+def _glu(codec, t):
+    gw = _wire(codec, 64, 2048, 6144, seed=4)
+    uw = _wire(codec, 64, 2048, 6144, seed=5)
+    x = _act(t, 6144)
+    i = _ids(t)
+    return lambda: kq.moe_glu_gather_kq(x, gw, uw, codec, i, act="silu")
+
+
+def _down(codec, t):
+    w = _wire(codec, 64, 6144, 2048, seed=6)
+    x = _act(t, 8, 2048)
+    i = _ids(t)
+    sc = mx.full((t, 8), 0.125, dtype=mx.float32)
+    return lambda: kq.gather_qmv_mix_ns_kq(x, w, codec, i, sc)
+
+
+def _per_head(codec, heads, n, k):
+    w = _wire(codec, heads, n, k, seed=7)
+    x = _act(1, heads, 1, k)
+    r = mx.arange(heads, dtype=mx.uint32).reshape(1, heads)
+    return lambda: kq.gather_qmm(x, w, Z1, codec, lhs_indices=r, rhs_indices=r)
+
+
+def _gqa(D, kv, h, kL):
+    k, v = _act(1, kv, kL, D, seed=8), _act(1, kv, kL, D, seed=9)
+    q = _act(1, h, 1, D)
+    return lambda: kq.sdpa_decode_gqa(q, k, v, D**-0.5)
+
+
+def _fav(D, kv, g, ql, kL):
+    k, v = _act(1, kv, kL, D, seed=8), _act(1, kv, kL, D, seed=9)
+    q = _act(1, kv, g * ql, D)
+    return lambda: kq.sdpa_fa_verify(q, k, v, D**-0.5, ql)
+
+
+def _faidx(Q):
+    r = np.random.default_rng(10)
+    kv = _act(1, 1, 8192, 512)
+    rows = [np.sort(r.choice(8192, 2051, replace=False)) for _ in range(Q)]
+    idx = mx.array(np.stack(rows).astype(np.int32))
+    q = _act(1, 64, Q, 512)
+    return lambda: kq.sdpa_fa_indexed(q, kv, idx, 0.0417)
+
+
+def _qmm(codec, m, n, k):
+    w = _wire(codec, n, k, seed=11)
+    x = _act(m, k)
+    return lambda: kq.quantized_matmul(x, w, Z1, codec)
+
+
+# name: (builder, whether the route reads the architecture class)
+OPS = {
+    **{
+        f"sparse_l{L}_n{total}_w{W}": (
+            lambda L=L, t=total, W=W: _sparse(L, t, W),
+            False,
+        )
+        for L in (1, 2, 4, 8)
+        for total, W in ((2048, 0), (512, 128))
+    },
+    "score_h32_l1_p16384": (lambda: _score(32, 1, 16384, True), False),
+    "score_h32_l4_p65536": (lambda: _score(32, 4, 65536, True), False),
+    "score_h64_l1_p2048": (lambda: _score(64, 1, 2048, False), False),
+    "topk_l4_k32768": (lambda: _topk(4, 32768), False),
+    "topk_l8_k65536": (lambda: _topk(8, 65536), False),
+    "topk_l16_k16384": (lambda: _topk(16, 16384), False),
+    "glu_iq2_xxs_t4": (lambda: _glu("iq2_xxs", 4), False),
+    "glu_iq2_xxs_t6": (lambda: _glu("iq2_xxs", 6), False),
+    "down_iq3_xxs_t3": (lambda: _down("iq3_xxs", 3), False),
+    "down_iq3_xxs_t4": (lambda: _down("iq3_xxs", 4), False),
+    "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
+    "per_head_q8_0_h16_n1024_k4096": (lambda: _per_head("q8_0", 16, 1024, 4096), False),
+    "per_head_q8_0_h8_n4096_k2048": (lambda: _per_head("q8_0", 8, 4096, 2048), False),
+    "gqa128_kv8_h32_k2048": (lambda: _gqa(128, 8, 32, 2048), False),
+    "gqa128_kv8_h32_k32768": (lambda: _gqa(128, 8, 32, 32768), False),
+    "gqa128_kv2_h16_k32768": (lambda: _gqa(128, 2, 16, 32768), False),
+    "gqa512_kv4_h32_k2048": (lambda: _gqa(512, 4, 32, 2048), False),
+    "gqa512_kv4_h32_k32768": (lambda: _gqa(512, 4, 32, 32768), False),
+    "fav128_kv8_g4_q4_k32768": (lambda: _fav(128, 8, 4, 4, 32768), True),
+    "fav256_kv2_g8_q8_k32768": (lambda: _fav(256, 2, 8, 8, 32768), True),
+    "fav512_kv2_g8_q4_k32768": (lambda: _fav(512, 2, 8, 4, 32768), True),
+    "faidx_q4": (lambda: _faidx(4), True),
+    "faidx_q8": (lambda: _faidx(8), True),
+    "qmv_nvfp4_n2560_k4096": (lambda: _qmm("nvfp4", 1, 2560, 4096), False),
+    "qmv_q5_k_n17408_k5120": (lambda: _qmm("q5_k", 1, 17408, 5120), False),
+}
+
+
+def launches(fn):
+    """The kq kernels one call of fn launches, as [name, grid] pairs."""
+    mx.eval(fn())
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    y = fn()
+    mx.async_eval(y)
+    lines = kq.encoder_trace_end()
+    mx.eval(y)
+    out, pso = [], None
+    for line in lines:
+        if line.startswith("pso "):
+            pso = line[4:]
+        elif line.startswith(("groups", "threads")) and pso and pso.startswith("kq"):
+            out.append([pso, line])
+    return out
+
+
+def shapes_by_setting(name, settings, monkeypatch):
+    fn = OPS[name][0]()
+    got = {}
+    for setting in settings:
+        if setting == "unset":
+            monkeypatch.delenv("KQ_GPU_CORES", raising=False)
+        else:
+            monkeypatch.setenv("KQ_GPU_CORES", setting)
+        got[setting] = launches(fn)
+    return got
+
+
+def _arch_ok(name):
+    return not OPS[name][1] or mx.device_info()["architecture"][-1] in "scd"
+
+
+# Kernels and grids per op and KQ_GPU_CORES setting; a setting left out
+# launches what 40 does.
+PINS = {
+    "down_iq3_xxs_t3": {
+        "40": [
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_dd_nx16_bfloat16_t",
+                "groups 1536x1x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            ["kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t", "groups 768x1x3 by 32x16x1"]
+        ],
+    },
+    "down_iq3_xxs_t4": {
+        "40": [
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_dd_nx16_bfloat16_t",
+                "groups 1536x1x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            ["kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t", "groups 768x1x4 by 32x16x1"]
+        ],
+    },
+    "down_q4_k_t2": {
+        "40": [
+            ["kq_q4_k_qf_gather_qmv_mix_ns_bfloat16_t", "groups 1536x1x2 by 32x2x1"]
+        ],
+        "80": [
+            ["kq_q4_k_qf_gather_qmv_mix_ns_sp_bfloat16_t", "groups 1536x1x2 by 32x16x1"]
+        ],
+    },
+    "faidx_q4": {
+        "40": [
+            ["kq_sdpa_fa_indexed_nax_2pass_1_bfloat16_t_s8", "groups 2x4x8 by 32x8x1"],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s8_k0", "groups 64x1x4 by 32x1x1"],
+        ],
+        "80": [
+            [
+                "kq_sdpa_fa_indexed_nax_2pass_1_bfloat16_t_s16",
+                "groups 2x4x16 by 32x8x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s16_k0", "groups 64x1x4 by 32x1x1"],
+        ],
+    },
+    "faidx_q8": {
+        "40": [
+            ["kq_sdpa_fa_indexed_nax_2pass_1_bfloat16_t_s4", "groups 2x8x4 by 32x8x1"],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s4_k0", "groups 64x1x8 by 32x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_fa_indexed_nax_2pass_1_bfloat16_t_s8", "groups 2x8x8 by 32x8x1"],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s8_k0", "groups 64x1x8 by 32x1x1"],
+        ],
+    },
+    "fav128_kv8_g4_q4_k32768": {
+        "40": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s8",
+                "groups 8x1x8 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s8_k0", "groups 8x1x16 by 32x1x1"],
+        ],
+        "80": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s16",
+                "groups 8x1x16 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s16_k0", "groups 8x1x16 by 32x1x1"],
+        ],
+    },
+    "fav256_kv2_g8_q8_k32768": {
+        "40": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_256_wm4_wn2_s32",
+                "groups 2x1x32 by 32x8x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_256_s32_k0", "groups 2x1x64 by 32x1x1"],
+        ],
+        "80": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_256_wm4_wn2_s64",
+                "groups 2x1x64 by 32x8x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_256_s64_k0", "groups 2x1x64 by 32x1x1"],
+        ],
+    },
+    "fav512_kv2_g8_q4_k32768": {
+        "40": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_bfloat16_t_512_bq32_s64",
+                "groups 2x1x64 by 32x8x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s64_k0", "groups 2x1x32 by 32x1x1"],
+        ]
+    },
+    "glu_iq2_xxs_t4": {
+        "40": [
+            ["kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t", "groups 256x8x4 by 32x2x1"]
+        ],
+        "80": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 512x8x4 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq2_xxs_t6": {
+        "40": [
+            [
+                "kq_iq2_xxs_sx_iq2_xxs_moe_glu_gather_shexp_grp_silu_bfloat16_t",
+                "groups 256x8x6 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_iq2_xxs_sx_iq2_xxs_moe_glu_gather_shexp_grp_silu_nx16_bfloat16_t",
+                "groups 512x8x6 by 32x2x1",
+            ]
+        ],
+    },
+    "gqa128_kv2_h16_k32768": {
+        "40": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s32_st0",
+                "groups 2x1x32 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s32_k0", "groups 16x1x1 by 32x1x1"],
+        ],
+        "80": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s64_st0",
+                "groups 2x1x64 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s64_k0", "groups 16x1x1 by 32x1x1"],
+        ],
+    },
+    "gqa128_kv8_h32_k2048": {
+        "40": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s32_st0",
+                "groups 8x1x32 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s32_k0", "groups 32x1x1 by 32x1x1"],
+        ],
+        "80": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s16_st0",
+                "groups 8x1x16 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s16_k0", "groups 32x1x1 by 32x1x1"],
+        ],
+    },
+    "gqa128_kv8_h32_k32768": {
+        "40": [
+            [
+                "kq_sdpa_fa_verify_2pass_1_nax_bfloat16_t_128_wm1_wn2_s16_st0",
+                "groups 8x1x16 by 32x2x1",
+            ],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_128_s16_k0", "groups 32x1x1 by 32x1x1"],
+        ]
+    },
+    "gqa512_kv4_h32_k2048": {
+        "40": [
+            ["kq_sdpa_gqa_nax_2pass_1_bfloat16_t_s8_st0", "groups 4x1x8 by 32x8x1"],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s8_k0", "groups 32x1x1 by 32x1x1"],
+        ]
+    },
+    "gqa512_kv4_h32_k32768": {
+        "40": [
+            ["kq_sdpa_gqa_nax_2pass_1_bfloat16_t_s8_st0", "groups 4x1x8 by 32x8x1"],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s8_k0", "groups 32x1x1 by 32x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_gqa_nax_2pass_1_bfloat16_t_s16_st0", "groups 4x1x16 by 32x8x1"],
+            ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s16_k0", "groups 32x1x1 by 32x1x1"],
+        ],
+    },
+    "per_head_q8_0_h16_n1024_k4096": {
+        "40": [
+            [
+                "kquant_q8_0_gather_qmv_fast_bfloat16_t_gs_32_b_8",
+                "groups 1x128x16 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kquant_q8_0_gather_qmv_splitk_bfloat16_t_gs_32_b_8",
+                "groups 1x512x16 by 32x8x1",
+            ]
+        ],
+    },
+    "per_head_q8_0_h8_n4096_k2048": {
+        "40": [
+            [
+                "kquant_q8_0_gather_qmv_fast_bfloat16_t_gs_32_b_8",
+                "groups 1x512x8 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kquant_q8_0_gather_qmv_splitk_bfloat16_t_gs_32_b_8",
+                "groups 1x2048x8 by 32x8x1",
+            ]
+        ],
+    },
+    "qmv_nvfp4_n2560_k4096": {
+        "10": [
+            [
+                "kquant_nvfp4_qmv_fast_fine_bfloat16_t_gs_64_b_4_batch_0",
+                "groups 1x1280x1 by 32x2x1",
+            ]
+        ],
+        "20": [
+            [
+                "kquant_nvfp4_qmv_fast_fine_bfloat16_t_gs_64_b_4_batch_0",
+                "groups 1x1280x1 by 32x2x1",
+            ]
+        ],
+        "40": [
+            [
+                "kquant_nvfp4_qmv_fast_bfloat16_t_gs_64_b_4_batch_0",
+                "groups 1x320x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kquant_nvfp4_qmv_fast_fine_bfloat16_t_gs_64_b_4_batch_0",
+                "groups 1x1280x1 by 32x2x1",
+            ]
+        ],
+    },
+    "qmv_q5_k_n17408_k5120": {
+        "40": [
+            [
+                "kquant_q5_k_qmv_fast_bfloat16_t_gs_256_b_5_batch_0",
+                "groups 1x4352x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kquant_q5_k_qmv_fast_fine_bfloat16_t_gs_256_b_5_batch_0",
+                "groups 1x8704x1 by 32x2x1",
+            ]
+        ],
+    },
+    "score_h32_l1_p16384": {
+        "40": [
+            [
+                "kq_dsa_indexer_score_decode_h32_wf_bfloat16_t_ql1",
+                "groups 129x1x1 by 32x8x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_dsa_indexer_score_decode_h32_wf_bfloat16_t_ql1",
+                "groups 257x1x1 by 32x8x1",
+            ]
+        ],
+    },
+    "score_h32_l4_p65536": {
+        "40": [
+            [
+                "kq_dsa_indexer_score_decode_h32_wf_bfloat16_t_ql4",
+                "groups 342x1x1 by 32x8x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_dsa_indexer_score_decode_h32_wf_bfloat16_t_ql4",
+                "groups 513x1x1 by 32x8x1",
+            ]
+        ],
+    },
+    "score_h64_l1_p2048": {
+        "40": [
+            ["kq_dsa_indexer_score_decode_bfloat16_t_ql1", "groups 17x1x1 by 32x8x1"]
+        ],
+        "80": [
+            ["kq_dsa_indexer_score_decode_bfloat16_t_ql1", "groups 33x1x1 by 32x8x1"]
+        ],
+    },
+    "sparse_l1_n2048_w0": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x1 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 26x2x1 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l1_n512_w128": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 14x2x1 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 20x2x1 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l2_n2048_w0": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 26x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l2_n512_w128": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 20x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l4_n2048_w0": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 5x2x4 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 15x2x4 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l4_n512_w128": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 4x2x4 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 14x2x4 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l8_n2048_w0": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 3x2x8 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x8 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+        ],
+    },
+    "sparse_l8_n512_w128": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 2x2x8 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x8 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+        ],
+    },
+    "topk_l16_k16384": {
+        "40": [
+            ["kq_dsa_topk_hist_hi_bfloat16_t_c4_t512", "groups 64x1x1 by 512x1x1"],
+            ["kq_dsa_topk_hist_lo_bfloat16_t_c4_t512", "groups 64x1x1 by 512x1x1"],
+            ["kq_dsa_topk_emit_bfloat16_t_c4_t512", "groups 64x1x1 by 512x1x1"],
+        ],
+        "80": [
+            ["kq_dsa_topk_hist_hi_bfloat16_t_c8_t512", "groups 128x1x1 by 512x1x1"],
+            ["kq_dsa_topk_hist_lo_bfloat16_t_c8_t512", "groups 128x1x1 by 512x1x1"],
+            ["kq_dsa_topk_emit_bfloat16_t_c8_t512", "groups 128x1x1 by 512x1x1"],
+        ],
+    },
+    "topk_l4_k32768": {
+        "40": [
+            ["kq_dsa_topk_hist_hi_bfloat16_t_c16_t512", "groups 64x1x1 by 512x1x1"],
+            ["kq_dsa_topk_hist_lo_bfloat16_t_c16_t512", "groups 64x1x1 by 512x1x1"],
+            ["kq_dsa_topk_emit_bfloat16_t_c16_t512", "groups 64x1x1 by 512x1x1"],
+        ]
+    },
+    "topk_l8_k65536": {
+        "40": [
+            ["kq_dsa_topk_hist_hi_bfloat16_t_c8_t512", "groups 64x1x1 by 512x1x1"],
+            ["kq_dsa_topk_hist_lo_bfloat16_t_c8_t512", "groups 64x1x1 by 512x1x1"],
+            ["kq_dsa_topk_emit_bfloat16_t_c8_t512", "groups 64x1x1 by 512x1x1"],
+        ],
+        "80": [
+            ["kq_dsa_topk_hist_hi_bfloat16_t_c16_t512", "groups 128x1x1 by 512x1x1"],
+            ["kq_dsa_topk_hist_lo_bfloat16_t_c16_t512", "groups 128x1x1 by 512x1x1"],
+            ["kq_dsa_topk_emit_bfloat16_t_c16_t512", "groups 128x1x1 by 512x1x1"],
+        ],
+    },
+}
+
+
+def _pin(name, setting):
+    return PINS[name].get(setting, PINS[name]["40"])
+
+
+@pytest.mark.parametrize("name", sorted(OPS))
+def test_launch_shapes_by_core_count(name, monkeypatch):
+    if not _arch_ok(name):
+        pytest.skip("reads the architecture class")
+    got = shapes_by_setting(name, SETTINGS, monkeypatch)
+    for setting in SETTINGS:
+        assert got[setting] == _pin(name, setting), (name, setting)
+
+
+@pytest.mark.parametrize("name", sorted(OPS))
+def test_unset_and_zero_read_the_probe(name, monkeypatch):
+    monkeypatch.delenv("KQ_GPU_CORES", raising=False)
+    probed = str(kq.gpu_core_count())
+    if probed not in SETTINGS or int(probed) <= 40:
+        pytest.skip(f"no pins of a {probed}-core GPU past the tuned count")
+    if not _arch_ok(name):
+        pytest.skip("reads the architecture class")
+    got = shapes_by_setting(name, ("unset", "0"), monkeypatch)
+    assert got["unset"] == _pin(name, probed)
+    assert got["0"] == _pin(name, probed)

@@ -1778,7 +1778,8 @@ into a packed layout first.
   for folds of up to 32 rows), which add their partial scores in threadgroup memory. It writes the
   partials of the simdgroup-matrix kernel to the same merge pass. Its automatic split count aims at
   about 64 threadgroups over the KV heads, between 4 and 64, and halves while a split would hold
-  fewer than 64 keys. The two kernels round differently, so their outputs are not bit-identical.
+  fewer than 64 keys. From 80 GPU cores the aim and the ceiling are 128, except at head dim 256
+  under 32 folded rows. The two kernels round differently, so their outputs are not bit-identical.
   `KQ_FA_VERIFY_NAX=0` keeps the simdgroup-matrix kernel, and `KQ_FA_VERIFY_NAX_WN` sets the head
   dim split (2 or 4 at 256, 1 or 2 at 128; another value warns once on stderr and keeps the
   default); both are read at each call.
@@ -1993,7 +1994,13 @@ Tuning levers (defaults are right for normal use):
   `nax_gather_enabled`, K a multiple of 64, and `KQ_DISABLE_GATHER_SEG_NAX` unset (read once).
 - **`cpu_neon_available`** - whether the arm64 NEON int8 GEMV path is compiled in.
 - `gpu_core_count` / `max_threadgroup_memory` - the GPU core count from IOKit (`KQ_GPU_CORES`
-  overrides it) and the threadgroup memory limit in bytes, both 0 when unknown.
+  overrides it) and the threadgroup memory limit in bytes, both 0 when unknown. The decode and
+  verify launch rules were tuned on a 40-core GPU; past 40 cores their fill targets follow this
+  count, and at 40 or fewer, or 0, they keep the tuned values. Some MoE gather picks keep the
+  tuned target at every count, where the scaled one measured slower on an 80-core M5 Ultra: the
+  16-lane width of the `q6_k` and `q8_0` GLU gathers, the slot-parallel downs of the 32-weight
+  block codecs (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`, `mxfp4`, `nvfp4`), and, under 4 tokens,
+  the slot-parallel form of a shared-expert score-mixed down whose dedupe form runs 16 K-lanes.
 
 ## Recorded graphs
 

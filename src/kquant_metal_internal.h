@@ -194,14 +194,17 @@ inline int kquant_qmv_fine_default_max_n(const std::string& kquant_type) {
 // The ceilings above were calibrated on a 40-core GPU. A part with fewer
 // cores saturates its grid at a proportionally smaller N, so when
 // KQ_GPU_CORES names the part's core count the ceiling scales with it.
-// Unset, the calibrated value applies on every part (the scaling is not
-// yet measured on a smaller GPU).
+// Unset, the calibrated value applies on a part of 40 cores or fewer (the
+// scaling is not yet measured on a smaller GPU), and a larger part scales.
 constexpr int kq_fine_reference_cores = 40;
 inline int kq_fine_cores_scaled(int n) {
-  if (n == 0 || kq_getenv("KQ_GPU_CORES") == nullptr) {
+  if (n == 0) {
     return n;
   }
   const int cores = gpu_core_count();
+  if (kq_getenv("KQ_GPU_CORES") == nullptr && cores <= kq_tuned_cores) {
+    return n;
+  }
   if (cores <= 0 || cores == kq_fine_reference_cores) {
     return n;
   }

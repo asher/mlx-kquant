@@ -73,6 +73,19 @@ int kq_env_choice(
     const std::vector<std::string>& choices,
     int unset);
 
+// GPU core count (kquant.h).
+int gpu_core_count();
+
+// The core count the launch shapes were tuned on (an M5 Max). A count of
+// threadgroups or simdgroups meant to fill the GPU scales by cores / 40 on
+// a GPU with more cores than that; one with 40 or fewer, or an unknown
+// count, keeps the tuned value. KQ_GPU_CORES sets the count, read live.
+constexpr int kq_tuned_cores = 40;
+inline int64_t kq_fill_scaled(int64_t tuned) {
+  const int cores = gpu_core_count();
+  return cores > kq_tuned_cores ? tuned * cores / kq_tuned_cores : tuned;
+}
+
 // K ceiling of the codec's large-M NAX tile: above it the plain qmm_t
 // runs the BM=64 tile in place of BM=128. 0 = no ceiling.
 int kq_nax_large_max_k(const std::string& kquant_type);

@@ -178,7 +178,10 @@ ENTRY_K = {"q8_0": 2048, "q6_k": 1024}
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize("codec", list(RPS))
-def test_routing(codec, dtype):
+def test_routing(codec, dtype, monkeypatch):
+    # The row bound of gather_qmv_splitk_on at 40 cores.
+    monkeypatch.setenv("KQ_GPU_CORES", "40")
+
     def run(n, k, lever=None, m=1, b=2):
         w = mx.array(np.tile(_row(codec, k), (2, n, 1)))
         x = mx.ones((1, b, m, k), dtype=dtype)

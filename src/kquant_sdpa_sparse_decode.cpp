@@ -162,17 +162,29 @@ void KQSdpaSparseDecode::eval_gpu(
   const int hgroups = (H + hg - 1) / hg;
   const int Hp = hgroups * hg;
   const int key_block = use_nax ? kNaxKeyBlock : kKeyBlock;
+  const int groups = hgroups * B * L;
   int n_splits = splits_;
   if (n_splits <= 0) {
     static const char* env = kq_getenv("KQ_SDPA_SPARSE_SPLITS");
     n_splits = env ? std::atoi(env) : 0;
   }
+  // Past the tuned core count the NAX kernel aims at 1.6 threadgroups a
+  // core, and the tile rounding below keeps the grid at or under that. On
+  // an 80-core M5 Ultra, 2048 selected keys and a 128-key window took 47.3
+  // us at 4 queries in 16 splits (128 threadgroups) against 100.4 in 4,
+  // and a grid of 132 to 144 ran up to 1.45x slower than one of 120 or 128.
+  int64_t nax_cap = 0;
   if (n_splits <= 0) {
-    const int groups = hgroups * B * L;
+    const int cores = gpu_core_count();
+    if (use_nax && cores > kq_tuned_cores) {
+      nax_cap = static_cast<int64_t>(cores) * 8 / 5;
+    }
     // The NAX kernel fans a lone query out over splits; queries enough to
     // fill the GPU take one split each and write the output themselves.
-    n_splits = use_nax ? std::max(1, kNaxGroups / groups)
-                       : (160 + groups - 1) / groups;
+    n_splits = use_nax
+        ? std::max(
+              1, static_cast<int>((nax_cap ? nax_cap : kNaxGroups) / groups))
+        : (160 + groups - 1) / groups;
   }
   n_splits = std::max(1, std::min({n_splits, kMaxSplits, std::max(1, total)}));
   int keys_per_split = (total + n_splits - 1) / n_splits;
@@ -187,7 +199,9 @@ void KQSdpaSparseDecode::eval_gpu(
         key_block,
         (total + n_splits * key_block / 2) / (n_splits * key_block) *
             key_block);
-    while ((total + keys_per_split - 1) / keys_per_split > kMaxSplits) {
+    while ((total + keys_per_split - 1) / keys_per_split > kMaxSplits ||
+           (nax_cap > 0 && keys_per_split < total &&
+            (total + keys_per_split - 1) / keys_per_split * groups > nax_cap)) {
       keys_per_split += key_block;
     }
   } else {

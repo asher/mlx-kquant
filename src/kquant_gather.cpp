@@ -282,8 +282,19 @@ void gather_qmv(
 // between -4% and +4%, the sign changing from run to run. q6_k at K 768 ran
 // 7-14% slower at B 1 and 2 in every run (up to 13% faster at B 4 to 16).
 // Both keep gather_qmv there.
+// Past the tuned core count the row bound is 65536 scaled by cores / 40 and
+// inclusive. On an 80-core M5 Ultra q8_0 groups of 1024 x 4096 took 65.0 us
+// in split-K at 16 groups (16384 rows) against 140.4 in gather_qmv, 126.0
+// against 250.9 at 32 groups, 246.9 against 559.4 at 64 and 489.4 against
+// 1068.3 at 128. q6_k moved under 1% either way.
 bool gather_qmv_splitk_on(bool q6, int K, size_t rows) {
-  return K >= (q6 ? 1024 : 2048) && rows < 16384;
+  if (K < (q6 ? 1024 : 2048)) {
+    return false;
+  }
+  if (gpu_core_count() > kq_tuned_cores) {
+    return rows <= static_cast<size_t>(kq_fill_scaled(65536));
+  }
+  return rows < 16384;
 }
 
 // Gathered M=1 mat-vec through the split-K tile of q6_k or q8_0

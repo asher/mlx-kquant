@@ -273,10 +273,12 @@ All optional; the defaults are right for normal use.
   inline). `KQ_CPU_SPIN_US` sets a spin-before-park window for the pool (default `0` = park).
 - `KQ_CPU_NEON=0` - disable the arm64 NEON int8 GEMV kernels and run the scalar decode-then-dot
   matmul, which is bit-exact (the NEON path is tolerance-level; see [How it works](#how-it-works)).
-- `KQ_GPU_CORES` - opt-in scaling of the per-codec ceiling on N below which the single-row
-  mat-vec takes the fine tiling. The ceilings were calibrated on a 40-core GPU and apply as-is
-  when unset; set it to the part's core count (`kq.gpu_core_count()` reads it from IOKit, 0 in a
-  virtual machine) to scale them by cores/40. `kq.qmv_fine_max_n(codec)` reports the ceiling in effect.
+- `KQ_GPU_CORES` - the GPU core count the decode and verify launches size their grids by (default:
+  the IOKit count, `kq.gpu_core_count()`, 0 in a virtual machine). The launch shapes were tuned on a
+  40-core GPU: past 40 cores the fill targets follow the count, and at 40 or fewer, or an unknown
+  count, they keep the tuned values. The per-codec ceiling on N below which the single-row mat-vec
+  takes the fine tiling scales by cores/40 past 40 cores; on a GPU of 40 or fewer it scales only
+  when this is set. Read live per call. `kq.qmv_fine_max_n(codec)` reports the ceiling in effect.
   `q6_k` takes the fine tiling only where its split-K mat-vec does not run
   ([kernels.md](docs/kernels.md#quantized-matmul-and-moe-gather-fusions)).
 - `KQ_DISABLE_VERIFY_QMV=1` - on Metal, force the plain per-row `qmv` path instead of the

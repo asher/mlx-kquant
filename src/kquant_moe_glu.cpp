@@ -97,11 +97,18 @@ inline const char* kq_moe_nx_setting() {
   }
 }
 
-inline int kq_moe_pick_nx(int64_t rows, int K, bool wide_ok) {
+// Past 40 GPU cores the fill target scales by cores / 40, except for the
+// tuned q6_k and q8_0 loops (codec t), which keep 8192. On an 80-core M5
+// Ultra (E 256, top 8, 4 and 6 tokens) the scaled target moved their GLU
+// gathers to 16 K-lanes for 2 to 8% more time, and the iq3_xxs and iq2_xs
+// ones for 10% and 2 to 5% less.
+inline int
+kq_moe_pick_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
   if (const int v = kq_moe_nx_env()) {
     return v;
   }
-  if (wide_ok && K / 16 >= 32 && (rows * 8) / 64 < 8192) {
+  const int64_t fill = t == "q6_k" || t == "q8_0" ? 8192 : kq_fill_scaled(8192);
+  if (wide_ok && K / 16 >= 32 && (rows * 8) / 64 < fill) {
     return 16;
   }
   return 8;
@@ -224,8 +231,9 @@ inline bool kq_moe_group_mix(int T) {
 }
 
 // K-lanes per row of the grouped kernels, which have 8 and 16.
-inline int kq_moe_group_nx(int64_t rows, int K, bool wide_ok) {
-  const int nx = kq_moe_pick_nx(rows, K, wide_ok);
+inline int
+kq_moe_group_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
+  const int nx = kq_moe_pick_nx(t, rows, K, wide_ok);
   return nx > 16 ? 16 : nx;
 }
 
@@ -287,15 +295,17 @@ inline int kq_moe_pick_sg(const std::string& codec, int N, int nx) {
 // ramp is occupancy-shy); E2E -0.1% pipelined / -0.5% naive, direction
 // consistent across 8 runs x 2 loop regimes x both ABA orders. Default: on
 // when the coarse grid underfills the device (decode-scale launches);
-// prefill-scale grids keep the loop kernel. KQ_MOE_SP=1/0 forces on/off;
-// read live once set so in-process A/Bs can flip arms.
-inline bool kq_moe_sp(int64_t coarse_tgs, int S) {
+// prefill-scale grids keep the loop kernel. Past 40 GPU cores the target
+// scales by cores / 40 where scaled is set (the callers say where not).
+// KQ_MOE_SP=1/0 forces on/off; read live once set so in-process A/Bs can
+// flip arms.
+inline bool kq_moe_sp(int64_t coarse_tgs, int S, bool scaled) {
   if (S < 2 || S > 16) {
     return false; // threadgroup is 64 * S threads; 1024 cap => S <= 16
   }
   static const bool has_env = kq_getenv("KQ_MOE_SP") != nullptr;
   const int v = has_env ? kq_env_flag("KQ_MOE_SP", -1) : -1;
-  return v == -1 ? coarse_tgs < 2048 : v != 0;
+  return v == -1 ? coarse_tgs < (scaled ? kq_fill_scaled(2048) : 2048) : v != 0;
 }
 
 // Threads a slot-parallel launch may use: the pipeline's limit, or a lower
@@ -674,7 +684,7 @@ inline int kq_moe_c32_down_nx() {
 inline bool kq_gather_fine(int64_t coarse_tgs) {
   static const bool has_env = kq_getenv("KQ_GATHER_FINE") != nullptr;
   const int v = has_env ? kq_env_flag("KQ_GATHER_FINE", -1) : -1;
-  return v == -1 ? coarse_tgs < 2048 : v != 0;
+  return v == -1 ? coarse_tgs < kq_fill_scaled(2048) : v != 0;
 }
 
 // The qf kernels (kq_moe_qf.h) run the fused MoE gathers on the tuned
@@ -690,6 +700,17 @@ inline int kq_qf_rps(const std::string& t) {
     return 4;
   }
   return 0;
+}
+
+// Whether the slot-parallel downs of codec t take the fill target scaled by
+// cores / 40 past 40 GPU cores (kq_moe_sp). The 32-weight block codecs, whose
+// qf loops run 4 rows a simdgroup, keep the 40-core target: on an 80-core
+// M5 Ultra the scaled one moved the q4_0 downs to the slot-parallel kernels
+// for 2 to 4% more time on the qf loops and 1 to 9% more on the Ext kernels
+// (KQ_MOE_QF=0), at E 256 top 8 with 3 and 4 tokens and at E 6 of 8192 x
+// 256 with 2. The 2-row q4_k and iq4_xs qf loops took 2 to 7% less.
+inline bool kq_moe_sp_scales(const std::string& t) {
+  return kq_qf_rps(t) != 4;
 }
 
 // A qf codec takes the qf kernels at every T, so a row's routed output
@@ -1045,12 +1066,14 @@ inline void kq_gather_qmv_mix_grp_gpu(
 
 // Slot-parallel or loop form of a qf score-mixed down, by the same rule as
 // the Ext forms (kq_moe_sp, KQ_MOE_MIX_FORM=loop|sp). loop_first keeps the
-// loop kernel unless a lever forces the slot-parallel one.
+// loop kernel unless a lever forces the slot-parallel one. rps 4 keeps the
+// 40-core target past 40 cores (kq_moe_sp_scales).
 inline bool
 kq_qf_mix_sp(int T, int N, int rps, int S, bool loop_first = false) {
   return kq_moe_mix_form(
-             kq_moe_sp((int64_t)T * (N / (2 * rps)), S), false, !loop_first) ==
-      KQ_MIX_SP;
+             kq_moe_sp((int64_t)T * (N / (2 * rps)), S, rps != 4),
+             false,
+             !loop_first) == KQ_MIX_SP;
 }
 
 // The no-shared-expert qf down of q4_0, q4_1 and nvfp4 runs faster in the
@@ -1275,7 +1298,8 @@ void KQuantMoEGLUKQ::eval_gpu(
       : KQ_GRP_NONE;
   if (gform != KQ_GRP_NONE) {
     const bool gqf = gform == KQ_GRP_QF;
-    const int nx = gqf ? 8 : kq_moe_group_nx((int64_t)N * R * T, K, true);
+    const int nx =
+        gqf ? 8 : kq_moe_group_nx(kquant_type_, (int64_t)N * R * T, K, true);
     // swiglu_oai and situ ride the silu kernels, with alpha bound.
     const bool galpha = (out_scale_bits_ & KQ_MOE_GLU_ALPHA) != 0;
     const std::string kname = "kq_" + kq_moe_group_stem(gform, kt, "") +
@@ -1325,7 +1349,7 @@ void KQuantMoEGLUKQ::eval_gpu(
       kq_moe_c32_glu(kquant_type_, up_type_, T);
   const int nx = qf || use_half ? 8
       : c32                     ? kq_moe_c32_nx()
-                                : kq_moe_pick_nx((int64_t)N * R * T, K, !c64);
+            : kq_moe_pick_nx(kquant_type_, (int64_t)N * R * T, K, !c64);
   std::string stem = qf ? kt + "_qf" : kq_gather_stem_nx(kt, K, nx);
   if (dd && (stem == "q6_k" || stem == "q8_0")) {
     stem += "_ext"; // the dedupe kernels are Ext-only
@@ -1419,7 +1443,7 @@ void KQuantGatherQMVKQ::eval_gpu(
   const bool c32 = !qf && !biased && !use_half && kq_moe_c32(kquant_type_, T);
   const int nx = qf || use_half ? 8
       : c32                     ? kq_moe_c32_down_nx()
-                                : kq_moe_pick_nx((int64_t)N * R * T, K, false);
+            : kq_moe_pick_nx(kquant_type_, (int64_t)N * R * T, K, false);
   const std::string stem =
       qf ? kquant_type_ + "_qf" : kq_gather_stem_nx(kquant_type_, K, nx);
   // Fine tiling is instantiated only on the tuned q6_k/q8_0 kernels; the Ext
@@ -1511,8 +1535,9 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
     // instantiations, generic float path, one launch shape for any T.
     const bool grp2 = !kq_moe_c64_grp_off(kt) && kq_moe_group_glu(T) &&
         !kq_moe_half(kquant_type_, K);
-    const int nx = grp2 ? kq_moe_group_nx((int64_t)N * (R + NS) * T, K, true)
-                        : kq_moe_pick_nx((int64_t)N * (R + NS) * T, K, !c64);
+    const int nx = grp2
+        ? kq_moe_group_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, true)
+        : kq_moe_pick_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, !c64);
     const std::string kname = "kq_" + kquant_type_ + "_sx2_" + shexp_type_ +
         "_" + shexp_up_type_ + "_moe_glu_gather_shexp_" +
         (grp2 ? "grp_silu" : "silu") + kq_nx_suffix(nx) + "_" +
@@ -1561,9 +1586,9 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
   const bool c32 = !grp && !qf && !use_half && !dd &&
       kq_moe_c32_glu(kquant_type_, up_type_, T);
   const int nx = qf || use_half ? 8
-      : grp ? kq_moe_group_nx((int64_t)N * (R + NS) * T, K, true)
+      : grp ? kq_moe_group_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, true)
       : c32 ? kq_moe_c32_nx()
-            : kq_moe_pick_nx((int64_t)N * (R + NS) * T, K, !c64);
+            : kq_moe_pick_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, !c64);
   // The qf kernels always carry the shared codec in the name, and so do
   // the grouped ones.
   std::string stem = grp  ? kq_moe_group_stem(gform, kt, shexp_type_)
@@ -1771,12 +1796,20 @@ void KQuantGatherQMVMixKQ::eval_gpu(
   // 16-weight step.
   const bool c32 = !use_half && kq_moe_c32(kquant_type_, T) &&
       kq_moe_c32_shexp_ok(kquant_type_, shexp_type_);
-  const int nx_one = c32
-      ? kq_moe_c32_down_nx()
-      : kq_moe_pick_nx(
-            (int64_t)N * T, K, kq_moe_mix_ns_wide(kquant_type_, T, K));
+  const int nx_one = c32 ? kq_moe_c32_down_nx()
+                         : kq_moe_pick_nx(
+                               kquant_type_,
+                               (int64_t)N * T,
+                               K,
+                               kq_moe_mix_ns_wide(kquant_type_, T, K));
+  // Under 4 tokens a codec whose dedupe form widens keeps the 40-core
+  // target on more cores: on an 80-core M5 Ultra the iq3_xxs mix with a
+  // q6_k shared expert took 4% more time slot-parallel than in the 16-lane
+  // dedupe form at 3 tokens, and 4% less at 4 (E 256, top 8).
+  const bool sp_scaled = kq_moe_sp_scales(kquant_type_) &&
+      !(dd_ok && T < 4 && kq_moe_mix_ns_wide(kquant_type_, 2, K));
   const bool sp_ok = !use_half && sp_stem != "q6_k" && sp_stem != "q8_0" &&
-      nx_one == 8 && kq_moe_sp((int64_t)T * (N / 8), S);
+      nx_one == 8 && kq_moe_sp((int64_t)T * (N / 8), S, sp_scaled);
   const int form = kq_moe_mix_form(sp_ok, dd_ok);
   if (form == KQ_MIX_SP) {
     const std::string kname = "kq_" + sp_stem + "_gather_qmv_mix_sp_" +
@@ -1815,7 +1848,10 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     // The pair launch serves two rows per grid step, so the width pick
     // sees a two-row step whatever the block width.
     const int nx = kq_moe_pick_nx(
-        (int64_t)N * T, K, kq_moe_mix_ns_wide(kquant_type_, 2, K));
+        kquant_type_,
+        (int64_t)N * T,
+        K,
+        kq_moe_mix_ns_wide(kquant_type_, 2, K));
     std::string stem = shexp_type_ == kquant_type_
         ? kq_gather_stem_nx(kquant_type_, K, nx)
         : kquant_type_ + "_sx_" + shexp_type_;
@@ -1927,19 +1963,22 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
       kq_moe_dedup(T, KQ_DD_MAX_T);
   const bool c32_ok = !qf && kq_moe_c32(kquant_type_, T);
   const bool sp_ok =
-      (c32_ok
-           ? kq_moe_c32_down_nx()
-           : kq_moe_pick_nx(
-                 (int64_t)N * T, K, kq_moe_mix_ns_wide(kquant_type_, T, K))) ==
-          8 &&
-      kq_moe_sp((int64_t)T * (N / 8), S);
+      (c32_ok ? kq_moe_c32_down_nx()
+              : kq_moe_pick_nx(
+                    kquant_type_,
+                    (int64_t)N * T,
+                    K,
+                    kq_moe_mix_ns_wide(kquant_type_, T, K))) == 8 &&
+      kq_moe_sp((int64_t)T * (N / 8), S, kq_moe_sp_scales(kquant_type_));
   const bool dd = kq_moe_mix_form(sp_ok, dd_ok) == KQ_MIX_DD;
   // c32 serves the loop and slot-parallel forms, not the dedupe form.
   const bool c32 = c32_ok && !dd;
-  const int nx = c32
-      ? kq_moe_c32_down_nx()
-      : kq_moe_pick_nx(
-            (int64_t)N * T, K, kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K));
+  const int nx = c32 ? kq_moe_c32_down_nx()
+                     : kq_moe_pick_nx(
+                           kquant_type_,
+                           (int64_t)N * T,
+                           K,
+                           kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K));
   // Ids that name no expert (absent_) skip the tile and grouped kernels.
   const int gform =
       !absent_ && !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)
@@ -2022,7 +2061,8 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
         inputs,
         out_scale_bits_);
   } else {
-    bool sp = nx == 8 && kq_moe_sp((int64_t)T * (N / 8), S) &&
+    bool sp = nx == 8 &&
+        kq_moe_sp((int64_t)T * (N / 8), S, kq_moe_sp_scales(kquant_type_)) &&
         kq_moe_mix_form(true, false) == KQ_MIX_SP;
     auto ns_name = [&](bool slot_parallel) {
       return "kq_" + kquant_type_ + "_gather_qmv_mix_ns" +
