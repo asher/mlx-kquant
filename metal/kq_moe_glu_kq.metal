@@ -172,13 +172,14 @@ instantiate_kq_ext_sx_mix(q2_0, KqQ2_0Ext, iq4_nl, KqIq4_nlExt, kq_x16)
       "kq_" stem "_gather_qmv_mix_sp_c32_" #type,                             \
       kq_ext_gather_qmv_mix_sp, type, traits, straits, 8, true)
 
-#define instantiate_kq_ext_c32_type(codec, traits, type)                      \
+// The dense mat-vecs (kq_<codec>_qmv_c32) take qtraits, the gathers traits.
+#define instantiate_kq_ext_c32_type(codec, traits, qtraits, type)             \
   instantiate_kq_ext_c32_nx(codec, traits, type, 8, "")                        \
   instantiate_kq_ext_c32_nx(codec, traits, type, 16, "_nx16")                  \
   instantiate_kernel(                                                         \
-      "kq_" #codec "_qmv_c32_" #type, kq_ext_qmv_c32, type, traits, 8)         \
+      "kq_" #codec "_qmv_c32_" #type, kq_ext_qmv_c32, type, qtraits, 8)         \
   instantiate_kernel(                                                         \
-      "kq_" #codec "_qmv_c32_nx16_" #type, kq_ext_qmv_c32, type, traits, 16)   \
+      "kq_" #codec "_qmv_c32_nx16_" #type, kq_ext_qmv_c32, type, qtraits, 16)   \
   instantiate_kernel(                                                         \
       "kq_" #codec "_gather_qmv_mix_ns_c32_" #type,                           \
       kq_ext_gather_qmv_mix_ns, type, traits, 8, true)                         \
@@ -193,16 +194,16 @@ instantiate_kq_ext_sx_mix(q2_0, KqQ2_0Ext, iq4_nl, KqIq4_nlExt, kq_x16)
   instantiate_kq_ext_c32_sx(#codec "_sx_q6_k", traits, KqQ6_KExt, type)        \
   instantiate_kq_ext_c32_sx(#codec "_sx_q8_0", traits, KqQ8_0Ext, type)
 
-#define instantiate_kq_ext_c32(codec, traits)                                 \
-  instantiate_kq_ext_c32_type(codec, traits, kq_x16)
+#define instantiate_kq_ext_c32(codec, traits, qtraits)                        \
+  instantiate_kq_ext_c32_type(codec, traits, qtraits, kq_x16)
 
-instantiate_kq_ext_c32(iq2_s, KqIq2_sExt)
-instantiate_kq_ext_c32(iq2_xxs, KqIq2_xxsExt)
-instantiate_kq_ext_c32(iq2_xs, KqIq2_xsExt)
-instantiate_kq_ext_c32(iq3_xxs, KqIq3_xxsExt)
-instantiate_kq_ext_c32(iq3_s, KqIq3_sExt)
-instantiate_kq_ext_c32(iq1_s, KqIq1_sExt)
-instantiate_kq_ext_c32(iq1_m, KqIq1_mExt)
+instantiate_kq_ext_c32(iq2_s, KqIq2_sExt, KqIq2_sExt)
+instantiate_kq_ext_c32(iq2_xxs, KqIq2_xxsC32Ext, KqIq2_xxsExt)
+instantiate_kq_ext_c32(iq2_xs, KqIq2_xsExt, KqIq2_xsExt)
+instantiate_kq_ext_c32(iq3_xxs, KqIq3_xxsExt, KqIq3_xxsExt)
+instantiate_kq_ext_c32(iq3_s, KqIq3_sExt, KqIq3_sExt)
+instantiate_kq_ext_c32(iq1_s, KqIq1_sExt, KqIq1_sExt)
+instantiate_kq_ext_c32(iq1_m, KqIq1_mExt, KqIq1_mExt)
 
 // The one-row quantized_matmul of stq1_0 on the row step of its gathers,
 // which for stq1_0 is the 64-weight span (KqExtC64).

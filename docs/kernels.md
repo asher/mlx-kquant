@@ -1379,6 +1379,14 @@ a cheaper lookup. Two other grid sources gave no gain. A 64-bit grid in a device
 constant table. A 2-bit code table, in threadgroup memory or in a device buffer, was about 20%
 slower.
 
+The `iq2_xxs` c32 gathers apply signs from a staged table: each sign pattern is held as byte masks
+in threadgroup memory (1 KB), 0xFF where the weight is negative, and four signed grid values come
+from one xor and one add on the packed grid bytes. Outputs are bit-equal to the sign-bit step. On
+the M5 Ultra at one row, the gate/up gather took 2.9% less time, the shared-expert GLU 2.2% less,
+the plain gather 2.4% less and the score-mixed down 1.8% less. The dense `qmv_c32` mat-vec and
+the kernels at 2 rows and more keep the sign-bit step, where the larger threadgroup table cost more
+than it saved.
+
 ### Skip rows a verify does not keep
 
 A speculative verify runs the whole draft block, but a round may only use its first rows. Mark the

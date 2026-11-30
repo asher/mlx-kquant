@@ -5728,6 +5728,122 @@ struct KqTgLutsH<KqIq2_xxsExt> {
   }
 };
 
+// IQ2_XXS in the c32 MoE gathers (t = 1 by default): the same blocks and
+// tables, plus the 128 sign patterns staged as u64 byte masks (0xFF where
+// the weight is negative), so the 32-weight step signs four grid bytes with
+// one xor and add and converts them once. The dense c32 mat-vec and the
+// other kernels keep KqIq2_xxsExt: there the 1 KB more of threadgroup
+// memory cost more than the decode saves.
+struct KqIq2_xxsC32Ext {
+  MLX_MTL_CONST int superblock = KqIq2_xxsExt::superblock;
+  MLX_MTL_CONST int block_bytes = KqIq2_xxsExt::block_bytes;
+  static METAL_FUNC void
+  deq_chunk16(const device uint8_t* block, short il, thread float4x4& reg) {
+    KqIq2_xxsExt::deq_chunk16(block, il, reg);
+  }
+};
+
+template <>
+struct KqExtDeq<KqIq2_xxsC32Ext> {
+  static METAL_FUNC void deq_chunk16s(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      thread float& scale) {
+    KqExtDeq<KqIq2_xxsExt>::deq_chunk16s(block, il, reg, scale);
+  }
+};
+
+template <>
+struct KqTgLutsH<KqIq2_xxsC32Ext> {
+  typedef KqTgLutsH<KqIq2_xxsExt> B;
+  MLX_MTL_CONST bool has_half = B::has_half;
+  MLX_MTL_CONST int bytes = B::bytes;
+  static METAL_FUNC void
+  stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
+    B::stage(dst, lin, n_threads);
+  }
+  static METAL_FUNC void deq_chunk16h(
+      const device uint8_t* block,
+      short il,
+      thread half4x4& reg,
+      const threadgroup uint8_t* luts,
+      thread float& scale) {
+    B::deq_chunk16h(block, il, reg, luts, scale);
+  }
+};
+
+template <>
+struct KqTgLuts<KqIq2_xxsC32Ext> {
+  typedef KqTgLuts<KqIq2_xxsExt> B;
+  // u64 grid[256] | ksigns[128] | u64 byte masks[128]
+  MLX_MTL_CONST int bytes = 2048 + 128 + 1024;
+  static METAL_FUNC void
+  stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
+    B::stage(dst, lin, n_threads);
+    threadgroup uint32_t* m32 =
+        reinterpret_cast<threadgroup uint32_t*>(dst + 2048 + 128);
+    for (int i = lin; i < 256; i += n_threads) {
+      const uint b = ksigns_iq2xs[i >> 1] >> (4 * (i & 1));
+      m32[i] = ((b & 1) ? 0xFFu : 0u) | ((b & 2) ? 0xFF00u : 0u) |
+          ((b & 4) ? 0xFF0000u : 0u) | ((b & 8) ? 0xFF000000u : 0u);
+    }
+  }
+  static METAL_FUNC void deq_chunk16s(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      const threadgroup uint8_t* luts,
+      thread float& scale) {
+    B::deq_chunk16s(block, il, reg, luts, scale);
+  }
+  static METAL_FUNC void deq_chunk16(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      const threadgroup uint8_t* luts) {
+    B::deq_chunk16(block, il, reg, luts);
+  }
+};
+
+// Four grid bytes g (each 1 to 127) signed by byte mask m, as floats: a
+// masked byte is (g ^ 0xFF) + 1 = 256 - g, which carries into no other byte.
+METAL_FUNC float4 kq_grid_masked4(uint g, uint m) {
+  return float4(as_type<char4>((g ^ m) + (m & 0x01010101u)));
+}
+
+template <>
+struct KqExtC32<KqIq2_xxsC32Ext> {
+  MLX_MTL_CONST bool ok = true;
+  static METAL_FUNC float2 deq_group32s(
+      const device uint8_t* block,
+      short ib32,
+      thread float4x4& r0,
+      thread float4x4& r1,
+      const threadgroup uint8_t* luts) {
+    const threadgroup uint2* grid =
+        reinterpret_cast<const threadgroup uint2*>(luts);
+    const threadgroup uint2* masks =
+        reinterpret_cast<const threadgroup uint2*>(luts + 2048 + 128);
+    const float d = float(*(const device half*)block);
+    const device ushort* qp =
+        (const device ushort*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint q01 = qp[0];
+    const uint q23 = qp[1];
+    const uint sb = uint(qp[2]) | (uint(qp[3]) << 16);
+    const uint qi[4] = {q01 & 0xFF, q01 >> 8, q23 & 0xFF, q23 >> 8};
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint2 g = grid[qi[l]];
+      const uint2 m = masks[(sb >> (7 * l)) & 127];
+      thread float4x4& r = l < 2 ? r0 : r1;
+      r[2 * (l & 1)] = kq_grid_masked4(g.x, m.x);
+      r[2 * (l & 1) + 1] = kq_grid_masked4(g.y, m.y);
+    }
+    return float2(d * (0.5f + float(sb >> 28)) * 0.25f);
+  }
+};
+
 template <>
 struct KqTgLutsH<KqIq3_xxsExt> {
   MLX_MTL_CONST bool has_half = true;
