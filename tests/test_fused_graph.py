@@ -9,6 +9,10 @@ a dtype round trip and a residual between them, at 1 and 8 rows.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 
 import mlx.core as mx
@@ -664,6 +668,19 @@ def _cfg_conv():
 def test_direct_follows_an_mlx_config_change(
     key, default, other, graph, name, lever_cache
 ):
+    if key == _PAD_KEY:
+        # mlx stores the first value it reads for this key, from a default
+        # that depends on the call: a fresh process keeps that out of this
+        # one.
+        _in_child(
+            f"t._follow_config({key!r}, {default}, {other}, t.{graph.__name__},"
+            f" {name!r})"
+        )
+        return
+    _follow_config(key, default, other, graph, name)
+
+
+def _follow_config(key, default, other, graph, name):
     build, inputs_of, kw = graph()
     was = mx.config.get(key, default)
     ins = inputs_of(0)
@@ -680,6 +697,30 @@ def test_direct_follows_an_mlx_config_change(
     finally:
         mx.config.update(key, was)
         kq.fuse_release(handle)
+
+
+_PAD_KEY = "MLX_SDPA_PAD_HEAD_DIM"
+
+
+def _in_child(code):
+    """stdout of `code` run in a fresh process, with this module as t and
+    the lever cache on, for mlx config a run would leave stored here."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    prelude = (
+        f"import sys; sys.path.insert(0, {here!r})\n"
+        "import json\nimport mlx.core as mx\nimport mlx_kquant as kq\n"
+        "import test_fused_graph as t\nkq.env_cache(True)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != _PAD_KEY}
+    r = subprocess.run(
+        [sys.executable, "-c", prelude + textwrap.dedent(code)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    return r.stdout
 
 
 @metal
