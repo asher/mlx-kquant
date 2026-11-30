@@ -240,9 +240,10 @@ padding at 1 or 9. On a build that zeroed only the GEMM padding,
 
 - Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 had no `mx.config`: it read the
   environment variable on each call (`env::get_var`) with the same default, and stored nothing.
-- Affected: `mx.fast.scaled_dot_product_attention` for full attention (more than 8 queries) of
-  head dim 72 or 80 in float16 or bfloat16 on a NAX GPU with no logsumexp output, in a process
-  that has not set the key, by the environment or `mx.config.update`.
+- Affected: `mx.fast.scaled_dot_product_attention` calls that run on mlx's fused full-attention
+  kernel (`sdpa_full_self_attention_metal`, more than 8 queries) with head dim 72 or 80 in float16
+  or bfloat16 on a NAX GPU and no logsumexp output, in a process that has not set the key, by the
+  environment or `mx.config.update`. Only those calls read the key.
 - What goes wrong: such a call pads the head dim to 96 to reach the NAX kernel when the key reads 1.
   It reads the key with `config::get` and a default of its own: 1 for a long unmasked call (512
   queries and 512 keys or more, no causal or array mask, no sinks), 0 for any other. The source
@@ -252,8 +253,10 @@ padding at 1 or 9. On a build that zeroed only the GEMM padding,
   and the bits then depend on which call came first. The added lanes are zero and the scale is
   kept, so either way the attention is right.
 - Not affected: a process that sets the key, which reads that value at every call; head dims other
-  than 72 and 80, float32, GPUs without NAX, calls with a logsumexp output, and calls of 8 queries
-  or fewer, none of which read the key.
+  than 72 and 80, float32, GPUs without NAX, calls with a logsumexp output, calls of 8 queries or
+  fewer, and calls mlx composes from other ops instead of the fused kernel (a causal or windowed
+  call with more queries than keys, a value head dim unlike the query's, a CPU stream), none of
+  which read the key.
 
 Smallest repro (a NAX GPU, the key unset):
 
@@ -268,10 +271,13 @@ mx.eval(mx.fast.scaled_dot_product_attention(q, k, v, scale=80**-0.5))
 print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a long call now reads 0, not its default 1
 ```
 
-- Guard: none, as no result is wrong. A direct replay of `fuse_graph` reads the key for each such
+- Guard: none, as no result is wrong. A direct record of `fuse_graph` reads the key for each such
   attention node with the default mlx 0.32.5 passes there (`sdpa_pad_default` in
-  `src/kquant_fused_graph.cpp`), so its read stores what mlx's own read of that node would, and the
-  replay runs the kernel a plain run of the graph runs.
+  `src/kquant_fused_graph.cpp`), so the replay runs the kernel a plain run of the graph runs. Those
+  reads go through `config::get` and store the key too: `direct_config` runs when the output of a
+  `fused_call` is evaluated, before the record runs and again after a recording, and in
+  `fused_direct_info`, `fused_bind` and `bound_call`. One of them can be the first read of the
+  process. It stores the value mlx's own read of that node would store; only the moment differs.
 - Test: `test_mlx_keeps_the_first_default_of_the_sdpa_pad_key` in `tests/test_fused_graph.py`. In a
   fresh process it runs a short call first, or a long one, and reads the key back with either
   default: 0 after the short call, 1 after the long one.
