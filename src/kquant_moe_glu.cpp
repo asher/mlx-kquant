@@ -97,6 +97,14 @@ inline const char* kq_moe_nx_setting() {
   }
 }
 
+// The K-lanes pick's fill target on 40 cores or fewer, in threadgroups of
+// 8 rows, and whether a gather of `rows` output rows stays under `fill` of
+// them at 16 K-lanes.
+constexpr int64_t kq_moe_nx_fill = 8192;
+inline bool kq_moe_nx16_fits(int64_t rows, int64_t fill) {
+  return (rows * 8) / 64 < fill;
+}
+
 // Past 40 GPU cores the fill target scales by cores / 40, except for the
 // tuned q6_k and q8_0 loops (codec t), which keep 8192. On an 80-core M5
 // Ultra (E 256, top 8, 4 and 6 tokens) the scaled target moved their GLU
@@ -107,8 +115,10 @@ kq_moe_pick_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
   if (const int v = kq_moe_nx_env()) {
     return v;
   }
-  const int64_t fill = t == "q6_k" || t == "q8_0" ? 8192 : kq_fill_scaled(8192);
-  if (wide_ok && K / 16 >= 32 && (rows * 8) / 64 < fill) {
+  const int64_t fill = t == "q6_k" || t == "q8_0"
+      ? kq_moe_nx_fill
+      : kq_fill_scaled(kq_moe_nx_fill);
+  if (wide_ok && K / 16 >= 32 && kq_moe_nx16_fits(rows, fill)) {
     return 16;
   }
   return 8;
@@ -240,10 +250,12 @@ kq_moe_group_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
 // K-lanes per row of a GLU gather of T tokens: kq_moe_group_nx for the
 // grouped form (grp), else kq_moe_pick_nx. Past the tuned core count the
 // iq2_xxs gathers keep the 40-core target at 4 tokens and take 16 lanes in
-// the grouped form at 8. On an 80-core M5 Ultra (E 256, top 8, K 6144, N
-// 2048, with and without a q6_k shared expert) the 40-core pick of 8 lanes
-// took 0.7-0.8% less time than 16 at 4 tokens, and 16 lanes 0.7% and 5.0%
-// less than 8 at 8. KQ_MOE_NX overrides both.
+// the grouped form at 8 while the grid stays under twice the scaled target
+// (larger grids keep the pick, as no larger shape was measured). On an
+// 80-core M5 Ultra (E 256, top 8, K 6144, N 2048, with and without a q6_k
+// shared expert) the 40-core pick of 8 lanes took 0.7-0.8% less time than
+// 16 at 4 tokens, and 16 lanes 0.7% and 5.0% less than 8 at 8. KQ_MOE_NX
+// overrides both.
 inline int kq_moe_glu_nx(
     const std::string& t,
     int T,
@@ -258,9 +270,13 @@ inline int kq_moe_glu_nx(
     return nx;
   }
   if (T == 4) {
-    return (rows * 8) / 64 < 8192 ? 16 : 8;
+    return kq_moe_nx16_fits(rows, kq_moe_nx_fill) ? 16 : 8;
   }
-  return T == 8 && grp ? 16 : nx;
+  if (T == 8 && grp &&
+      kq_moe_nx16_fits(rows, 2 * kq_fill_scaled(kq_moe_nx_fill))) {
+    return 16;
+  }
+  return nx;
 }
 
 inline const char* kq_nx_suffix(int nx) {
