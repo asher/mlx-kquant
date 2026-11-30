@@ -430,8 +430,10 @@ Tuning levers (defaults are right for normal use):
   row. `0` restores `gather_qmv`, `1` takes split-K at any K that 256 divides, and unset follows
   the K and row-count rule above. `KQ_QMV_SPLITK` and `KQ_QMV_FINE` do not change it. Read live
   per call.
-- `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at one activation row and
-  a K under 256. `0` restores `gather_qmv`. Read live per call.
+- `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at a K under 256: one
+  activation row on every GPU, and 2 to 8 rows on a GPU of more than 40 cores (`KQ_GPU_CORES`
+  sets the count), reading each weight once for all rows. `0` restores `gather_qmv`, `1` takes
+  the kernel at 1 to 8 rows on any GPU. Read live per call.
 - `KQ_QMV_SPLITK` - the `q6_k` and `q8_0` split-K kernels for one activation row. `0` restores
   the per-row kernels, as does a set `KQ_QMV_FINE`, so a tiling A/B keeps measuring the tiling it
   names. A lever that forces another route at one row, such as `KQ_VERIFY_NAX=1`, takes

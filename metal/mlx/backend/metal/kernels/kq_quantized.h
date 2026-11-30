@@ -3541,13 +3541,16 @@ KQUANT_DEFINE_GATHER_QMV_SPLITK(
 
 #undef KQUANT_DEFINE_GATHER_QMV_SPLITK
 
-// Row-per-thread gathered M=1 mat-vec for q8_0: lane simd_lid of simdgroup
+// Row-per-thread gathered mat-vec for q8_0: lane simd_lid of simdgroup
 // simd_gid in threadgroup tid.y folds output row tid.y * 64 + simd_gid * 32 +
-// simd_lid of batch entry tid.z, whole. The tiled kernels spread a row's K
+// simd_lid of batch entry tid.z, whole, for each of the entry's M activation
+// rows (at most KQ_GATHER_ROWS_MAX_M). The tiled kernels spread a row's K
 // over the 32 lanes, eight weights a lane, so a row under 256 weights leaves
 // lanes idle and still pays the sum across them; here every lane has a row.
-// The host takes it at M == 1 for a K under 256 that 32 divides
-// (gather_qmv_rows in src/kquant_gather.cpp).
+// A weight block is read once for all M rows, and each row's sum runs in the
+// same order at every M. The host takes it for a K under 256 that 32
+// divides (gather_qmv_rows in src/kquant_gather.cpp).
+#define KQ_GATHER_ROWS_MAX_M 8
 template <typename T, int group_size, int bits>
 [[kernel]] void kq_q8_0_gather_qmv_rows(
     const device uint8_t* w,
@@ -3575,13 +3578,14 @@ template <typename T, int group_size, int bits>
   static_assert(
       group_size == KQ_Q8_0_GROUP, "Q8_0 kernel requires group_size=32");
   static_assert(bits == 8, "Q8_0 kernel requires bits=8");
+  const int M = x_shape[x_batch_ndims];
   kq_adjust_matrix_offsets<T>(
       x,
       w,
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size,
+      out_vec_size * M,
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -3599,19 +3603,35 @@ template <typename T, int group_size, int bits>
   }
   const int row_bytes = in_vec_size * KQ_Q8_0_BLOCK_BYTES / KQ_Q8_0_GROUP;
   const device uint8_t* block = w + static_cast<int64_t>(row) * row_bytes;
-  float acc = 0;
+  float acc[KQ_GATHER_ROWS_MAX_M] = {0};
   for (int k = 0; k < in_vec_size; k += KQ_Q8_0_GROUP) {
     const float d = kq_q8_0_d(block);
     const device int8_t* q = kq_q8_0_q_ptr(block);
-    float part = 0;
+    float qf[KQ_Q8_0_GROUP];
 #pragma unroll
     for (int i = 0; i < KQ_Q8_0_GROUP; i++) {
-      part += float(x[k + i]) * float(q[i]);
+      qf[i] = float(q[i]);
     }
-    acc += d * part;
+#pragma unroll
+    for (int m = 0; m < KQ_GATHER_ROWS_MAX_M; m++) {
+      if (m < M) {
+        const device T* xm = x + m * in_vec_size + k;
+        float part = 0;
+#pragma unroll
+        for (int i = 0; i < KQ_Q8_0_GROUP; i++) {
+          part += float(xm[i]) * qf[i];
+        }
+        acc[m] += d * part;
+      }
+    }
     block += KQ_Q8_0_BLOCK_BYTES;
   }
-  y[row] = static_cast<T>(acc);
+#pragma unroll
+  for (int m = 0; m < KQ_GATHER_ROWS_MAX_M; m++) {
+    if (m < M) {
+      y[m * out_vec_size + row] = static_cast<T>(acc[m]);
+    }
+  }
 }
 
 // Sorted-rhs gather GEMM (ALU/steel path), the non-NAX counterpart of

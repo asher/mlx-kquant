@@ -95,9 +95,9 @@ def _down(codec, t):
     return lambda: kq.gather_qmv_mix_ns_kq(x, w, codec, i, sc)
 
 
-def _per_head(codec, heads, n, k):
+def _per_head(codec, heads, n, k, m=1):
     w = _wire(codec, heads, n, k, seed=7)
-    x = _act(1, heads, 1, k)
+    x = _act(1, heads, m, k)
     r = mx.arange(heads, dtype=mx.uint32).reshape(1, heads)
     return lambda: kq.gather_qmm(x, w, Z1, codec, lhs_indices=r, rhs_indices=r)
 
@@ -152,6 +152,10 @@ OPS = {
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
     "per_head_q8_0_h16_n1024_k4096": (lambda: _per_head("q8_0", 16, 1024, 4096), False),
     "per_head_q8_0_h8_n4096_k2048": (lambda: _per_head("q8_0", 8, 4096, 2048), False),
+    "per_head_q8_0_h64_n512_k192_m4": (
+        lambda: _per_head("q8_0", 64, 512, 192, 4),
+        False,
+    ),
     "gqa128_kv8_h32_k2048": (lambda: _gqa(128, 8, 32, 2048), False),
     "gqa128_kv8_h32_k32768": (lambda: _gqa(128, 8, 32, 32768), False),
     "gqa128_kv2_h16_k32768": (lambda: _gqa(128, 2, 16, 32768), False),
@@ -410,6 +414,20 @@ PINS = {
                 "kquant_q8_0_gather_qmv_splitk_bfloat16_t_gs_32_b_8",
                 "groups 1x2048x8 by 32x8x1",
             ]
+        ],
+    },
+    "per_head_q8_0_h64_n512_k192_m4": {
+        "40": [
+            [
+                "kquant_q8_0_gather_qmv_bfloat16_t_gs_32_b_8",
+                "groups 4x64x64 by 32x2x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_gather_qmv_rows_bfloat16_t_gs_32_b_8",
+                "groups 1x8x64 by 32x2x1",
+            ],
         ],
     },
     "qmv_nvfp4_n2560_k4096": {
