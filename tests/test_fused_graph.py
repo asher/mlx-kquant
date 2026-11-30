@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 
 import mlx.core as mx
 import numpy as np
@@ -844,32 +845,48 @@ def test_bound_replays_follow_an_mlx_config_change(lever_cache):
 @metal
 def test_programs_dropped_at_config_switches_leave_the_pool(lever_cache):
     # A record called by turns under two configs learns again at each
-    # switch. The program each switch drops leaves the buffer pool its
-    # replays used, so the pool holds no more than the live one.
+    # switch, and its first replay after that misses in the buffer pool of
+    # its thread and stream. A miss drops the entries of the programs
+    # dropped since, so the pool holds the live program and at most the one
+    # just dropped.
     from mlx_kquant._ext import _direct_pool_programs
 
     s = mx.new_stream(mx.gpu)
     build, inputs_of, _ = _cfg_matmul()
     was = mx.config.get("MLX_ENABLE_TF32", 1)
+
+    def learn(handle, first):
+        # A recording, then a replay.
+        for seed in (first, first + 1):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        assert kq.fused_direct_info(handle)["replays"] == 1
+        mx.synchronize(s)
+
     with mx.stream(s):
         ins = inputs_of(0)
         handle = kq.fuse_graph(ins, build(*ins), direct=True)
+        other = kq.fuse_graph(ins, build(*ins), direct=True)
     try:
         with mx.stream(s):
             for turn in range(8):
                 mx.config.update("MLX_ENABLE_TF32", turn % 2)
-                # A recording, then a replay.
-                for seed in (2 * turn + 1, 2 * turn + 2):
-                    again = inputs_of(seed)
-                    assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
-                assert kq.fused_direct_info(handle)["replays"] == 1
-                mx.synchronize(s)
-        assert _direct_pool_programs(s) <= 2
+                learn(handle, 2 * turn + 1)
+                assert _direct_pool_programs(s)[0] <= 2, turn
+            kq.fuse_release(handle)
+            # Metal's completion handler of the last replay holds its
+            # program until it has run.
+            deadline = time.monotonic() + 10
+            while _direct_pool_programs(s)[1] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert _direct_pool_programs(s)[1] == 0
+            # The next miss in the pool drops the released program's entry.
+            learn(other, 30)
+            assert _direct_pool_programs(s) == (1, 1)
     finally:
         mx.config.update("MLX_ENABLE_TF32", was)
         kq.fuse_release(handle)
-    mx.synchronize(s)
-    assert _direct_pool_programs(s) == 0
+        kq.fuse_release(other)
 
 
 @metal

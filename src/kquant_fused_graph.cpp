@@ -416,8 +416,6 @@ struct DirectTrace {
   int refuse_node{-1};
 };
 
-struct DirectPool;
-
 struct DirectProgram {
   uint64_t id;
   // The recording the program was made from, for fused_direct_calls.
@@ -456,11 +454,6 @@ struct DirectProgram {
   size_t sizes{0};
   size_t scratch_bytes{0};
   size_t kept_bytes{0};
-  // The pools that assigned this program buffers (direct_assign); a
-  // dropped program takes its entry out of each.
-  mutable std::mutex pools_mtx;
-  mutable std::vector<std::weak_ptr<DirectPool>> pools;
-  ~DirectProgram();
 };
 
 // The mlx config keys a tape's primitives read when they are encoded
@@ -494,28 +487,22 @@ struct DirectState {
 std::atomic<size_t> g_direct_pool_bytes{0};
 
 // Buffers between nodes, shared by the programs of one thread and stream,
-// or held by one binding.
+// or held by one binding or session. Only its owner touches it.
 struct DirectPool {
+  struct Entry {
+    std::weak_ptr<const DirectProgram> prog;
+    std::vector<const MTL::Buffer*> base;
+  };
   std::vector<std::pair<size_t, mx::allocator::Data>> bufs;
-  // Guards `assigned`: a program dropped on another thread erases its
-  // entry there.
-  std::mutex mtx;
-  std::unordered_map<uint64_t, std::vector<const MTL::Buffer*>> assigned;
+  // By program id. The entry of a program dropped since goes at the next
+  // miss (direct_assign).
+  std::unordered_map<uint64_t, Entry> assigned;
   size_t bytes{0};
   ~DirectPool() {
     bufs.clear();
     g_direct_pool_bytes -= bytes;
   }
 };
-
-DirectProgram::~DirectProgram() {
-  for (auto& w : pools) {
-    if (auto p = w.lock()) {
-      std::lock_guard lk(p->mtx);
-      p->assigned.erase(id);
-    }
-  }
-}
 
 std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
   thread_local std::unordered_map<int, std::shared_ptr<DirectPool>> pools;
@@ -528,19 +515,24 @@ std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
 
 // The buffer of every ref of `prog` that is the same on every call: held
 // constants are filled in by the caller, kept buffers and pool buffers here.
-// The entry stays valid while the caller holds `prog`.
+// The entry stays valid while the caller holds `sp`.
 const std::vector<const MTL::Buffer*>& direct_assign(
-    const std::shared_ptr<DirectPool>& pp,
-    const DirectProgram& prog,
+    DirectPool& pool,
+    const std::shared_ptr<const DirectProgram>& sp,
     const FusedTape& t) {
-  DirectPool& pool = *pp;
-  {
-    std::lock_guard lk(pool.mtx);
-    auto it = pool.assigned.find(prog.id);
-    if (it != pool.assigned.end()) {
-      return it->second;
-    }
+  const DirectProgram& prog = *sp;
+  auto it = pool.assigned.find(prog.id);
+  // Ids are never reused; the owner check holds the entry to this program
+  // all the same, never to another at a freed one's address.
+  if (it != pool.assigned.end() && !it->second.prog.owner_before(sp) &&
+      !sp.owner_before(it->second.prog)) {
+    return it->second.base;
   }
+  // A miss: drop the entries of programs gone since the last one. Every
+  // program that learns again misses here once, so the map holds no more
+  // than the live programs and those dropped since the last miss.
+  std::erase_if(
+      pool.assigned, [](const auto& e) { return e.second.prog.expired(); });
   std::vector<const MTL::Buffer*> base(prog.refs.size(), nullptr);
   std::vector<int> need;
   for (size_t r = 0; r < prog.refs.size(); ++r) {
@@ -585,15 +577,10 @@ const std::vector<const MTL::Buffer*>& direct_assign(
     base[r] =
         static_cast<const MTL::Buffer*>(pool.bufs[best].second.buffer().ptr());
   }
-  const std::vector<const MTL::Buffer*>* entry;
-  {
-    std::lock_guard lk(pool.mtx);
-    entry = &pool.assigned.emplace(prog.id, std::move(base)).first->second;
-  }
-  std::lock_guard lk(prog.pools_mtx);
-  std::erase_if(prog.pools, [](const auto& w) { return w.expired(); });
-  prog.pools.push_back(pp);
-  return *entry;
+  auto& e = pool.assigned[prog.id];
+  e.prog = sp;
+  e.base = std::move(base);
+  return e.base;
 }
 
 // The proxy. One recording at a time per thread.
@@ -1668,7 +1655,7 @@ void direct_replay(
   auto& ce = mx::metal::get_command_encoder(t.stream);
   auto* enc = ce.get_command_encoder();
   auto& pool = direct_pool(t.stream.index);
-  const auto& base = direct_assign(pool, d, t);
+  const auto& base = direct_assign(*pool, prog, t);
   const int nref = int(base.size());
   const MTL::Buffer* cur[kDirectMaxRefs];
   int64_t adj[kDirectMaxRefs];
@@ -2383,14 +2370,17 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   return info;
 }
 
-int direct_pool_programs(int stream_index) {
+std::pair<int, int> direct_pool_programs(int stream_index) {
 #ifdef _METAL_
-  auto& pool = *direct_pool(stream_index);
-  std::lock_guard lk(pool.mtx);
-  return int(pool.assigned.size());
+  const auto& pool = *direct_pool(stream_index);
+  int live = 0;
+  for (const auto& e : pool.assigned) {
+    live += !e.second.prog.expired();
+  }
+  return {int(pool.assigned.size()), live};
 #else
   (void)stream_index;
-  return 0;
+  return {0, 0};
 #endif
 }
 
@@ -2727,7 +2717,7 @@ std::shared_ptr<FusedBinding> fused_bind(
   // Buffers between nodes of the binding's own: two stages in flight on
   // two command buffers run at the same time, so they share none.
   b->pool = std::make_shared<DirectPool>();
-  b->cur = direct_assign(b->pool, d, t);
+  b->cur = direct_assign(*b->pool, prog, t);
   b->adj.assign(b->cur.size(), 0);
   for (auto& [r, i] : d.in_refs) {
     b->cur[r] = static_cast<const MTL::Buffer*>(inputs[i].buffer().ptr());
@@ -3194,7 +3184,7 @@ int bound_call(
     return refuse(9);
   }
   BoundSession::Hold& h = *b.hold;
-  const auto& base = direct_assign(b.pool, d, t);
+  const auto& base = direct_assign(*b.pool, prog, t);
   // What this replay reads that an earlier encoder may have written: its
   // inputs, the held constants until the recording's buffer has completed,
   // the constants it writes, and one buffer of each scratch pool (the

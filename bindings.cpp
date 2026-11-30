@@ -4014,8 +4014,9 @@ NB_MODULE(_ext, m) {
         return mlx_kquant::direct_pool_programs(mx::to_stream(s).index);
       },
       "stream"_a,
-      "Test hook: the direct programs that hold buffers in the calling "
-      "thread's pool for GPU stream `stream`.");
+      "Test hook: (entries, live) of the calling thread's pool for GPU "
+      "stream `stream`: the direct programs it holds buffers for, and of "
+      "those the ones not yet dropped.");
   m.def(
       "bound_session_close",
       [](int session) {
