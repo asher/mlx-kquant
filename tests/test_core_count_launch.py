@@ -147,6 +147,7 @@ OPS = {
     "topk_l16_k16384": (lambda: _topk(16, 16384), False),
     "glu_iq2_xxs_t4": (lambda: _glu("iq2_xxs", 4), False),
     "glu_iq2_xxs_t6": (lambda: _glu("iq2_xxs", 6), False),
+    "glu_iq2_xxs_t8": (lambda: _glu("iq2_xxs", 8), False),
     "down_iq3_xxs_t3": (lambda: _down("iq3_xxs", 3), False),
     "down_iq3_xxs_t4": (lambda: _down("iq3_xxs", 4), False),
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
@@ -312,10 +313,18 @@ PINS = {
         "40": [
             ["kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t", "groups 256x8x4 by 32x2x1"]
         ],
+    },
+    "glu_iq2_xxs_t8": {
+        "40": [
+            [
+                "kq_iq2_xxs_sx_iq2_xxs_moe_glu_gather_shexp_grp_silu_bfloat16_t",
+                "groups 256x8x8 by 32x2x1",
+            ]
+        ],
         "80": [
             [
-                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t",
-                "groups 512x8x4 by 32x2x1",
+                "kq_iq2_xxs_sx_iq2_xxs_moe_glu_gather_shexp_grp_silu_nx16_bfloat16_t",
+                "groups 512x8x8 by 32x2x1",
             ]
         ],
     },

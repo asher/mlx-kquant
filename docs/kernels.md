@@ -2016,6 +2016,9 @@ Tuning levers (defaults are right for normal use):
   16-lane width of the `q6_k` and `q8_0` GLU gathers, the slot-parallel downs of the 32-weight
   block codecs (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`, `mxfp4`, `nvfp4`), and, under 4 tokens,
   the slot-parallel form of a shared-expert score-mixed down whose dedupe form runs 16 K-lanes.
+  The `iq2_xxs` GLU gathers keep the tuned target at 4 tokens and run 16 K-lanes in the grouped
+  form at 8, where the M5 Ultra measured the scaled pick 0.7-0.8% slower at 4 and 0.7-5.0% slower
+  at 8.
 
 ## Recorded graphs
 

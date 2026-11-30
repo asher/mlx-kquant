@@ -237,6 +237,32 @@ kq_moe_group_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
   return nx > 16 ? 16 : nx;
 }
 
+// K-lanes per row of a GLU gather of T tokens: kq_moe_group_nx for the
+// grouped form (grp), else kq_moe_pick_nx. Past the tuned core count the
+// iq2_xxs gathers keep the 40-core target at 4 tokens and take 16 lanes in
+// the grouped form at 8. On an 80-core M5 Ultra (E 256, top 8, K 6144, N
+// 2048, with and without a q6_k shared expert) the 40-core pick of 8 lanes
+// took 0.7-0.8% less time than 16 at 4 tokens, and 16 lanes 0.7% and 5.0%
+// less than 8 at 8. KQ_MOE_NX overrides both.
+inline int kq_moe_glu_nx(
+    const std::string& t,
+    int T,
+    int64_t rows,
+    int K,
+    bool wide_ok,
+    bool grp) {
+  const int nx = grp ? kq_moe_group_nx(t, rows, K, wide_ok)
+                     : kq_moe_pick_nx(t, rows, K, wide_ok);
+  if (t != "iq2_xxs" || kq_moe_nx_env() != 0 || !wide_ok || K / 16 < 32 ||
+      gpu_core_count() <= kq_tuned_cores) {
+    return nx;
+  }
+  if (T == 4) {
+    return (rows * 8) / 64 < 8192 ? 16 : 8;
+  }
+  return T == 8 && grp ? 16 : nx;
+}
+
 inline const char* kq_nx_suffix(int nx) {
   return nx == 32 ? "_nx32" : (nx == 16 ? "_nx16" : "");
 }
@@ -1298,8 +1324,9 @@ void KQuantMoEGLUKQ::eval_gpu(
       : KQ_GRP_NONE;
   if (gform != KQ_GRP_NONE) {
     const bool gqf = gform == KQ_GRP_QF;
-    const int nx =
-        gqf ? 8 : kq_moe_group_nx(kquant_type_, (int64_t)N * R * T, K, true);
+    const int nx = gqf
+        ? 8
+        : kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, true, true);
     // swiglu_oai and situ ride the silu kernels, with alpha bound.
     const bool galpha = (out_scale_bits_ & KQ_MOE_GLU_ALPHA) != 0;
     const std::string kname = "kq_" + kq_moe_group_stem(gform, kt, "") +
@@ -1348,8 +1375,9 @@ void KQuantMoEGLUKQ::eval_gpu(
   const bool c32 = !qf && !biased && !use_half && !dd &&
       kq_moe_c32_glu(kquant_type_, up_type_, T);
   const int nx = qf || use_half ? 8
-      : c32                     ? kq_moe_c32_nx()
-            : kq_moe_pick_nx(kquant_type_, (int64_t)N * R * T, K, !c64);
+      : c32
+      ? kq_moe_c32_nx()
+      : kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, !c64, false);
   std::string stem = qf ? kt + "_qf" : kq_gather_stem_nx(kt, K, nx);
   if (dd && (stem == "q6_k" || stem == "q8_0")) {
     stem += "_ext"; // the dedupe kernels are Ext-only
@@ -1535,9 +1563,8 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
     // instantiations, generic float path, one launch shape for any T.
     const bool grp2 = !kq_moe_c64_grp_off(kt) && kq_moe_group_glu(T) &&
         !kq_moe_half(kquant_type_, K);
-    const int nx = grp2
-        ? kq_moe_group_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, true)
-        : kq_moe_pick_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, !c64);
+    const int nx = kq_moe_glu_nx(
+        kquant_type_, T, (int64_t)N * (R + NS) * T, K, grp2 || !c64, grp2);
     const std::string kname = "kq_" + kquant_type_ + "_sx2_" + shexp_type_ +
         "_" + shexp_up_type_ + "_moe_glu_gather_shexp_" +
         (grp2 ? "grp_silu" : "silu") + kq_nx_suffix(nx) + "_" +
@@ -1586,9 +1613,11 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
   const bool c32 = !grp && !qf && !use_half && !dd &&
       kq_moe_c32_glu(kquant_type_, up_type_, T);
   const int nx = qf || use_half ? 8
-      : grp ? kq_moe_group_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, true)
+      : grp
+      ? kq_moe_glu_nx(kquant_type_, T, (int64_t)N * (R + NS) * T, K, true, true)
       : c32 ? kq_moe_c32_nx()
-            : kq_moe_pick_nx(kquant_type_, (int64_t)N * (R + NS) * T, K, !c64);
+            : kq_moe_glu_nx(
+                  kquant_type_, T, (int64_t)N * (R + NS) * T, K, !c64, false);
   // The qf kernels always carry the shared codec in the name, and so do
   // the grouped ones.
   std::string stem = grp  ? kq_moe_group_stem(gform, kt, shexp_type_)
