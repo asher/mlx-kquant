@@ -9,6 +9,7 @@ a dtype round trip and a residual between them, at 1 and 8 rows.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -669,9 +670,9 @@ def test_direct_follows_an_mlx_config_change(
     key, default, other, graph, name, lever_cache
 ):
     if key == _PAD_KEY:
-        # mlx stores the first value it reads for this key, from a default
-        # that depends on the call: a fresh process keeps that out of this
-        # one.
+        # mlx stores the first value it reads for this key, whose default
+        # depends on the call: a fresh process keeps that out of this one
+        # (test_mlx_keeps_the_first_default_of_the_sdpa_pad_key).
         _in_child(
             f"t._follow_config({key!r}, {default}, {other}, t.{graph.__name__},"
             f" {name!r})"
@@ -721,6 +722,30 @@ def _in_child(code):
     )
     assert r.returncode == 0, r.stderr[-4000:]
     return r.stdout
+
+
+@metal
+@pytest.mark.skipif(
+    force_cpu() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+)
+@pytest.mark.parametrize(("q_len", "k_len", "first"), [(16, 64, 0), (512, 512, 1)])
+def test_mlx_keeps_the_first_default_of_the_sdpa_pad_key(q_len, k_len, first):
+    # mlx 0.32.5 reads the key for full attention of head dim 72 or 80 in
+    # half precision on NAX, with a default of 1 for long unmasked calls and
+    # 0 for others, and stores the first value it reads: the key then reads
+    # that value for every later call, whatever its own default.
+    out = _in_child(
+        f"""
+        def qkv(n, seed):
+            x = mx.random.normal((1, 4, n, 80), key=mx.random.key(seed))
+            return x.astype(mx.float16)
+
+        q, k, v = qkv({q_len}, 1), qkv({k_len}, 2), qkv({k_len}, 3)
+        mx.eval(mx.fast.scaled_dot_product_attention(q, k, v, scale=80**-0.5))
+        print(json.dumps([mx.config.get({_PAD_KEY!r}, d) for d in (0, 1)]))
+        """
+    )
+    assert json.loads(out.strip().splitlines()[-1]) == [first, first]
 
 
 @metal
