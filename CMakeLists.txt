@@ -2,6 +2,16 @@ cmake_minimum_required(VERSION 3.27)
 
 project(mlx_kquant LANGUAGES CXX C)
 
+# mlx is built with NDEBUG, and the extension fails to compile without it
+# (src/kquant_metal_internal.h). A single-config generator given no build
+# type passes no NDEBUG, so that case builds Release.
+get_property(KQ_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT KQ_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE
+      Release
+      CACHE STRING "Build type" FORCE)
+endif()
+
 # ----------------------------- Setup -----------------------------
 # C++20: MLX 0.32.5's public headers (device.h, stream.h) use defaulted
 # comparison operators, a C++20 feature. Apple Clang accepts them as an
