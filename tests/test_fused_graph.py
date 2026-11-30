@@ -736,6 +736,46 @@ def test_an_mlx_config_scope_stays_on_its_thread(lever_cache):
 
 
 @metal
+def test_bound_replays_follow_an_mlx_config_change(lever_cache):
+    # fused_bind and bound_call take the program only under the mlx config
+    # it was learned under; fused_call learns it again.
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    ses = kq.bound_session()
+
+    def bound(x):
+        got = kq.bound_call(ses, handle, x)
+        if isinstance(got, list):
+            assert kq.bound_commit(ses)
+            kq.bound_wait(ses)
+        return got
+
+    try:
+        mx.eval(kq.fused_call(handle, inputs_of(1)))
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        x = inputs_of(5)
+        assert _same(bound(x)[0], build(*x)[0])
+        binding, _ = kq.fused_bind(handle, x)
+        kq.fused_unbind(binding)
+        mx.config.update("MLX_ENABLE_TF32", 0)
+        assert bound(x) == 4
+        with pytest.raises(RuntimeError, match="no program"):
+            kq.fused_bind(handle, x)
+        for seed in (6, 7):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        assert _same(bound(x)[0], build(*x)[0])
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+@metal
 def test_direct_check_lever_compares_two_recordings(monkeypatch):
     monkeypatch.setenv("KQ_FUSED_DIRECT_CHECK", "1")
     was = kq.env_cache(True)
