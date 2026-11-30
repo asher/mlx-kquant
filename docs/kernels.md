@@ -872,7 +872,13 @@ both, from 2 to 16 rows, except `pq2_0` from 9 rows.
 
 The simdgroup count nsg is the divisor of the unit count nearest by ratio to 1280 / ceil(N / 32),
 at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipelines of both
-row classes hold 32 * nsg threads.
+row classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
+count), a weight of at least 176 threadgroups and at least 32 units that 4 divides takes 4,
+except where the rule takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2 to 8
+rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 6144 to 16384
+(`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k` at N
+6144 K 6144, 1.11x at 8 rows (0.995x at 4). N 12288 at K 6144 keeps 3 (4 ran 1.05-1.19x), and
+N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and `q6_k`).
 
 Entries, measured on M5 Max over chains of dependent calls on the Qwen3.8-Flash-Next projection
 shapes (K 2560 and 6144, N 2560 to 12288): the fewest rows from which the kernel ran at or under

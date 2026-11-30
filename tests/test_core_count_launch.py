@@ -164,6 +164,10 @@ OPS = {
     "faidx_q8": (lambda: _faidx(8), True),
     "qmv_nvfp4_n2560_k4096": (lambda: _qmm("nvfp4", 1, 2560, 4096), False),
     "qmv_q5_k_n17408_k5120": (lambda: _qmm("q5_k", 1, 17408, 5120), False),
+    "rows_q5_k_m2_n16384_k6144": (lambda: _qmm("q5_k", 2, 16384, 6144), False),
+    "rows_q5_k_m4_n6144_k16384": (lambda: _qmm("q5_k", 4, 6144, 16384), False),
+    "rows_q8_0_m2_n12288_k6144": (lambda: _qmm("q8_0", 2, 12288, 6144), False),
+    "rows_q5_k_m8_n5120_k17408": (lambda: _qmm("q5_k", 8, 5120, 17408), False),
 }
 
 
@@ -446,6 +450,50 @@ PINS = {
                 "kquant_q5_k_qmv_fast_fine_bfloat16_t_gs_256_b_5_batch_0",
                 "groups 1x8704x1 by 32x2x1",
             ]
+        ],
+    },
+    "rows_q5_k_m2_n16384_k6144": {
+        "40": [
+            [
+                "kquant_q5_k_rows_bfloat16_t_x16_r8_nsg3",
+                "groups 512x1x1 by 96x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q5_k_rows_bfloat16_t_x16_r8_nsg4",
+                "groups 512x1x1 by 128x1x1",
+            ],
+        ],
+    },
+    "rows_q5_k_m4_n6144_k16384": {
+        "40": [
+            [
+                "kquant_q5_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 192x1x1 by 256x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q5_k_rows_bfloat16_t_x16_r8_nsg4",
+                "groups 192x1x1 by 128x1x1",
+            ],
+        ],
+    },
+    "rows_q5_k_m8_n5120_k17408": {
+        "40": [
+            [
+                "kquant_q5_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 160x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m2_n12288_k6144": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3",
+                "groups 384x1x1 by 96x1x1",
+            ],
         ],
     },
     "score_h32_l1_p16384": {

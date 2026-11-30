@@ -1915,6 +1915,21 @@ static bool kq_dense_rows_serves(
 // 6144), and 0.88-0.95x where the units are few (5 or 10 units: 5 against 8
 // at N 2560, 10 against 4 at N 10240). KQ_DENSE_ROWS_NSG pins it (probe
 // lever, read live).
+//
+// Past the tuned core count, a weight of at least 176 threadgroups (N from
+// 5601) and at least 32 units that 4 divides takes 4, except where the rule
+// above takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2
+// to 8 rows, time against the rule above (its nsg in parentheses), for
+// q5_k, q8_0, q6_k and q4_k: N 16384 K 6144 (3) 0.79-0.81, 0.89-0.91,
+// 0.88 and 0.87-0.89; N 6144 K 16384 (8) 0.93-0.95, 0.89-0.91, 0.93-0.95
+// and 0.91-0.92. For q5_k and q8_0: N 6144 K 6144 and 12288 (6)
+// 0.81-0.86 and 0.80-0.90; N 8192 K 6144 (6) 0.86-0.90 and 0.89-0.94; N
+// 6656 to 8192 K 12288 (6) 0.77-0.84 and 0.80-0.96; N 5632 K 12288 (8)
+// 0.95-0.99 and 0.85-0.88; N 14336 to 24576 K 6144 (3 or 2) 0.76-0.84 and
+// 0.83-0.93; N 17408 K 5120 (2) 0.96-0.97 and 0.97-0.98. q6_k at N 6144 K
+// 12288 (6) 0.95-0.97, at N 6144 K 6144 (6) 0.995 at 4 rows and 1.11 at 8.
+// N 12288 K 6144 keeps 3, where 4 ran 1.05-1.19x; N 5120 and under keep 8,
+// where 4 ran 1.18-1.61x on q5_k and q6_k.
 static int kq_rows_nsg(int N, int units) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
   if (pinned > 0) {
@@ -1934,6 +1949,10 @@ static int kq_rows_nsg(int N, int units) {
       best = d;
       best_d = dist;
     }
+  }
+  if (gpu_core_count() > kq_tuned_cores && tgs >= 176 && units >= 32 &&
+      units % 4 == 0 && !(best == 3 && tgs <= 384)) {
+    return 4;
   }
   return best;
 }
