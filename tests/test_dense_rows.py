@@ -134,6 +134,10 @@ def _mm(x, w, codec, **kw):
 def levers(monkeypatch):
     for k in LEVERS:
         monkeypatch.delenv(k, raising=False)
+    # Past 40 cores the q8_0 split-K kernel over rows takes some of the
+    # shapes here (test_q8_0_splitk_rows.py); these tests check the row
+    # kernel.
+    monkeypatch.setenv("KQ_QMV_SPLITK_ROWS", "0")
 
     def set_(**kv):
         for k, v in kv.items():

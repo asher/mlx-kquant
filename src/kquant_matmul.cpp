@@ -1884,6 +1884,46 @@ static bool kq_dense_rows_yields(const std::string& t, int M) {
       ((ext == 0 || ext == 1) && M <= 12);
 }
 
+// Most rows of x kq_q8_0_qmv_splitk_rows takes (KQ_Q8_0_SPLITK_ROWS_MAX_M).
+constexpr int kq_q8_0_splitk_rows_max_m = 8;
+
+// Whether the split-K q8_0 mat-vec over rows (kq_q8_0_qmv_splitk_rows) takes
+// a non-batched transpose call (the caller checks) of M rows: q8_0, bf16 or
+// f16 x, M from 2 to 8, N % 2 == 0, K % 256 == 0, and no lever forcing
+// another route (kq_dense_rows_yields). KQ_QMV_SPLITK_ROWS, read live: 0
+// keeps the other routes, 1 takes it on any GPU at M 2 to 8, unset takes it
+// in place of the row-class kernel (a NAX GPU, KQ_DENSE_ROWS not 0) past the
+// tuned core count at N 1024 and under through M 6, and at M 2 where K is
+// at least 4096.
+//
+// On an 80-core M5 Ultra against the row-class kernel, per forward of the 78
+// layers of a model: N 576 K 6144 0.72, 0.77, 0.82 and 0.97 at 2, 3, 4 and
+// 6 rows, 1.10 at 8; N 128 K 6144 0.59, 0.66, 0.76 and 0.91 at 2, 3, 4 and
+// 6 rows, 1.07 at 8. In a chain of one weight at 2 rows, N 3072 to 24576
+// and K 4096 to 28672: 0.78-0.97 over 24 shapes. Past N 1024 it ran
+// 0.88-1.11 at 2 rows where K is 2048 or 2560, 0.87-2.12 at 3 rows,
+// 1.05-1.60 at 4 and 1.30-3.09 at 8: past 2 rows the per-lane sums of
+// every row cost more than the row-class kernel's matrix units.
+static bool kq_qmv_splitk_rows_takes(
+    const std::string& t,
+    int M,
+    int N,
+    int K,
+    mx::Dtype xt) {
+  if (t != "q8_0" || M < 2 || M > kq_q8_0_splitk_rows_max_m ||
+      xt == mx::float32 || N % kq_q8_0_splitk_rps != 0 ||
+      K % qmv_fast_k_align() != 0 || kq_dense_rows_yields(t, M)) {
+    return false;
+  }
+  const int lever = kq_env_int("KQ_QMV_SPLITK_ROWS", -1);
+  if (lever != -1) {
+    return lever == 1;
+  }
+  return kq_is_nax_available() && kq_dense_rows_on() &&
+      gpu_core_count() > kq_tuned_cores &&
+      ((N <= 1024 && M <= 6) || (M == 2 && K >= 4096));
+}
+
 // Whether the row-class kernel serves a call: a NAX GPU, bf16 or f16 x,
 // non-batched transpose shapes (the caller checks), a row count the codec's
 // entry takes (kq_dense_rows_m_served), no lever forcing another route
@@ -2447,6 +2487,40 @@ static bool qmv_splitk(
   ce.set_bytes(K, c++);
   ce.set_bytes(N, c++);
   add_strides_and_shapes(ce, true, x, w, scales, c);
+  ce.dispatch_threadgroups(grid_dims, group_dims);
+  return true;
+}
+
+// Dispatches the split-K q8_0 mat-vec over the M rows of a row-contiguous x
+// (kq_q8_0_qmv_splitk_rows) on the launch of qmv_splitk, where the caller
+// checked kq_qmv_splitk_rows_takes. Returns false, dispatching nothing, when
+// the pipeline does not fit.
+static bool qmv_splitk_rows(
+    const array& x,
+    const array& w,
+    array& out,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const Stream& s) {
+  const std::string kname = "kquant_q8_0_qmv_splitk_rows_" +
+      kq_type_string(x.dtype()) + "_gs_32_b_8_batch_0";
+  MTL::ComputePipelineState* kernel = kq_get_kernel(d, kname);
+  if (int(kernel->maxTotalThreadsPerThreadgroup()) < 32 * kq_q8_0_splitk_nsg) {
+    return false;
+  }
+  const MTL::Size grid_dims(1, N / kq_q8_0_splitk_rps, 1);
+  const MTL::Size group_dims(32, kq_qmv_splitk_sgs(false, K), 1);
+  kq_log_qmm(kname, M, N, K, grid_dims, group_dims, x);
+  auto& ce = mx::metal::get_command_encoder(s);
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(w, 0);
+  ce.set_input_array(x, 1);
+  ce.set_output_array(out, 2);
+  ce.set_bytes(K, 3);
+  ce.set_bytes(N, 4);
+  ce.set_bytes(M, 5);
   ce.dispatch_threadgroups(grid_dims, group_dims);
   return true;
 }
@@ -3725,14 +3799,18 @@ void KQuantMatmulMulti::eval_gpu(
   // it: up to four a dispatch where it serves them all with one kernel
   // (dense_rows_multi), else each through quantized_matmul. Either way an
   // output holds the bits of quantized_matmul on its weight.
+  // A weight the split-K q8_0 mat-vec over rows takes runs through
+  // quantized_matmul too.
   bool rows_any = false;
   bool rows_all = n_max > 0 && x.flags().row_contiguous &&
       !kq_qmm_route_forced() && !(force_min_m > 0 && M >= force_min_m);
   for (const auto& w : ws) {
     const bool r = w.size() > 0 &&
         kq_dense_rows_serves(w, kquant_type_, M, w.shape(0), K, x.dtype());
-    rows_any = rows_any || r;
-    rows_all = rows_all && r;
+    const bool sk = w.size() > 0 && out_scale_mode_ == 0 &&
+        kq_qmv_splitk_rows_takes(kquant_type_, M, w.shape(0), K, x.dtype());
+    rows_any = rows_any || r || sk;
+    rows_all = rows_all && r && !sk;
   }
   multi = multi && !rows_any;
   if (rows_all && n > 1 && out_scale_mode_ == 0 && kq_dense_rows_multi_on()) {
@@ -3960,6 +4038,13 @@ void KQuantMatmul::eval_gpu_base(
             ", N=" + std::to_string(N) + ", K=" + std::to_string(K) + ".");
       }
     }
+  }
+
+  // Split-K q8_0 mat-vec over rows: kq_qmv_splitk_rows_takes.
+  if (transpose_ && non_batched && !os &&
+      kq_qmv_splitk_rows_takes(kquant_type_, M, N, K, x_in.dtype()) &&
+      qmv_splitk_rows(bind_x(16), w, out, M, N, K, d, s)) {
+    return;
   }
 
   // Dense row-class kernel on NAX GPUs: kq_dense_rows_serves.

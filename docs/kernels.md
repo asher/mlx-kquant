@@ -438,6 +438,13 @@ Tuning levers (defaults are right for normal use):
   the per-row kernels, as does a set `KQ_QMV_FINE`, so a tiling A/B keeps measuring the tiling it
   names. A lever that forces another route at one row, such as `KQ_VERIFY_NAX=1`, takes
   precedence. Read live per call.
+- `KQ_QMV_SPLITK_ROWS` - the `q8_0` split-K kernel over 2 to 8 activation rows
+  (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
+  place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
+  cores (`KQ_GPU_CORES` sets the count) at N 1024 and under through 6 rows, and at 2 rows where
+  K is at least 4096; elsewhere the row-class kernel runs. `0` keeps the
+  row-class kernel, `1` takes the kernel at 2 to 8 rows on any GPU. A lever that forces another
+  route, such as `KQ_VERIFY_NAX`, takes precedence. Read live per call.
 - `KQ_QMV_SPLITK_TRIM` - `0` launches the `q6_k` and `q8_0` split-K kernels with all eight
   simdgroups at every K, as before, with the same output. Read live per call.
 - `KQ_LORA_SPLIT` - `0` runs the LoRA epilogue of the rows routes as one dispatch after the base
