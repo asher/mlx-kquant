@@ -2002,7 +2002,16 @@ with the same bits. With `direct=True` and `env_cache(True)` a record whose prim
 the direct list replays its Metal calls from the second eval on; `fused_direct_info` reports its
 state. A record runs its kernels in barrier groups (`level=2`, the default), and a replay takes a
 memory barrier ahead of its kernels only where mlx would put one ahead of a kernel that reads or
-writes the same buffers. Debug levers:
+writes the same buffers.
+
+A record learns again when the mlx config its primitives read changes for the calling thread, by
+`mx.config.update` or `mx.config.scoped_update` of `MLX_ENABLE_TF32`, `MLX_SDPA_BLOCKS`,
+`MLX_SDPA_PAD_HEAD_DIM` or an `MLX_CONV_*` key: the program learned under the old values is dropped.
+A record called by turns under two configs learns again at each switch, and when each config holds
+for one call only it never replays. A binding (`fused_bind`) and `bound_call` take the program only
+under the config it was learned under.
+
+Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.

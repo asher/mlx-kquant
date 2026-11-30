@@ -776,6 +776,37 @@ def test_bound_replays_follow_an_mlx_config_change(lever_cache):
 
 
 @metal
+def test_programs_dropped_at_config_switches_leave_the_pool(lever_cache):
+    # A record called by turns under two configs learns again at each
+    # switch. The program each switch drops leaves the buffer pool its
+    # replays used, so the pool holds no more than the live one.
+    from mlx_kquant._ext import _direct_pool_programs
+
+    s = mx.new_stream(mx.gpu)
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    with mx.stream(s):
+        ins = inputs_of(0)
+        handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    try:
+        with mx.stream(s):
+            for turn in range(8):
+                mx.config.update("MLX_ENABLE_TF32", turn % 2)
+                # A recording, then a replay.
+                for seed in (2 * turn + 1, 2 * turn + 2):
+                    again = inputs_of(seed)
+                    assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+                assert kq.fused_direct_info(handle)["replays"] == 1
+                mx.synchronize(s)
+        assert _direct_pool_programs(s) <= 2
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.fuse_release(handle)
+    mx.synchronize(s)
+    assert _direct_pool_programs(s) == 0
+
+
+@metal
 def test_direct_check_lever_compares_two_recordings(monkeypatch):
     monkeypatch.setenv("KQ_FUSED_DIRECT_CHECK", "1")
     was = kq.env_cache(True)

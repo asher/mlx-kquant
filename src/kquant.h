@@ -4489,6 +4489,9 @@ struct FusedDirectInfo {
   size_t pool_bytes{0};
 };
 FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& tape);
+// Test hook (bindings: _direct_pool_programs): the programs that hold
+// buffers in the calling thread's pool for GPU stream `stream_index`.
+int direct_pool_programs(int stream_index);
 // The Metal calls a direct tape replays, one line a call as its primitives
 // made them, buffers by role, then one line a buffer and one an output.
 // Empty until the tape has a program. Two tapes of one key give the same

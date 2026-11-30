@@ -4009,6 +4009,14 @@ NB_MODULE(_ext, m) {
       "as failed with Metal's description `what`; next=False, the session is "
       "as after such a buffer completed.");
   m.def(
+      "_direct_pool_programs",
+      [](mx::StreamOrDevice s) {
+        return mlx_kquant::direct_pool_programs(mx::to_stream(s).index);
+      },
+      "stream"_a,
+      "Test hook: the direct programs that hold buffers in the calling "
+      "thread's pool for GPU stream `stream`.");
+  m.def(
       "bound_session_close",
       [](int session) {
         auto& st = kq_session_table();
