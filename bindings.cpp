@@ -4096,8 +4096,12 @@ NB_MODULE(_ext, m) {
 
         The probe runs on the default stream, or on s when it is built
         inside mx.stream(s). A probe on another stream than the work it
-        follows adds a fence between the two streams, and logs the commits
-        of its own stream.
+        follows adds a fence between the two streams. The thread keeps one
+        count, summed over every stream it has probed since its log was
+        last read, and a stream's commits count from that stream's first
+        probe on. Probes on the default stream, the default stream again
+        and a new stream can log [0, 3, 3]: the third entry is the count of
+        the default stream's commits, the new stream's own adding none yet.
       )");
   m.def(
       "cb_probe_log",
@@ -4107,9 +4111,10 @@ NB_MODULE(_ext, m) {
 
         Returns:
             list[int]: one entry per probe evaluated on the GPU, in order:
-            the number of command buffers this thread committed, on the
-            streams its probes ran on, between the first probe and this
-            one, however far apart the probes are.
+            the number of command buffers this thread committed between the
+            first probe and this one, however far apart the probes are,
+            summed over the streams its probes ran on, each counted from
+            its own first probe.
       )");
   m.def(
       "set_cb_caps",

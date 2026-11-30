@@ -4685,8 +4685,9 @@ uint64_t cb_commit_marks();
 // A probe of command buffer boundaries: an identity on x whose GPU eval logs
 // the commits the evaluating thread has made. cb_probe_log returns and
 // clears the calling thread's log: entry i is the number of commits the
-// thread made, on the streams its probes ran on, between the first probe
-// and probe i. While the log is open, the encoder of such a stream holds a
+// thread made between the first probe and probe i, one count summed over
+// the streams its probes ran on, each stream counted from its own first
+// probe. While the log is open, the encoder of such a stream holds a
 // stand-in for its command queue that counts the buffers made on it.
 mx::array cb_probe(const mx::array& x, mx::StreamOrDevice s = {});
 std::vector<int> cb_probe_log();
