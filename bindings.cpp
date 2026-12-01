@@ -4565,12 +4565,15 @@ NB_MODULE(_ext, m) {
                 other views, the buffer joins none of MLX's residency sets,
                 so a raised wired limit does not wire it, and
                 ``mx.get_active_memory()`` does not count it. Use it for a
-                large table read a few rows at a time, whose pages should
-                stay pageable. A listed tensor that cannot get such a view
-                (no Metal backend, or a tensor the loader would copy) raises
-                ``RuntimeError`` rather than load as a tracked copy. Needs
-                ``zero_copy=True``. Names the file lacks are ignored, and a
-                name also in ``skip`` is skipped.
+                large table read a few rows at a time on a CPU stream, whose
+                pages should stay pageable. A GPU read of the view wires the
+                whole buffer, not only the rows it reads, from the read
+                until a short while after it; only reads on a CPU stream
+                leave the pages pageable throughout. A listed tensor that
+                cannot get such a view (no Metal backend, or a tensor the
+                loader would copy) raises ``RuntimeError`` rather than load
+                as a tracked copy. Needs ``zero_copy=True``. Names the file
+                lacks are ignored, and a name also in ``skip`` is skipped.
 
         Returns:
             tuple[dict, dict, dict, dict]: ``(arrays, codecs, metadata, shapes)``:

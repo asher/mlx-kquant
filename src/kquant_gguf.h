@@ -74,10 +74,13 @@ struct GgufLoadResult {
 // allocator never sees: unlike the other views it joins none of MLX's
 // residency sets, so a raised wired limit does not wire it, and it is not
 // counted in active memory. It is for a large table read a few rows at a
-// time, whose pages should stay pageable. A listed tensor that cannot get
-// such a view (no Metal backend, or a tensor the loader would copy) fails the
-// load, since a copy would be a tracked buffer. Needs zero_copy. Names the
-// file lacks are ignored, and a name in both lists is skipped.
+// time on a CPU stream, whose pages should stay pageable. A GPU read of the
+// view wires the whole buffer, not only the rows it reads, from the read until
+// a short while after it; only reads on a CPU stream leave the pages pageable
+// throughout. A listed tensor that cannot get such a view (no Metal backend,
+// or a tensor the loader would copy) fails the load, since a copy would be a
+// tracked buffer. Needs zero_copy. Names the file lacks are ignored, and a
+// name in both lists is skipped.
 GgufLoadResult load_gguf(
     const std::string& path,
     bool zero_copy = true,

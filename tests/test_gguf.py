@@ -802,10 +802,11 @@ def _residency_or_skip():
 # A zero-copy load in a fresh process under a wired limit with 1 GiB of room,
 # as a server loads a model. Prints MLX's wired bytes and the machine's, as
 # vm_stat reports them: before the load, once it is evaluated, and once it is
-# freed. The GPU does not read the tensors: a command buffer that reads a
-# no-copy buffer wires its pages too, residency set or not. With "untracked"
-# the tensors are listed there, and a tracked load of the same file follows
-# as a control.
+# freed, and the number of MLX's residency sets. The GPU does not read the
+# tensors: a command buffer that reads a no-copy buffer wires its pages too,
+# residency set or not. With "untracked" the tensors are listed there, the
+# machine's wired bytes are read once, right after the load, and a tracked
+# load of the same file follows as a control.
 _WIRED_CHILD = """
 import gc, json, re, subprocess, sys, time
 import mlx.core as mx
@@ -843,13 +844,14 @@ def free(arrays):
 mx.set_wired_limit(mx.get_active_memory() + (1 << 30))
 mx.eval(mx.add(mx.array(1.0), 1.0, stream=mx.gpu))
 time.sleep(0.2)
-mlx, sys_ = [_mlx_residency()[0]], [system()]
+wired, sets, _ = _mlx_residency()
+mlx, sys_ = [wired], [system()]
 half = nbytes // 2
 arrays = kq.load_gguf(path, untracked=names if mode == "untracked" else [])[0]
 mx.eval(*arrays.values())
 mlx.append(_mlx_residency()[0])
 if mode == "untracked":
-    sys_.append(system_until(lambda w: w - sys_[0] >= half, 2))
+    sys_.append(system())
     free(arrays)
     mlx.append(_mlx_residency()[0])
     arrays = kq.load_gguf(path)[0]
@@ -861,7 +863,7 @@ else:
     mlx.append(_mlx_residency()[0])
     sys_.append(system_until(lambda w: sys_[1] - w >= half, 10))
 free(arrays)
-print(json.dumps({"mlx": mlx, "system": sys_}))
+print(json.dumps({"mlx": mlx, "system": sys_, "sets": sets}))
 """
 
 
@@ -885,9 +887,18 @@ def _wired_in_child(wired_gguf, mode):
     )
     assert r.returncode == 0, r.stderr[-4000:]
     out = json.loads(r.stdout.strip().splitlines()[-1])
+    # MLX keeps set 0 from its start, so a check that a load is in no set
+    # means something.
+    assert out["sets"] >= 1
     return out["mlx"], out["system"], nbytes
 
 
+# The tests below wire hundreds of MiB and read the machine's wired bytes, so
+# under xdist they run one after another on one worker.
+_residency_group = pytest.mark.xdist_group("residency")
+
+
+@_residency_group
 def test_zero_copy_views_join_mlx_residency_sets(wired_gguf):
     """Under a raised wired limit a zero-copy load's buffers join MLX's
     residency sets, as MLX's own buffers do: MLX wires them, and the
@@ -901,6 +912,7 @@ def test_zero_copy_views_join_mlx_residency_sets(wired_gguf):
     assert system[1] - system[2] >= nbytes // 2
 
 
+@_residency_group
 def test_untracked_views_join_no_residency_set(wired_gguf):
     """Tensors named in untracked stay out of MLX's residency sets under the
     same raised limit, so nothing of them is wired, where a tracked load of
@@ -912,6 +924,7 @@ def test_untracked_views_join_no_residency_set(wired_gguf):
     assert nbytes <= mlx[3] - mlx[0] < nbytes + _MIB
 
 
+@_residency_group
 def test_zero_copy_views_fill_new_residency_sets(tmp_path):
     """A view too large for any residency set at the per-set cap gets a set of
     its own, which kq adds as MLX would, and the GPU reads it with the set
@@ -923,7 +936,8 @@ def test_zero_copy_views_fill_new_residency_sets(tmp_path):
     old = mx.set_wired_limit(limit)
     _, _, cap = residency(4 * _MIB)  # each 8 MiB window needs its own set
     try:
-        w0 = residency()[0]
+        w0, sets, _ = residency()
+        assert sets >= 1
         arrays = kq.load_gguf(path)[0]
         mx.eval(*arrays.values())
         wired, sets, _ = residency()
