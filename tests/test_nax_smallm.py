@@ -1851,15 +1851,15 @@ def test_nax_qmv_nvfp4_limits(monkeypatch):
         assert frag in _one_kernel(e)[0], (n, m, frag)
 
 
-# nvfp4's one-row tiling: fine up to N 32768, except a coarse band at N 2049
-# to 2560, and at N 1537 to 2048 from K 5120. KQ_GPU_CORES 20 halves the
-# band edges, and KQ_QMV_FINE forces either tiling.
+# nvfp4's one-row tiling at 40 cores: fine up to N 32768, except a coarse
+# band at N 2049 to 2560, and at N 1537 to 2048 from K 5120. KQ_GPU_CORES 20
+# halves the band edges, and KQ_QMV_FINE forces either tiling.
 @pytest.mark.skipif(force_cpu(), reason="GPU tiling")
 @pytest.mark.parametrize(
     "env, cases",
     [
         (
-            {},
+            {"KQ_GPU_CORES": "40"},
             [
                 (2048, 4096, True),
                 (2049, 4096, False),

@@ -430,12 +430,21 @@ Tuning levers (defaults are right for normal use):
   row. `0` restores `gather_qmv`, `1` takes split-K at any K that 256 divides, and unset follows
   the K and row-count rule above. `KQ_QMV_SPLITK` and `KQ_QMV_FINE` do not change it. Read live
   per call.
-- `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at one activation row and
-  a K under 256. `0` restores `gather_qmv`. Read live per call.
+- `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at a K under 256: one
+  activation row on every GPU, and 2 to 8 rows on a GPU of more than 40 cores (`KQ_GPU_CORES`
+  sets the count), reading each weight once for all rows. `0` restores `gather_qmv`, `1` takes
+  the kernel at 1 to 8 rows on any GPU. Read live per call.
 - `KQ_QMV_SPLITK` - the `q6_k` and `q8_0` split-K kernels for one activation row. `0` restores
   the per-row kernels, as does a set `KQ_QMV_FINE`, so a tiling A/B keeps measuring the tiling it
   names. A lever that forces another route at one row, such as `KQ_VERIFY_NAX=1`, takes
   precedence. Read live per call.
+- `KQ_QMV_SPLITK_ROWS` - the `q8_0` split-K kernel over 2 to 8 activation rows
+  (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
+  place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
+  cores (`KQ_GPU_CORES` sets the count) at N 1024 and under through 6 rows, and at 2 rows where
+  K is at least 4096; elsewhere the row-class kernel runs. `0` keeps the
+  row-class kernel, `1` takes the kernel at 2 to 8 rows on any GPU. A lever that forces another
+  route, such as `KQ_VERIFY_NAX`, takes precedence. Read live per call.
 - `KQ_QMV_SPLITK_TRIM` - `0` launches the `q6_k` and `q8_0` split-K kernels with all eight
   simdgroups at every K, as before, with the same output. Read live per call.
 - `KQ_LORA_SPLIT` - `0` runs the LoRA epilogue of the rows routes as one dispatch after the base
@@ -872,7 +881,13 @@ both, from 2 to 16 rows, except `pq2_0` from 9 rows.
 
 The simdgroup count nsg is the divisor of the unit count nearest by ratio to 1280 / ceil(N / 32),
 at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipelines of both
-row classes hold 32 * nsg threads.
+row classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
+count), a weight of at least 176 threadgroups and at least 32 units that 4 divides takes 4,
+except where the rule takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2 to 8
+rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 6144 to 16384
+(`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k` at N
+6144 K 6144, 1.11x at 8 rows (0.995x at 4). N 12288 at K 6144 keeps 3 (4 ran 1.05-1.19x), and
+N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and `q6_k`).
 
 Entries, measured on M5 Max over chains of dependent calls on the Qwen3.8-Flash-Next projection
 shapes (K 2560 and 6144, N 2560 to 12288): the fewest rows from which the kernel ran at or under
@@ -1364,6 +1379,14 @@ a cheaper lookup. Two other grid sources gave no gain. A 64-bit grid in a device
 constant table. A 2-bit code table, in threadgroup memory or in a device buffer, was about 20%
 slower.
 
+The `iq2_xxs` c32 gathers apply signs from a staged table: each sign pattern is held as byte masks
+in threadgroup memory (1 KB), 0xFF where the weight is negative, and four signed grid values come
+from one xor and one add on the packed grid bytes. Outputs are bit-equal to the sign-bit step. On
+the M5 Ultra at one row, the gate/up gather took 2.9% less time, the shared-expert GLU 2.2% less,
+the plain gather 2.4% less and the score-mixed down 1.8% less. The dense `qmv_c32` mat-vec and
+the kernels at 2 rows and more keep the sign-bit step, where the larger threadgroup table cost more
+than it saved.
+
 ### Skip rows a verify does not keep
 
 A speculative verify runs the whole draft block, but a round may only use its first rows. Mark the
@@ -1778,7 +1801,8 @@ into a packed layout first.
   for folds of up to 32 rows), which add their partial scores in threadgroup memory. It writes the
   partials of the simdgroup-matrix kernel to the same merge pass. Its automatic split count aims at
   about 64 threadgroups over the KV heads, between 4 and 64, and halves while a split would hold
-  fewer than 64 keys. The two kernels round differently, so their outputs are not bit-identical.
+  fewer than 64 keys. From 80 GPU cores the aim and the ceiling are 128, except at head dim 256
+  under 32 folded rows. The two kernels round differently, so their outputs are not bit-identical.
   `KQ_FA_VERIFY_NAX=0` keeps the simdgroup-matrix kernel, and `KQ_FA_VERIFY_NAX_WN` sets the head
   dim split (2 or 4 at 256, 1 or 2 at 128; another value warns once on stderr and keeps the
   default); both are read at each call.
@@ -1993,7 +2017,16 @@ Tuning levers (defaults are right for normal use):
   `nax_gather_enabled`, K a multiple of 64, and `KQ_DISABLE_GATHER_SEG_NAX` unset (read once).
 - **`cpu_neon_available`** - whether the arm64 NEON int8 GEMV path is compiled in.
 - `gpu_core_count` / `max_threadgroup_memory` - the GPU core count from IOKit (`KQ_GPU_CORES`
-  overrides it) and the threadgroup memory limit in bytes, both 0 when unknown.
+  overrides it) and the threadgroup memory limit in bytes, both 0 when unknown. The decode and
+  verify launch rules were tuned on a 40-core GPU; past 40 cores their fill targets follow this
+  count, and at 40 or fewer, or 0, they keep the tuned values. Some MoE gather picks keep the
+  tuned target at every count, where the scaled one measured slower on an 80-core M5 Ultra: the
+  16-lane width of the `q6_k` and `q8_0` GLU gathers, the slot-parallel downs of the 32-weight
+  block codecs (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`, `mxfp4`, `nvfp4`), and, under 4 tokens,
+  the slot-parallel form of a shared-expert score-mixed down whose dedupe form runs 16 K-lanes.
+  The `iq2_xxs` GLU gathers keep the tuned target at 4 tokens and run 16 K-lanes in the grouped
+  form at 8 while the grid stays under twice the scaled target, where the M5 Ultra measured the
+  scaled pick 0.7-0.8% slower at 4 and 0.7-5.0% slower at 8.
 
 ## Recorded graphs
 

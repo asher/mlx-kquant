@@ -286,10 +286,18 @@ void KQDsaIndexerScoreDecode::eval_gpu(
   // least 128 and sized for about 512 threadgroups (the query staging
   // amortizes past 128; the plateau holds to 512 on M3 Max).
   // The candidate arm stages every block per simdgroup, so it runs 4
-  // simdgroups to fit the threadgroup memory.
+  // simdgroups to fit the threadgroup memory. Past the tuned core count
+  // the floor is 64 and the threadgroups scale by cores / 40: on an
+  // 80-core M5 Ultra 8 queries over 1024 keys took 27.4 us at 64 keys a
+  // threadgroup against 41.0 at 128, and over 65536 keys 179.9 against
+  // 198.1.
   const int sgs = cand_ ? 4 : 8;
   const int rows = sgs * 8;
   int kpt = std::max(128, (NC + 511) / 512);
+  if (gpu_core_count() > kq_tuned_cores) {
+    const int64_t fill = kq_fill_scaled(512);
+    kpt = static_cast<int>(std::max<int64_t>(64, (NC + fill - 1) / fill));
+  }
   kpt = (kpt + rows - 1) / rows * rows;
 
   auto kernel = kq_get_kernel(d, kname, kname, {});
@@ -327,8 +335,11 @@ namespace {
 // row costs three dispatches and uses the idle cores. 1 keeps the
 // one-dispatch kernel: short rows, where the extra dispatches cost more
 // than the scan, and many rows, which fill the cores without a split.
-// Fitted with benchmarks/bench_dsa_topk_chunks.py. KQ_DSA_TOPK_CHUNKS
-// forces a count, rounded down to a power of two.
+// Fitted with benchmarks/bench_dsa_topk_chunks.py. The 64 threadgroups past
+// which rows of under 8000 keys a chunk halve scale with the core count
+// (kq_fill_scaled): on an 80-core M5 Ultra 8 rows of 65536 keys took 16.4 us
+// at 16 chunks against 19.9 at 8. KQ_DSA_TOPK_CHUNKS forces a count, rounded
+// down to a power of two.
 int kq_dsa_topk_chunks(int rows, int K) {
   constexpr int max_chunks = 16;
   if (const char* e = kq_getenv("KQ_DSA_TOPK_CHUNKS")) {
@@ -348,7 +359,8 @@ int kq_dsa_topk_chunks(int rows, int K) {
   while (g < max_chunks && K / (2 * g) >= 1024) {
     g *= 2;
   }
-  while (g > 1 && rows * g > 64 && K / g < 8000) {
+  const int64_t fill = kq_fill_scaled(64);
+  while (g > 1 && rows * g > fill && K / g < 8000) {
     g /= 2;
   }
   return g;

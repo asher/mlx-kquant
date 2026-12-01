@@ -6,6 +6,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Decode and verify are faster on GPUs with more than 40 cores (M5 Ultra): attention, DSA indexer
+  and gather launches size their grids by the core count. 40 cores or fewer launch as before.
+- Past 40 cores the single-row mat-vec's fine-tiling ceiling scales by cores/40 with `KQ_GPU_CORES`
+  unset.
+
 ## [0.5.16]
 
 ### Added
