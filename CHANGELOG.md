@@ -32,6 +32,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   TF32 or an SDPA or conv key, for the process or for one thread: the record learns again.
 - A thread that replays direct records no longer keeps an entry for each program dropped since, so a
   record that learns again at every mlx config switch no longer grows memory without bound.
+- `load_gguf` zero-copy tensors are wired under a raised `mx.set_wired_limit` again, as on mlx
+  0.32.3; mlx 0.32.5 left them out of its residency sets and wired none of them.
 
 ## [0.5.16]
 

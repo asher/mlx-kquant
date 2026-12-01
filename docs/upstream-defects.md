@@ -283,3 +283,54 @@ print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a long call now reads 0, 
   default: 0 after the short call, 1 after the long one.
   `test_direct_follows_an_mlx_config_change[sdpa-pad]` runs in a fresh process, so the stored key
   does not reach the other tests.
+
+## mlx leaves the buffers of `allocator::make_buffer` out of its residency sets
+
+- Dependency: mlx 0.32.5 on, measured; mlx commit 1b3744cfb ("Do not wire user provided buffers",
+  #4883). mlx 0.32.3 added each such buffer to its residency sets.
+- Affected: the zero-copy tensors of `load_gguf`, whose buffers come from `allocator::make_buffer`,
+  in a process that raises the wired limit with `mx.set_wired_limit`.
+- What goes wrong: `make_buffer` counts the buffer in active memory but adds it to no residency
+  set, so a raised wired limit wires none of a zero-copy model. A Dolphin 8B Q6_K GGUF loaded with
+  `kq.load_gguf` after `mx.set_wired_limit(max_recommended_working_set_size)` had 6.59 of its
+  6.59 GB wired at load with mlx 0.32.3 and mlx-kquant 0.5.16, and 0.00 with mlx 0.32.5 and
+  0.6.0. A caller that raises the limit to keep a model resident gets pageable weights. mlx's
+  docstring of `set_wired_limit` now says that arrays over caller-owned memory are not wired.
+- Not affected: buffers MLX allocates, which `malloc` still adds to the sets;
+  `load_gguf(zero_copy=False)`, whose copies are such buffers; tensors named in `untracked`, which
+  join no set on any version; the buffers of `arena_alloc`, which the arena keeps in a residency
+  set of its own.
+
+Smallest repro, on a build without the guard (the file is any GGUF):
+
+```python
+import re, subprocess
+import mlx.core as mx
+import mlx_kquant as kq
+
+def wired():
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    page = int(re.search(r"page size of ([0-9]+) bytes", out).group(1))
+    return page * int(re.search(r"Pages wired down: +([0-9]+)", out).group(1))
+
+mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
+w0 = wired()
+arrays = kq.load_gguf("model.gguf")[0]
+mx.eval(*arrays.values())
+print((wired() - w0) / 1e9)  # about 0, where mlx 0.32.3 printed the tensors' size
+```
+
+- Guard: `kq_residency_join` and `kq_residency_leave` in `src/kquant_cb_mark.cpp`. `load_gguf`
+  adds each tracked zero-copy buffer to MLX's residency sets as `malloc` adds a buffer of MLX's
+  own: in a set while the wired limit has room, else tracked and placed by a later raise. The
+  view's deleter takes it out before the buffer is released and the mapping dropped, so no set
+  holds a buffer whose memory is gone. `ResidencySets::insert` and `erase` are hidden in libmlx,
+  so the two follow them line by line, set choice and new sets included, through the members of
+  `mlx/backend/metal/resident.h` and under its lock. The exact mlx version check at import keeps
+  them on the headers they were built against.
+- Test: `test_zero_copy_views_join_mlx_residency_sets`, `test_untracked_views_join_no_residency_set`
+  and `test_zero_copy_views_fill_new_residency_sets` in `tests/test_gguf.py`. The first two load
+  512 MiB in a fresh process under a raised limit: MLX's wired bytes and the machine's rise by the
+  load and come back once it is freed, and an untracked load moves neither. The third puts each
+  view in a set of its own and reads it on the GPU. On a build without the guard all three fail
+  at MLX's wired bytes, which stay flat where the load's should be.

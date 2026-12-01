@@ -108,13 +108,14 @@ const char* zc_dtype_name(mx::Dtype d) {
 
 // A no-copy Metal buffer over [ptr, ptr + size) that MLX's allocator never
 // sees. allocator::make_buffer makes the same buffer but also adds it to MLX's
-// residency sets, its active-memory count and its resource count; MLX wires
-// everything in its residency sets up to the wired limit, with no per-buffer
-// opt-out. The options match the allocator's (shared storage, untracked
-// hazards), so MLX's encoders bind it like one of their own. It must be freed
-// with release_untracked_buffer, never allocator::release, which would
-// subtract from the active-memory count it never added to. Returns a null
-// buffer when the wrap is rejected or there is no Metal backend.
+// active-memory count and its resource count, and a tracked view then joins
+// MLX's residency sets (kq_residency_join), where MLX wires everything up to
+// the wired limit, with no per-buffer opt-out. This buffer does neither. The
+// options match the allocator's (shared storage, untracked hazards), so MLX's
+// encoders bind it like one of their own. It must be freed with
+// release_untracked_buffer, never allocator::release, which would subtract
+// from the active-memory count it never added to. Returns a null buffer when
+// the wrap is rejected or there is no Metal backend.
 mx::allocator::Buffer make_untracked_buffer(void* ptr, size_t size) {
 #ifdef _METAL_
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -161,22 +162,25 @@ void release_untracked_buffer(mx::allocator::Buffer b) {
 // (a pointer into gguflib's mmap). Wraps a page-aligned window enclosing the
 // tensor in a Metal shared-storage buffer via allocator::make_buffer (=
 // newBufferWithBytesNoCopy), then slices/reshapes to the tensor - all no-copy.
-// The window array's deleter releases that buffer and drops a ref to the
-// captured gguf_ctx, so the mmap survives exactly as long as some viewing array
-// does. A tensor with more elements than INT32_MAX at its own dtype (mx::Shape
-// is int32 - e.g. a >2 GB uint8 expert wire stack of a many-hundred-expert
-// MoE) is window-sliced at a wider integer dtype and view()ed back at the end;
-// slice and view both stay buffer-sharing on the contiguous window, so that
-// path is still no-copy. Past INT32_MAX * 8 bytes no width is wide enough, and
-// a row byte count that divides only by 2 or 4 lowers that ceiling to 4 or
-// 8 GB: a 30 GiB Q2_K n-gram table of 84-byte rows is past it, and the q8_0
-// build of the same table is far past it. The window then gets a second
-// dimension, and the tensor becomes a whole-row slice of it. That needs the
-// window to start a whole number of rows before the tensor, so the window base
-// walks back page by page until it does, bounded by the mmap base. Returns
-// nullopt when no wrap is possible; the caller then memcpy's. With
+// The buffer joins MLX's residency sets, which make_buffer no longer does from
+// mlx 0.32.5, so a raised wired limit wires it as it wires MLX's own buffers.
+// The window array's deleter takes it out of the sets, releases it and drops a
+// ref to the captured gguf_ctx, so the mmap survives exactly as long as some
+// viewing array does. A tensor with more elements than INT32_MAX at its own
+// dtype (mx::Shape is int32 - e.g. a >2 GB uint8 expert wire stack of a
+// many-hundred-expert MoE) is window-sliced at a wider integer dtype and
+// view()ed back at the end; slice and view both stay buffer-sharing on the
+// contiguous window, so that path is still no-copy. Past INT32_MAX * 8 bytes no
+// width is wide enough, and a row byte count that divides only by 2 or 4 lowers
+// that ceiling to 4 or 8 GB: a 30 GiB Q2_K n-gram table of 84-byte rows is past
+// it, and the q8_0 build of the same table is far past it. The window then gets
+// a second dimension, and the tensor becomes a whole-row slice of it. That
+// needs the window to start a whole number of rows before the tensor, so the
+// window base walks back page by page until it does, bounded by the mmap base.
+// Returns nullopt when no wrap is possible; the caller then memcpy's. With
 // `untracked` the window buffer comes from make_untracked_buffer instead of
-// allocator::make_buffer, and its deleter never calls into the allocator.
+// allocator::make_buffer, it joins no residency set, and its deleter never
+// calls into the allocator.
 //
 // Alignment reasoning: gguflib mmaps at a page-aligned base and GGUF tensor
 // data sits at a file offset aligned to general.alignment, 32 by default and
@@ -305,17 +309,23 @@ std::optional<mx::array> try_zero_copy_array(
 
   zc_register(addr, nbytes, dtype);
   // The captured ctx_holder is the mapping hold: it drops when MLX destroys
-  // this deleter, right after the call below releases the buffer.
+  // this deleter, right after the call below releases the buffer. A tracked
+  // buffer leaves MLX's residency sets first, so no set still holds it once
+  // the mapping is gone.
   mx::allocator::Deleter del =
       [ctx_holder, addr, untracked](mx::allocator::Buffer b) {
         zc_unregister(addr);
         if (untracked) {
           release_untracked_buffer(b);
         } else {
+          kq_residency_leave(b.ptr());
           mx::allocator::release(b);
         }
       };
   mx::allocator::Data data(buf, std::move(del));
+  if (!untracked) {
+    kq_residency_join(buf.ptr());
+  }
   if (win_row_bytes != 0) {
     const auto row_elems = static_cast<int>(win_row_bytes / isz);
     const auto rows = static_cast<int>(buf_bytes / win_row_bytes);
@@ -951,6 +961,26 @@ GgufLoadResult load_gguf(
 size_t zero_copy_view_count() {
   std::lock_guard<std::mutex> lock(g_zc_mutex);
   return g_zc_ranges.size();
+}
+
+std::tuple<int64_t, int64_t, int64_t> mlx_residency_probe(int64_t set_cap) {
+#ifdef _METAL_
+  if (mx::metal::is_available()) {
+    auto& rs = mx::metal::device(mx::Device(mx::Device::gpu)).residency_sets();
+    if (rs.enabled()) {
+      const auto cap = static_cast<int64_t>(rs.max_bytes_per_set());
+      if (set_cap >= 0) {
+        rs.set_max_bytes_per_set(static_cast<size_t>(set_cap));
+      }
+      return {
+          static_cast<int64_t>(rs.wired_size()),
+          static_cast<int64_t>(rs.num_sets()),
+          cap};
+    }
+  }
+#endif
+  (void)set_cap;
+  return {-1, 0, 0};
 }
 
 std::vector<std::string> verify_zero_copy_views(

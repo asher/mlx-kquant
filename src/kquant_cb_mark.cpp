@@ -14,10 +14,15 @@
 // thread encodes with, when the buffer holds work, and mlx's own eval loop
 // then ends and commits the buffer the way it does at a cap, with its task
 // accounting. Nothing is committed here.
+//
+// The file also holds kq's entry into MLX's residency sets for the no-copy
+// buffers of load_gguf (kq_residency_join), since it reads MLX's private
+// members as the mark does.
 #include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -231,6 +236,130 @@ void* kq_queue_behind_probe(void* queue) {
   }
 #endif
   return queue;
+}
+
+// MLX's residency sets. Their insert and erase are hidden in libmlx, so the
+// two below follow ResidencySets::insert and erase of the pinned mlx line by
+// line, set choice included, under the same lock; only the print of
+// MLX_RESIDENCY_DEBUG is left out. A set added here is attached to each
+// command queue at its next commit, as one MLX adds is.
+#ifdef _METAL_
+namespace {
+
+using ResidencySets = mx::metal::ResidencySets;
+
+mx::metal::Device& mlx_gpu() {
+  return mx::metal::device(mx::Device(mx::Device::gpu));
+}
+
+// ResidencySets::add_set_locked.
+bool add_residency_set(ResidencySets& rs) {
+  NS::SharedPtr<MTL::ResidencySet> set;
+  if (__builtin_available(macOS 15, iOS 18, *)) {
+    auto* desc = MTL::ResidencySetDescriptor::alloc()->init()->autorelease();
+    NS::Error* error = nullptr;
+    set =
+        NS::TransferPtr(mlx_gpu().mtl_device()->newResidencySet(desc, &error));
+    if (set) {
+      set->requestResidency();
+    }
+  }
+  if (!set) {
+    return false;
+  }
+  rs.sets_.push_back(ResidencySets::Set{std::move(set), 0});
+  rs.num_sets_.store(rs.sets_.size(), std::memory_order_release);
+  return true;
+}
+
+// ResidencySets::choose_set_locked.
+uint32_t choose_residency_set(ResidencySets& rs, size_t bytes) {
+  if (rs.max_bytes_per_set_ == 0) {
+    return 0;
+  }
+  const auto none = static_cast<uint32_t>(rs.sets_.size());
+  uint32_t empty = none;
+  uint32_t emptiest = 0;
+  for (uint32_t i = 0; i < none; ++i) {
+    const size_t size = rs.sets_[i].size;
+    if (size + bytes <= rs.max_bytes_per_set_) {
+      return i;
+    }
+    if (i != 0 && size == 0 && empty == none) {
+      empty = i;
+    }
+    if (size < rs.sets_[emptiest].size) {
+      emptiest = i;
+    }
+  }
+  if (empty != none) {
+    return empty;
+  }
+  if (none < ResidencySets::kMaxSets && add_residency_set(rs)) {
+    return none;
+  }
+  return emptiest;
+}
+
+} // namespace
+#endif
+
+void kq_residency_join(void* mtl_buffer) {
+#ifdef _METAL_
+  auto* buf = static_cast<MTL::Buffer*>(mtl_buffer);
+  auto& rs = mlx_gpu().residency_sets();
+  if (buf == nullptr || !rs.enabled()) {
+    return;
+  }
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  const size_t bytes = buf->allocatedSize();
+  std::lock_guard<std::mutex> lk(rs.mtx_);
+  auto [it, inserted] = rs.buf_to_set_.try_emplace(
+      buf, ResidencySets::Placement{ResidencySets::kNoSet, bytes});
+  // Past the wired limit the buffer is tracked in no set, as MLX's own
+  // excess is, and a raise of the limit that makes room adds it.
+  if (!inserted || rs.total_wired_ + bytes > rs.capacity_) {
+    return;
+  }
+  const uint32_t idx = choose_residency_set(rs, bytes);
+  auto& s = rs.sets_[idx];
+  s.set->addAllocation(buf);
+  s.size += bytes;
+  rs.total_wired_ += bytes;
+  it->second.set_id = idx;
+  s.set->commit();
+#else
+  (void)mtl_buffer;
+#endif
+}
+
+void kq_residency_leave(void* mtl_buffer) {
+#ifdef _METAL_
+  auto* buf = static_cast<MTL::Buffer*>(mtl_buffer);
+  auto& rs = mlx_gpu().residency_sets();
+  if (buf == nullptr || !rs.enabled()) {
+    return;
+  }
+  // A deleter calls this on whichever thread frees the last array.
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  std::lock_guard<std::mutex> lk(rs.mtx_);
+  auto it = rs.buf_to_set_.find(buf);
+  if (it == rs.buf_to_set_.end()) {
+    return;
+  }
+  // set_id is where the buffer sits now: a lower wired limit takes it out
+  // of its set, and a raise puts it in one again.
+  if (it->second.set_id != ResidencySets::kNoSet) {
+    auto& s = rs.sets_[it->second.set_id];
+    s.set->removeAllocation(buf);
+    s.size -= it->second.bytes;
+    rs.total_wired_ -= it->second.bytes;
+    s.set->commit();
+  }
+  rs.buf_to_set_.erase(it);
+#else
+  (void)mtl_buffer;
+#endif
 }
 
 } // namespace mlx_kquant

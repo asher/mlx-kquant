@@ -4545,10 +4545,13 @@ NB_MODULE(_ext, m) {
         With ``zero_copy=True`` (default) each tensor array is a no-copy view
         over the mmap (a Metal newBufferWithBytesNoCopy per tensor, kept mapped
         until the last viewing array is freed) - no per-tensor allocation or
-        byte-copy. With ``zero_copy=False`` every tensor is memcpy'd out of the
-        mmap (~15 GB/s). Tensors that can't be wrapped no-copy, or that start
-        off the byte boundary their codec's GPU kernels need, fall back to the
-        copy path transparently.
+        byte-copy. Each view's buffer is in MLX's residency sets, as a buffer
+        MLX allocates is, so a wired limit raised with ``mx.set_wired_limit``
+        wires it up to the limit, and it leaves the sets when the last viewing
+        array is freed. With ``zero_copy=False`` every tensor is memcpy'd out
+        of the mmap (~15 GB/s). Tensors that can't be wrapped no-copy, or that
+        start off the byte boundary their codec's GPU kernels need, fall back
+        to the copy path transparently.
 
         Args:
             path (str): GGUF file path.
@@ -4558,15 +4561,16 @@ NB_MODULE(_ext, m) {
                 reads itself, such as a lookup table past the device max
                 buffer length, which no MTLBuffer can hold.
             untracked (list[str]): tensor names to load as no-copy views
-                whose Metal buffer MLX's allocator never tracks. The buffer
-                is in none of MLX's residency sets, so a raised wired limit
-                does not wire it, and ``mx.get_active_memory()`` does not
-                count it. Use it for a large table read a few rows at a
-                time, whose pages should stay pageable. A listed tensor that
-                cannot get such a view (no Metal backend, or a tensor the
-                loader would copy) raises ``RuntimeError`` rather than load
-                as a tracked copy. Needs ``zero_copy=True``. Names the file
-                lacks are ignored, and a name also in ``skip`` is skipped.
+                whose Metal buffer MLX's allocator never tracks. Unlike the
+                other views, the buffer joins none of MLX's residency sets,
+                so a raised wired limit does not wire it, and
+                ``mx.get_active_memory()`` does not count it. Use it for a
+                large table read a few rows at a time, whose pages should
+                stay pageable. A listed tensor that cannot get such a view
+                (no Metal backend, or a tensor the loader would copy) raises
+                ``RuntimeError`` rather than load as a tracked copy. Needs
+                ``zero_copy=True``. Names the file lacks are ignored, and a
+                name also in ``skip`` is skipped.
 
         Returns:
             tuple[dict, dict, dict, dict]: ``(arrays, codecs, metadata, shapes)``:
@@ -4584,6 +4588,15 @@ NB_MODULE(_ext, m) {
       "zero_copy_view_count",
       &mlx_kquant::zero_copy_view_count,
       "Number of live zero-copy GGUF tensor views (registered mmap ranges).");
+
+  m.def(
+      "_mlx_residency",
+      &mlx_kquant::mlx_residency_probe,
+      "set_cap"_a = -1,
+      "Test hook: MLX's residency sets as (bytes wired, sets, per-set cap), "
+      "or (-1, 0, 0) when MLX keeps none (no Metal, or a GPU or OS without "
+      "them). A set_cap of 0 or more first sets the per-set cap later "
+      "inserts use; the cap returned is the one before.");
 
   m.def(
       "verify_zero_copy_views",

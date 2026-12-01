@@ -36,6 +36,17 @@ unsigned kq_env_epoch();
 // this one.
 void* kq_queue_behind_probe(void* queue);
 
+// MLX's residency sets for a no-copy MTLBuffer from allocator::make_buffer
+// (kquant_cb_mark.cpp). mlx 0.32.5 make_buffer leaves such a buffer out of
+// the sets, so a raised wired limit never wires it. kq_residency_join puts
+// it in them as MLX's malloc puts a buffer of its own: wired while the
+// wired limit has room for it, else tracked and wired by a later raise that
+// makes room. kq_residency_leave takes it out, and runs before the buffer
+// is released, so no set holds a buffer whose memory is gone. Both are
+// no-ops without Metal or without residency sets.
+void kq_residency_join(void* mtl_buffer);
+void kq_residency_leave(void* mtl_buffer);
+
 // Parameter blocks of recorded graphs (kquant_fused_graph.cpp). A primitive
 // that takes a value from slot `slot` of the block `p` reads it with
 // kq_param_value in its eval (the block has to be evaluated; its builder
