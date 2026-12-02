@@ -18,7 +18,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   iq4_nl).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18%.
-- MoE layers with iq3_xxs experts and no shared expert run their down gather 12-33% faster at 2
+- MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2
   rows (M5 Ultra).
 - `quantized_matmul` at verify widths runs up to 3.5x faster on every GPU where few K steps meet a
   small grid (N 1025 to 8192), such as q4_k, q6_k and q8_0 weights at K 2816.
@@ -29,7 +29,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - MoE layers with q6_k, iq2_xxs or iq1_m experts and no shared expert run their GLU gather up to 14%
   faster at 2 and 3 rows on every GPU (K 1536 to 4096 on q6_k, 1536 to 2560 on the others).
 - On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts run their GLU gather up
-  to 12% faster at 2 rows on wide routes (E 896, top 16).
+  to 11% faster at 2 rows on wide routes (E 896, top 16).
 
 ### Fixed
 - A long-running process that drops direct-replay recordings (`fuse_graph(direct=True)`), as a
