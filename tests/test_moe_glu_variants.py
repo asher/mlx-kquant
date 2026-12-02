@@ -895,7 +895,6 @@ _STEP_ENV = {
             _GRP_STEP_CASES,
             {"KQ_MOE_GROUP": "1", "KQ_MOE_DEDUP": "0"},
             id="grouped",
-            marks=pytest.mark.skipif(not NAX, reason="grouped downs: tensor-op GPUs"),
         ),
     ],
 )
