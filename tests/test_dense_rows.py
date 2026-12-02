@@ -316,9 +316,8 @@ def test_rows_multi_dispatch():
 
 @pytest.mark.parametrize("codec", ["q6_k", "q8_0"])
 def test_rows_multi_ksplit(codec, levers, monkeypatch):
-    """Past 40 cores a weight of 33 threadgroups to one a core, or to 1.2 a
-    core at 64 units, splits K from K 8192 (kq_rows_split): N 1536, 2048
-    and 3072 here at 80 cores.
+    """Past 40 cores q6_k and q8_0 split K from K 8192 (kq_rows_split): N
+    1536, 2048 and 3072 here at 80 cores (48, 64 and 96 threadgroups).
     quantized_matmul_multi under KQ_DENSE_ROWS_MULTI=1 runs such weights as
     their single calls, split-K kernels and folds in place of one unsplit
     multi dispatch, with the same bits."""
