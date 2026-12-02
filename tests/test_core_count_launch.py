@@ -112,9 +112,22 @@ def _sglu(codec, t, sup=None):
     )
 
 
-def _down(codec, t):
-    w = _wire(codec, 64, 6144, 2048, seed=6)
-    x = _act(t, 8, 2048)
+def _sglu_n(codec, t, n, e, k=6144):
+    """A GLU gather of E experts of width n with a q6_k shared expert."""
+    gw = _wire(codec, e, n, k, seed=4)
+    uw = _wire(codec, e, n, k, seed=5)
+    sg = _wire("q6_k", n, k, seed=12)
+    su = _wire("q6_k", n, k, seed=13)
+    x = _act(t, k)
+    i = _ids(t, e=e)
+    return lambda: kq.moe_glu_gather_shexp_kq(
+        x, gw, uw, sg, su, codec, i, act="silu", shexp_kquant_type="q6_k"
+    )
+
+
+def _down(codec, t, n=6144, k=2048):
+    w = _wire(codec, 64, n, k, seed=6)
+    x = _act(t, 8, k)
     i = _ids(t)
     sc = mx.full((t, 8), 0.125, dtype=mx.float32)
     return lambda: kq.gather_qmv_mix_ns_kq(x, w, codec, i, sc)
@@ -179,12 +192,16 @@ OPS = {
     "glu_iq2_xxs_n4096_t2": (lambda: _glu_n("iq2_xxs", 2, 4096, 16), False),
     "glu_iq1_m_n4096_t2": (lambda: _glu_n("iq1_m", 2, 4096, 16), False),
     "sglu_iq2_xxs_q6_k_t8": (lambda: _sglu("iq2_xxs", 8), False),
+    # With a shared expert the 2-token gather keeps the pick past 40 cores.
+    "sglu_iq2_xxs_q6_k_n4096_t2": (lambda: _sglu_n("iq2_xxs", 2, 4096, 16), False),
     "sglu_iq2_xxs_sx2_q6_k_iq4_xs_t8": (lambda: _sglu("iq2_xxs", 8, "iq4_xs"), False),
     # The iq3_xxs down at 2 rows takes the slot-parallel kernel at K 2048 to
     # 5120 at every core count, where the 16-lane dedupe form ran before.
     "down_iq3_xxs_t2": (lambda: _down("iq3_xxs", 2), False),
     "down_iq3_xxs_t3": (lambda: _down("iq3_xxs", 3), False),
     "down_iq3_xxs_t4": (lambda: _down("iq3_xxs", 4), False),
+    # Just past the slot-parallel range: K 5632 keeps the pick.
+    "down_iq3_xxs_n6144_k5632_t2": (lambda: _down("iq3_xxs", 2, 6144, 5632), False),
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
     # K-lanes past 40 cores: 32 on the q6_k, q8_0 and q5_k GLU and the q6_k
     # down at 1 row and 32 on the q5_k dedupe GLU at 2 rows; at every count
@@ -197,6 +214,14 @@ OPS = {
     # The top of the every-count range: q6_k to K 4096, iq1_m to K 2560.
     "glu_q6_k_n768_k4096_t3": (lambda: _glu_n("q6_k", 3, 768, 128, 4096), False),
     "glu_iq1_m_n768_k2560_t2": (lambda: _glu_n("iq1_m", 2, 768, 128, 2560), False),
+    # Just past the every-count range: q6_k at K 4608, iq2_xxs and iq1_m at
+    # K 3072 keep the pick.
+    "glu_q6_k_n768_k4608_t2": (lambda: _glu_n("q6_k", 2, 768, 128, 4608), False),
+    "glu_iq2_xxs_n768_k3072_t2": (
+        lambda: _glu_n("iq2_xxs", 2, 768, 128, 3072),
+        False,
+    ),
+    "glu_iq1_m_n768_k3072_t2": (lambda: _glu_n("iq1_m", 2, 768, 128, 3072), False),
     "glu_iq2_xxs_n768_k2048_t2": (
         lambda: _glu_n("iq2_xxs", 2, 768, 128, 2048),
         False,
@@ -233,6 +258,10 @@ OPS = {
     # 32 threadgroups of 32 rows keep one K share at every core count.
     "rows_q6_k_m4_n1024_k8192": (lambda: _qmm("q6_k", 4, 1024, 8192), False),
     "rows_q8_0_m8_n576_k6144": (lambda: _qmm("q8_0", 8, 576, 6144), False),
+    # Past 40 cores q8_0 at N 576 keeps the row kernel at 6 rows, and N 896
+    # takes the split-K rows kernel at 4 rows.
+    "rows_q8_0_m6_n576_k2048": (lambda: _qmm("q8_0", 6, 576, 2048), False),
+    "rows_q8_0_m4_n896_k2048": (lambda: _qmm("q8_0", 4, 896, 2048), False),
     # Under 32 units: 24 units over 512 threadgroups take 4 past 40 cores,
     # and the split-K rows kernel at 2 rows from K 3072.
     "rows_q8_0_m2_n16384_k3072": (lambda: _qmm("q8_0", 2, 16384, 3072), False),
@@ -250,6 +279,8 @@ OPS = {
         lambda: _qmm("iq4_nl", 4, 16384, 5120),
         False,
     ),
+    # 20 units of 128 weights at 544 threadgroups take 4 past 40 cores.
+    "rows_q3_k_m4_n17408_k2560": (lambda: _qmm("q3_k", 4, 17408, 2560), False),
     # K split bounds past 40 cores: 80 threadgroups split (not q8_0 up to K
     # 12288); 96 split from 64 units (q8_0) and not at 32 (q4_k); 112 do not.
     "rows_q4_k_m4_n2560_k8192": (lambda: _qmm("q4_k", 4, 2560, 8192), False),
@@ -257,10 +288,16 @@ OPS = {
     "rows_q4_k_m4_n3072_k8192": (lambda: _qmm("q4_k", 4, 3072, 8192), False),
     "rows_q8_0_m4_n3072_k8192": (lambda: _qmm("q8_0", 4, 3072, 8192), False),
     "rows_q8_0_m4_n3584_k8192": (lambda: _qmm("q8_0", 4, 3584, 8192), False),
+    # iq4_nl at 96 threadgroups splits at 32 units.
+    "rows_iq4_nl_m4_n3072_k8192": (lambda: _qmm("iq4_nl", 4, 3072, 8192), False),
     # Starved grids on every GPU: 11 units at 66 threadgroups take 6 (two
     # steps), 22 units at 256 take 8 (three).
     "rows_q4_k_m4_n2112_k2816": (lambda: _qmm("q4_k", 4, 2112, 2816), False),
     "rows_q8_0_m4_n8192_k2816": (lambda: _qmm("q8_0", 4, 8192, 2816), False),
+    # Just past the starved range at each end: 33 threadgroups take it, 257
+    # keep the pick.
+    "rows_q4_k_m4_n1056_k2816": (lambda: _qmm("q4_k", 4, 1056, 2816), False),
+    "rows_q4_k_m4_n8224_k2816": (lambda: _qmm("q4_k", 4, 8224, 2816), False),
     # Under 32 units a pick of 2 at 576 threadgroups keeps 2.
     "rows_q4_k_m4_n18432_k5120": (lambda: _qmm("q4_k", 4, 18432, 5120), False),
 }
@@ -303,6 +340,14 @@ def _arch_ok(name):
 # Kernels and grids per op and KQ_GPU_CORES setting; a setting left out
 # launches what 40 does.
 PINS = {
+    "down_iq3_xxs_n6144_k5632_t2": {
+        "40": [
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_dd_nx16_bfloat16_t",
+                "groups 1536x1x1 by 32x2x1",
+            ]
+        ]
+    },
     "down_iq3_xxs_t2": {
         "40": [
             [
@@ -423,6 +468,30 @@ PINS = {
                 "groups 2x1x64 by 32x8x1",
             ],
             ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s64_k0", "groups 2x1x32 by 32x1x1"],
+        ]
+    },
+    "glu_iq1_m_n768_k3072_t2": {
+        "40": [
+            [
+                "kq_iq1_m_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_iq2_xxs_n768_k3072_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_q6_k_n768_k4608_t2": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 192x8x2 by 32x2x1",
+            ]
         ]
     },
     "glu_q6_k_t1": {
@@ -561,6 +630,58 @@ PINS = {
             [
                 "kq_iq2_xxs_sx_iq2_xxs_moe_glu_gather_shexp_grp_silu_bfloat16_t",
                 "groups 512x8x8 by 32x2x1",
+            ]
+        ],
+    },
+    "rows_iq4_nl_m4_n3072_k8192": {
+        "40": [
+            ["kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg8", "groups 96x1x1 by 256x1x1"]
+        ],
+        "80": [
+            [
+                "kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg8_ks2",
+                "groups 96x2x1 by 256x1x1",
+            ],
+            ["kquant_qmm_splitk_accum_bfloat16_t_pf32", "threads 12288x1x1 by 256x1x1"],
+        ],
+    },
+    "rows_q3_k_m4_n17408_k2560": {
+        "40": [["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg2", "groups 544x1x1 by 64x1x1"]],
+        "80": [
+            ["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg4", "groups 544x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q4_k_m4_n1056_k2816": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg6", "groups 33x1x1 by 192x1x1"]]
+    },
+    "rows_q4_k_m4_n8224_k2816": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg1", "groups 257x1x1 by 32x1x1"]]
+    },
+    "rows_q8_0_m4_n896_k2048": {
+        "40": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg16", "groups 28x1x1 by 512x1x1"]
+        ],
+        "80": [
+            [
+                "kquant_q8_0_qmv_splitk_rows_bfloat16_t_gs_32_b_8_batch_0",
+                "groups 1x448x1 by 32x8x1",
+            ]
+        ],
+    },
+    "rows_q8_0_m6_n576_k2048": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg16", "groups 18x1x1 by 512x1x1"]]
+    },
+    "sglu_iq2_xxs_q6_k_n4096_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_dd_silu_bfloat16_t",
+                "groups 512x9x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_dd_silu_nx16_bfloat16_t",
+                "groups 1024x9x2 by 32x2x1",
             ]
         ],
     },
