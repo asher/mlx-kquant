@@ -455,6 +455,11 @@ Tuning levers (defaults are right for normal use):
   K run the row-class kernel on 2 simdgroups (where the units of K have no divisor near 32),
   37 to 61 steps of K each, against 2 to 4 at the timed K.
 
+  The row-class kernel rounds each `q8_0` weight (the code times the block scale) to half for the
+  NAX op, where the split-K kernel keeps that product in float. In the bands its mean error against
+  the float64 result is about 1.02x that of the split-K kernel on bfloat16 x, and 1.6x on float16
+  x, which runs only where the user asks for float16.
+
   On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the
   time in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
   (`kq_q8_0_rows_bands` in `src/kquant_matmul.cpp` gives the cells). At 2 rows the split-K kernel
