@@ -15,6 +15,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kernel from K 3072 (was 4096), about 10% faster at N 16384 K 3072 (M5 Ultra).
 - On M5 GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12
   rows) at N 8192 and up and K 1536-3072 (q4_k 3072-7168, iq4_nl 5120), lm heads too (M5 Ultra).
+- On 80-core M5 GPUs, the verify-width row kernel on q3_k, q4_k, q5_k, q6_k and q8_0 is up to 19%
+  faster at N 8161-15872 and K 768-7680 (M5 Ultra).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their gathers up to 5% faster at 1 to 3 rows, iq2_xxs up to 18% (M5 Ultra).
 - MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2

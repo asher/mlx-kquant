@@ -1887,6 +1887,11 @@ static bool kq_dense_rows_yields(const std::string& t, int M) {
 // Most rows of x kq_q8_0_qmv_splitk_rows takes (KQ_Q8_0_SPLITK_ROWS_MAX_M).
 constexpr int kq_q8_0_splitk_rows_max_m = 8;
 
+// The one core count past the tuned one where the launch picks below that
+// hold only where they were timed fire (an 80-core M5 Ultra); every other
+// count past the tuned one keeps the rule around them.
+constexpr int kq_timed_cores = 80;
+
 // The bands, past the tuned core count, where q8_0 at 3 to 6 rows and N
 // 1024 or under takes the row-class kernel in place of the split-K rows
 // kernel: rows, N from and to, K from and to (inclusive). Each band holds
@@ -2107,10 +2112,10 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // units at 176 threadgroups and more (N from 5601), and from 12 units at 256
 // and more, except where the rule above takes 3 over at most 384 threadgroups
 // (under 512 below 32 units), or, under 32 units, 2 over at most 512 (under
-// 768 on units of 256 weights). Under 32 units a pick of 3 over 416 to 496
-// threadgroups takes 2 instead (below). On an 80-core M5 Ultra at 2 to 8
-// rows, time against the rule above (its nsg in parentheses), for q5_k, q8_0,
-// q6_k and q4_k: N 16384 K 6144 (3) 0.79-0.81, 0.89-0.91, 0.88 and 0.87-0.89; N
+// 768 on units of 256 weights). At 80 cores the table of timed picks comes
+// first (below). On an 80-core M5 Ultra at 2 to 8 rows, time against the
+// rule above (its nsg in parentheses), for q5_k, q8_0, q6_k and q4_k: N
+// 16384 K 6144 (3) 0.79-0.81, 0.89-0.91, 0.88 and 0.87-0.89; N
 // 6144 K 16384 (8) 0.93-0.95, 0.89-0.91, 0.93-0.95 and 0.91-0.92. For q5_k and
 // q8_0: N 6144 K 6144 and 12288 (6) 0.81-0.86 and 0.80-0.90; N 8192 K 6144 (6)
 // 0.86-0.90 and 0.89-0.94; N 6656 to 8192 K 12288 (6) 0.77-0.84 and 0.80-0.96;
@@ -2141,15 +2146,17 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // units and 176 threadgroups (0.89-0.91 against 7) and q8_0 at 24 units
 // and 192 (0.93 against 6).
 //
-// A pick of 3 past the tuned core count, on an unsplit call of an even unit
-// count under 32: 3 over at most 400 threadgroups, 2 over 416 to 496. On an
-// 80-core M5 Ultra at 4 and 8 rows (q8_0, q4_k and q6_k at 6 to 24 units, N
-// 10240 to 15872), the time of 3 rose 1.15-1.33x from 400 to 416
-// threadgroups (4% more rows). Against 3 at 416 to 496, 2 ran 0.83-0.96 on
-// q4_k, 0.86-0.93 on q6_k and 0.87-0.99 on q8_0, and 4 ran 0.85-0.96 where
-// 4 divides the units. At 384 and 400, 2 and 4 ran 1.06-1.10x against 3 on
-// q4_k and 0.96-1.05x on q8_0 and q6_k. Untimed values keep the rule: 401
-// to 415 and 497 to 511 threadgroups and odd unit counts.
+// The timed picks of an 80-core GPU (kq_rows_picks_80, below): on an
+// unsplit call at exactly 80 cores, a weight whose codec, unit count and
+// threadgroup count the table lists takes the listed nsg before any rule
+// here. An entry spans only threadgroup counts on or between cells where its
+// nsg ran faster than the rule's pick on an 80-core M5 Ultra at 4 and 8 rows
+// (and 2 where timed), with ranges apart at one row count at least, and at
+// 12 and 16 rows at its first and last count. Codecs, unit counts and
+// threadgroup counts the table does not list keep the rule, as does every
+// other core count past the tuned one, where none of it was timed. The nsg
+// serves every row count of the weight and its multi dispatch, so a row's
+// bits do not change with the row count.
 //
 // Starved grids, on every GPU: above N 1024 and at most 256 threadgroups, where
 // the pick puts fewer than 960 simdgroups over the grid, the simdgroups go to
@@ -2170,12 +2177,58 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // both core counts, q4_0 and q4_k ran 0.87-0.89 at 5 against 3 at 232
 // threadgroups and 1.03-1.08 at 256, and q4_k 1.07-1.08 at 288, so 9 units
 // take 5 at most at 232 threadgroups.
-static int kq_rows_nsg(int N, int units, int step, int split = 1) {
+struct KqRowsPick {
+  const char* codec;
+  int units;
+  int tg_lo;
+  int tg_hi;
+  int nsg;
+};
+// Codec, units of K, threadgroups from and to (inclusive), nsg; after each,
+// the rule's pick and the time against it over the entry's cells and row
+// counts.
+constexpr KqRowsPick kq_rows_picks_80[] = {
+    {"q3_k", 12, 400, 480, 4}, // 3: 0.89-0.96
+    {"q3_k", 24, 400, 480, 4}, // 3: 0.92-0.99
+    {"q3_k", 30, 416, 496, 4}, // 3: 0.92-0.98
+    {"q4_k", 6, 416, 496, 2}, // 3: 0.92-0.97
+    {"q4_k", 10, 256, 320, 4}, // 5: 0.92-0.94
+    {"q4_k", 12, 416, 496, 2}, // 3: 0.86-0.95
+    {"q4_k", 18, 416, 496, 2}, // 3: 0.83-0.92
+    {"q4_k", 24, 416, 496, 2}, // 3: 0.83-0.92
+    {"q4_k", 30, 416, 496, 2}, // 3: 0.81-0.91
+    {"q5_k", 12, 416, 480, 4}, // 3: 0.87-0.96
+    {"q5_k", 24, 416, 480, 4}, // 3: 0.83-0.87
+    {"q5_k", 30, 416, 496, 2}, // 3: 0.83-0.91
+    {"q6_k", 12, 384, 496, 4}, // 3: 0.92-0.97
+    {"q6_k", 24, 416, 496, 2}, // 3: 0.85-0.92
+    {"q6_k", 30, 416, 496, 2}, // 3: 0.83-0.91
+    {"q6_k", 36, 400, 400, 8}, // 4: 0.96-0.98
+    {"q6_k", 48, 352, 352, 8}, // 4: 0.96-0.99
+    {"q6_k", 48, 400, 464, 8}, // 4: 0.94-0.98
+    {"q8_0", 6, 496, 496, 2}, // 3: 0.97-0.99
+    {"q8_0", 12, 416, 496, 4}, // 3: 0.90-0.96
+    {"q8_0", 18, 416, 496, 2}, // 3: 0.88-0.96
+    {"q8_0", 24, 416, 496, 4}, // 3: 0.87-0.95
+    {"q8_0", 30, 416, 496, 2}, // 3: 0.84-0.95
+};
+
+static int
+kq_rows_nsg(const std::string& t, int N, int units, int step, int split = 1) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
   if (pinned > 0) {
     return std::max(1, std::min({pinned, units, 32}));
   }
   const int tgs = (N + 31) / 32;
+  // The timed picks of an 80-core GPU (above).
+  if (split == 1 && gpu_core_count() == kq_timed_cores) {
+    for (const KqRowsPick& p : kq_rows_picks_80) {
+      if (t == p.codec && units == p.units && tgs >= p.tg_lo &&
+          tgs <= p.tg_hi) {
+        return p.nsg;
+      }
+    }
+  }
   const double want = 1280.0 / tgs;
   const int cap = tgs <= 32 ? 32 : 8;
   int best = 1;
@@ -2191,11 +2244,6 @@ static int kq_rows_nsg(int N, int units, int step, int split = 1) {
     }
   }
   const bool past = gpu_core_count() > kq_tuned_cores;
-  // A pick of 3 under 32 units past the tuned cores (above).
-  if (past && best == 3 && split == 1 && units < 32 && units % 2 == 0 &&
-      tgs >= 416 && tgs <= 496) {
-    return 2;
-  }
   const bool takes = units >= 32 ? tgs >= 176
                                  : split == 1 && units >= 12 && tgs >= 256 &&
           !(best == 2 && (tgs <= 512 || (tgs < 768 && step == 256))) &&
@@ -2308,8 +2356,9 @@ void dense_rows(
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
   const int units = K / rk.unit;
   const int split = kq_rows_split(kquant_type, N, K, units);
-  const int nsg =
-      pipes.fit(kq_rows_nsg(N * split, units / split, rk.unit, split), split);
+  const int nsg = pipes.fit(
+      kq_rows_nsg(kquant_type, N * split, units / split, rk.unit, split),
+      split);
   auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -2392,7 +2441,7 @@ bool dense_rows_multi(
         return false;
       }
       n_rows[i] = N;
-      nsgs[i] = pipes.fit(kq_rows_nsg(N, K / rk.unit, rk.unit));
+      nsgs[i] = pipes.fit(kq_rows_nsg(kquant_type, N, K / rk.unit, rk.unit));
       nsg_max = std::max(nsg_max, nsgs[i]);
       same = same && nsgs[i] == nsgs[0];
       tgs += (N + 31) / 32;
