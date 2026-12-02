@@ -441,14 +441,15 @@ Tuning levers (defaults are right for normal use):
   (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
   place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
   cores (`KQ_GPU_CORES` sets the count): at N 768 and under through 6 rows, except N 512 to 576
-  at 6 rows and at 5 where K is 2560 or less; at N 769 to 960 through 4 rows, at 5 where K is at
-  least 2560 and at 6 where K is at least 4096; at N 1024 and under at 2 rows and at 3 rows where
-  K is at least 4096; and at 2 rows where K is at least 3072. Elsewhere the row-class kernel runs.
-  On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.83-0.98x the time
-  on the rows it takes at N 512 and 576, 0.89-0.99x at N 832 to 960 and 0.68-0.95x at N 1024, and
-  1.02-1.49x on the rows it leaves at N 832 to 960. `0` keeps the row-class kernel, `1` takes the
-  kernel at 2 to 8 rows on any GPU. A lever that forces another route, such as `KQ_VERIFY_NAX`, takes
-  precedence. Read live per call.
+  at 6 rows and at 5 where K is 2560 or less; at N 769 to 831 through 5 rows and at 6 where K is
+  at least 2560; at N 832 to 960 through 4 rows, at 5 where K is at least 2560 and at 6 where K is
+  at least 4096; at N 1024 and under at 2 rows and at 3 rows where K is at least 4096; and at 2
+  rows where K is at least 3072. Elsewhere the row-class kernel runs. On an 80-core M5 Ultra,
+  against the split-K kernel, the row-class kernel took 0.83-0.98x the time on the rows it takes
+  at N 512 and 576, 0.96-0.97x at N 800, 0.89-0.99x at N 832 to 960 and 0.66-0.96x at N 992 to
+  1024, and 1.02-1.62x on the rows it leaves at N 800 to 960. `0` keeps the row-class kernel, `1`
+  takes the kernel at 2 to 8 rows on any GPU. A lever that forces another route, such as
+  `KQ_VERIFY_NAX`, takes precedence. Read live per call.
 - `KQ_QMV_SPLITK_TRIM` - `0` launches the `q6_k` and `q8_0` split-K kernels with all eight
   simdgroups at every K, as before, with the same output. Read live per call.
 - `KQ_LORA_SPLIT` - `0` runs the LoRA epilogue of the rows routes as one dispatch after the base
@@ -904,10 +905,10 @@ and, on units of 256 weights, at 544 and 576 (4 ran 1.02-1.03x on 20 and 24 unit
 `q4_k`; 0.94-0.95x at 800). On units of 128 weights at 544 and 576 (K 2560 and 3072), 2 ran
 1.10-1.13x the time of 4 on `q3_k` and 0.98-1.02x on `q5_k`, `q6_k` and `q8_0`, which take 4.
 
-On every GPU, a grid above N 1024 of at most 256 threadgroups where that count puts fewer than 960
-simdgroups over the grid is starved: its simdgroups go to the most of 8, the unit count and
-2048 / ceil(N / 32), and its units to the fewest steps that count allows, spread evenly (a count
-that need not divide the units). On an 80-core M5 Ultra at 4 and 8 rows, against the divisor
+On every GPU, a grid above N 1024 of at most 256 threadgroups (232 on 9 units) where that count
+puts fewer than 960 simdgroups over the grid is starved: its simdgroups go to the most of 8, the
+unit count and 2048 / ceil(N / 32), and its units to the fewest steps that count allows, spread
+evenly (a count that need not divide the units). On an 80-core M5 Ultra at 4 and 8 rows, against the divisor
 count, and within 0.03 of it with the 40-core launches on the same grids:
 
 | shape | divisor count | starved count | time against the divisor count |
@@ -915,25 +916,26 @@ count, and within 0.03 of it with the 40-core launches on the same grids:
 | `q4_k` K 2816 (11 units), N 2048 to 8192 | 1 | 6 | 0.29-0.58 |
 | `q6_k`, `q8_0` K 2816 (22 units), N 2048 to 4096 | 2 | 8 | 0.43-0.67 |
 | `q8_0` K 2816, N 8192 (256 threadgroups) | 2 | 8 | 0.96-0.99 |
-| `q4_0`, `q4_k`, `q5_0` at 9 units | 3 | 5 | 0.80-0.87 |
+| `q4_0`, `q4_k`, `q5_0` at 9 units, to 232 threadgroups | 3 | 5 | 0.80-0.87 |
 | 20 to 100 units, K 2112 to 25600, 36 to 160 threadgroups | 4 to 6 | 7, 8 | 0.82-0.98 |
 | `q4_0` K 2304, `q4_k`, `q6_k`, `q8_0` K 2816, 218 to 248 threadgroups | 1 to 3 | 5 to 8 | 0.50-0.93 |
 
 `q8_0` with K split ran 0.98-1.01; at 40 cores, where K 12800 keeps one share, `q4_k`, `q6_k` and
-`q8_0` there ran 0.77-0.85 at 8. At 288 threadgroups `q4_k` at K 2304 ran 1.07-1.08x at 5 against
-3 at both core counts, so larger grids keep the divisor count.
+`q8_0` there ran 0.77-0.85 at 8. At 256 threadgroups `q4_0` and `q4_k` at K 2304 (9 units) ran
+1.03-1.08x at 5 against 3 at 4 to 8 rows, at both core counts, and at 288 `q4_k` ran 1.07-1.08x, so
+9 units keep the divisor count past 232 threadgroups.
 
 On a GPU of more than 40 cores, a weight of K 8192 or more splits K in two where its grid holds
 more than 32 threadgroups and at most one a core, or at most 1.2 a core where K has 64 units or
-more (any unit count on `iq4_nl`), except `q8_0` at 80 threadgroups and K up to 12288. Threadgroup row j of a ceil(N / 32) by 2
-grid takes the j-th half of the units and stores float32 partials, and the split-K fold adds the
-halves in order and applies the output scale. The simdgroup count follows the rule above for the
+more (any unit count on `iq4_nl`), except `q8_0` at 80 threadgroups. Threadgroup row j of a
+ceil(N / 32) by 2 grid takes the j-th half of the units and stores float32 partials, and the
+split-K fold adds the halves in order and applies the output scale. The simdgroup count follows the rule above for the
 split grid. On an 80-core M5 Ultra at 2 to 8 rows (`benchmarks/bench_decode_parts.py`), against
 the unsplit call:
 
 | threadgroups | split / unsplit |
 |---|---|
-| 48 to 80 (N 1536 to 2560) | `q4_k` 0.69-0.97 at K 8192 to 16384, `q8_0` 0.83-0.88 at N 1536, `iq4_nl` 0.87-0.93 at N 2560; `q8_0` at N 2560 1.01-1.04 at K 8192 and 12288, kept whole |
+| 48 to 80 (N 1536 to 2560) | `q4_k` 0.69-0.97 at K 8192 to 16384, `q8_0` 0.83-0.88 at N 1536, `iq4_nl` 0.87-0.93 at N 2560; `q8_0` at N 2560 1.01-1.04 at K 8192, 12288 and 12800, kept whole at every K |
 | 88 and 96, 64 units and more | 0.92-0.95 (`q4_k` K 16384, `q8_0` K 8192 and 12288) |
 | 88 and 96, under 64 units | 1.00-1.12 (`q4_k` K 8192 and 12288), kept whole; `iq4_nl` 0.975-0.997 at N 3072, split |
 | 112 and 128 | 0.99-1.23 |

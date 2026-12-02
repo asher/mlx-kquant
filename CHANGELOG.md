@@ -9,27 +9,26 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - MoE layers with no shared expert run faster at up to 6 rows on q6_k, q5_k, q8_0, iq3_xxs and
   iq2_xxs experts: their down gathers, and the q8_0 GLU, load two weight chunks ahead, same output.
-- On GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on most
-  weights of N 1025 to 3072 and K 8192 or more, up to 31% faster.
-- On GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K kernel
-  from K 3072 (was 4096), about 10% faster at N 16384 K 3072.
-- On GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12 rows)
-  on weights of N 8192 and up, lm heads included, with K 1536 to 3072 (3072 to 7168 on q4_k, 5120 on
-  iq4_nl).
+- On M5 GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on most
+  weights of N 1025 to 3072 and K 8192 or more, up to 31% faster (M5 Ultra).
+- On M5 GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K
+  kernel from K 3072 (was 4096), about 10% faster at N 16384 K 3072 (M5 Ultra).
+- On M5 GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12
+  rows) at N 8192 and up and K 1536-3072 (q4_k 3072-7168, iq4_nl 5120), lm heads too (M5 Ultra).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
-  shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18%.
+  shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18% (M5 Ultra).
 - MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2
   rows (M5 Ultra).
 - On M5 GPUs, `quantized_matmul` at verify widths runs up to 3.5x faster where few K steps meet a
   small grid (N 1025 to 8192), as q4_k, q6_k, q8_0 at K 2816 (M5 Ultra, also `KQ_GPU_CORES=40`).
 - On GPUs of 40 cores or fewer too, the per-head q8_0 query projections of an absorbed MLA take the
   one-read row kernel at 2 to 8 rows, up to 4.8x faster (M5 Ultra under `KQ_GPU_CORES=40`).
-- On GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows takes the row kernel at N
-  961 to 1024 (K under 4096 at 3 rows), 5-32% faster, and up to 17% at 5-6 rows on parts of 512-960.
+- On M5 GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows takes the row kernel
+  at N 961-1024 (K under 4096 at 3 rows), 5-34% faster, to 17% at 5-6 rows on N 512-960 (M5 Ultra).
 - MoE layers with q6_k, iq2_xxs or iq1_m experts and no shared expert run their GLU gather up to 14%
   faster at 2 and 3 rows (M5 Ultra, also `KQ_GPU_CORES=40`; K 1536-4096 q6_k, 1536-2560 others).
 - On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts and no shared expert
-  run their GLU gather up to 11% faster at 2 rows on wide routes (E 896, top 16).
+  run their GLU gather up to 11% faster at 2 rows on wide routes (E 896, top 16; M5 Ultra).
 - Recorded graphs (`fuse_graph(direct=True)`) holding `gather_qmm`, such as the per-head query
   projections of an absorbed MLA, replay their Metal calls in place of running the graph.
 
