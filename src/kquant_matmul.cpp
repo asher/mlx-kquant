@@ -2107,7 +2107,8 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // units at 176 threadgroups and more (N from 5601), and from 12 units at 256
 // and more, except where the rule above takes 3 over at most 384 threadgroups
 // (under 512 below 32 units), or, under 32 units, 2 over at most 512 (under
-// 768 on units of 256 weights). On an 80-core M5 Ultra at 2 to 8
+// 768 on units of 256 weights). Under 32 units a pick of 3 over 416 to 496
+// threadgroups takes 2 instead (below). On an 80-core M5 Ultra at 2 to 8
 // rows, time against the rule above (its nsg in parentheses), for q5_k, q8_0,
 // q6_k and q4_k: N 16384 K 6144 (3) 0.79-0.81, 0.89-0.91, 0.88 and 0.87-0.89; N
 // 6144 K 16384 (8) 0.93-0.95, 0.89-0.91, 0.93-0.95 and 0.91-0.92. For q5_k and
@@ -2139,6 +2140,16 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // Under 256 threadgroups two shapes won and keep the rule too: q4_k at 28
 // units and 176 threadgroups (0.89-0.91 against 7) and q8_0 at 24 units
 // and 192 (0.93 against 6).
+//
+// A pick of 3 past the tuned core count, on an unsplit call of an even unit
+// count under 32: 3 over at most 400 threadgroups, 2 over 416 to 496. On an
+// 80-core M5 Ultra at 4 and 8 rows (q8_0, q4_k and q6_k at 6 to 24 units, N
+// 10240 to 15872), the time of 3 rose 1.15-1.33x from 400 to 416
+// threadgroups (4% more rows). Against 3 at 416 to 496, 2 ran 0.83-0.96 on
+// q4_k, 0.86-0.93 on q6_k and 0.87-0.99 on q8_0, and 4 ran 0.85-0.96 where
+// 4 divides the units. At 384 and 400, 2 and 4 ran 1.06-1.10x against 3 on
+// q4_k and 0.96-1.05x on q8_0 and q6_k. Untimed values keep the rule: 401
+// to 415 and 497 to 511 threadgroups and odd unit counts.
 //
 // Starved grids, on every GPU: above N 1024 and at most 256 threadgroups, where
 // the pick puts fewer than 960 simdgroups over the grid, the simdgroups go to
@@ -2179,12 +2190,17 @@ static int kq_rows_nsg(int N, int units, int step, int split = 1) {
       best_d = dist;
     }
   }
+  const bool past = gpu_core_count() > kq_tuned_cores;
+  // A pick of 3 under 32 units past the tuned cores (above).
+  if (past && best == 3 && split == 1 && units < 32 && units % 2 == 0 &&
+      tgs >= 416 && tgs <= 496) {
+    return 2;
+  }
   const bool takes = units >= 32 ? tgs >= 176
                                  : split == 1 && units >= 12 && tgs >= 256 &&
           !(best == 2 && (tgs <= 512 || (tgs < 768 && step == 256))) &&
           !(best == 3 && tgs < 512);
-  if (gpu_core_count() > kq_tuned_cores && takes && units % 4 == 0 &&
-      !(best == 3 && tgs <= 384)) {
+  if (past && takes && units % 4 == 0 && !(best == 3 && tgs <= 384)) {
     return 4;
   }
   // Starved grids (above), on every GPU.

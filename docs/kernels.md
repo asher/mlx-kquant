@@ -909,7 +909,8 @@ at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipe
 classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the count), a
 weight whose units 4 divides takes 4 from 32 units at 176 threadgroups and more, and from 12 units
 at 256 and more, except where the rule takes 3 over at most 384 threadgroups (under 512 below 32
-units) or, under 32 units, 2 over at most 512 (under 768 on units of 256 weights). A call that
+units) or, under 32 units, 2 over at most 512 (under 768 on units of 256 weights). Under 32 units a
+pick of 3 over 416 to 496 threadgroups takes 2 instead (below). A call that
 splits K keeps a floor of 32 units of its share. On an 80-core M5 Ultra at 2 to 8 rows that ran
 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 6144
 to 16384 (`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k`
@@ -924,6 +925,14 @@ units of `iq4_nl` and `q4_k`) and, on units of 256 weights, on a pick of 2 under
 1.02-1.03x at 544 and 576 on 20 and 24 units of `q4_0` and `q4_k`, and 0.90-0.95x at 768 and 800).
 On units of 128 weights at 544 and 576 (K 2560 and 3072), 2 ran 1.10-1.13x the time of 4 on `q3_k`
 and 0.98-1.02x on `q5_k`, `q6_k` and `q8_0`, which take 4.
+
+On the same GPUs a pick of 3 on an unsplit call of an even unit count under 32 stays 3 over at most
+400 threadgroups and takes 2 over 416 to 496. On an 80-core M5 Ultra at 4 and 8 rows (`q8_0`,
+`q4_k` and `q6_k` at 6 to 24 units, N 10240 to 15872), the time of 3 rose 1.15-1.33x from 400 to
+416 threadgroups, for 4% more rows. Against 3 at 416 to 496, 2 ran 0.83-0.96x on `q4_k`, 0.86-0.93x
+on `q6_k` and 0.87-0.99x on `q8_0`, and 4 ran 0.85-0.96x where 4 divides the units. At 384 and 400,
+2 and 4 ran 1.06-1.10x the time of 3 on `q4_k` and 0.96-1.05x on `q8_0` and `q6_k`. Untimed values
+keep the rule: 401 to 415 and 497 to 511 threadgroups and odd unit counts.
 
 On every GPU, a grid above N 1024 of at most 256 threadgroups (232 on 9 units) where that count
 puts fewer than 960 simdgroups over the grid is starved: its simdgroups go to the most of 8, the
