@@ -969,7 +969,8 @@ above held its weights in half, so `mxfp4` has no entry and keeps the routes bef
 
   Where the dense row-class kernel (above) serves any of the weights, the op runs
   `quantized_matmul` per weight, so its outputs equal those calls bit for bit. Under
-  `KQ_DENSE_ROWS_MULTI=1`, where the kernel serves every weight, up to four weights run in one
+  `KQ_DENSE_ROWS_MULTI=1`, where the kernel serves every weight and no weight's own call splits
+  K, up to four weights run in one
   dispatch at 2 to 16 rows, with the same bits: each weight keeps the simdgroup count of its
   own call, and a threadgroup launches the largest of the dispatch. On M5 Max the one dispatch
   ran slower than a dispatch per weight (`q6_k`, K 2560, N 10240 and 6144, 8 rows, 36 pairs:

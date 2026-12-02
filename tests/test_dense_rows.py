@@ -314,6 +314,39 @@ def test_rows_multi_dispatch():
             assert len(names) == count and "_multi" not in "".join(names), names
 
 
+@pytest.mark.parametrize("codec", ["q6_k", "q8_0"])
+def test_rows_multi_ksplit(codec, levers, monkeypatch):
+    """Past 40 cores a weight of few threadgroups splits K from K 8192
+    (kq_rows_split). quantized_matmul_multi under KQ_DENSE_ROWS_MULTI=1
+    runs such weights as their single calls, split-K kernels and folds in
+    place of one unsplit multi dispatch, with the same bits."""
+    k = 8192
+    probe_env = {
+        "KQ_QMM_LOG": "1",
+        "KQ_DENSE_ROWS_MIN_M": "2",
+        "KQ_GPU_CORES": "80",
+        "KQ_QMV_SPLITK_ROWS": "0",
+    }
+    call = {"codec": codec, "n": 48, "shape": [8, k], "multi": [160, 1000]}
+    calls = [{**call, "env": {"KQ_DENSE_ROWS_MULTI": "1"}}]
+    res = run_probe(calls, env=probe_env, check=False)
+    names = [name for name, _ in res[0]["kernels"]]
+    assert res[0]["error"] is None, res[0]["error"]
+    assert sum("_ks2" in n for n in names) == 3, names
+    assert not any("_multi" in n for n in names), names
+    monkeypatch.setenv("KQ_GPU_CORES", "80")
+    levers(KQ_DENSE_ROWS_MIN_M=2)
+    ws = [_weight(codec, n, k)[0] for n in (48, 160, 1000)]
+    x = mx.random.normal((8, k), key=mx.random.key(15)).astype(mx.bfloat16)
+    single = [_mm(x, w, codec) for w in ws]
+    mx.eval(single)
+    levers(KQ_DENSE_ROWS_MULTI=1)
+    for count in (2, 3):
+        ys = kq.quantized_matmul_multi(x, ws[:count], codec)
+        for y, want in zip(ys, single, strict=False):
+            assert mx.array_equal(y, want).item(), (codec, count)
+
+
 @pytest.mark.parametrize("split", [2, 3, 8])
 @pytest.mark.parametrize("form", ["nax", "chunk"])
 @pytest.mark.parametrize("codec", ["q8_0", "q6_k", "q4_k", "iq3_xxs"])

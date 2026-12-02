@@ -2176,8 +2176,9 @@ static bool kq_dense_rows_multi_on() {
 // weights before it, with its own N and the nsg of its single call, so
 // each output holds the bits of quantized_matmul on that weight. A
 // threadgroup launches the largest nsg of the dispatch. Returns false,
-// dispatching nothing, where the weights take different kernels or the
-// pipeline does not hold the threadgroup.
+// dispatching nothing, where the weights take different kernels, a
+// weight's single call splits K (kq_rows_split), or the pipeline does not
+// hold the threadgroup.
 bool dense_rows_multi(
     const array& x,
     const array& scales,
@@ -2203,7 +2204,8 @@ bool dense_rows_multi(
   for (int i = 0; i < 4; ++i) {
     if (i < n) {
       const int N = ws[i].shape(0);
-      if (kq_rows_kernel(ws[i], kquant_type, N, K).name != rk.name) {
+      if (kq_rows_kernel(ws[i], kquant_type, N, K).name != rk.name ||
+          kq_rows_split(N, K, K / rk.unit) > 1) {
         return false;
       }
       n_rows[i] = N;
