@@ -8,8 +8,11 @@
 // 301 weights-lh, 302 bucketed emission). Inference-only (no CPU eval).
 // omlx is Apache-2.0: see mlx_kquant/licenses/omlx-LICENSE.
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -160,7 +163,14 @@ void KQDsaIndexerScores::eval_gpu(
   ce.set_input_array(k, 1);
   ce.set_input_array(weights, 2);
   ce.set_output_array(out, 3);
-  ce.set_bytes(params, 4);
+  // The struct's tail padding holds what was on the stack: pass a copy with
+  // it zeroed, so a recording of the call sees the same bytes each time.
+  std::array<uint8_t, sizeof(params)> pbytes{};
+  std::memcpy(
+      pbytes.data(),
+      &params,
+      offsetof(mlx::steel::GEMMParams, batch_ndim) + sizeof(int));
+  ce.set_bytes(pbytes.data(), int(pbytes.size()), 4);
   ce.set_bytes(H, 5);
   ce.set_bytes(unused_causal_prefix_topk_, 6);
   ce.set_bytes(skip_causal_future_store_, 7);

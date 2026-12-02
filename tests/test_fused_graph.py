@@ -885,6 +885,38 @@ def test_direct_call_list_of_the_listed_mlx_types(m, lever_cache, compile_on):
 
 
 @metal
+def test_direct_call_list_of_the_indexer_scores(lever_cache, monkeypatch):
+    # The simdgroup score kernel takes steel::GEMMParams at index 4; the
+    # struct's tail padding (bytes 68 to 71) goes out zeroed, so records of
+    # one key show the same bytes. The type is off the direct list.
+    monkeypatch.setenv("KQ_DISABLE_INDEXER_MMA", "1")
+    monkeypatch.setenv("KQ_FUSED_DIRECT_ANY", "1")
+    B, H, M, N, D = 1, 16, 64, 256, 128
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        q = mx.array(rng.standard_normal((B, H, M, D)) * 0.4).astype(mx.bfloat16)
+        k = mx.array(rng.standard_normal((B, 1, N, D)) * 0.4).astype(mx.bfloat16)
+        w = mx.array(np.abs(rng.standard_normal((B, M, H))) * 0.2).astype(mx.bfloat16)
+        mx.eval(q, k, w)
+        return [q, k, w]
+
+    def build(q, k, w):
+        return [kq.dsa_indexer_scores(q, k, w, causal=False)]
+
+    lists = _calls_of(build, inputs_of, range(4))
+    params = [
+        c.split()[4]
+        for c in lists[0]
+        if c.split()[1:4] == ["KQDsaIndexerScores", "bytes", "4"]
+    ]
+    assert len(params) == 1, lists[0]
+    assert len(params[0]) == 2 * 72 and params[0][2 * 68 :] == "00" * 4, params
+    for other in lists[1:]:
+        assert other == lists[0]
+
+
+@metal
 def test_direct_release_with_a_call_pending(lever_cache):
     c1, c2, m = "q4_k", "q8_0", 8
     handle, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)
