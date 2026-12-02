@@ -1893,9 +1893,11 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // another route (kq_dense_rows_yields). KQ_QMV_SPLITK_ROWS, read live: 0
 // keeps the other routes, 1 takes it on any GPU at M 2 to 8, unset takes it
 // in place of the row-class kernel (a NAX GPU, KQ_DENSE_ROWS not 0) past the
-// tuned core count at N 768 and under through M 6, at N 1024 and under at
-// M 2 and at M 3 where K is at least 4096, and at M 2 where K is at least
-// 3072.
+// tuned core count: at N 768 and under through M 6, but at N 512 to 576 not
+// at M 6, nor at M 5 where K is 2560 or less; at N 960 and under through
+// M 4, at M 5 where K is at least 2560 and at M 6 where K is at least 4096;
+// at N 1024 and under at M 2 and at M 3 where K is at least 4096; and at
+// M 2 where K is at least 3072.
 //
 // On an 80-core M5 Ultra against the row-class kernel, per forward of the 78
 // layers of a model: N 576 K 6144 0.72, 0.77, 0.82 and 0.97 at 2, 3, 4 and
@@ -1909,10 +1911,15 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // matrix units. At N 1024, against the row-class kernel at K 2048 to 6144,
 // in a chain of one weight: 0.83-0.90 at 4 rows, 0.68-0.80 at 5 and 6, and
 // 0.93-0.95 at 3 rows where K is 2560 or less; it ran 1.01-1.02 at 3 rows
-// where K is 4096 or 6144, so those keep it. At N 512 to 768 it keeps 2 to
-// 6 rows: the row-class kernel ran 1.16-1.64 against it at N 768 at 3 and 4
-// rows and 0.99-1.29 at 5 and 6, where at N 512 and 576 it ran 0.83-0.97 at
-// 6 rows and 0.91-0.98 at 5 rows where K is 2560 or less.
+// where K is 4096 or 6144, so those keep it. At N 768 it keeps 2 to 6 rows:
+// the row-class kernel ran 1.16-1.64 against it at 3 and 4 rows and
+// 0.99-1.29 at 5 and 6. At N 512 and 576 the row-class kernel ran 0.83-0.97
+// at 6 rows and 0.91-0.98 at 5 rows where K is 2560 or less, so those take
+// the row-class kernel. At N 832, 896 and 960 the row-class kernel ran
+// 1.05-1.49 against it at 3 and 4 rows, 1.02-1.24 at 5 rows where K is 2560
+// or more and 1.04-1.10 at 6 rows where K is 4096 or more; 0.89-0.99 at 5
+// rows where K is 2048 and at 6 rows where K is 2560 or less, which keep the
+// row-class kernel. Between N 960 and 1024 the N 1024 bands hold.
 static bool kq_qmv_splitk_rows_takes(
     const std::string& t,
     int M,
@@ -1928,11 +1935,18 @@ static bool kq_qmv_splitk_rows_takes(
   if (lever != -1) {
     return lever == 1;
   }
-  return kq_is_nax_available() && kq_dense_rows_on() &&
-      gpu_core_count() > kq_tuned_cores &&
-      ((N <= 768 && M <= 6) ||
-       (N <= 1024 && (M == 2 || (M == 3 && K >= 4096))) ||
-       (M == 2 && K >= 3072));
+  if (!kq_is_nax_available() || !kq_dense_rows_on() ||
+      gpu_core_count() <= kq_tuned_cores) {
+    return false;
+  }
+  if (N <= 768 && M <= 6) {
+    return !(N >= 512 && N <= 576 && (M == 6 || (M == 5 && K <= 2560)));
+  }
+  if (N <= 960 && (M <= 4 || (M == 5 && K >= 2560) || (M == 6 && K >= 4096))) {
+    return true;
+  }
+  return (N <= 1024 && (M == 2 || (M == 3 && K >= 4096))) ||
+      (M == 2 && K >= 3072);
 }
 
 // Whether the row-class kernel serves a call: a NAX GPU, bf16 or f16 x,
@@ -1960,14 +1974,15 @@ static bool kq_dense_rows_serves(
 // of the grid takes the j-th share of the units of K, and the split-K fold
 // adds the shares' float32 partials. Past kq_tuned_cores cores, a call with
 // K of 8192 or more takes 2 shares over more than 32 threadgroups and at
-// most one a core, or at most 1.2 a core where K has 64 units or more. On
-// an 80-core M5 Ultra at 4 and 8 rows, against the unsplit call:
+// most one a core, or at most 1.2 a core where K has 64 units or more (any
+// count on iq4_nl). On an 80-core M5 Ultra at 4 and 8 rows, against the
+// unsplit call:
 // - 48 to 80 threadgroups (N 1536 to 2560): q4_k 0.69-0.97 at K 8192 to
 //   16384, q8_0 0.83-0.88 at N 1536, iq4_nl 0.87-0.93 at N 2560. q8_0 at
 //   80 threadgroups ran 1.01-1.04 at K 8192 and 12288 and stays whole there.
 // - 88 and 96 threadgroups: 0.92-0.95 at 64 units and more (q4_k K 16384,
 //   q8_0 K 8192 and 12288), 1.00-1.12 under (q4_k K 8192 and 12288),
-//   iq4_nl 0.98-1.00 at 32 and 56 units.
+//   iq4_nl 0.975-0.997 at 32 and 56 units (N 3072, 2 to 8 rows).
 // - 112 and 128 threadgroups: 0.99-1.23. 32 and under (N 1024 and 320,
 //   where nsg runs to 32): 0.99-1.26.
 // K under 8192 ran 1.01-1.15 (q8_0 at N 1536, 3072 and 16384). Chips of
@@ -1981,7 +1996,8 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
   const int cores = gpu_core_count();
   const int tgs = (N + 31) / 32;
   const bool few = tgs > 32 &&
-      (tgs <= cores || (tgs <= cores + cores / 5 && units >= 64)) &&
+      (tgs <= cores ||
+       (tgs <= cores + cores / 5 && (units >= 64 || t == "iq4_nl"))) &&
       !(t == "q8_0" && tgs == 80 && K <= 12288);
   return cores > kq_tuned_cores && few && K >= 8192 && units >= 2 ? 2 : 1;
 }
@@ -2024,10 +2040,12 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // the other cells ran 0.89-1.03) and at 544 and 576 on 20 and 24 units
 // (q4_0 and q4_k at 4 and 8 rows, N 17408 and 18432; 0.94-0.95 at 800,
 // N 25600), 1.02-1.03x against 6 at 192 on 12 units, and 1.02-1.04x
-// against 3 at N 12288 K 3072. Under 256
-// threadgroups two shapes won and keep the rule too: q4_k at 28 units and
-// 176 threadgroups (0.89-0.91 against 7) and q8_0 at 24 units and 192
-// (0.93 against 6).
+// against 3 at N 12288 K 3072. The bound at 544 and 576 holds for units of
+// 256 weights (step): on units of 128 at K 2560 and 3072 there, 2 ran
+// 1.10-1.13x against 4 on q3_k and 0.98-1.02x on q5_k, q6_k and q8_0.
+// Under 256 threadgroups two shapes won and keep the rule too: q4_k at 28
+// units and 176 threadgroups (0.89-0.91 against 7) and q8_0 at 24 units
+// and 192 (0.93 against 6).
 //
 // Starved grids, on every GPU: above N 1024 and at most 256 threadgroups, where
 // the pick puts fewer than 960 simdgroups over the grid, the simdgroups go to
@@ -2042,10 +2060,12 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // of q4_0, q4_k and q5_0 (3) 0.80-0.87 at 5, q4_k at 27 units (3) 0.52-0.53 at
 // 7; 20 to 100 units at K 2112 to 25600 over 36 to 160 threadgroups (4 to 6)
 // 0.82-0.98 at 7 and 8, and 0.98-1.01 on q8_0 with K split; with one K share at
-// 40 cores, q4_k, q6_k and q8_0 at K 12800 ran 0.77-0.85 at 8. At 288
-// threadgroups q4_k at K 2304 ran 1.07-1.08 at 5 against 3, at both core
-// counts, so larger grids keep the pick.
-static int kq_rows_nsg(int N, int units, int split = 1) {
+// 40 cores, q4_k, q6_k and q8_0 at K 12800 ran 0.77-0.85 at 8. At 218 to
+// 256 threadgroups (q4_0 at K 2304, q4_k, q6_k and q8_0 at K 2816)
+// 0.50-0.99 at both core counts. At 288 threadgroups q4_k at K 2304 ran
+// 1.07-1.08 at 5 against 3, at both core counts, so larger grids keep the
+// pick.
+static int kq_rows_nsg(int N, int units, int step, int split = 1) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
   if (pinned > 0) {
     return std::max(1, std::min({pinned, units, 32}));
@@ -2065,9 +2085,9 @@ static int kq_rows_nsg(int N, int units, int split = 1) {
       best_d = dist;
     }
   }
-  const bool takes = units >= 32
-      ? tgs >= 176
-      : split == 1 && units >= 12 && tgs >= 256 && !(best == 2 && tgs <= 576);
+  const bool takes = units >= 32 ? tgs >= 176
+                                 : split == 1 && units >= 12 && tgs >= 256 &&
+          !(best == 2 && (tgs <= 512 || (tgs <= 576 && step == 256)));
   if (gpu_core_count() > kq_tuned_cores && takes && units % 4 == 0 &&
       !(best == 3 && tgs <= 384)) {
     return 4;
@@ -2178,7 +2198,7 @@ void dense_rows(
   const int units = K / rk.unit;
   const int split = kq_rows_split(kquant_type, N, K, units);
   const int nsg =
-      pipes.fit(kq_rows_nsg(N * split, units / split, split), split);
+      pipes.fit(kq_rows_nsg(N * split, units / split, rk.unit, split), split);
   auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -2261,7 +2281,7 @@ bool dense_rows_multi(
         return false;
       }
       n_rows[i] = N;
-      nsgs[i] = pipes.fit(kq_rows_nsg(N, K / rk.unit));
+      nsgs[i] = pipes.fit(kq_rows_nsg(N, K / rk.unit, rk.unit));
       nsg_max = std::max(nsg_max, nsgs[i]);
       same = same && nsgs[i] == nsgs[0];
       tgs += (N + 31) / 32;

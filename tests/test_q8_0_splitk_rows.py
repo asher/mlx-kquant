@@ -3,10 +3,12 @@
 Transposed quantized_matmul on q8_0 runs the split-K mat-vec of one row
 over several activation rows, with each weight step decoded once and
 applied to every row: in place of the row-class kernel (a NAX GPU,
-KQ_DENSE_ROWS not 0) past 40 GPU cores (KQ_GPU_CORES) at N 768 and under
-through 6 rows, at N 1024 and under at 2 rows and at 3 rows where K is at
-least 4096, and at 2 rows where K is at least 3072, and at 2 to 8 rows under
-KQ_QMV_SPLITK_ROWS=1. KQ_QMV_SPLITK_ROWS=0 keeps the row-class
+KQ_DENSE_ROWS not 0) past 40 GPU cores (KQ_GPU_CORES): at N 768 and under
+through 6 rows, but at N 512 to 576 not at 6 rows nor at 5 where K is 2560
+or less; at N 960 and under through 4 rows, at 5 where K is at least 2560
+and at 6 where K is at least 4096; at N 1024 and under at 2 rows and at 3
+where K is at least 4096; at 2 rows where K is at least 3072; and at 2 to 8
+rows under KQ_QMV_SPLITK_ROWS=1. KQ_QMV_SPLITK_ROWS=0 keeps the row-class
 kernel. A row's output does not depend on the row count, and
 quantized_matmul_multi gives each weight the bits of quantized_matmul on it.
 """
@@ -124,12 +126,28 @@ _LOG = re.compile(r"^\[kq qmm\] (\S+) ")
 # kernel runs.
 ROUTES = [
     (576, 2048, 2, None, "80", "1", True),
-    (576, 2048, 6, None, "80", "1", True),
+    (576, 2048, 4, None, "80", "1", True),
     (576, 2048, 8, None, "80", "1", False),
     (576, 2048, 8, "1", "80", "1", True),
     (576, 2048, 9, "1", "80", "1", False),
     (768, 2048, 6, None, "80", "1", True),
-    # Past N 768: 2 rows, and 3 where K is at least 4096.
+    (640, 2048, 6, None, "80", "1", True),
+    # N 512 to 576: the row-class kernel at 6 rows, and at 5 up to K 2560.
+    (576, 2048, 6, None, "80", "1", False),
+    (512, 6144, 6, None, "80", "1", False),
+    (512, 2560, 5, None, "80", "1", False),
+    (576, 4096, 5, None, "80", "1", True),
+    # N 769 to 960: through 4 rows, 5 from K 2560, 6 from K 4096.
+    (896, 2048, 4, None, "80", "1", True),
+    (832, 6144, 4, None, "80", "1", True),
+    (896, 2048, 5, None, "80", "1", False),
+    (960, 2560, 5, None, "80", "1", True),
+    (896, 2560, 6, None, "80", "1", False),
+    (832, 4096, 6, None, "80", "1", True),
+    (896, 4096, 6, None, "40", "1", False),
+    # Past N 960: 2 rows, and 3 where K is at least 4096.
+    (992, 2048, 3, None, "80", "1", False),
+    (992, 4096, 3, None, "80", "1", True),
     (1024, 2048, 2, None, "80", "1", True),
     (1024, 2048, 3, None, "80", "1", False),
     (1024, 4096, 3, None, "80", "1", True),

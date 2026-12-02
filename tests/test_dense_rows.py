@@ -379,6 +379,43 @@ def test_rows_ksplit(codec, form, split, levers):
         assert mx.array_equal(part, full[:m]).item(), (codec, form, split, m)
 
 
+@pytest.mark.parametrize(
+    "n, k, cores, kname",
+    [
+        (2112, 2816, None, "_nsg6"),
+        (2560, 12800, "80", "_nsg7_ks2"),
+    ],
+    ids=["11_units_over_6", "25_units_a_share_over_7"],
+)
+def test_rows_simdgroups_that_do_not_divide_the_units(
+    n, k, cores, kname, levers, monkeypatch
+):
+    """The starved-grid count need not divide the units (kq_rows_nsg): q4_k's
+    11 units over 6 simdgroups, and at 80 cores a K split into shares of 25
+    units over 7. Against the float64 reference, and every row's bits at 2
+    and 3 of 4 rows."""
+    env = {"KQ_QMM_LOG": "1"}
+    if cores:
+        env["KQ_GPU_CORES"] = cores
+        monkeypatch.setenv("KQ_GPU_CORES", cores)
+    res = run_probe([{"codec": "q4_k", "n": n, "shape": [4, k]}], env=env, check=False)
+    names = [name for name, _ in res[0]["kernels"]]
+    assert res[0]["error"] is None, res[0]["error"]
+    assert any("_rows_" in nm and nm.endswith(kname) for nm in names), names
+    w, wd = _weight("q4_k", n, k)
+    x = mx.random.normal((4, k), key=mx.random.key(16)).astype(mx.bfloat16)
+    full = _mm(x, w, "q4_k")
+    mx.eval(full)
+    ref = np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T
+    got = np.array(full.astype(mx.float32)).astype(np.float64)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]
+    levers(KQ_DENSE_ROWS_MIN_M=2)
+    for lo, m in ((0, 2), (1, 3), (2, 2)):
+        part = _mm(x[lo : lo + m], w, "q4_k")
+        assert mx.array_equal(part, full[lo : lo + m]).item(), (lo, m)
+    _W.pop(("q4_k", n, k), None)
+
+
 def test_rows_ksplit_dispatch_and_out_scale(levers):
     """A K split runs the row kernel on a (tiles, split) grid, and nvfp4's
     output scale lands once, in the split-K fold."""
