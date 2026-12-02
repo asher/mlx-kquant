@@ -853,6 +853,20 @@ struct DirectPad {
   size_t hi[2];
 };
 
+// The layouts the padding below was read from. A new mlx that moves a field
+// stops the build here, so the zeroed ranges are read again.
+static_assert(sizeof(mlx::steel::GEMMParams) == 72);
+static_assert(offsetof(mlx::steel::GEMMParams, batch_ndim) == 64);
+static_assert(sizeof(MLXConvParams<1>) == 120);
+static_assert(sizeof(MLXConvParams<2>) == 176);
+static_assert(sizeof(MLXConvParams<3>) == 224);
+static_assert(offsetof(MLXConvParams<1>, flip) == 116);
+static_assert(offsetof(MLXConvParams<2>, flip) == 172);
+static_assert(offsetof(MLXConvParams<3>, flip) == 220);
+static_assert(offsetof(MLXConvParams<1>, in_strides) == 40);
+static_assert(offsetof(MLXConvParams<2>, in_strides) == 72);
+static_assert(offsetof(MLXConvParams<3>, in_strides) == 96);
+
 template <int D>
 DirectPad direct_conv_pad() {
   using P = MLXConvParams<D>;
@@ -3053,7 +3067,7 @@ int bound_call(
     return refuse(9);
   }
   BoundSession::Hold& h = *b.hold;
-  const auto& base = direct_assign(*b.pool, d, t);
+  const auto& base = direct_assign(*b.pool, d, t, &b.pool);
   // What this replay reads that an earlier encoder may have written: its
   // inputs, the held constants until the recording's buffer has completed,
   // the constants it writes, and one buffer of each scratch pool (the

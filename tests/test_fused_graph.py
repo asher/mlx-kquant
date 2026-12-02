@@ -958,15 +958,29 @@ def test_direct_records_share_the_buffers_between_nodes(lever_cache):
         kq.fuse_release(second)
 
 
-def _pool_bytes_back(handle, want):
-    """pool_bytes once it is `want`, or after 5 s: a dropped record goes with
-    the completion handler of its last replay."""
+def _settled(read):
+    """read() once mlx is drained and its value holds for 50 ms (5 s at
+    most): a dropped record leaves its pool from the completion handler of
+    its last replay, which can run after an earlier test returned."""
+    mx.synchronize()
     end = time.monotonic() + 5
-    while kq.fused_direct_info(handle)["pool_bytes"] != want:
-        if time.monotonic() > end:
+    last, since = read(), time.monotonic()
+    while time.monotonic() < end:
+        time.sleep(0.005)
+        now = read()
+        if now != last:
+            last, since = now, time.monotonic()
+        elif time.monotonic() - since >= 0.05:
             break
+    return last
+
+
+def _back_to(read, want):
+    """read() once it is `want`, or after 5 s."""
+    end = time.monotonic() + 5
+    while read() != want and time.monotonic() < end:
         time.sleep(0.001)
-    return kq.fused_direct_info(handle)["pool_bytes"]
+    return read()
 
 
 @metal
@@ -978,14 +992,18 @@ def test_direct_pool_gives_back_a_dropped_records_buffers(lever_cache):
     keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
     try:
         _learn(keep, w1, c1, w2, c2, 2, dtype)
-        base = kq.fused_direct_info(keep)["pool_bytes"]
+
+        def pool():
+            return kq.fused_direct_info(keep)["pool_bytes"]
+
+        base = _settled(pool)
         for m in (8, 32, 128):
             h, _, _ = _record(c1, c2, m, dtype, direct=True)
             _learn(h, w1, c1, w2, c2, m, dtype)
-            assert kq.fused_direct_info(keep)["pool_bytes"] > base
+            assert pool() > base
             kq.fuse_release(h)
             mx.synchronize()
-            assert _pool_bytes_back(keep, base) == base
+            assert _back_to(pool, base) == base
         x = _x(2, dtype, 40)
         assert _same(kq.fused_call(keep, [x])[0], _layer(x, w1, c1, w2, c2)[0])
     finally:
@@ -995,35 +1013,86 @@ def test_direct_pool_gives_back_a_dropped_records_buffers(lever_cache):
 @metal
 def test_direct_record_dropped_in_flight_keeps_its_buffers(lever_cache):
     # A record dropped while its replays run: its buffers go back with the
-    # last replay's completion handler, so arrays made meanwhile, which may
-    # take freed buffers, never share one with a replay in flight.
+    # last replay's completion handler, not at the drop. The replays wait on
+    # a shared event, so they stay in flight until the test sets it.
     c1, c2, dtype, m = "q4_k", "q8_0", mx.bfloat16, 32
     keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
     h, _, _ = _record(c1, c2, m, dtype, direct=True)
+    gate = kq.shared_event_create()
     try:
         _learn(keep, w1, c1, w2, c2, 2, dtype)
-        base = kq.fused_direct_info(keep)["pool_bytes"]
+
+        def pool():
+            return kq.fused_direct_info(keep)["pool_bytes"]
+
+        base = _settled(pool)
         _learn(h, w1, c1, w2, c2, m, dtype)
         x = _x(m, dtype, 50)
-        got = x
+        mx.eval(x)
+        with mx.stream(mx.gpu):
+            got = kq.event_wait(x, gate, 1)
         for _ in range(8):
             got = kq.fused_call(h, [got])[0]
         mx.async_eval(got)
         kq.fuse_release(h)
         h = None
+        # Dropped, its replays held at the gate: the buffers stay.
+        assert pool() > base
         fill = [mx.full((m, K), 7.0 + i, mx.float32) for i in range(16)]
         mx.async_eval(fill)
+        kq.shared_event_set(gate, 1)
         want = x
         for _ in range(8):
             want = _layer(want, w1, c1, w2, c2)[0]
         assert _same(got, want)
         assert all(bool(mx.all(f == 7.0 + i).item()) for i, f in enumerate(fill))
         mx.synchronize()
-        assert _pool_bytes_back(keep, base) == base
+        assert _back_to(pool, base) == base
     finally:
+        kq.shared_event_set(gate, 2**64 - 1)
+        kq.shared_event_destroy(gate)
         kq.fuse_release(keep)
         if h is not None:
             kq.fuse_release(h)
+
+
+@metal
+def test_bound_session_pool_gives_back_a_dropped_records_buffers(lever_cache):
+    # A session held for the life of a thread runs records of other shapes,
+    # dropped in turn: its own pool keeps what the records still held need.
+    c1, c2, dtype = "q4_k", "q8_0", mx.bfloat16
+    keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
+    ses = kq.bound_session()
+
+    def pool():
+        return kq.bound_session_info(ses)["pool_bytes"]
+
+    def run(handle, m, seed):
+        x = _x(m, dtype, seed)
+        mx.eval(x)
+        out = kq.bound_call(ses, handle, [x])
+        assert isinstance(out, list)
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        assert _same(out[0], _layer(x, w1, c1, w2, c2)[0])
+
+    try:
+        _learn(keep, w1, c1, w2, c2, 2, dtype)
+        run(keep, 2, 40)
+        base = _settled(pool)
+        assert base > 0
+        for m in (8, 32, 128):
+            h, _, _ = _record(c1, c2, m, dtype, direct=True)
+            _learn(h, w1, c1, w2, c2, m, dtype)
+            run(h, m, 41)
+            assert pool() > base
+            kq.fuse_release(h)
+            assert _back_to(pool, base) == base
+        run(keep, 2, 42)
+        assert pool() == base
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(keep)
 
 
 def test_direct_on_a_cpu_stream_runs_the_primitives():
