@@ -148,9 +148,11 @@ def test_mix_ns_wide_pick(codec, T, tmp_path):
     """The codec-keyed nx16 mix_ns pick (T <= 2, K >= 2048) dispatches the
     _nx16 kernel for the listed codecs, the slot-parallel kernel otherwise,
     and matches the forced-nx8 launch to summation-order noise. A c32 codec
-    at T = 1 takes the c32 slot-parallel kernel instead where c32 is on."""
+    at T = 1 takes the c32 slot-parallel kernel instead where c32 is on, and
+    iq3_xxs at T = 2 the slot-parallel kernel (kq_moe_mix_sp_t2)."""
     c32 = T == 1 and _c32_class(codec)[0]
-    wide = codec != "q6_k" and T <= 2 and not c32
+    sp_t2 = codec == "iq3_xxs" and T == 2
+    wide = codec != "q6_k" and T <= 2 and not c32 and not sp_t2
     outs, names = {}, {}
     for arm, env in (("auto", {}), ("nx8", {"KQ_MOE_NX": "8"})):
         f = tmp_path / f"{arm}.npy"

@@ -9,8 +9,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - MoE layers with no shared expert run faster at up to 6 rows on q6_k, q5_k, q8_0, iq3_xxs and
   iq2_xxs experts: their down gathers, and the q8_0 GLU, load two weight chunks ahead, same output.
-- On GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on narrow
-  weights of K 8192 or more, about 10% faster on an attention output projection of N 3072 K 16384.
+- On GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on weights of
+  N 1025 to 3072 and K 8192 or more, up to 31% faster (10% at N 3072 K 16384).
 - On GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K kernel
   from K 3072 (was 4096), about 10% faster at N 16384 K 3072.
 - On GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12 rows)
@@ -18,6 +18,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   iq4_nl).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18%.
+- MoE layers with iq3_xxs experts and no shared expert run their down gather 12-33% faster at 2
+  rows (M5 Ultra).
+- `quantized_matmul` at verify widths runs up to 3.5x faster on every GPU where few K steps meet a
+  small grid (N 1025 to 8192), such as q4_k, q6_k and q8_0 weights at K 2816.
+- The per-head q8_0 query projections of an absorbed MLA (`gather_qmm` at K under 256) take the
+  one-read row kernel at 2 to 8 rows on every GPU, up to 4.8x faster on 40 cores or fewer.
+- On GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows on weights of N 769 to
+  1024 takes the row kernel, 5-32% faster.
+- MoE layers with q6_k, iq2_xxs or iq1_m experts and no shared expert run their GLU gather up to 14%
+  faster at 2 and 3 rows on every GPU (K 1536 to 4096 on q6_k, 1536 to 2560 on the others).
+- On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts run their GLU gather up
+  to 12% faster at 2 rows on wide routes (E 896, top 16).
 
 ### Fixed
 - A long-running process that drops direct-replay recordings (`fuse_graph(direct=True)`), as a

@@ -249,13 +249,16 @@ kq_moe_group_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
 
 // K-lanes per row of a GLU gather of T tokens: kq_moe_group_nx for the
 // grouped form (grp), else kq_moe_pick_nx. Past the tuned core count the
-// iq2_xxs gathers keep the 40-core target at 4 tokens and take 16 lanes in
-// the grouped form at 8 while the grid stays under twice the scaled target
-// (larger grids keep the pick, as no larger shape was measured). On an
-// 80-core M5 Ultra (E 256, top 8, K 6144, N 2048, with and without a q6_k
-// shared expert) the 40-core pick of 8 lanes took 0.7-0.8% less time than
-// 16 at 4 tokens, and 16 lanes 0.7% and 5.0% less than 8 at 8. KQ_MOE_NX
-// overrides both.
+// iq2_xxs and iq1_m gathers keep the 40-core target at 2 tokens, iq2_xxs at
+// 4 as well, and iq2_xxs takes 16 lanes in the grouped form at 8 while the
+// grid stays under twice the scaled target (larger grids keep the pick, as
+// no larger shape was measured). On an 80-core M5 Ultra (E 256, top 8,
+// K 6144, N 2048, with and without a q6_k shared expert) the 40-core pick of
+// 8 lanes took 0.7-0.8% less time than 16 at 4 tokens, and 16 lanes 0.7%
+// and 5.0% less than 8 at 8. At 2 tokens in the dedupe form (E 896, top 16,
+// N 3072, no shared expert), where the scaled target took 16 lanes, 8 took
+// 0.914-0.992 of its time on iq2_xxs (K 2560 to 5120) and 0.892-0.970 on
+// iq1_m (K 1536 to 5120). KQ_MOE_NX overrides them.
 inline int kq_moe_glu_nx(
     const std::string& t,
     int T,
@@ -265,14 +268,15 @@ inline int kq_moe_glu_nx(
     bool grp) {
   const int nx = grp ? kq_moe_group_nx(t, rows, K, wide_ok)
                      : kq_moe_pick_nx(t, rows, K, wide_ok);
-  if (t != "iq2_xxs" || kq_moe_nx_env() != 0 || !wide_ok || K / 16 < 32 ||
-      gpu_core_count() <= kq_tuned_cores) {
+  const bool iq2 = t == "iq2_xxs";
+  if ((!iq2 && t != "iq1_m") || kq_moe_nx_env() != 0 || !wide_ok ||
+      K / 16 < 32 || gpu_core_count() <= kq_tuned_cores) {
     return nx;
   }
-  if (T == 4) {
+  if (T == 2 || (iq2 && T == 4)) {
     return kq_moe_nx16_fits(rows, kq_moe_nx_fill) ? 16 : 8;
   }
-  if (T == 8 && grp &&
+  if (iq2 && T == 8 && grp &&
       kq_moe_nx16_fits(rows, 2 * kq_fill_scaled(kq_moe_nx_fill))) {
     return 16;
   }
@@ -295,14 +299,32 @@ inline int kq_moe_glu_nx(
 //   against 16 (q6_k at K 1536 and 3 tokens picks 8 already). At K 7168
 //   q6_k ran 0.983 at 8 lanes and 0.967-0.976 at 32, iq2_xxs 1.04-1.09 at
 //   8, and q8_0 at K 2048 ran 1.03-1.04 at 8: those keep the pick, as do
-//   the untimed K under 1536.
+//   the untimed K under 1536. This one now holds on every GPU and wider
+//   (below).
 // - q6_k score-mixed down at 1 token: 32 lanes where K (its input width)
 //   is 1536 to 2048, the timed widths, 0.951 and 0.968 against the 8-lane
 //   slot-parallel form; at K 768 32 lanes ran 1.58.
+// On every GPU the GLU in the dedupe form at 2 and 3 tokens runs 8 lanes on
+// q6_k at K 1536 to 4096 and on iq2_xxs and iq1_m at K 1536 to 2560. With
+// the 40-core launches on an 80-core M5 Ultra, against the pick of 16, every
+// route distinct (E 128 top 8 N 704 and 768, E 256 top 8 N 2048, E 512 top
+// 16 N 1536): q6_k 0.95-1.01 at 2 tokens and 0.96-0.98 at 3, iq2_xxs
+// 0.86-1.00 and 0.93-0.95, iq1_m 0.92-1.00 and 0.94-0.98; at 80 cores,
+// where the scaled target picked 16, iq2_xxs and iq1_m ran 0.86-0.97 at 3
+// tokens. At K 3584 to 6144 (E 256 top 8) 8 lanes ran 1.00-1.09 at 2 tokens
+// on iq2_xxs and iq1_m, and those keep the pick.
 // KQ_MOE_NX overrides them.
 inline int
 kq_moe_glu_nx_tuned(const std::string& t, int T, int K, bool dd, int nx) {
-  if (kq_moe_nx_env() != 0 || gpu_core_count() <= kq_tuned_cores) {
+  if (kq_moe_nx_env() != 0) {
+    return nx;
+  }
+  if (dd && (T == 2 || T == 3) && K >= 1536 &&
+      ((t == "q6_k" && K <= 4096) ||
+       ((t == "iq2_xxs" || t == "iq1_m") && K <= 2560))) {
+    return 8;
+  }
+  if (gpu_core_count() <= kq_tuned_cores) {
     return nx;
   }
   if ((t == "q6_k" || t == "q8_0" || t == "q5_k") && T == 1 && K >= 1536 &&
@@ -312,13 +334,39 @@ kq_moe_glu_nx_tuned(const std::string& t, int T, int K, bool dd, int nx) {
   if (t == "q5_k" && dd && T == 2 && K >= 1536 && K <= 7168) {
     return 32;
   }
-  if ((t == "q6_k" || t == "iq2_xxs") && dd && (T == 2 || T == 3) &&
-      K >= 1536 && K <= 2048) {
-    return 8;
-  }
   return nx;
 }
-inline int kq_moe_mix_nx_tuned(const std::string& t, int T, int K, int nx) {
+// Whether KQ_MOE_MIX_FORM forces a form (loop, sp or dd; read live once
+// set).
+inline bool kq_moe_mix_form_forced() {
+  static const bool has_env = kq_getenv("KQ_MOE_MIX_FORM") != nullptr;
+  if (!has_env) {
+    return false;
+  }
+  const char* e = kq_getenv("KQ_MOE_MIX_FORM");
+  const std::string v = e == nullptr ? "" : e;
+  return v == "loop" || v == "sp" || v == "dd";
+}
+// The iq3_xxs score-mixed down at 2 tokens keeps 8 K-lanes on every GPU, so
+// it runs the slot-parallel kernel rather than the 16-lane dedupe form that
+// kq_moe_mix_ns_wide picks, where K is 2048 to 5120 (the timed widths). On
+// an 80-core M5 Ultra, every route distinct, the slot-parallel kernel took
+// 0.666-0.855 of the dedupe form's time (E 256 top 8 N 6144 K 2048, E 288
+// top 8 N 4096 K 2048, E 384 top 6 N 5120 K 2304, E 128 top 4 N 6144
+// K 3072, E 896 top 16 N 3584 K 3072) and 0.860-0.879 at E 256 top 8
+// N 6144 K 3584 to 5120, and the same with the 40-core launches (0.848-0.866
+// at K 3584 to 5120). A K past the timed range, the dedupe form (dd) and a
+// forced KQ_MOE_MIX_FORM or KQ_MOE_NX keep the pick.
+inline bool kq_moe_mix_sp_t2(const std::string& t, int T, int K, bool dd) {
+  return t == "iq3_xxs" && T == 2 && K >= 2048 && K <= 5120 && !dd &&
+      kq_moe_nx_env() == 0 && !kq_moe_mix_form_forced();
+}
+// dd: the call runs the dedupe form, which keeps the pick's width.
+inline int
+kq_moe_mix_nx_tuned(const std::string& t, int T, int K, int nx, bool dd) {
+  if (kq_moe_mix_sp_t2(t, T, K, dd)) {
+    return 8;
+  }
   if (kq_moe_nx_env() != 0 || gpu_core_count() <= kq_tuned_cores) {
     return nx;
   }
@@ -2153,32 +2201,32 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
   const bool dd_ok = !qf && !kq_moe_mix_dd_off(kquant_type_) && S <= 16 &&
       kq_moe_dedup(T, KQ_DD_MAX_T);
   const bool c32_ok = !qf && kq_moe_c32(kquant_type_, T);
-  const bool sp_ok =
-      (c32_ok ? kq_moe_c32_down_nx()
-              : kq_moe_mix_nx_tuned(
-                    kquant_type_,
-                    T,
-                    K,
-                    kq_moe_pick_nx(
-                        kquant_type_,
-                        (int64_t)N * T,
-                        K,
-                        kq_moe_mix_ns_wide(kquant_type_, T, K)))) == 8 &&
+  const bool sp_ok = (c32_ok ? kq_moe_c32_down_nx()
+                             : kq_moe_mix_nx_tuned(
+                                   kquant_type_,
+                                   T,
+                                   K,
+                                   kq_moe_pick_nx(
+                                       kquant_type_,
+                                       (int64_t)N * T,
+                                       K,
+                                       kq_moe_mix_ns_wide(kquant_type_, T, K)),
+                                   false)) == 8 &&
       kq_moe_sp((int64_t)T * (N / 8), S, kq_moe_sp_scales(kquant_type_));
   const bool dd = kq_moe_mix_form(sp_ok, dd_ok) == KQ_MIX_DD;
   // c32 serves the loop and slot-parallel forms, not the dedupe form.
   const bool c32 = c32_ok && !dd;
-  const int nx = c32
-      ? kq_moe_c32_down_nx()
-      : kq_moe_mix_nx_tuned(
-            kquant_type_,
-            T,
-            K,
-            kq_moe_pick_nx(
-                kquant_type_,
-                (int64_t)N * T,
-                K,
-                kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K)));
+  const int nx = c32 ? kq_moe_c32_down_nx()
+                     : kq_moe_mix_nx_tuned(
+                           kquant_type_,
+                           T,
+                           K,
+                           kq_moe_pick_nx(
+                               kquant_type_,
+                               (int64_t)N * T,
+                               K,
+                               kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K)),
+                           dd);
   // Ids that name no expert (absent_) skip the tile and grouped kernels.
   const int gform =
       !absent_ && !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)

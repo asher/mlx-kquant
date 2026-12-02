@@ -383,14 +383,15 @@ bool gather_qmv_splitk(
 // 20.2 us on M5 Max, and 5.8 against 12.6 at 32 heads. Against gather_qmv the
 // outputs differ only in float32 summation order. The kernel reads each
 // weight once for up to kq_gather_rows_max_m activation rows, where
-// gather_qmv runs a threadgroup a row. It runs at one row on every GPU and
-// at 2 to kq_gather_rows_max_m rows past the tuned core count: on an
-// 80-core M5 Ultra the 64-head 512 x 192 embed_q of an absorbed MLA, over
-// 78 layers, took 1.33 to 2.07 ms at 2 to 8 rows against 1.89 to 5.22 in
-// gather_qmv (1.21 at one row). At 40 cores and under, 2 rows and up keep
-// gather_qmv, untimed there.
-// KQ_GATHER_ROWS, read per call: 0 keeps gather_qmv, 1 takes the kernel at
-// 1 to kq_gather_rows_max_m rows on any GPU, unset follows the rule above.
+// gather_qmv runs a threadgroup a row. It runs at 1 to kq_gather_rows_max_m
+// rows on every GPU: on an 80-core M5 Ultra the 64-head 512 x 192 embed_q
+// of an absorbed MLA, over 78 layers, took 1.33 to 2.07 ms at 2 to 8 rows
+// against 1.89 to 5.22 in gather_qmv (1.21 at one row), and with the
+// 40-core launches, in a chain of one call, 0.36-0.67 of gather_qmv's time
+// at 2 to 8 rows at 64 heads, 0.61-0.96 at 32 heads, and 0.21-0.47 at 96
+// heads of 512 x 128.
+// KQ_GATHER_ROWS, read per call: 0 keeps gather_qmv, 1 or unset takes the
+// kernel at 1 to kq_gather_rows_max_m rows.
 // Returns false, dispatching nothing, when the codec, shape or row count
 // does not fit.
 constexpr int kq_gather_rows_max_m = 8; // KQ_GATHER_ROWS_MAX_M in the kernel
@@ -415,8 +416,7 @@ bool gather_qmv_rows(
     return false;
   }
   const int lever = kq_env_flag("KQ_GATHER_ROWS", -1);
-  if (lever == 0 ||
-      (lever == -1 && M > 1 && gpu_core_count() <= kq_tuned_cores)) {
+  if (lever == 0) {
     return false;
   }
   const int B = out.size() / (static_cast<size_t>(N) * M);

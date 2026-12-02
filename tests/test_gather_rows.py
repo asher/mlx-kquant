@@ -2,9 +2,8 @@
 
 kq.gather_qmm with transpose gives each output row its own thread when the
 codec is q8_0 and K is a multiple of 32 under 256: the per-head projections
-of an absorbed MLA, 128 wide. It runs at one activation row on every GPU,
-and at 2 to 8 rows past 40 GPU cores (KQ_GPU_CORES) or under
-KQ_GATHER_ROWS=1. KQ_GATHER_ROWS=0 keeps gather_qmv. The two differ only in
+of an absorbed MLA, 128 wide. It runs at 1 to 8 activation rows on every
+GPU. KQ_GATHER_ROWS=0 keeps gather_qmv. The two differ only in
 float32 summation order: by one unit in the last place, or near zero where
 the sum cancels. A row's output does not depend on the row count.
 """
@@ -186,9 +185,9 @@ ROUTES = [
     ("q8_0", 512, 1, None, "40", False),
     # Past 256 with a tail: the general tile has most lanes at work.
     ("q8_0", 288, 1, None, "40", False),
-    # Verify rows: past 40 cores, or under the lever.
-    ("q8_0", 128, 2, None, "40", False),
-    ("q8_0", 192, 8, None, "20", False),
+    # Verify rows at every core count.
+    ("q8_0", 128, 2, None, "40", True),
+    ("q8_0", 192, 8, None, "20", True),
     ("q8_0", 192, 2, None, "80", True),
     ("q8_0", 192, 8, None, "80", True),
     ("q8_0", 192, 9, None, "80", False),
