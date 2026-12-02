@@ -9,6 +9,8 @@ a dtype round trip and a residual between them, at 1 and 8 rows.
 
 from __future__ import annotations
 
+import time
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -922,6 +924,74 @@ def test_direct_records_share_the_buffers_between_nodes(lever_cache):
     finally:
         kq.fuse_release(first)
         kq.fuse_release(second)
+
+
+def _pool_bytes_back(handle, want):
+    """pool_bytes once it is `want`, or after 5 s: a dropped record goes with
+    the completion handler of its last replay."""
+    end = time.monotonic() + 5
+    while kq.fused_direct_info(handle)["pool_bytes"] != want:
+        if time.monotonic() > end:
+            break
+        time.sleep(0.001)
+    return kq.fused_direct_info(handle)["pool_bytes"]
+
+
+@metal
+def test_direct_pool_gives_back_a_dropped_records_buffers(lever_cache):
+    # Records of other shapes made, run and dropped in turn, as a server
+    # that records a new width or another model: the pool keeps what the
+    # records still held need, not the buffers of every record made.
+    c1, c2, dtype = "q4_k", "q8_0", mx.bfloat16
+    keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
+    try:
+        _learn(keep, w1, c1, w2, c2, 2, dtype)
+        base = kq.fused_direct_info(keep)["pool_bytes"]
+        for m in (8, 32, 128):
+            h, _, _ = _record(c1, c2, m, dtype, direct=True)
+            _learn(h, w1, c1, w2, c2, m, dtype)
+            assert kq.fused_direct_info(keep)["pool_bytes"] > base
+            kq.fuse_release(h)
+            mx.synchronize()
+            assert _pool_bytes_back(keep, base) == base
+        x = _x(2, dtype, 40)
+        assert _same(kq.fused_call(keep, [x])[0], _layer(x, w1, c1, w2, c2)[0])
+    finally:
+        kq.fuse_release(keep)
+
+
+@metal
+def test_direct_record_dropped_in_flight_keeps_its_buffers(lever_cache):
+    # A record dropped while its replays run: its buffers go back with the
+    # last replay's completion handler, so arrays made meanwhile, which may
+    # take freed buffers, never share one with a replay in flight.
+    c1, c2, dtype, m = "q4_k", "q8_0", mx.bfloat16, 32
+    keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
+    h, _, _ = _record(c1, c2, m, dtype, direct=True)
+    try:
+        _learn(keep, w1, c1, w2, c2, 2, dtype)
+        base = kq.fused_direct_info(keep)["pool_bytes"]
+        _learn(h, w1, c1, w2, c2, m, dtype)
+        x = _x(m, dtype, 50)
+        got = x
+        for _ in range(8):
+            got = kq.fused_call(h, [got])[0]
+        mx.async_eval(got)
+        kq.fuse_release(h)
+        h = None
+        fill = [mx.full((m, K), 7.0 + i, mx.float32) for i in range(16)]
+        mx.async_eval(fill)
+        want = x
+        for _ in range(8):
+            want = _layer(want, w1, c1, w2, c2)[0]
+        assert _same(got, want)
+        assert all(bool(mx.all(f == 7.0 + i).item()) for i, f in enumerate(fill))
+        mx.synchronize()
+        assert _pool_bytes_back(keep, base) == base
+    finally:
+        kq.fuse_release(keep)
+        if h is not None:
+            kq.fuse_release(h)
 
 
 def test_direct_on_a_cpu_stream_runs_the_primitives():

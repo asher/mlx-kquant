@@ -291,7 +291,8 @@ void run_tape(
 // Buffers. Call inputs and held constants are bound in place. Each call
 // output gets a new buffer per call, so an output of one call is never
 // rewritten by a later one. Buffers between nodes come from a pool shared
-// by every program of the thread and stream: inside an encoder a replay
+// by every program of the thread and stream, which gives back the buffers
+// of a program that goes (direct_pool_leave): inside an encoder a replay
 // orders itself against what ran before by mlx's barrier rule, with the
 // pool buffers its first barrier group binds among the buffers it checks,
 // and one pool buffer entered in mlx's fence sets orders replays across
@@ -403,6 +404,8 @@ struct DirectTrace {
   int refuse_node{-1};
 };
 
+struct DirectPool;
+
 struct DirectProgram {
   uint64_t id;
   // The recording the program was made from, for fused_direct_calls.
@@ -441,11 +444,11 @@ struct DirectProgram {
   size_t sizes{0};
   size_t scratch_bytes{0};
   size_t kept_bytes{0};
-  ~DirectProgram() {
-    for (auto& b : kept) {
-      mx::allocator::free(b);
-    }
-  }
+  // The pools of a thread and stream the program has buffers in, which it
+  // leaves when it goes (direct_pool_leave).
+  mutable std::mutex pools_mtx;
+  mutable std::vector<std::weak_ptr<DirectPool>> pools;
+  ~DirectProgram();
 };
 
 struct DirectState {
@@ -465,8 +468,10 @@ struct DirectState {
 std::atomic<size_t> g_direct_pool_bytes{0};
 
 // Buffers between nodes, shared by the programs of one thread and stream,
-// or held by one binding.
+// or held by one binding. mtx guards bufs, assigned and bytes: a program
+// can go on the thread of a completion handler.
 struct DirectPool {
+  std::mutex mtx;
   std::vector<std::pair<size_t, mx::allocator::Buffer>> bufs;
   std::unordered_map<uint64_t, std::vector<const MTL::Buffer*>> assigned;
   size_t bytes{0};
@@ -477,6 +482,54 @@ struct DirectPool {
     g_direct_pool_bytes -= bytes;
   }
 };
+
+// The buffer that stands for the pool in mlx's ordering between encoders,
+// or null for an empty pool.
+const void* direct_pool_rep(DirectPool& pool) {
+  std::lock_guard<std::mutex> lk(pool.mtx);
+  return pool.bufs.empty() ? nullptr : pool.bufs[0].second.ptr();
+}
+
+// A program that goes leaves the pool: the buffers no program left in it is
+// assigned go back to mlx. A program outlives its replays in flight (their
+// completion handlers hold it), so no command buffer still uses a buffer
+// freed here. The first buffer stands for the pool in mlx's ordering
+// between encoders (direct_replay), so it stays while any program does.
+void direct_pool_leave(DirectPool& pool, uint64_t id) {
+  std::lock_guard<std::mutex> lk(pool.mtx);
+  if (pool.assigned.erase(id) == 0) {
+    return;
+  }
+  std::unordered_set<const MTL::Buffer*> live;
+  for (auto& a : pool.assigned) {
+    live.insert(a.second.begin(), a.second.end());
+  }
+  std::vector<std::pair<size_t, mx::allocator::Buffer>> keep;
+  keep.reserve(pool.bufs.size());
+  for (size_t i = 0; i < pool.bufs.size(); ++i) {
+    auto& [have, b] = pool.bufs[i];
+    if ((i == 0 && !pool.assigned.empty()) ||
+        live.count(static_cast<const MTL::Buffer*>(b.ptr())) != 0) {
+      keep.emplace_back(have, b);
+    } else {
+      mx::allocator::free(b);
+      pool.bytes -= have;
+      g_direct_pool_bytes -= have;
+    }
+  }
+  pool.bufs = std::move(keep);
+}
+
+DirectProgram::~DirectProgram() {
+  for (auto& w : pools) {
+    if (auto p = w.lock()) {
+      direct_pool_leave(*p, id);
+    }
+  }
+  for (auto& b : kept) {
+    mx::allocator::free(b);
+  }
+}
 
 std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
   thread_local std::unordered_map<int, std::shared_ptr<DirectPool>> pools;
@@ -489,11 +542,22 @@ std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
 
 // The buffer of every ref of `prog` that is the same on every call: held
 // constants are filled in by the caller, kept buffers and pool buffers here.
-const std::vector<const MTL::Buffer*>&
-direct_assign(DirectPool& pool, const DirectProgram& prog, const FusedTape& t) {
+// A program assigned in a shared pool (shared set) leaves it when it goes.
+// The entry returned stays in place while the program lives: the pool
+// erases only the entries of programs that went.
+const std::vector<const MTL::Buffer*>& direct_assign(
+    DirectPool& pool,
+    const DirectProgram& prog,
+    const FusedTape& t,
+    const std::shared_ptr<DirectPool>* shared = nullptr) {
+  std::lock_guard<std::mutex> lk(pool.mtx);
   auto it = pool.assigned.find(prog.id);
   if (it != pool.assigned.end()) {
     return it->second;
+  }
+  if (shared != nullptr) {
+    std::lock_guard<std::mutex> plk(prog.pools_mtx);
+    prog.pools.emplace_back(*shared);
   }
   std::vector<const MTL::Buffer*> base(prog.refs.size(), nullptr);
   std::vector<int> need;
@@ -1453,7 +1517,7 @@ void direct_replay(
   auto& ce = mx::metal::get_command_encoder(t.stream);
   auto* enc = ce.get_command_encoder();
   auto& pool = direct_pool(t.stream.index);
-  const auto& base = direct_assign(*pool, d, t);
+  const auto& base = direct_assign(*pool, d, t, &pool);
   const int nref = int(base.size());
   const MTL::Buffer* cur[kDirectMaxRefs];
   int64_t adj[kDirectMaxRefs];
@@ -1512,8 +1576,7 @@ void direct_replay(
   }
   // One pool buffer stands for the pool in mlx's ordering between
   // encoders: an encoder that replays waits for the last one that did.
-  if (!pool->bufs.empty()) {
-    const void* rep = pool->bufs[0].second.ptr();
+  if (const void* rep = direct_pool_rep(*pool)) {
     ce.all_inputs_.insert(rep);
     ce.all_outputs_.insert(rep);
   }
@@ -2957,11 +3020,11 @@ int bound_call(
   for (const void* p : d.const_written) {
     reads.push_back(p);
   }
-  if (!b.pool->bufs.empty()) {
-    reads.push_back(b.pool->bufs[0].second.ptr());
+  if (const void* rep = direct_pool_rep(*b.pool)) {
+    reads.push_back(rep);
   }
-  if (auto& dp = direct_pool(t.stream.index); !dp->bufs.empty()) {
-    reads.push_back(dp->bufs[0].second.ptr());
+  if (const void* rep = direct_pool_rep(*direct_pool(t.stream.index))) {
+    reads.push_back(rep);
   }
   std::vector<NS::SharedPtr<MTL::Fence>> need;
   if (b.enc != nullptr) {

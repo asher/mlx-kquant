@@ -19,6 +19,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18%.
 
+### Fixed
+- A long-running process that drops direct-replay recordings (`fuse_graph(direct=True)`), as a
+  server does on a new width or another model, no longer keeps their GPU memory until it exits.
+
 ## [0.5.17]
 
 ### Changed
