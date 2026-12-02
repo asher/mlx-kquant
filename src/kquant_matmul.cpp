@@ -1892,16 +1892,17 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // kernel: rows, N from and to, K from and to (inclusive). Each band holds
 // only aligned N and K that lie on, or between, cells where the row-class
 // kernel ran faster at both 80 and 40-core launches on an 80-core M5 Ultra,
-// in a chain of one weight, and whose simdgroups (kq_rows_nsg) are more
-// than half of those of the cells around them. An untimed value between a
-// faster and a slower cell keeps the split-K rows kernel, as 0.5.17 did, and
-// so does one whose simdgroups drop: on N 1024 past K 8192, 2 simdgroups
-// where the units of K are twice a prime above 32 (K 9472, 10496, 11008 and
-// more) and 14 at K 8960 and 12544, where the timed K 8192, 10752 and 16384
-// ran 32, 28 and 32. The cells inside the bands timed only across counts
-// (the 40-core row-class launch against the 80-core split-K one) ran
-// 0.68-0.98. Row-class kernel time over split-K rows time, inside each band
-// (outside, the nearest timed cells):
+// in a chain of one weight, and whose steps of K a simdgroup (the units of
+// K over the simdgroups of kq_rows_nsg) are at most twice the most of the
+// cells around them. An untimed value between a faster and a slower cell
+// keeps the split-K rows kernel, as 0.5.17 did. On N 1024 past K 8192 the
+// timed K 8192, 10752 and 16384 take 2 to 4 steps, and K 9472, 10496, 11008
+// and more 37 to 61 (2 simdgroups, where the units of K are twice a prime
+// above 32), so every untimed K there keeps split-K too (K 8960 and 12544
+// among them, 5 and 7 steps on 14 simdgroups). The cells inside
+// the bands timed only across counts (the 40-core row-class launch against
+// the 80-core split-K one) ran 0.68-0.98. Row-class kernel time over split-K
+// rows time, inside each band (outside, the nearest timed cells):
 // - 3 rows, N 992 to 1024 at K 2048 to 2560: 0.90-0.96; N 1024 at K 1536
 //   to 3328: 0.90-0.98 (K 1024 0.999-1.011, K 3584 and 3840 0.98-1.01,
 //   K 4096 to 16384 and K 256 1.01-1.05; N 960 and under 1.12-1.64); N 992

@@ -451,9 +451,9 @@ Tuning levers (defaults are right for normal use):
     at 1536-7168, 704-1024 at 2048-2304, 768 at 768, 832-1024 at 2048-2816, 992-1024 at
     2048-6144, 1024 at 256-8192, 10752 and 16384.
 
-  On N 1024 the K between 8192 and 16384 other than 10752 keep the split-K kernel: there the
-  row-class kernel's simdgroups drop to 2 or 14 at some K (where the units of K have no
-  divisor near 32), against 28 to 32 at the timed K.
+  On N 1024 the K between 8192 and 16384 other than 10752 keep the split-K kernel: there some
+  K run the row-class kernel on 2 simdgroups (where the units of K have no divisor near 32),
+  37 to 61 steps of K each, against 2 to 4 at the timed K.
 
   On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the
   time in the bands at both core counts, and 1.00-1.64x outside them where both counts agree

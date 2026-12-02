@@ -133,8 +133,9 @@ ROUTES = [
     # 6 rows: N 512 to 576 at K 1536 to 6144 (N 576 to K 7168), N 704 to
     # 1024 at K 2048 to 2304, N 832 to 1024 at K 2048 to 2816, N 1024 at K
     # 256 to 8192, 10752 and 16384 (K 9472, where the row-class kernel runs
-    # 2 simdgroups, keeps split-K); under N 512, N 128 at K 2560 to 3072, N
-    # 256 at K 768 to 1024 and 2304 to 3072, N 384 at K 2304; N 768 at K 768.
+    # 2 simdgroups, and K 8960 and 12544, on 14, keep split-K); under N 512,
+    # N 128 at K 2560 to 3072, N 256 at K 768 to 1024 and 2304 to 3072, N
+    # 384 at K 2304; N 768 at K 768.
     (576, 2048, 6, None, "80", "1", False),
     (512, 6144, 6, None, "80", "1", False),
     (576, 1536, 6, None, "80", "1", False),
@@ -152,6 +153,7 @@ ROUTES = [
     (1024, 256, 6, None, "80", "1", False),
     (1024, 8192, 6, None, "80", "1", False),
     (1024, 8448, 6, None, "80", "1", True),
+    (1024, 8960, 6, None, "80", "1", True),
     (1024, 9472, 6, None, "80", "1", True),
     (1024, 10752, 6, None, "80", "1", False),
     (1024, 12032, 6, None, "80", "1", True),
@@ -184,6 +186,9 @@ ROUTES = [
     (976, 2304, 5, None, "80", "1", False),
     (976, 2560, 5, None, "80", "1", True),
     (1024, 256, 5, None, "80", "1", False),
+    (1024, 8192, 5, None, "80", "1", False),
+    (1024, 8448, 5, None, "80", "1", True),
+    (1024, 8960, 5, None, "80", "1", True),
     (1024, 9472, 5, None, "80", "1", True),
     (1024, 10752, 5, None, "80", "1", False),
     (1024, 16384, 5, None, "80", "1", False),
@@ -198,6 +203,7 @@ ROUTES = [
     (1024, 512, 4, None, "80", "1", False),
     (1024, 9472, 4, None, "80", "1", True),
     (1024, 10752, 4, None, "80", "1", False),
+    (1024, 12544, 4, None, "80", "1", True),
     (1024, 16128, 4, None, "80", "1", True),
     (1008, 8192, 4, None, "80", "1", True),
     (384, 2304, 4, None, "80", "1", False),
