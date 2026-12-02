@@ -20,6 +20,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On GPUs past 40 cores, q8_0 `quantized_matmul` with a narrow output at 129 to a few hundred rows
   runs 10 to 25% faster, with the same bits. `KQ_NAX_BM32_FILL=0` restores the old tile.
 
+### Fixed
+- A direct-replay recording holding an mlx matmul of more than one row, or a convolution, no longer
+  refuses at random ("two recordings differ in their Metal calls").
+
 ## [0.5.18]
 
 ### Added

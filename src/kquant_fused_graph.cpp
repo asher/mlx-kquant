@@ -49,6 +49,8 @@
 #include <objc/runtime.h>
 
 #include "mlx/allocator.h"
+#include "mlx/backend/metal/kernels/steel/conv/params.h"
+#include "mlx/backend/metal/kernels/steel/gemm/params.h"
 #endif
 
 namespace mlx_kquant {
@@ -770,6 +772,51 @@ bool direct_same_layout(const DirectInput& a, const DirectInput& b) {
       a.group == b.group && ((a.off ^ b.off) & 63) == 0;
 }
 
+// Padding mlx leaves unset in parameter structs it passes by setBytes:
+// steel::GEMMParams after its last field (Matmul, and the matmul behind
+// Convolution, at index 4) and MLXConvParams before its 64-bit strides and
+// after its last field (Convolution at index 2 or 3). Those bytes hold what
+// was on the stack, which changes from one eval to the next, and no kernel
+// reads them. A recording zeroes them, so two recordings of one key show
+// the same bytes (docs/upstream-defects.md).
+struct DirectPad {
+  size_t size;
+  size_t lo[2];
+  size_t hi[2];
+};
+
+template <int D>
+DirectPad direct_conv_pad() {
+  using P = MLXConvParams<D>;
+  return {
+      sizeof(P),
+      {offsetof(P, idil) + sizeof(int) * D, offsetof(P, flip) + sizeof(bool)},
+      {offsetof(P, in_strides), sizeof(P)}};
+}
+
+void direct_zero_padding(
+    const std::string& prim,
+    uint64_t idx,
+    std::vector<uint8_t>& b) {
+  auto zero = [&](const DirectPad& p) {
+    if (b.size() != p.size) {
+      return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+      std::fill(b.begin() + p.lo[i], b.begin() + p.hi[i], uint8_t(0));
+    }
+    return true;
+  };
+  if ((prim == "Matmul" || prim == "Convolution") && idx == 4) {
+    using G = mlx::steel::GEMMParams;
+    const size_t end = offsetof(G, batch_ndim) + sizeof(int);
+    zero({sizeof(G), {end, sizeof(G)}, {sizeof(G), sizeof(G)}});
+  } else if (prim == "Convolution" && (idx == 2 || idx == 3)) {
+    zero(direct_conv_pad<1>()) || zero(direct_conv_pad<2>()) ||
+        zero(direct_conv_pad<3>());
+  }
+}
+
 // One eval of the tape under the proxy, written down with buffers by role.
 std::unique_ptr<DirectTrace> direct_record(
     const std::shared_ptr<const FusedTape>& tape,
@@ -1001,6 +1048,7 @@ std::unique_ptr<DirectTrace> direct_record(
         d.idx = uint8_t(r.b);
         d.off = int64_t(tr->blob.size());
         d.len = r.bytes.size();
+        direct_zero_padding(t.nodes[r.node].prim->name(), r.b, r.bytes);
         tr->blob.insert(tr->blob.end(), r.bytes.begin(), r.bytes.end());
         break;
       case D_TGMEM:
