@@ -1892,11 +1892,16 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // kernel: rows, N from and to, K from and to (inclusive). Each band holds
 // only aligned N and K that lie on, or between, cells where the row-class
 // kernel ran faster at both 80 and 40-core launches on an 80-core M5 Ultra,
-// in a chain of one weight; an untimed value between a faster and a slower
-// cell keeps the split-K rows kernel, as 0.5.17 did; the cells inside them
-// timed only across counts (the 40-core row-class launch against the 80-core
-// split-K one) ran 0.68-0.98. Row-class kernel time over split-K rows time,
-// inside each band (outside, the nearest timed cells):
+// in a chain of one weight, and whose simdgroups (kq_rows_nsg) are more
+// than half of those of the cells around them. An untimed value between a
+// faster and a slower cell keeps the split-K rows kernel, as 0.5.17 did, and
+// so does one whose simdgroups drop: on N 1024 past K 8192, 2 simdgroups
+// where the units of K are twice a prime above 32 (K 9472, 10496, 11008 and
+// more) and 14 at K 8960 and 12544, where the timed K 8192, 10752 and 16384
+// ran 32, 28 and 32. The cells inside the bands timed only across counts
+// (the 40-core row-class launch against the 80-core split-K one) ran
+// 0.68-0.98. Row-class kernel time over split-K rows time, inside each band
+// (outside, the nearest timed cells):
 // - 3 rows, N 992 to 1024 at K 2048 to 2560: 0.90-0.96; N 1024 at K 1536
 //   to 3328: 0.90-0.98 (K 1024 0.999-1.011, K 3584 and 3840 0.98-1.01,
 //   K 4096 to 16384 and K 256 1.01-1.05; N 960 and under 1.12-1.64); N 992
@@ -1904,21 +1909,23 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 //   there keep split-K: N 1008 ran 0.93-0.96 at K 2048 and 2560 and
 //   1.01-1.03 at 4096).
 // - 4 rows, N 992 to 1024 at K 2048 to 6144: 0.82-0.92; N 1024 at K 256 to
-//   16384: 0.82-0.97 (N 960 and under 1.02-1.47); N 384 and 576 at K 2304:
-//   0.97-0.99 and 0.993-0.996 (N 640 and 704 at K 2048 and 2304 1.13-1.47).
+//   8192, 10752 and 16384: 0.82-0.97 (N 960 and under 1.02-1.47); N 384 and
+//   576 at K 2304: 0.97-0.99 and 0.993-0.996 (N 640 and 704 at K 2048 and
+//   2304 1.13-1.47).
 // - 5 rows, N 512 to 576 at K 2048 to 2560 and N 576 at K 1536: 0.91-0.98
 //   (K 4096 to 8192 1.01-1.09); N 832 to 1024 at K 2048 to 2304: 0.74-0.996
 //   (K 2560 and up at N 832 to 960 1.02-1.24; N 768 and 800 1.04-1.31); N
-//   992 to 1024 at K 2048 to 6144 and N 1024 at K 256 to 16384: 0.72-0.88.
+//   992 to 1024 at K 2048 to 6144 and N 1024 at K 256 to 8192, 10752 and
+//   16384: 0.72-0.88.
 // - 6 rows, N 512 to 576 at K 1536 to 6144 and N 576 to K 7168: 0.80-0.98
 //   (K 8192 0.98-1.01); N 704 to 1024 at K 2048 to 2304: 0.67-0.99 (N 640
 //   1.15-1.30; N 768 and 800 at K 2560 and up 1.03-1.19); N 832 to 1024 at
 //   K 2048 to 2816: 0.66-0.996 (K 3072 and up at N 832 to 960 1.00-1.10); N
-//   992 to 1024 at K 2048 to 6144 and N 1024 at K 256 to 16384: 0.66-0.81;
-//   under N 512, N 128 at K 2560 to 3072, N 256 at K 768 to 1024 and 2304 to
-//   3072, N 384 at K 2304 and N 768 at K 768: 0.79-0.98 (N 128 at K 4096 and
-//   6144 1.10-1.16 and K 7168 0.999-1.002, N 256 at K 1536 0.99-1.03, K 2048
-//   1.08-1.09 and K 5120 1.00-1.01).
+//   992 to 1024 at K 2048 to 6144 and N 1024 at K 256 to 8192, 10752 and
+//   16384: 0.66-0.81; under N 512, N 128 at K 2560 to 3072, N 256 at K 768
+//   to 1024 and 2304 to 3072, N 384 at K 2304 and N 768 at K 768: 0.79-0.98
+//   (N 128 at K 4096 and 6144 1.10-1.16 and K 7168 0.999-1.002, N 256 at K
+//   1536 0.99-1.03, K 2048 1.08-1.09 and K 5120 1.00-1.01).
 // Elsewhere under N 512 the split-K rows kernel ran as fast or faster at 4
 // and 6 rows (N 128 K 6144 below), and 3 and 5 rows were not timed there.
 struct KqRowsBand {
@@ -1929,18 +1936,21 @@ struct KqRowsBand {
   int k_hi;
 };
 constexpr KqRowsBand kq_q8_0_rows_bands[] = {
-    {3, 992, 1024, 2048, 2560},  {3, 992, 992, 2816, 3840},
-    {3, 1024, 1024, 1536, 3328}, {4, 384, 384, 2304, 2304},
-    {4, 576, 576, 2304, 2304},   {4, 992, 1024, 2048, 6144},
-    {4, 1024, 1024, 256, 16384}, {5, 512, 576, 2048, 2560},
-    {5, 576, 576, 1536, 2560},   {5, 832, 1024, 2048, 2304},
-    {5, 992, 1024, 2048, 6144},  {5, 1024, 1024, 256, 16384},
-    {6, 128, 128, 2560, 3072},   {6, 256, 256, 768, 1024},
-    {6, 256, 256, 2304, 3072},   {6, 384, 384, 2304, 2304},
-    {6, 512, 576, 1536, 6144},   {6, 576, 576, 1536, 7168},
-    {6, 704, 1024, 2048, 2304},  {6, 768, 768, 768, 768},
-    {6, 832, 1024, 2048, 2816},  {6, 992, 1024, 2048, 6144},
-    {6, 1024, 1024, 256, 16384},
+    {3, 992, 1024, 2048, 2560},    {3, 992, 992, 2816, 3840},
+    {3, 1024, 1024, 1536, 3328},   {4, 384, 384, 2304, 2304},
+    {4, 576, 576, 2304, 2304},     {4, 992, 1024, 2048, 6144},
+    {4, 1024, 1024, 256, 8192},    {4, 1024, 1024, 10752, 10752},
+    {4, 1024, 1024, 16384, 16384}, {5, 512, 576, 2048, 2560},
+    {5, 576, 576, 1536, 2560},     {5, 832, 1024, 2048, 2304},
+    {5, 992, 1024, 2048, 6144},    {5, 1024, 1024, 256, 8192},
+    {5, 1024, 1024, 10752, 10752}, {5, 1024, 1024, 16384, 16384},
+    {6, 128, 128, 2560, 3072},     {6, 256, 256, 768, 1024},
+    {6, 256, 256, 2304, 3072},     {6, 384, 384, 2304, 2304},
+    {6, 512, 576, 1536, 6144},     {6, 576, 576, 1536, 7168},
+    {6, 704, 1024, 2048, 2304},    {6, 768, 768, 768, 768},
+    {6, 832, 1024, 2048, 2816},    {6, 992, 1024, 2048, 6144},
+    {6, 1024, 1024, 256, 8192},    {6, 1024, 1024, 10752, 10752},
+    {6, 1024, 1024, 16384, 16384},
 };
 
 // Whether the split-K q8_0 mat-vec over rows (kq_q8_0_qmv_splitk_rows) takes

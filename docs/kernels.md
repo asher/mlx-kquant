@@ -444,12 +444,16 @@ Tuning levers (defaults are right for normal use):
   3072, and at 3 to 6 rows where N is 1024 or under, outside these bands, where the row-class
   kernel runs (rows: N at K):
   - 3: 992-1024 at 2048-2560, 992 at 2816-3840, 1024 at 1536-3328.
-  - 4: 384 and 576 at 2304, 992-1024 at 2048-6144, 1024 at 256-16384.
+  - 4: 384 and 576 at 2304, 992-1024 at 2048-6144, 1024 at 256-8192, 10752 and 16384.
   - 5: 512-576 at 2048-2560, 576 at 1536-2560, 832-1024 at 2048-2304, 992-1024 at 2048-6144,
-    1024 at 256-16384.
+    1024 at 256-8192, 10752 and 16384.
   - 6: 128 at 2560-3072, 256 at 768-1024 and 2304-3072, 384 at 2304, 512-576 at 1536-6144, 576
     at 1536-7168, 704-1024 at 2048-2304, 768 at 768, 832-1024 at 2048-2816, 992-1024 at
-    2048-6144, 1024 at 256-16384.
+    2048-6144, 1024 at 256-8192, 10752 and 16384.
+
+  On N 1024 the K between 8192 and 16384 other than 10752 keep the split-K kernel: there the
+  row-class kernel's simdgroups drop to 2 or 14 at some K (where the units of K have no
+  divisor near 32), against 28 to 32 at the timed K.
 
   On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the
   time in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
