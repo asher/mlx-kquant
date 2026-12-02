@@ -14,7 +14,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K kernel
   from K 3072 (was 4096), about 10% faster at N 16384 K 3072.
 - On GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12 rows)
-  on weights of N 8192 and up, lm heads included, with K 1536 to 3072 (3072 to 7168 on q4_k).
+  on weights of N 8192 and up, lm heads included, with K 1536 to 3072 (3072 to 7168 on q4_k, 5120 on
+  iq4_nl).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18%.
 

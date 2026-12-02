@@ -179,10 +179,22 @@ OPS = {
     "down_iq3_xxs_t3": (lambda: _down("iq3_xxs", 3), False),
     "down_iq3_xxs_t4": (lambda: _down("iq3_xxs", 4), False),
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
-    # K-lanes past 40 cores: 32 on the q6_k GLU and down at 1 row, 8 on
-    # the q6_k dedupe GLU at 2 rows on K 1536 to 2048.
+    # K-lanes past 40 cores: 32 on the q6_k, q8_0 and q5_k GLU and the q6_k
+    # down at 1 row, 32 on the q5_k dedupe GLU at 2 rows, and 8 on the q6_k
+    # and iq2_xxs dedupe GLU at 2 and 3 rows on K 1536 to 2048.
     "glu_q6_k_t1": (lambda: _glu("q6_k", 1), False),
+    "glu_q8_0_t1": (lambda: _glu("q8_0", 1), False),
+    "glu_q5_k_t1": (lambda: _glu("q5_k", 1), False),
+    "glu_q5_k_t2": (lambda: _glu("q5_k", 2), False),
     "glu_q6_k_n768_k2048_t2": (lambda: _glu_n("q6_k", 2, 768, 128, 2048), False),
+    "glu_iq2_xxs_n768_k2048_t2": (
+        lambda: _glu_n("iq2_xxs", 2, 768, 128, 2048),
+        False,
+    ),
+    "glu_iq2_xxs_n768_k2048_t3": (
+        lambda: _glu_n("iq2_xxs", 3, 768, 128, 2048),
+        False,
+    ),
     "down_q6_k_t1": (lambda: _down("q6_k", 1), False),
     "per_head_q8_0_h16_n1024_k4096": (lambda: _per_head("q8_0", 16, 1024, 4096), False),
     "per_head_q8_0_h8_n4096_k2048": (lambda: _per_head("q8_0", 8, 4096, 2048), False),
@@ -218,9 +230,12 @@ OPS = {
     "rows_q8_0_m4_n16384_k3072": (lambda: _qmm("q8_0", 4, 16384, 3072), False),
     # 12 units over 192 threadgroups keep the rule's 6 at every count.
     "rows_q8_0_m4_n6144_k1536": (lambda: _qmm("q8_0", 4, 6144, 1536), False),
-    # Under 32 units 4 from 256 threadgroups: 12 units at 256 take it, 16
-    # units at 192 keep 8, and 20 units at 512 keep the rule's 2.
+    # Under 32 units 4 from 256 threadgroups. 12 units at 256 take it, as
+    # they did before the bound (the boundary pin); 16 units at 176 and 192
+    # keep the rule's pick and 20 units at 512 keep its 2, where 4 was taken
+    # before.
     "rows_q8_0_m4_n8192_k1536": (lambda: _qmm("q8_0", 4, 8192, 1536), False),
+    "rows_q8_0_m4_n5632_k2048": (lambda: _qmm("q8_0", 4, 5632, 2048), False),
     "rows_q8_0_m4_n6144_k2048": (lambda: _qmm("q8_0", 4, 6144, 2048), False),
     "rows_iq4_nl_m4_n16384_k5120": (
         lambda: _qmm("iq4_nl", 4, 16384, 5120),
@@ -408,6 +423,76 @@ PINS = {
             [
                 "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t",
                 "groups 96x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q8_0_t1": {
+        "40": [
+            [
+                "kq_q8_0_ext_moe_glu_gather_silu_nx16_bfloat16_t_st2",
+                "groups 512x8x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q8_0_ext_moe_glu_gather_silu_nx32_bfloat16_t_st2",
+                "groups 1024x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q5_k_t1": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t",
+                "groups 512x8x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t",
+                "groups 1024x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q5_k_t2": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 512x8x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q5_k_moe_glu_gather_dd_silu_nx32_bfloat16_t",
+                "groups 1024x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq2_xxs_n768_k2048_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t",
+                "groups 96x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq2_xxs_n768_k2048_t3": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 192x8x3 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t",
+                "groups 96x8x3 by 32x2x1",
             ]
         ],
     },
@@ -775,6 +860,14 @@ PINS = {
                 "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4",
                 "groups 256x1x1 by 128x1x1",
             ],
+        ],
+    },
+    "rows_q8_0_m4_n5632_k2048": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 176x1x1 by 256x1x1",
+            ]
         ],
     },
     "rows_q8_0_m4_n6144_k2048": {

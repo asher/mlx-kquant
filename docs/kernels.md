@@ -2075,16 +2075,17 @@ Tuning levers (defaults are right for normal use):
   The `iq2_xxs` GLU gathers keep the tuned target at 4 tokens and run 16 K-lanes in the grouped
   form at 8 while the grid stays under twice the scaled target, where the M5 Ultra measured the
   scaled pick 0.7-0.8% slower at 4 and 0.7-5.0% slower at 8.
-  Past 40 cores the routed gathers with no shared expert (gate and up in one codec, no bias)
-  change the K-lane width at 1 to 3 tokens. At 1 token from K 1536 the `q6_k`, `q8_0` and `q5_k`
-  GLU gathers and the `q6_k` score-mixed down run 32 K-lanes; the `q5_k` dedupe GLU at 2 tokens
-  from K 1536 runs 32; and the `q6_k` and `iq2_xxs` dedupe GLU at 2 and 3 tokens at K 1536 to 2048
-  run 8. On an 80-core M5 Ultra these took 0.945-0.983, 0.951-0.968, 0.956-0.978 and 0.824-0.971
-  of the time of the pick (every route distinct at E 128 top 8, N 768 K 2048, E 256 top 8, N 2048
-  K 7168 and E 512 top 16, N 1536 K 1536; a model's routes at E 512 top 16, N 1536 K 1536). At K
-  768 the 32-lane down took 1.58 of it, so the down keeps the pick under K 1536. At K 7168 the
-  8-lane dedupe GLU took 0.983 on `q6_k` and 1.04-1.09 on `iq2_xxs`, so it stays at the pick
-  there, as it does at the untimed K under 1536. `KQ_MOE_NX` overrides them.
+  Past 40 cores the routed gathers with no shared expert (gate and up in one codec, no bias) change
+  the K-lane width at 1 to 3 tokens, at the K they were timed on. At 1 token the `q6_k`, `q8_0` and
+  `q5_k` GLU gathers at K 1536 to 7168 and the `q6_k` score-mixed down at K 1536 to 2048 run 32
+  K-lanes; the `q5_k` dedupe GLU at 2 tokens at K 1536 to 7168 runs 32; and the `q6_k` and `iq2_xxs`
+  dedupe GLU at 2 and 3 tokens at K 1536 to 2048 run 8. On an 80-core M5 Ultra these took
+  0.945-0.983, 0.951-0.968, 0.956-0.978 and 0.824-0.971 of the time of the pick (every route
+  distinct at E 128 top 8, N 768 K 2048, E 256 top 8, N 2048 K 7168 and E 512 top 16, N 1536 K 1536;
+  a model's routes at E 512 top 16, N 1536 K 1536). At K 768 the 32-lane down took 1.58 of it, so
+  the down keeps the pick under K 1536. At K 7168 the 8-lane dedupe GLU took 0.983 on `q6_k` and
+  1.04-1.09 on `iq2_xxs`, so it stays at the pick there, as it does at the untimed K under 1536. A K
+  past the timed range keeps the pick. `KQ_MOE_NX` overrides them.
 
 ## Recorded graphs
 
