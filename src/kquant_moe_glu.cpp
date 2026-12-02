@@ -258,14 +258,17 @@ kq_moe_group_nx(const std::string& t, int64_t rows, int K, bool wide_ok) {
 // and 5.0% less than 8 at 8. At 2 tokens in the dedupe form (E 896, top 16,
 // N 3072, no shared expert), where the scaled target took 16 lanes, 8 took
 // 0.914-0.992 of its time on iq2_xxs (K 2560 to 5120) and 0.892-0.970 on
-// iq1_m (K 1536 to 5120). KQ_MOE_NX overrides them.
+// iq1_m (K 1536 to 5120). A gather with a shared expert (shx) keeps the
+// pick at 2 tokens, as only gathers with none were timed there. KQ_MOE_NX
+// overrides them.
 inline int kq_moe_glu_nx(
     const std::string& t,
     int T,
     int64_t rows,
     int K,
     bool wide_ok,
-    bool grp) {
+    bool grp,
+    bool shx) {
   const int nx = grp ? kq_moe_group_nx(t, rows, K, wide_ok)
                      : kq_moe_pick_nx(t, rows, K, wide_ok);
   const bool iq2 = t == "iq2_xxs";
@@ -273,7 +276,7 @@ inline int kq_moe_glu_nx(
       K / 16 < 32 || gpu_core_count() <= kq_tuned_cores) {
     return nx;
   }
-  if (T == 2 || (iq2 && T == 4)) {
+  if ((T == 2 && !shx) || (iq2 && T == 4)) {
     return kq_moe_nx16_fits(rows, kq_moe_nx_fill) ? 16 : 8;
   }
   if (iq2 && T == 8 && grp &&
@@ -355,16 +358,17 @@ inline bool kq_moe_mix_form_forced() {
 // top 8 N 4096 K 2048, E 384 top 6 N 5120 K 2304, E 128 top 4 N 6144
 // K 3072, E 896 top 16 N 3584 K 3072) and 0.860-0.879 at E 256 top 8
 // N 6144 K 3584 to 5120, and the same with the 40-core launches (0.848-0.866
-// at K 3584 to 5120). A K past the timed range, the dedupe form (dd) and a
-// forced KQ_MOE_MIX_FORM or KQ_MOE_NX keep the pick.
-inline bool kq_moe_mix_sp_t2(const std::string& t, int T, int K, bool dd) {
-  return t == "iq3_xxs" && T == 2 && K >= 2048 && K <= 5120 && !dd &&
+// at K 3584 to 5120). A K past the timed range, a call in the loop or dedupe
+// form (not_sp) and a forced KQ_MOE_MIX_FORM or KQ_MOE_NX keep the pick.
+inline bool kq_moe_mix_sp_t2(const std::string& t, int T, int K, bool not_sp) {
+  return t == "iq3_xxs" && T == 2 && K >= 2048 && K <= 5120 && !not_sp &&
       kq_moe_nx_env() == 0 && !kq_moe_mix_form_forced();
 }
-// dd: the call runs the dedupe form, which keeps the pick's width.
+// not_sp: the call runs the loop or dedupe form, which keep the pick's
+// width.
 inline int
-kq_moe_mix_nx_tuned(const std::string& t, int T, int K, int nx, bool dd) {
-  if (kq_moe_mix_sp_t2(t, T, K, dd)) {
+kq_moe_mix_nx_tuned(const std::string& t, int T, int K, int nx, bool not_sp) {
+  if (kq_moe_mix_sp_t2(t, T, K, not_sp)) {
     return 8;
   }
   if (kq_moe_nx_env() != 0 || gpu_core_count() <= kq_tuned_cores) {
@@ -1526,7 +1530,8 @@ void KQuantMoEGLUKQ::eval_gpu(
     const bool gqf = gform == KQ_GRP_QF;
     const int nx = gqf
         ? 8
-        : kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, true, true);
+        : kq_moe_glu_nx(
+              kquant_type_, T, (int64_t)N * R * T, K, true, true, false);
     // swiglu_oai and situ ride the silu kernels, with alpha bound.
     const bool galpha = (out_scale_bits_ & KQ_MOE_GLU_ALPHA) != 0;
     const std::string kname = "kq_" + kq_moe_group_stem(gform, kt, "") +
@@ -1575,7 +1580,7 @@ void KQuantMoEGLUKQ::eval_gpu(
   const bool c32 = !qf && !biased && !use_half && !dd &&
       kq_moe_c32_glu(kquant_type_, up_type_, T);
   const int nx_pick =
-      kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, !c64, false);
+      kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, !c64, false, false);
   const int nx = qf || use_half ? 8
       : c32                     ? kq_moe_c32_nx()
       : kt == kquant_type_ && !biased
@@ -1774,7 +1779,13 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
     const bool grp2 = !kq_moe_c64_grp_off(kt) && kq_moe_group_glu(T) &&
         !kq_moe_half(kquant_type_, K);
     const int nx = kq_moe_glu_nx(
-        kquant_type_, T, (int64_t)N * (R + NS) * T, K, grp2 || !c64, grp2);
+        kquant_type_,
+        T,
+        (int64_t)N * (R + NS) * T,
+        K,
+        grp2 || !c64,
+        grp2,
+        true);
     const std::string kname = "kq_" + kquant_type_ + "_sx2_" + shexp_type_ +
         "_" + shexp_up_type_ + "_moe_glu_gather_shexp_" +
         (grp2 ? "grp_silu" : "silu") + kq_nx_suffix(nx) + "_" +
@@ -1824,10 +1835,12 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
       kq_moe_c32_glu(kquant_type_, up_type_, T);
   const int nx = qf || use_half ? 8
       : grp
-      ? kq_moe_glu_nx(kquant_type_, T, (int64_t)N * (R + NS) * T, K, true, true)
-      : c32 ? kq_moe_c32_nx()
-            : kq_moe_glu_nx(
-                  kquant_type_, T, (int64_t)N * (R + NS) * T, K, !c64, false);
+      ? kq_moe_glu_nx(
+            kquant_type_, T, (int64_t)N * (R + NS) * T, K, true, true, true)
+      : c32
+      ? kq_moe_c32_nx()
+      : kq_moe_glu_nx(
+            kquant_type_, T, (int64_t)N * (R + NS) * T, K, !c64, false, true);
   // The qf kernels always carry the shared codec in the name, and so do
   // the grouped ones.
   std::string stem = grp  ? kq_moe_group_stem(gform, kt, shexp_type_)
@@ -2213,7 +2226,8 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
                                        kq_moe_mix_ns_wide(kquant_type_, T, K)),
                                    false)) == 8 &&
       kq_moe_sp((int64_t)T * (N / 8), S, kq_moe_sp_scales(kquant_type_));
-  const bool dd = kq_moe_mix_form(sp_ok, dd_ok) == KQ_MIX_DD;
+  const int form = kq_moe_mix_form(sp_ok, dd_ok);
+  const bool dd = form == KQ_MIX_DD;
   // c32 serves the loop and slot-parallel forms, not the dedupe form.
   const bool c32 = c32_ok && !dd;
   const int nx = c32 ? kq_moe_c32_down_nx()
@@ -2226,7 +2240,7 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
                                (int64_t)N * T,
                                K,
                                kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K)),
-                           dd);
+                           form != KQ_MIX_SP);
   // Ids that name no expert (absent_) skip the tile and grouped kernels.
   const int gform =
       !absent_ && !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)

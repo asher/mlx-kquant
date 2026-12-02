@@ -172,6 +172,21 @@ def test_mix_ns_wide_pick(codec, T, tmp_path):
     assert np.abs(a - b).max() / scale < 2e-3, f"{codec} T={T}"
 
 
+def test_mix_ns_iq3_xxs_two_tokens_in_the_loop_form(tmp_path):
+    """iq3_xxs at T = 2 keeps 8 lanes for the slot-parallel kernel only: a
+    call that runs the loop form (no dedupe, the slot-parallel grid refused)
+    keeps the wide pick."""
+    f = tmp_path / "loop.npy"
+    r = _run_child(
+        [sys.executable, "-c", _WIDE_SNIPPET, "iq3_xxs", str(f), "2"],
+        {"KQ_MOE_NX_LOG": "1", "KQ_MOE_DEDUP": "0", "KQ_MOE_SP": "0"},
+        "iq3_xxs T=2 loop form",
+    )
+    names = r.stdout + r.stderr
+    assert "_mix_ns_sp_" not in names, names
+    assert "kq_iq3_xxs_gather_qmv_mix_ns_nx16_" in names, names
+
+
 @pytest.mark.parametrize("codec", ["q2_k", "iq2_xxs", "iq2_xs"])
 @pytest.mark.parametrize("sg", ["4", "8"])
 def test_sg_bit_identical(codec, sg, tmp_path):
