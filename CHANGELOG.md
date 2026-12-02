@@ -30,6 +30,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   faster at 2 and 3 rows on every GPU (K 1536 to 4096 on q6_k, 1536 to 2560 on the others).
 - On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts run their GLU gather up
   to 11% faster at 2 rows on wide routes (E 896, top 16).
+- Recorded graphs (`fuse_graph(direct=True)`) holding `gather_qmm`, such as the per-head query
+  projections of an absorbed MLA, replay their Metal calls in place of running the graph.
 
 ### Fixed
 - A long-running process that drops direct-replay recordings (`fuse_graph(direct=True)`), as a

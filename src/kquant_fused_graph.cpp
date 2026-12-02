@@ -753,7 +753,10 @@ Class direct_proxy_class() {
 //     levers, and the 16-byte alignment of x and w, which the per call
 //     input check holds fixed), KQuantHcLowrankMix, KQuantSkinnyMV,
 //     KQuantMoERouterTopK, KQuantMoEGLUShexpKQ, KQuantGatherQMVMixKQ (shape,
-//     codec and levers; the expert ids stay on the GPU), KQuantMoeStoreGLU
+//     codec and levers; the expert ids stay on the GPU), KQuantGatherQMM
+//     (route by codec, shape, sort flags and levers, x copied to a 16-byte
+//     boundary by its layout; the row and expert ids stay on the GPU),
+//     KQuantMoeStoreGLU
 //     and KQuantMoeStoreDown (the same; the slot table is read on the GPU),
 //     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
 //     KQuantKVAppend (shape, layout, levers, their own state, and values of a
@@ -803,6 +806,7 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantMoEGLUShexpKQ",
       "KQuantGatherQMVMixKQ",
       "KQuantGatherQMVMixNSKQ",
+      "KQuantGatherQMM",
       "KQuantMoeStoreGLU",
       "KQuantMoeStoreDown",
       "KQDsaIndexerScoreDecode",

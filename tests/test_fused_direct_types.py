@@ -296,6 +296,70 @@ def test_router_topk(T, scoring, dtype, lever_cache):
     _check(build, inputs_of, "KQuantMoERouterTopK")
 
 
+# Gathered matmuls (KQuantGatherQMM), a case a route: the per-head q8_0
+# projections of an absorbed MLA (the row kernel at 1 to 8 rows, a wider
+# gather past them) and expert gathers on ids that vary per call (gather_qmv
+# at 2 rows, the tiled gather_qmm at 32, the sorted-rhs kernel at one row
+# over 64 sorted ids). The row and expert ids stay on the GPU.
+
+HEADS, HEAD_K, HEAD_N = 8, 192, 64
+
+
+@pytest.mark.parametrize("M", [1, 4, 8, 32])
+def test_gather_qmm_per_head(M, lever_cache):
+    w = _wire((HEADS, HEAD_N, HEAD_K), "q8_0", 21)
+    heads = mx.arange(HEADS, dtype=mx.uint32)
+    mx.eval(heads)
+
+    def build(x):
+        return [
+            kq.gather_qmm(
+                x,
+                w,
+                mx.zeros((1,), mx.uint8),
+                "q8_0",
+                lhs_indices=heads,
+                rhs_indices=heads,
+            )
+        ]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (HEADS, M, HEAD_K), mx.bfloat16)])
+
+    _check(build, inputs_of, "KQuantGatherQMM")
+
+
+@pytest.mark.parametrize(
+    "M,B,sort",
+    [(2, R, False), (32, R, False), (1, 64, True)],
+    ids=["vector", "tiled", "sorted"],
+)
+def test_gather_qmm_experts(M, B, sort, lever_cache):
+    w = _wire((E, 128, 256), "q4_k", 22)
+
+    def build(x, ids):
+        return [
+            kq.gather_qmm(
+                x,
+                w,
+                mx.zeros((1,), mx.uint8),
+                "q4_k",
+                rhs_indices=ids,
+                sorted_indices=sort,
+            )
+        ]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        ids = rng.integers(0, E, size=B)
+        ids = np.sort(ids) if sort else ids
+        x = _normal(rng, (B, M, 256), mx.bfloat16)
+        return _evaled([x, mx.array(ids.astype(np.uint32))])
+
+    _check(build, inputs_of, "KQuantGatherQMM")
+
+
 # Attention.
 
 
