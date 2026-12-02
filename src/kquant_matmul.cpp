@@ -1963,26 +1963,26 @@ static bool kq_dense_rows_serves(
 // most one a core, or at most 1.2 a core where K has 64 units or more. On
 // an 80-core M5 Ultra at 4 and 8 rows, against the unsplit call:
 // - 48 to 80 threadgroups (N 1536 to 2560): q4_k 0.69-0.97 at K 8192 to
-//   16384, q8_0 0.83-0.88 at N 1536, iq4_nl 0.87-0.93 at N 2560 (q8_0 at N
-//   2560 1.01-1.04).
+//   16384, q8_0 0.83-0.88 at N 1536, iq4_nl 0.87-0.93 at N 2560. q8_0 at
+//   80 threadgroups ran 1.01-1.04 at K 8192 and 12288 and stays whole there.
 // - 88 and 96 threadgroups: 0.92-0.95 at 64 units and more (q4_k K 16384,
-//   q8_0 K 8192 and 12288; the attention output projection of N 3072 K
-//   16384 0.90-0.91 at 3 to 6 rows), 1.00-1.12 under (q4_k K 8192 and
-//   12288), iq4_nl 0.98-1.00 at 32 and 56 units.
+//   q8_0 K 8192 and 12288), 1.00-1.12 under (q4_k K 8192 and 12288),
+//   iq4_nl 0.98-1.00 at 32 and 56 units.
 // - 112 and 128 threadgroups: 0.99-1.23. 32 and under (N 1024 and 320,
 //   where nsg runs to 32): 0.99-1.26.
 // K under 8192 ran 1.01-1.15 (q8_0 at N 1536, 3072 and 16384). Chips of
 // kq_tuned_cores or fewer keep 1. KQ_DENSE_ROWS_SPLIT=<n> pins it, at most
 // the unit count, 1 for none (probe lever, read live).
-static int kq_rows_split(int N, int K, int units) {
+static int kq_rows_split(const std::string& t, int N, int K, int units) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_SPLIT", 0);
   if (pinned > 0) {
     return std::min(pinned, units);
   }
   const int cores = gpu_core_count();
   const int tgs = (N + 31) / 32;
-  const bool few =
-      tgs > 32 && (tgs <= cores || (tgs <= cores + cores / 5 && units >= 64));
+  const bool few = tgs > 32 &&
+      (tgs <= cores || (tgs <= cores + cores / 5 && units >= 64)) &&
+      !(t == "q8_0" && tgs == 80 && K <= 12288);
   return cores > kq_tuned_cores && few && K >= 8192 && units >= 2 ? 2 : 1;
 }
 
@@ -2176,7 +2176,7 @@ void dense_rows(
   const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
   const int units = K / rk.unit;
-  const int split = kq_rows_split(N, K, units);
+  const int split = kq_rows_split(kquant_type, N, K, units);
   const int nsg =
       pipes.fit(kq_rows_nsg(N * split, units / split, split), split);
   auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
@@ -2257,7 +2257,7 @@ bool dense_rows_multi(
     if (i < n) {
       const int N = ws[i].shape(0);
       if (kq_rows_kernel(ws[i], kquant_type, N, K).name != rk.name ||
-          kq_rows_split(N, K, K / rk.unit) > 1) {
+          kq_rows_split(kquant_type, N, K, K / rk.unit) > 1) {
         return false;
       }
       n_rows[i] = N;

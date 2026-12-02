@@ -250,9 +250,10 @@ OPS = {
         lambda: _qmm("iq4_nl", 4, 16384, 5120),
         False,
     ),
-    # K split bounds past 40 cores: 80 threadgroups split; 96 split from 64
-    # units (q8_0) and not at 32 (q4_k); 112 do not.
+    # K split bounds past 40 cores: 80 threadgroups split (not q8_0 up to K
+    # 12288); 96 split from 64 units (q8_0) and not at 32 (q4_k); 112 do not.
     "rows_q4_k_m4_n2560_k8192": (lambda: _qmm("q4_k", 4, 2560, 8192), False),
+    "rows_q8_0_m4_n2560_k8192": (lambda: _qmm("q8_0", 4, 2560, 8192), False),
     "rows_q4_k_m4_n3072_k8192": (lambda: _qmm("q4_k", 4, 3072, 8192), False),
     "rows_q8_0_m4_n3072_k8192": (lambda: _qmm("q8_0", 4, 3072, 8192), False),
     "rows_q8_0_m4_n3584_k8192": (lambda: _qmm("q8_0", 4, 3584, 8192), False),
@@ -951,6 +952,14 @@ PINS = {
             [
                 "kquant_qmm_splitk_accum_bfloat16_t_pf32",
                 "threads 12288x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n2560_k8192": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 80x1x1 by 256x1x1",
             ],
         ],
     },

@@ -917,22 +917,23 @@ count, and within 0.03 of it with the 40-core launches on the same grids:
 
 On a GPU of more than 40 cores, a weight of K 8192 or more splits K in two where its grid holds
 more than 32 threadgroups and at most one a core, or at most 1.2 a core where K has 64 units or
-more. Threadgroup row j of a ceil(N / 32) by 2 grid takes the j-th half of the units and stores
-float32 partials, and the split-K fold adds the halves in order and applies the output scale. The
-simdgroup count follows the rule above for the split grid. On an 80-core M5 Ultra at 3 to 8 rows
-(`benchmarks/bench_decode_parts.py`), against the unsplit call:
+more, except `q8_0` at 80 threadgroups and K up to 12288. Threadgroup row j of a ceil(N / 32) by 2
+grid takes the j-th half of the units and stores float32 partials, and the split-K fold adds the
+halves in order and applies the output scale. The simdgroup count follows the rule above for the
+split grid. On an 80-core M5 Ultra at 2 to 8 rows (`benchmarks/bench_decode_parts.py`), against
+the unsplit call:
 
 | threadgroups | split / unsplit |
 |---|---|
-| 48 to 80 (N 1536 to 2560) | `q4_k` 0.69-0.97 at K 8192 to 16384, `q8_0` 0.83-0.88 at N 1536, `iq4_nl` 0.87-0.93 at N 2560 (`q8_0` at N 2560: 1.01-1.04) |
-| 88 and 96, 64 units and more | 0.92-0.95 (`q4_k` K 16384, `q8_0` K 8192 and 12288); N 3072 K 16384 0.90-0.91 |
+| 48 to 80 (N 1536 to 2560) | `q4_k` 0.69-0.97 at K 8192 to 16384, `q8_0` 0.83-0.88 at N 1536, `iq4_nl` 0.87-0.93 at N 2560; `q8_0` at N 2560 1.01-1.04 at K 8192 and 12288, kept whole |
+| 88 and 96, 64 units and more | 0.92-0.95 (`q4_k` K 16384, `q8_0` K 8192 and 12288) |
 | 88 and 96, under 64 units | 1.00-1.12 (`q4_k` K 8192 and 12288); `iq4_nl` 0.98-1.00 |
 | 112 and 128 | 0.99-1.23 |
 | 32 and under (N 1024 and under, where nsg runs to 32) | 0.99-1.26 |
 
 K under 8192 ran 1.01-1.15x (`q8_0` at N 1536, 3072 and 16384) and keeps one share. GPUs of 40
-cores or fewer keep one share. A split call's bits differ from the unsplit call's at rounding level; on
-one GPU a row still gives the same bits at every row count.
+cores or fewer keep one share. A split call's bits differ from the unsplit call's at rounding
+level; on one GPU a row still gives the same bits at every row count.
 
 Entries, measured on M5 Max over chains of dependent calls on the Qwen3.8-Flash-Next projection
 shapes (K 2560 and 6144, N 2560 to 12288): the fewest rows from which the kernel ran at or under

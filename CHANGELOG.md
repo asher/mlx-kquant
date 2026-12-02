@@ -9,8 +9,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - MoE layers with no shared expert run faster at up to 6 rows on q6_k, q5_k, q8_0, iq3_xxs and
   iq2_xxs experts: their down gathers, and the q8_0 GLU, load two weight chunks ahead, same output.
-- On GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on weights of
-  N 1025 to 3072 and K 8192 or more, up to 31% faster (10% at N 3072 K 16384).
+- On GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on most
+  weights of N 1025 to 3072 and K 8192 or more, up to 31% faster.
 - On GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K kernel
   from K 3072 (was 4096), about 10% faster at N 16384 K 3072.
 - On GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12 rows)
