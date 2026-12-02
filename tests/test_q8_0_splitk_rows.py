@@ -3,15 +3,13 @@
 Transposed quantized_matmul on q8_0 runs the split-K mat-vec of one row
 over several activation rows, with each weight step decoded once and
 applied to every row: in place of the row-class kernel (a NAX GPU,
-KQ_DENSE_ROWS not 0) past 40 GPU cores (KQ_GPU_CORES): at N 768 and under
-through 6 rows, but at N 512 to 576 not at 6 rows nor at 5 where K is 2560
-or less; at N 831 and under through 5 rows and at 6 where K is at least
-2560; at N 960 and under through 4 rows, at 5 where K is at least 2560
-and at 6 where K is at least 4096; at N 1024 and under at 2 rows and at 3
-where K is at least 4096; at 2 rows where K is at least 3072; and at 2 to 8
-rows under KQ_QMV_SPLITK_ROWS=1. KQ_QMV_SPLITK_ROWS=0 keeps the row-class
-kernel. A row's output does not depend on the row count, and
-quantized_matmul_multi gives each weight the bits of quantized_matmul on it.
+KQ_DENSE_ROWS not 0) past 40 GPU cores (KQ_GPU_CORES) at 2 rows where N is
+1024 or under or K is at least 3072, and at 3 to 6 rows where N is 1024 or
+under outside the bands of kq_q8_0_rows_bands, where the row-class kernel
+runs; and at 2 to 8 rows under KQ_QMV_SPLITK_ROWS=1. KQ_QMV_SPLITK_ROWS=0
+keeps the row-class kernel. A row's output does not depend on the row
+count, and quantized_matmul_multi gives each weight the bits of
+quantized_matmul on it.
 """
 
 from __future__ import annotations
@@ -132,16 +130,34 @@ ROUTES = [
     (576, 2048, 8, "1", "80", "1", True),
     (576, 2048, 9, "1", "80", "1", False),
     # The row-class kernel's bands (kq_q8_0_rows_bands) at 3 to 6 rows.
-    # 6 rows: N 512 to 576 at K 2048 to 6144 (N 576 from K 1536), N 512 to
-    # 1024 at K 2048 to 2304, N 832 to 1024 at K 2048 to 2816.
+    # 6 rows: N 512 to 576 at K 1536 to 6144 (N 576 to K 7168), N 704 to
+    # 1024 at K 2048 to 2304, N 832 to 1024 at K 2048 to 2816, N 1024 at K
+    # 256 to 16384; under N 512, N 128 at K 2560 to 3072, N 256 at K 768 to
+    # 1024 and 2304 to 3072, N 384 at K 2304; N 768 at K 768.
     (576, 2048, 6, None, "80", "1", False),
     (512, 6144, 6, None, "80", "1", False),
     (576, 1536, 6, None, "80", "1", False),
-    (512, 1536, 6, None, "80", "1", True),
+    (512, 1536, 6, None, "80", "1", False),
+    (576, 7168, 6, None, "80", "1", False),
+    (512, 7168, 6, None, "80", "1", True),
     (576, 8192, 6, None, "80", "1", True),
-    (640, 2048, 6, None, "80", "1", False),
+    (640, 2048, 6, None, "80", "1", True),
+    (672, 2304, 6, None, "80", "1", True),
+    (704, 2048, 6, None, "80", "1", False),
     (640, 2560, 6, None, "80", "1", True),
     (768, 2304, 6, None, "80", "1", False),
+    (768, 768, 6, None, "80", "1", False),
+    (768, 1024, 6, None, "80", "1", True),
+    (1024, 256, 6, None, "80", "1", False),
+    (1024, 16384, 6, None, "80", "1", False),
+    (1024, 16640, 6, None, "80", "1", True),
+    (128, 2816, 6, None, "80", "1", False),
+    (128, 4096, 6, None, "80", "1", True),
+    (256, 1024, 6, None, "80", "1", False),
+    (256, 2048, 6, None, "80", "1", True),
+    (256, 2560, 6, None, "80", "1", False),
+    (256, 5120, 6, None, "80", "1", True),
+    (384, 2304, 6, None, "80", "1", False),
     (768, 2560, 6, None, "80", "1", True),
     (800, 2304, 6, None, "80", "1", False),
     (800, 2560, 6, None, "80", "1", True),
@@ -151,7 +167,8 @@ ROUTES = [
     (976, 3072, 6, None, "80", "1", True),
     (896, 2304, 6, None, "40", "1", False),
     # 5 rows: N 512 to 576 at K 2048 to 2560 (N 576 from K 1536), N 832 to
-    # 1024 at K 2048 to 2304.
+    # 1024 at K 2048 to 2304, N 992 to 1024 at K 2048 to 6144, N 1024 at K
+    # 256 to 16384.
     (512, 2560, 5, None, "80", "1", False),
     (576, 1536, 5, None, "80", "1", False),
     (576, 4096, 5, None, "80", "1", True),
@@ -160,14 +177,22 @@ ROUTES = [
     (960, 2560, 5, None, "80", "1", True),
     (976, 2304, 5, None, "80", "1", False),
     (976, 2560, 5, None, "80", "1", True),
+    (1024, 256, 5, None, "80", "1", False),
+    (1024, 16384, 5, None, "80", "1", False),
     (800, 2048, 5, None, "40", "1", False),
-    # 4 rows: N 992 to 1024 at K 2048 to 6144, N 1024 at K 1024 to 8192.
+    # 4 rows: N 992 to 1024 at K 2048 to 6144, N 1024 at K 256 to 16384, N
+    # 384 and 576 at K 2304.
     (896, 2048, 4, None, "80", "1", True),
     (976, 2048, 4, None, "80", "1", True),
     (1008, 2048, 4, None, "80", "1", False),
     (1024, 4096, 4, None, "80", "1", False),
     (1024, 8192, 4, None, "80", "1", False),
+    (1024, 512, 4, None, "80", "1", False),
+    (1024, 10752, 4, None, "80", "1", False),
     (1008, 8192, 4, None, "80", "1", True),
+    (384, 2304, 4, None, "80", "1", False),
+    (576, 2304, 4, None, "80", "1", False),
+    (512, 2304, 4, None, "80", "1", True),
     # 3 rows: N 992 to 1024 at K 2048 to 2560, N 992 at K 2816 to 3840, N 1024
     # at K 1536 to 3328.
     (992, 2048, 3, None, "80", "1", False),
@@ -176,6 +201,8 @@ ROUTES = [
     (1024, 3584, 3, None, "80", "1", True),
     (1024, 1536, 3, None, "80", "1", False),
     (1024, 1024, 3, None, "80", "1", True),
+    (1024, 256, 3, None, "80", "1", True),
+    (1024, 16384, 3, None, "80", "1", True),
     (992, 2816, 3, None, "80", "1", False),
     (992, 3840, 3, None, "80", "1", False),
     (992, 4096, 3, None, "80", "1", True),

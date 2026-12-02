@@ -298,9 +298,15 @@ inline int kq_moe_glu_nx(
 //   1536 and 2048). Under N 1536 q5_k keeps the pick: 32 lanes ran
 //   1.034-1.035 at N 704 and, at N 1024, 0.984-0.986 at K 2816 but
 //   1.005-1.016 at E 256 top 8 K 2048.
-// - q5_k GLU in the dedupe form at 2 tokens: 32 lanes at K 1536 to 7168,
-//   0.956 and 0.978 against 16 (at 3 tokens 0.965 at K 7168 but 1.105 at
-//   K 1536: the pick stays).
+// - q5_k GLU in the dedupe form at 2 tokens: 32 lanes at K 1536 to 7168
+//   where K is a multiple of 512, so each lane takes as many chunks of 16
+//   weights: 0.956-0.999 against 16 at K 1536, 2048, 2560, 3072, 4096,
+//   5120 and 7168 (E 128 to 512, N 768 to 2048), and 0.947-0.999 with the
+//   40-core launches. At K 2816, where half the lanes have no chunk on the
+//   last step, 32 lanes ran 1.003-1.025 at E 128 and 256 top 8, N 704 to
+//   2048 (0.993-1.024 with the 40-core launches at E 256), so other K keep
+//   the pick (at 3 tokens 0.965 at K 7168 but 1.105 at K 1536: the pick
+//   stays).
 // - q6_k and iq2_xxs GLU in the dedupe form at 2 and 3 tokens: 8 lanes
 //   at K 1536 to 2048, 0.951-0.971 (q6_k) and 0.824-0.874 (iq2_xxs)
 //   against 16 (q6_k at K 1536 and 3 tokens picks 8 already). At K 7168
@@ -343,7 +349,7 @@ inline int kq_moe_glu_nx_tuned(
       K >= 1536 && K <= 7168) {
     return 32;
   }
-  if (t == "q5_k" && dd && T == 2 && K >= 1536 && K <= 7168) {
+  if (t == "q5_k" && dd && T == 2 && K >= 1536 && K <= 7168 && K % 512 == 0) {
     return 32;
   }
   return nx;

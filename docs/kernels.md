@@ -444,11 +444,12 @@ Tuning levers (defaults are right for normal use):
   3072, and at 3 to 6 rows where N is 1024 or under, outside these bands, where the row-class
   kernel runs (rows: N at K):
   - 3: 992-1024 at 2048-2560, 992 at 2816-3840, 1024 at 1536-3328.
-  - 4: 992-1024 at 2048-6144, 1024 at 1024-8192.
+  - 4: 384 and 576 at 2304, 992-1024 at 2048-6144, 1024 at 256-16384.
   - 5: 512-576 at 2048-2560, 576 at 1536-2560, 832-1024 at 2048-2304, 992-1024 at 2048-6144,
-    1024 at 1024-8192.
-  - 6: 512-576 at 2048-6144, 576 at 1536-6144, 512-1024 at 2048-2304, 832-1024 at 2048-2816,
-    992-1024 at 2048-6144, 1024 at 1024-8192.
+    1024 at 256-16384.
+  - 6: 128 at 2560-3072, 256 at 768-1024 and 2304-3072, 384 at 2304, 512-576 at 1536-6144, 576
+    at 1536-7168, 704-1024 at 2048-2304, 768 at 768, 832-1024 at 2048-2816, 992-1024 at
+    2048-6144, 1024 at 256-16384.
 
   On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the
   time in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
@@ -2136,14 +2137,16 @@ Tuning levers (defaults are right for normal use):
   Past 40 cores the routed gathers with no shared expert (gate and up in one codec, no bias) change
   the K-lane width at 1 to 3 tokens, at the K they were timed on. At 1 token the `q6_k`, `q8_0` and
   `q5_k` GLU gathers at K 1536 to 7168 and the `q6_k` score-mixed down at K 1536 to 2048 run 32
-  K-lanes; and the `q5_k` dedupe GLU at 2 tokens at K 1536 to 7168 runs 32. On an 80-core M5 Ultra
-  these took 0.945-0.983, 0.951-0.968 and 0.956-0.978 of the time of the pick (every route
-  distinct at E 128 top 8, N 768 K 2048, E 256 top 8, N 2048 K 7168 and E 512 top 16, N 1536 K 1536;
-  a model's routes at E 512 top 16, N 1536 K 1536). At K 768 the 32-lane down took 1.58 of it, so
-  the down keeps the pick under K 1536. The `q5_k` GLU takes 32 lanes from N 1536 only (0.977-1.000
-  at E 128 top 8, N 1536 and 2048 K 2816); under it 32 lanes took 1.034-1.035 at N 704 and
-  1.005-1.016 at E 256 top 8, N 1024 K 2048. A K past the timed range keeps the pick. `KQ_MOE_NX`
-  overrides them.
+  K-lanes; and the `q5_k` dedupe GLU at 2 tokens at K 1536 to 7168 runs 32 where K is a multiple
+  of 512. On an 80-core M5 Ultra these took 0.945-0.983, 0.951-0.968 and 0.956-0.999 of the time
+  of the pick (every route distinct at E 128 top 8, N 768 K 2048, E 256 top 8, N 2048 K 7168 and E
+  512 top 16, N 1536 K 1536, and for the dedupe GLU E 128 to 256 at K 2048 to 5120; a model's
+  routes at E 512 top 16, N 1536 K 1536). At K 768 the 32-lane down took 1.58 of it, so the down
+  keeps the pick under K 1536; at K 2816 the 32-lane dedupe GLU took 1.003-1.025 (E 128 and 256
+  top 8, N 704 to 2048), so a K that 512 does not divide keeps the pick. The `q5_k` GLU at 1 token
+  takes 32 lanes from N 1536 only (0.977-1.000 at E 128 top 8, N 1536 and 2048 K 2816); under it 32
+  lanes took 1.034-1.035 at N 704 and 1.005-1.016 at E 256 top 8, N 1024 K 2048. A K past the
+  timed range keeps the pick. `KQ_MOE_NX` overrides them.
   On every GPU the dedupe GLU with no shared expert runs 8 K-lanes at 2 and 3 tokens on `q6_k` at
   K 1536 to 4096 and on `iq2_xxs` and `iq1_m` at K 1536 to 2560. With the 40-core launches on the
   M5 Ultra (every route distinct, E 128 to 512) they took 0.95-1.01 (`q6_k`), 0.86-1.00 (`iq2_xxs`)
