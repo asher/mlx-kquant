@@ -443,7 +443,7 @@ Tuning levers (defaults are right for normal use):
   cores (`KQ_GPU_CORES` sets the count): at 2 rows where N is 1024 or under or K is at least
   3072, and at 3 to 6 rows where N is 1024 or under, outside these bands, where the row-class
   kernel runs (rows: N at K):
-  - 3: 992-1024 at 2048-2560, 1024 at 1536-3328.
+  - 3: 992-1024 at 2048-2560, 992 at 2816-3840, 1024 at 1536-3328.
   - 4: 992-1024 at 2048-6144, 1024 at 1024-8192.
   - 5: 512-576 at 2048-2560, 576 at 1536-2560, 832-1024 at 2048-2304, 992-1024 at 2048-6144,
     1024 at 1024-8192.
@@ -2140,7 +2140,9 @@ Tuning levers (defaults are right for normal use):
   these took 0.945-0.983, 0.951-0.968 and 0.956-0.978 of the time of the pick (every route
   distinct at E 128 top 8, N 768 K 2048, E 256 top 8, N 2048 K 7168 and E 512 top 16, N 1536 K 1536;
   a model's routes at E 512 top 16, N 1536 K 1536). At K 768 the 32-lane down took 1.58 of it, so
-  the down keeps the pick under K 1536. A K past the timed range keeps the pick. `KQ_MOE_NX`
+  the down keeps the pick under K 1536. The `q5_k` GLU takes 32 lanes from N 1536 only (0.977-1.000
+  at E 128 top 8, N 1536 and 2048 K 2816); under it 32 lanes took 1.034-1.035 at N 704 and
+  1.005-1.016 at E 256 top 8, N 1024 K 2048. A K past the timed range keeps the pick. `KQ_MOE_NX`
   overrides them.
   On every GPU the dedupe GLU with no shared expert runs 8 K-lanes at 2 and 3 tokens on `q6_k` at
   K 1536 to 4096 and on `iq2_xxs` and `iq1_m` at K 1536 to 2560. With the 40-core launches on the

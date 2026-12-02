@@ -210,6 +210,9 @@ OPS = {
     "glu_q8_0_t1": (lambda: _glu("q8_0", 1), False),
     "glu_q5_k_t1": (lambda: _glu("q5_k", 1), False),
     "glu_q5_k_t2": (lambda: _glu("q5_k", 2), False),
+    # q5_k at 1 row takes 32 from N 1536 only; N 1024 keeps the pick.
+    "glu_q5_k_n1024_k2048_t1": (lambda: _glu_n("q5_k", 1, 1024, 64, 2048), False),
+    "glu_q5_k_n1536_k2048_t1": (lambda: _glu_n("q5_k", 1, 1536, 64, 2048), False),
     "glu_q6_k_n768_k2048_t2": (lambda: _glu_n("q6_k", 2, 768, 128, 2048), False),
     # The top of the every-count range: q6_k to K 4096, iq1_m to K 2560.
     "glu_q6_k_n768_k4096_t3": (lambda: _glu_n("q6_k", 3, 768, 128, 4096), False),
@@ -507,6 +510,19 @@ PINS = {
                 "groups 192x8x2 by 32x2x1",
             ]
         ]
+    },
+    "glu_q5_k_n1024_k2048_t1": {
+        "40": [
+            ["kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t", "groups 256x8x1 by 32x2x1"]
+        ]
+    },
+    "glu_q5_k_n1536_k2048_t1": {
+        "40": [
+            ["kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t", "groups 384x8x1 by 32x2x1"]
+        ],
+        "80": [
+            ["kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t", "groups 768x8x1 by 32x2x1"]
+        ],
     },
     "glu_q6_k_n768_k4608_t2": {
         "40": [

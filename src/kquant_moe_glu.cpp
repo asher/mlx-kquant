@@ -293,7 +293,11 @@ inline int kq_moe_glu_nx(
 // iq2_xxs; E 512 top 16, N 1536 K 1536, q5_k, iq2_xxs) and on a model's
 // routes (E 512 top 16, N 1536 K 1536, q6_k):
 // - q6_k, q8_0 and q5_k GLU at 1 token: 32 lanes at K 1536 to 7168, the
-//   timed widths, 0.945-0.983 against 16 on all six.
+//   timed widths, 0.945-0.983 against 16 on all six; q5_k only from N 1536
+//   (its output width), where it ran 0.977-1.000 at E 128 top 8 K 2816 (N
+//   1536 and 2048). Under N 1536 q5_k keeps the pick: 32 lanes ran
+//   1.034-1.035 at N 704 and, at N 1024, 0.984-0.986 at K 2816 but
+//   1.005-1.016 at E 256 top 8 K 2048.
 // - q5_k GLU in the dedupe form at 2 tokens: 32 lanes at K 1536 to 7168,
 //   0.956 and 0.978 against 16 (at 3 tokens 0.965 at K 7168 but 1.105 at
 //   K 1536: the pick stays).
@@ -317,8 +321,13 @@ inline int kq_moe_glu_nx(
 // tokens. At K 3584 to 6144 (E 256 top 8) 8 lanes ran 1.00-1.09 at 2 tokens
 // on iq2_xxs and iq1_m, and those keep the pick.
 // KQ_MOE_NX overrides them.
-inline int
-kq_moe_glu_nx_tuned(const std::string& t, int T, int K, bool dd, int nx) {
+inline int kq_moe_glu_nx_tuned(
+    const std::string& t,
+    int T,
+    int N,
+    int K,
+    bool dd,
+    int nx) {
   if (kq_moe_nx_env() != 0) {
     return nx;
   }
@@ -330,8 +339,8 @@ kq_moe_glu_nx_tuned(const std::string& t, int T, int K, bool dd, int nx) {
   if (gpu_core_count() <= kq_tuned_cores) {
     return nx;
   }
-  if ((t == "q6_k" || t == "q8_0" || t == "q5_k") && T == 1 && K >= 1536 &&
-      K <= 7168) {
+  if ((t == "q6_k" || t == "q8_0" || (t == "q5_k" && N >= 1536)) && T == 1 &&
+      K >= 1536 && K <= 7168) {
     return 32;
   }
   if (t == "q5_k" && dd && T == 2 && K >= 1536 && K <= 7168) {
@@ -1584,7 +1593,7 @@ void KQuantMoEGLUKQ::eval_gpu(
   const int nx = qf || use_half ? 8
       : c32                     ? kq_moe_c32_nx()
       : kt == kquant_type_ && !biased
-      ? kq_moe_glu_nx_tuned(kt, T, K, dd, nx_pick)
+      ? kq_moe_glu_nx_tuned(kt, T, N, K, dd, nx_pick)
       : nx_pick;
   std::string stem = qf ? kt + "_qf" : kq_gather_stem_nx(kt, K, nx);
   if (dd && (stem == "q6_k" || stem == "q8_0")) {
