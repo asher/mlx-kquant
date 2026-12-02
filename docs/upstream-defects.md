@@ -147,6 +147,33 @@ print((out[:, 0] != want).sum())  # 0
   `test_lora_unfused_bands_build_slice_updates_and_no_concatenate`, in the default suite, checks
   that a composed call with bands builds slice updates and no `mx.concatenate`.
 
+## Matmul and convolution pass parameter structs with unset padding bytes on the GPU
+
+- Dependency: mlx 0.32.3, GPU streams. Measured on Matmul; the convolution struct layout is read
+  from the headers the wheel ships.
+- Affected: the setBytes calls of a steel GEMM, which Matmul runs at more than one row and more
+  than one column, and Convolution runs for its explicit GEMM path: `steel::GEMMParams` at index 4
+  is 68 bytes of fields in 72. Convolution also passes `MLXConvParams` at index 2 or 3, with 4
+  unset bytes before its 64-bit strides at 2 spatial dims and 3 after `flip` at 1, 2 and 3.
+- What goes wrong: mlx builds the structs by aggregate initialization on the stack, which leaves
+  the padding as the stack held it, so two evals of one shape hand Metal different bytes. No kernel
+  reads them and every result is right. A tool that compares the calls of two evals sees a
+  difference: before the guard, `fuse_graph(direct=True)` could refuse a record holding such a
+  matmul ("two recordings differ in their Metal calls").
+- Not affected: results; Matmul at one row or one column (a GEMV with scalar parameters); the
+  split-K GEMM, whose `GEMMSpiltKParams` has no padding.
+
+Repro: the test below records a graph whose Matmul is [8, 512] by [512, 512] bfloat16 once per
+input and lists each record's calls with `fused_direct_calls`. Without the guard the last 4 bytes
+of the Matmul's setBytes at index 4 read 00000000 in the first record and 02000000 in another on
+an M5 Ultra, in each of 8 runs, with every field equal.
+
+- Guard: `direct_zero_padding` in `src/kquant_fused_graph.cpp`. A recording zeroes those bytes,
+  found from the structs' field offsets in the mlx headers, in the calls of Matmul and Convolution
+  whose index and size match a struct.
+- Test: `test_direct_call_list_of_the_listed_mlx_types` in `tests/test_fused_graph.py` at 8 rows
+  compares the call lists of records made on four inputs, a Matmul among them.
+
 ## A reduction on the CPU misreads past INT32_MAX element offsets
 
 - Dependency: mlx 0.32.3, CPU streams, measured. The GPU stream is right.
