@@ -1894,16 +1894,18 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // keeps the other routes, 1 takes it on any GPU at M 2 to 8, unset takes it
 // in place of the row-class kernel (a NAX GPU, KQ_DENSE_ROWS not 0) past the
 // tuned core count at N 1024 and under through M 6, and at M 2 where K is
-// at least 4096.
+// at least 3072.
 //
 // On an 80-core M5 Ultra against the row-class kernel, per forward of the 78
 // layers of a model: N 576 K 6144 0.72, 0.77, 0.82 and 0.97 at 2, 3, 4 and
 // 6 rows, 1.10 at 8; N 128 K 6144 0.59, 0.66, 0.76 and 0.91 at 2, 3, 4 and
 // 6 rows, 1.07 at 8. In a chain of one weight at 2 rows, N 3072 to 24576
-// and K 4096 to 28672: 0.78-0.97 over 24 shapes. Past N 1024 it ran
-// 0.88-1.11 at 2 rows where K is 2048 or 2560, 0.87-2.12 at 3 rows,
-// 1.05-1.60 at 4 and 1.30-3.09 at 8: past 2 rows the per-lane sums of
-// every row cost more than the row-class kernel's matrix units.
+// and K 4096 to 28672: 0.78-0.97 over 24 shapes; N 2048 to 24576 at K 3072
+// and 3584: 0.76-0.98 over 14 shapes, and faster than the row kernel at
+// nsg 4 on each. Past N 1024 it ran 0.88-1.11 at 2 rows where K is 2048 or
+// 2560, 0.87-2.12 at 3 rows, 1.05-1.60 at 4 and 1.30-3.09 at 8: past 2 rows
+// the per-lane sums of every row cost more than the row-class kernel's
+// matrix units.
 static bool kq_qmv_splitk_rows_takes(
     const std::string& t,
     int M,
@@ -1921,7 +1923,7 @@ static bool kq_qmv_splitk_rows_takes(
   }
   return kq_is_nax_available() && kq_dense_rows_on() &&
       gpu_core_count() > kq_tuned_cores &&
-      ((N <= 1024 && M <= 6) || (M == 2 && K >= 4096));
+      ((N <= 1024 && M <= 6) || (M == 2 && K >= 3072));
 }
 
 // Whether the row-class kernel serves a call: a NAX GPU, bf16 or f16 x,

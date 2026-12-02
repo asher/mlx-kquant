@@ -207,6 +207,8 @@ OPS = {
     # so only the core-count term keeps the K split off there.
     "rows_q6_k_m4_n1024_k8192": (lambda: _qmm("q6_k", 4, 1024, 8192), False),
     "rows_q8_0_m8_n576_k6144": (lambda: _qmm("q8_0", 8, 576, 6144), False),
+    # The split-K rows kernel at 2 rows from K 3072 past 40 cores.
+    "rows_q8_0_m2_n16384_k3072": (lambda: _qmm("q8_0", 2, 16384, 3072), False),
 }
 
 
@@ -660,6 +662,20 @@ PINS = {
             [
                 "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg24",
                 "groups 18x1x1 by 768x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m2_n16384_k3072": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3",
+                "groups 512x1x1 by 96x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_qmv_splitk_rows_bfloat16_t_gs_32_b_8_batch_0",
+                "groups 1x8192x1 by 32x8x1",
             ],
         ],
     },

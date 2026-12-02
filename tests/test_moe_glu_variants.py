@@ -742,7 +742,7 @@ def traced(fn):
     mx.async_eval(y)
     lines = kq.encoder_trace_end()
     mx.eval(y)
-    return [ln[4:] for ln in lines if ln.startswith("pso kq_")]
+    return [ln[4:] for ln in lines if ln.startswith("pso kq_") and "gather" in ln]
 out = {}
 for name, op, codec, T, nx, lever in json.loads(sys.argv[1]):
     os.environ["KQ_MOE_NX"] = nx
@@ -838,12 +838,73 @@ _NOSTEP_CASES = {
 }
 
 
-def test_step_only_on_kernels_that_compile_it():
+# The grouped down with no shared expert (KQ_MOE_GROUP=1, from 5 rows): q5_k
+# at 5 rows takes the step, q6_k (slower grouped) and 7 rows do not unset;
+# beside them the q8_0 per-row down, which takes no step unset.
+_GRP_STEP_CASES = {
+    "grouped q5_k 5 rows": (
+        "down",
+        "q5_k",
+        5,
+        "8",
+        "kq_q5_k_sx_q5_k_gather_qmv_mix_grp_float16_t_st2",
+        "kq_q5_k_sx_q5_k_gather_qmv_mix_grp_float16_t_st2",
+    ),
+    "grouped q6_k 5 rows": (
+        "down",
+        "q6_k",
+        5,
+        "8",
+        "kq_q6_k_ext_sx_q6_k_ext_gather_qmv_mix_grp_float16_t",
+        "kq_q6_k_ext_sx_q6_k_ext_gather_qmv_mix_grp_float16_t_st2",
+    ),
+    "grouped q5_k 7 rows": (
+        "down",
+        "q5_k",
+        7,
+        "8",
+        "kq_q5_k_sx_q5_k_gather_qmv_mix_grp_float16_t",
+        "kq_q5_k_sx_q5_k_gather_qmv_mix_grp_float16_t_st2",
+    ),
+    "down q8_0 2 rows": (
+        "down",
+        "q8_0",
+        2,
+        "8",
+        "kq_q8_0_gather_qmv_mix_ns_sp_float16_t",
+        "kq_q8_0_gather_qmv_mix_ns_sp_float16_t_st2",
+    ),
+}
+_STEP_ENV = {
+    "KQ_MOE_NX": "8",
+    "KQ_MOE_C32": "0",
+    "KQ_MOE_STEP": "",
+    "KQ_MOE_GLU_STEP": "",
+}
+
+
+@pytest.mark.parametrize(
+    ("cases", "env"),
+    [
+        pytest.param(
+            _NOSTEP_CASES,
+            {"KQ_MOE_GROUP": "0", "KQ_MOE_DEDUP": "1", "KQ_MOE_MIX_FORM": "loop"},
+            id="rows",
+        ),
+        pytest.param(
+            _GRP_STEP_CASES,
+            {"KQ_MOE_GROUP": "1", "KQ_MOE_DEDUP": "0"},
+            id="grouped",
+            marks=pytest.mark.skipif(not NAX, reason="grouped downs: tensor-op GPUs"),
+        ),
+    ],
+)
+def test_step_only_on_kernels_that_compile_it(cases, env):
     """A kernel that does not compile the decode-ahead step, or a row count
     past the timed ones, fetches the step-1 pipeline with the step levers
     unset and with them pinned to 2, so no pipeline is built with a step it
     ignores. The step kernels at a timed row count fetch the step-2 one."""
-    cases = [
+    argv = [
         [
             name,
             op,
@@ -852,24 +913,16 @@ def test_step_only_on_kernels_that_compile_it():
             nx,
             "KQ_MOE_STEP" if op == "down" else "KQ_MOE_GLU_STEP",
         ]
-        for name, (op, codec, rows, nx, _, _) in _NOSTEP_CASES.items()
+        for name, (op, codec, rows, nx, _, _) in cases.items()
     ]
     r = _run_child(
-        [sys.executable, "-c", _NOSTEP_SNIPPET, json.dumps(cases)],
-        {
-            "KQ_MOE_NX": "8",
-            "KQ_MOE_C32": "0",
-            "KQ_MOE_GROUP": "0",
-            "KQ_MOE_DEDUP": "1",
-            "KQ_MOE_MIX_FORM": "loop",
-            "KQ_MOE_STEP": "",
-            "KQ_MOE_GLU_STEP": "",
-        },
+        [sys.executable, "-c", _NOSTEP_SNIPPET, json.dumps(argv)],
+        {**_STEP_ENV, **env},
         "step pipelines",
     )
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")][-1]
     got = json.loads(line[len("RESULT ") :])
-    for name, (_, _, _, _, unset, pinned) in _NOSTEP_CASES.items():
+    for name, (_, _, _, _, unset, pinned) in cases.items():
         assert got[f"{name} unset"] == [unset], (name, got[f"{name} unset"])
         assert got[f"{name} 2"] == [pinned], (name, got[f"{name} 2"])
 
