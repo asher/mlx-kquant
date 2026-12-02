@@ -51,6 +51,7 @@
 #include "mlx/allocator.h"
 #include "mlx/backend/metal/kernels/steel/conv/params.h"
 #include "mlx/backend/metal/kernels/steel/gemm/params.h"
+#include "mlx/version.h"
 #endif
 
 namespace mlx_kquant {
@@ -866,6 +867,11 @@ static_assert(offsetof(MLXConvParams<3>, flip) == 220);
 static_assert(offsetof(MLXConvParams<1>, in_strides) == 40);
 static_assert(offsetof(MLXConvParams<2>, in_strides) == 72);
 static_assert(offsetof(MLXConvParams<3>, in_strides) == 96);
+// A field moved into padding keeps every size and offset above, so the
+// ranges are pinned to the mlx they were read from too (0.32.3).
+static_assert(
+    MLX_VERSION_NUMERIC == 32003,
+    "read the padding of steel::GEMMParams and MLXConvParams again");
 
 template <int D>
 DirectPad direct_conv_pad() {
@@ -2723,7 +2729,11 @@ FusedBindingInfo fused_binding_info(const FusedBinding& b) {
   info.param_bytes = b.params ? b.tape->param_lo.size() * 4 : 0;
   info.blob_bytes = b.blob.size();
   info.scratch_bytes = b.prog->scratch_bytes;
-  info.pool_bytes = b.pool->bytes;
+  {
+    // A completion handler frees pool buffers on another thread.
+    std::lock_guard<std::mutex> lk(b.pool->mtx);
+    info.pool_bytes = b.pool->bytes;
+  }
 #endif
   return info;
 }
@@ -3388,6 +3398,8 @@ void bound_fail(BoundSession& b, const std::string& what, bool next) {
 BoundSessionInfo bound_session_info(const BoundSession& b) {
 #ifdef _METAL_
   BoundSessionInfo info = b.info;
+  // A completion handler frees pool buffers on another thread.
+  std::lock_guard<std::mutex> lk(b.pool->mtx);
   info.pool_bytes = b.pool->bytes;
   return info;
 #else
