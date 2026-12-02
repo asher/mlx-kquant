@@ -40,6 +40,14 @@ constant int kq_rows_nsg =
 constant int kq_rows_multi_fc [[function_constant(44)]];
 constant bool kq_rows_multi =
     is_function_constant_defined(kq_rows_multi_fc) && kq_rows_multi_fc > 1;
+// K split over threadgroup rows (function constant 45, 1 when unset):
+// threadgroup (t, j) sums units [j U / split, (j + 1) U / split) of the U
+// units of row tile t and stores them, times the codec's multiplier, at y
+// as float32 partials [split, M, N]; the host's split-K fold adds them in
+// split order and applies the output scale.
+constant int kq_rows_split_fc [[function_constant(45)]];
+constant int kq_rows_split =
+    is_function_constant_defined(kq_rows_split_fc) ? kq_rows_split_fc : 1;
 
 // Left elements 0..3 of step s for a codec of kq_verify_nax.h, from the
 // unit at kb of the lane's row (xstep's order). Under kq_vnax_x16 the even
@@ -157,6 +165,58 @@ METAL_FUNC void kq_rows_store(
   }
 }
 
+// kq_rows_store to y, or under a K split to the float32 partials of share
+// tid.y, with the codec's multiplier and without the output scale.
+template <typename U, bool kOutScale, typename CC>
+METAL_FUNC void kq_rows_store_out(
+    thread CC& cc,
+    threadgroup float* red,
+    device U* y,
+    const int N,
+    const int M,
+    const int n0,
+    short fm,
+    short fn,
+    uint simd_gid,
+    uint simd_lid,
+    const int nsg,
+    float out_mul,
+    const device float* out_scale,
+    uint3 tid) {
+  if (kq_rows_split > 1) {
+    kq_rows_store<float, false>(
+        cc,
+        red,
+        reinterpret_cast<device float*>(y) +
+            static_cast<int64_t>(tid.y) * M * N,
+        N,
+        M,
+        n0,
+        fm,
+        fn,
+        simd_gid,
+        simd_lid,
+        nsg,
+        out_mul,
+        out_scale);
+    return;
+  }
+  kq_rows_store<U, kOutScale>(
+      cc,
+      red,
+      y,
+      N,
+      M,
+      n0,
+      fm,
+      fn,
+      simd_gid,
+      simd_lid,
+      nsg,
+      out_mul,
+      out_scale);
+}
+
 // The lane geometry, the NAX operands and the lane's rows of x and of the
 // weight, shared by both decode forms.
 #define KQ_ROWS_NAX_SETUP                                                  \
@@ -225,8 +285,10 @@ METAL_FUNC void kq_rows_nax_impl(
   KQ_ROWS_NAX_SETUP
 
   const int units = K / KS;
+  const int ku0 = int(tid.y) * units / kq_rows_split;
+  const int ku1 = (int(tid.y) + 1) * units / kq_rows_split;
   // A simdgroup at or past nsg (the multi form) holds no units.
-  for (int ui = int(simd_gid) < nsg ? int(simd_gid) : units; ui < units;
+  for (int ui = int(simd_gid) < nsg ? ku0 + int(simd_gid) : ku1; ui < ku1;
        ui += nsg) {
     const int kb = ui * KS;
     typename Codec::Words wv[UB][4];
@@ -270,7 +332,7 @@ METAL_FUNC void kq_rows_nax_impl(
       }
     }
   }
-  kq_rows_store<T, kOutScale>(
+  kq_rows_store_out<T, kOutScale>(
       cc,
       red,
       y,
@@ -283,7 +345,8 @@ METAL_FUNC void kq_rows_nax_impl(
       simd_lid,
       nsg,
       KqVnaxOutMul<Codec>::value,
-      out_scale);
+      out_scale,
+      tid);
 }
 
 // Every other codec: a unit is UB blocks, UB * BK weights (UB 0 takes
@@ -339,7 +402,9 @@ METAL_FUNC void kq_rows_gen_impl(
   KQ_ROWS_NAX_SETUP
 
   const int units = K / UK;
-  for (int ui = int(simd_gid) < nsg ? int(simd_gid) : units; ui < units;
+  const int ku0 = int(tid.y) * units / kq_rows_split;
+  const int ku1 = (int(tid.y) + 1) * units / kq_rows_split;
+  for (int ui = int(simd_gid) < nsg ? ku0 + int(simd_gid) : ku1; ui < ku1;
        ui += nsg) {
     const int kb = ui * UK;
     vec<W, 4> wh[4][4];
@@ -388,8 +453,21 @@ METAL_FUNC void kq_rows_gen_impl(
       op.run(ca, cb, cc);
     }
   }
-  kq_rows_store<T, kOutScale>(
-      cc, red, y, N, M, n0, fm, fn, simd_gid, simd_lid, nsg, 1.0f, out_scale);
+  kq_rows_store_out<T, kOutScale>(
+      cc,
+      red,
+      y,
+      N,
+      M,
+      n0,
+      fm,
+      fn,
+      simd_gid,
+      simd_lid,
+      nsg,
+      1.0f,
+      out_scale,
+      tid);
 }
 
 // One block per unit, for a K that is whole blocks but not whole units of
@@ -412,8 +490,8 @@ METAL_FUNC void kq_rows_gen1_impl(
       w, x, y, K, N, M, nsg, red, tid, simd_gid, simd_lid, out_scale);
 }
 
-// Entry points: grid (ceil(N / 32), 1, 1), 32 * nsg threads, nsg * 1 KiB
-// of threadgroup memory. OS 1 gives the kernel the output scale. The
+// Entry points: grid (ceil(N / 32), split, 1), 32 * nsg threads, nsg * 1
+// KiB of threadgroup memory. OS 1 gives the kernel the output scale. The
 // multi form (kq_rows_multi) binds up to four weights and outputs that
 // share x: weight i takes ceil(N_i / 32) threadgroups after those of the
 // weights before it, with its own N and nsg, so each output holds the

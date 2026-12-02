@@ -93,6 +93,7 @@ LEVERS = (
     "KQ_DENSE_ROWS_MIN_M",
     "KQ_DENSE_ROWS_FORM",
     "KQ_DENSE_ROWS_MULTI",
+    "KQ_DENSE_ROWS_SPLIT",
 )
 
 
@@ -311,3 +312,60 @@ def test_rows_multi_dispatch():
             assert len(names) == 1 and f"_multi{count}" in names[0], names
         else:
             assert len(names) == count and "_multi" not in "".join(names), names
+
+
+@pytest.mark.parametrize("split", [2, 3, 8])
+@pytest.mark.parametrize("form", ["nax", "chunk"])
+@pytest.mark.parametrize("codec", ["q8_0", "q6_k", "q4_k", "iq3_xxs"])
+def test_rows_ksplit(codec, form, split, levers):
+    """KQ_DENSE_ROWS_SPLIT: K split over threadgroup rows, the shares added
+    by the split-K fold. Against the float64 reference and the unsplit
+    kernel at 16 rows, with shares of unequal unit counts (3 of 8 units),
+    and every row's bits across the splits of 16 rows at one K split."""
+    if form == "nax" and codec not in NAX_FORM:
+        pytest.skip("no kq_verify_nax.h decode form")
+    form, _ = FORMS[form]
+    k = 1024
+    w, wd = _weight(codec, N, k)
+    x = mx.random.normal((16, k), key=mx.random.key(12)).astype(mx.bfloat16)
+    levers(KQ_DENSE_ROWS_MIN_M=1, KQ_DENSE_ROWS_FORM=form)
+    plain = _mm(x, w, codec)
+    levers(KQ_DENSE_ROWS_SPLIT=split)
+    full = _mm(x, w, codec)
+    mx.eval(plain, full)
+    ref = np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T
+    for y in (plain, full):
+        got = np.array(y.astype(mx.float32)).astype(np.float64)
+        assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]
+    diff = mx.abs(full.astype(mx.float32) - plain.astype(mx.float32)).max().item()
+    assert diff <= 2e-2 * mx.abs(plain.astype(mx.float32)).max().item(), diff
+    for m in (1, 3, 8, 9):
+        part = _mm(x[:m], w, codec)
+        assert mx.array_equal(part, full[:m]).item(), (codec, form, split, m)
+
+
+def test_rows_ksplit_dispatch_and_out_scale(levers):
+    """A K split runs the row kernel on a (tiles, split) grid, and nvfp4's
+    output scale lands once, in the split-K fold."""
+    calls = [
+        {
+            "codec": "q8_0",
+            "n": N,
+            "shape": [6, 1024],
+            "env": {"KQ_DENSE_ROWS_SPLIT": "4", "KQ_QMV_SPLITK_ROWS": "0"},
+        }
+    ]
+    res = run_probe(calls, env={"KQ_QMM_LOG": "1"}, check=False)
+    names = [name for name, _ in res[0]["kernels"]]
+    assert res[0]["error"] is None, res[0]["error"]
+    assert len(names) == 1 and "_rows_" in names[0] and "_ks4" in names[0], names
+    assert res[0]["kernels"][0][1] == (7, 4, 1), res[0]["kernels"]
+    k = 1024
+    w, wd = _weight("nvfp4", N, k)
+    s = mx.random.uniform(0.5, 2.0, (N,), key=mx.random.key(13)).astype(mx.float32)
+    x = mx.random.normal((8, k), key=mx.random.key(14)).astype(mx.bfloat16)
+    levers(KQ_DENSE_ROWS_SPLIT=4)
+    y = _mm(x, w, "nvfp4", out_scale=s)
+    ref = (np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T) * np.array(s)
+    got = np.array(y.astype(mx.float32)).astype(np.float64)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]

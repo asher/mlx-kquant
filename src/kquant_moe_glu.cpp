@@ -514,6 +514,73 @@ inline void kq_moe_bind_scales(
   }
 }
 
+// Chunks a lane of a gather decodes ahead of its sums (function constant
+// 400 of the Ext row helpers): 1, or 2, which issues two chunks' loads
+// before their products. The bits do not depend on it. KQ_MOE_STEP=<n>
+// pins it for the slot-parallel, loop and grouped downs with no shared
+// expert and KQ_MOE_GLU_STEP=<n> for the plain and dedupe GLU, 1 for off
+// (levers, read per call). Unset, the codecs and forms below take 2. Only
+// the codecs of KqExtStep (the down codecs below, and q8_0 in the GLU)
+// compile the step; the rest run 1 at any setting. On an 80-core M5 Ultra
+// at the Hy4-flash expert shapes (512 of 1536 x 1536, top 16), us at 1 and
+// 2 a call:
+//   slot-parallel and loop down: q6_k at 1 to 4 rows 37.1 35.2, 56.8 54.3,
+//     87.2 79.0, 108.2 99.2; iq3_xxs at 2 to 4 rows 40.6 36.6, 59.2 52.7,
+//     72.0 64.5; iq2_xxs 34.2 32.7, 49.0 48.6, 60.4 59.6; q5_k at 1 and 2
+//     rows 36.5 35.0, 55.5 53.4 (at 3 and 4 rows 78.0 79.6, 95.0 96.9);
+//     q8_0 at 2 to 4 rows 1.6 to 2.6% slower.
+//   grouped down at 5 and 6 rows: q5_k 101.8 99.6, 121.4 119.9; q8_0 132.6
+//     131.0, 161.4 160.1; iq3_xxs 78.9 78.0, 91.8 90.8; iq2_xxs 78.2 77.8,
+//     91.4 89.7; q6_k 108.6 114.8, 121.0 130.4.
+//   GLU, plain and dedupe forms: q8_0 at 1 to 4 rows 74.6 73.8, 126.2
+//     122.8, 179.1 174.7, 222.8 220.0; q6_k, q5_k, iq3_xxs and iq2_xxs
+//     flat or slower. The grouped GLU was slower at 2 on every codec, and
+//     takes 1.
+// Step 4 ran slower than 2 on every codec. The qf kernels and the c32 and
+// c64 steps have no decode-ahead form.
+enum KqStepForm { KQ_STEP_ROWS, KQ_STEP_GRP };
+
+inline int kq_moe_step(const std::string& t, int T, KqStepForm form) {
+  const int pinned = kq_env_lever_from("KQ_MOE_STEP", 0, 1);
+  if (pinned > 0) {
+    return pinned >= 2 ? 2 : 1;
+  }
+  const bool iq = t == "iq3_xxs" || t == "iq2_xxs";
+  if (form == KQ_STEP_ROWS) {
+    return t == "q6_k" || iq || (t == "q5_k" && T <= 2) ? 2 : 1;
+  }
+  return t == "q5_k" || t == "q8_0" || iq ? 2 : 1;
+}
+
+inline int kq_moe_glu_step(const std::string& kt) {
+  const int pinned = kq_env_lever_from("KQ_MOE_GLU_STEP", 0, 1);
+  if (pinned > 0) {
+    return pinned >= 2 ? 2 : 1;
+  }
+  return kt == "q8_0" ? 2 : 1;
+}
+
+// kname's pipeline at decode-ahead step `step` under the output scale bits
+// of a fused MoE op.
+inline MTL::ComputePipelineState* kq_get_kernel_step(
+    mx::metal::Device& d,
+    const std::string& kname,
+    int os_bits,
+    int step,
+    const char* setting) {
+  if (step == 1) {
+    return kq_get_kernel_os(d, kname, os_bits, setting);
+  }
+  mx::metal::MTLFCList fc;
+  fc.emplace_back(&step, MTL::DataType::DataTypeInt, 400);
+  std::string hash = kname + "_st" + std::to_string(step);
+  if (os_bits != 0) {
+    fc.emplace_back(&os_bits, MTL::DataType::DataTypeInt, kq_fc_out_scale);
+    hash += "_os" + std::to_string(os_bits);
+  }
+  return kq_get_kernel(d, kname, hash, fc, setting);
+}
+
 // Row-pair dedupe down projection (mix_ns and the shexp-slot mix): the
 // loop kernel's launch over row pairs; S is capped by the partial store.
 // NS is the shared slot count (unused by mix_ns).
@@ -536,8 +603,10 @@ inline void kq_gather_qmv_pair_gpu(
     int NS,
     int SP,
     const std::vector<mx::array>& inputs,
-    int os_bits) {
-  auto kernel = kq_get_kernel_os(d, kname, os_bits, kq_moe_nx_setting());
+    int os_bits,
+    int step = 1) {
+  auto kernel =
+      kq_get_kernel_step(d, kname, os_bits, step, kq_moe_nx_setting());
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -1047,7 +1116,8 @@ inline void kq_gather_qmv_mix_grp_gpu(
     int K,
     int NS,
     const std::vector<mx::array>& inputs,
-    int os_bits) {
+    int os_bits,
+    int step = 1) {
   const bool qf = form == KQ_GRP_QF;
   const bool pre = (os_bits & KQ_MOE_SHEXP_PRE) != 0;
   const int n_route = S - NS;
@@ -1059,7 +1129,7 @@ inline void kq_gather_qmv_mix_grp_gpu(
   const std::string kname = "kq_" + kq_moe_group_stem(form, t, st) +
       "_gather_qmv_mix_grp" + kq_nx_suffix(nx) + "_" +
       kq_type_string(x.dtype());
-  auto kernel = kq_get_kernel_os(d, kname, os_bits, nullptr);
+  auto kernel = kq_get_kernel_step(d, kname, os_bits, qf ? 1 : step, nullptr);
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(w, 0);
@@ -1405,8 +1475,15 @@ void KQuantMoEGLUKQ::eval_gpu(
       (biased ? "bias_" : "") + (use_half ? "h_" : "") + (dd ? "dd_" : "") +
       (rides_silu ? std::string("silu") : act_) + (c32 ? "_c32" : "") +
       kq_nx_suffix(nx) + "_" + kq_type_string(x.dtype());
-  auto kernel = kq_get_kernel_os(
-      d, kname, out_scale_bits_, qf ? nullptr : kq_moe_nx_setting());
+  auto kernel = qf || use_half || c32 || biased
+      ? kq_get_kernel_os(
+            d, kname, out_scale_bits_, qf ? nullptr : kq_moe_nx_setting())
+      : kq_get_kernel_step(
+            d,
+            kname,
+            out_scale_bits_,
+            kq_moe_glu_step(kt),
+            kq_moe_nx_setting());
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -2052,7 +2129,8 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
         K,
         0,
         inputs,
-        out_scale_bits_);
+        out_scale_bits_,
+        kq_moe_step(kquant_type_, T, KQ_STEP_GRP));
   } else if (qf) {
     const int rps = kq_qf_rps(kquant_type_);
     bool sp = kq_qf_mix_sp(T, N, rps, S, kq_qf_mix_loop_first(kquant_type_, K));
@@ -2116,15 +2194,17 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
           kq_type_string(x.dtype());
     };
     std::string kname = ns_name(sp);
-    auto kernel =
-        kq_get_kernel_os(d, kname, out_scale_bits_, kq_moe_nx_setting());
+    const int step = c32 ? 1 : kq_moe_step(kquant_type_, T, KQ_STEP_ROWS);
+    auto kernel = kq_get_kernel_step(
+        d, kname, out_scale_bits_, step, kq_moe_nx_setting());
     // The slot-parallel kernel gives each slot its own simdgroup pair, so
     // its 64 * S threads cannot be halved the way the sg kernels can. When
     // the pipeline will not take that many, drop to the general kernel.
     if (sp && 64 * S > kq_moe_sp_cap(kernel)) {
       sp = false;
       kname = ns_name(sp);
-      kernel = kq_get_kernel_os(d, kname, out_scale_bits_, kq_moe_nx_setting());
+      kernel = kq_get_kernel_step(
+          d, kname, out_scale_bits_, step, kq_moe_nx_setting());
     }
     kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
     auto& ce = mx::metal::get_command_encoder(s);

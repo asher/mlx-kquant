@@ -1945,6 +1945,25 @@ static bool kq_dense_rows_serves(
   return !kq_rows_kernel(w, t, N, K).name.empty();
 }
 
+// K split of a row-class call (function constant 45): threadgroup row j
+// of the grid takes the j-th share of the units of K, and the split-K fold
+// adds the shares' float32 partials. Past kq_tuned_cores cores, a call of
+// fewer than 2 threadgroups a core with K of 8192 or more takes 2 shares.
+// On an 80-core M5 Ultra at 3 to 6 rows of q8_0, against the unsplit call:
+// N 3072 K 16384 0.90-0.91x, N 3072 K 8192 0.95-0.96x, N 3072 K 1536
+// 1.10-1.15x, N 1536 K 3072 1.04-1.06x, N 16384 K 3072 1.01-1.02x. Chips
+// of kq_tuned_cores or fewer keep 1. KQ_DENSE_ROWS_SPLIT=<n> pins it, at
+// most the unit count, 1 for none (probe lever, read live).
+static int kq_rows_split(int N, int K, int units) {
+  const int pinned = kq_env_int("KQ_DENSE_ROWS_SPLIT", 0);
+  if (pinned > 0) {
+    return std::min(pinned, units);
+  }
+  const int cores = gpu_core_count();
+  const bool under = (N + 31) / 32 < 2 * cores;
+  return cores > kq_tuned_cores && under && K >= 8192 && units >= 2 ? 2 : 1;
+}
+
 // Simdgroups per threadgroup: a divisor of the units of K, so every
 // simdgroup walks as many, nearest by ratio to the count that puts about
 // 1280 simdgroups over the grid of ceil(N / 32) threadgroups (the smaller
@@ -2007,7 +2026,7 @@ struct KqRowsPipes {
   KqOutScale os;
 
   std::pair<MTL::ComputePipelineState*, std::string>
-  get(bool rows16, int nsg, int multi = 1) const {
+  get(bool rows16, int nsg, int multi = 1, int split = 1) const {
     bool r = rows16;
     bool x = x16;
     mx::metal::MTLFCList fc = {
@@ -2019,6 +2038,10 @@ struct KqRowsPipes {
         "_nsg" + std::to_string(nsg);
     if (multi > 1) {
       name += "_multi" + std::to_string(multi);
+    }
+    if (split > 1) {
+      fc.emplace_back(&split, MTL::DataType::DataTypeInt, 45);
+      name += "_ks" + std::to_string(split);
     }
     if (os) {
       fc.emplace_back(&os.mode, MTL::DataType::DataTypeInt, kq_fc_out_scale);
@@ -2084,15 +2107,24 @@ void dense_rows(
     const KqOutScale& os = {}) {
   const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
-  const int nsg = pipes.fit(kq_rows_nsg(N, K / rk.unit));
-  auto [kernel, vname] = pipes.get(M > 8, nsg);
+  const int units = K / rk.unit;
+  const int split = kq_rows_split(N, K, units);
+  const int nsg = pipes.fit(kq_rows_nsg(N * split, units / split));
+  auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
+  // Under a K split the kernel stores float32 partials [split, M, N] in
+  // place of out, and the split-K fold adds them.
+  const KqSplitkPartials pp = kq_splitk_partials(x.dtype(), true);
+  array part({split, M, N}, pp.dtype, nullptr, {});
+  if (split > 1) {
+    part.set_data(mx::allocator::malloc(part.nbytes()));
+  }
   int c = 0;
   ce.set_input_array(w, c++);
   ce.set_input_array(scales, c++);
   ce.set_input_array(x, c++);
-  ce.set_output_array(out, c++);
+  ce.set_output_array(split > 1 ? part : out, c++);
   ce.set_bytes(K, c++);
   ce.set_bytes(N, c++);
   ce.set_bytes(M, c++);
@@ -2100,9 +2132,14 @@ void dense_rows(
   ce.set_threadgroup_memory_length(
       static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
   MTL::Size group_dims(32 * nsg, 1, 1);
-  MTL::Size grid_dims((N + 31) / 32, 1, 1);
+  MTL::Size grid_dims((N + 31) / 32, split, 1);
   kq_log_qmm(vname, M, N, K, grid_dims, group_dims, x);
   ce.dispatch_threadgroups(grid_dims, group_dims);
+  if (split > 1) {
+    kq_splitk_fold(
+        ce, d, part, out, kq_type_string(out.dtype()), pp, split, M, N, os);
+    ce.add_temporary(part);
+  }
 }
 
 // KQ_DENSE_ROWS_MULTI, read live: 1 runs the weights of a

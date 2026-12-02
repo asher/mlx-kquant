@@ -202,6 +202,7 @@ OPS = {
     "rows_q8_0_m2_n12288_k6144": (lambda: _qmm("q8_0", 2, 12288, 6144), False),
     "rows_q5_k_m8_n5120_k17408": (lambda: _qmm("q5_k", 8, 5120, 17408), False),
     "rows_q8_0_m4_n576_k6144": (lambda: _qmm("q8_0", 4, 576, 6144), False),
+    "rows_q8_0_m4_n3072_k16384": (lambda: _qmm("q8_0", 4, 3072, 16384), False),
     "rows_q8_0_m8_n576_k6144": (lambda: _qmm("q8_0", 8, 576, 6144), False),
 }
 
@@ -251,7 +252,10 @@ PINS = {
             ]
         ],
         "80": [
-            ["kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t", "groups 768x1x3 by 32x16x1"]
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x3 by 32x16x1",
+            ]
         ],
     },
     "down_iq3_xxs_t4": {
@@ -262,7 +266,10 @@ PINS = {
             ]
         ],
         "80": [
-            ["kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t", "groups 768x1x4 by 32x16x1"]
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x4 by 32x16x1",
+            ]
         ],
     },
     "down_q4_k_t2": {
@@ -606,6 +613,24 @@ PINS = {
             [
                 "kquant_q8_0_qmv_splitk_rows_bfloat16_t_gs_32_b_8_batch_0",
                 "groups 1x288x1 by 32x8x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n3072_k16384": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 96x1x1 by 256x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4_ks2",
+                "groups 96x2x1 by 128x1x1",
+            ],
+            [
+                "kquant_qmm_splitk_accum_bfloat16_t_pf32",
+                "threads 12288x1x1 by 256x1x1",
             ],
         ],
     },

@@ -531,6 +531,8 @@ Tuning levers (defaults are right for normal use):
   other routes. Unset takes the `verify_nax` form where it fits. Read live per call.
 - `KQ_DENSE_ROWS_NSG` - probe lever: the simdgroups per threadgroup of the dense row-class kernel,
   1 to 32, in place of the rule by N. Unset (off) by default. Read live per call.
+- `KQ_DENSE_ROWS_SPLIT` - the K shares of the dense row-class kernel (below), at most its unit
+  count. `1` keeps one share, and unset takes the rule by core count. Read live per call.
 - `KQ_DENSE_ROWS_MULTI` - `1` runs the weights of a `quantized_matmul_multi` call that the dense
   row-class kernel serves in one dispatch per four weights. Unset (off) by default: one dispatch
   a weight ran faster. Read live per call.
@@ -863,7 +865,7 @@ head.
 On a NAX GPU, transposed non-batched `quantized_matmul` calls on bfloat16 or float16 x run one
 kernel from the codec's entry to 16 rows (`kq_dense_rows.h`, `dense_rows` in
 `src/kquant_matmul.cpp`). It reads the GGUF wire blocks in place and is one dispatch with no
-partials in device memory.
+partials in device memory, except under the K split below.
 
 A threadgroup owns 32 weight rows. Each of its simdgroups decodes every weight of those rows in
 its share of K once, straight into the right operand of a NAX `matmul2d` 16x32x16, and one NAX
@@ -888,6 +890,16 @@ rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 61
 (`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k` at N
 6144 K 6144, 1.11x at 8 rows (0.995x at 4). N 12288 at K 6144 keeps 3 (4 ran 1.05-1.19x), and
 N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and `q6_k`).
+
+On a GPU of more than 40 cores, a weight of K 8192 or more whose grid holds fewer than two
+threadgroups a core splits K in two. Threadgroup row j of a ceil(N / 32) by 2 grid takes the j-th
+half of the units and stores float32 partials, and the split-K fold adds the halves in order and
+applies the output scale. The simdgroup count follows the rule above for the split grid. On an
+80-core M5 Ultra at 3 to 6 rows of `q8_0` (`benchmarks/bench_decode_parts.py`), the split ran
+0.90-0.91x the unsplit time at N 3072 K 16384 (59.4 against 65.4 us a call) and 0.95-0.96x at N
+3072 K 8192, and 1.01-1.15x at K 3072 and under, which keeps one share. GPUs of 40 cores or
+fewer keep one share. A split call's bits differ from the unsplit call's at rounding level; on
+one GPU a row still gives the same bits at every row count.
 
 Entries, measured on M5 Max over chains of dependent calls on the Qwen3.8-Flash-Next projection
 shapes (K 2560 and 6144, N 2560 to 12288): the fewest rows from which the kernel ran at or under
@@ -1510,6 +1522,34 @@ two 2-byte loads, and in that form the gate/up gather took 4.1% longer, in all 2
 
 - `KQ_KQUANT_WORD=0` restores the per-byte loop, with the same output. Read once per process unless
   `KQ_TUNE_LIVE=1`.
+
+### Two chunks ahead
+
+A lane of the Ext gathers can issue the loads of two 16-weight chunks before their products
+(function constant 400), which keeps more weight reads in flight. Each sum still adds its chunks
+in order, so the output is the same bit for bit. Only `q6_k`, `q5_k`, `q8_0`, `iq3_xxs` and
+`iq2_xxs` compile the step in their down sums, and only `q8_0` in its GLU sums; the qf kernels and
+the c32 and c64 steps have none. The host takes it on every GPU where it ran faster on an 80-core
+M5 Ultra at Hy4-flash expert shapes (512 experts of 1536 by 1536, top 16), timed by
+`benchmarks/bench_decode_parts.py`:
+
+- The slot-parallel and loop score-mixed downs with no shared expert: `q6_k` at 1 to 4 rows (37.1
+  to 35.2 us a call at 1 row, 108.2 to 99.2 at 4), `iq3_xxs` and `iq2_xxs` from 2 rows (`iq3_xxs`
+  40.6 to 36.6 at 2 rows, 72.0 to 64.5 at 4; `iq2_xxs` 34.2 to 32.7 at 2), and `q5_k` at 1 and 2
+  rows (36.5 to 35.0, 55.5 to 53.4). `q5_k` from 3 rows and `q8_0` ran 1.6 to 2.6% slower and
+  keep one chunk.
+- The grouped score-mixed down with no shared expert: `q5_k`, `q8_0`, `iq3_xxs` and `iq2_xxs`, 0.6
+  to 2.2% less time at 5 and 6 rows. `q6_k` ran 6 to 8% slower and keeps one chunk.
+- The plain and dedupe GLU of `q8_0`: 1.0 to 2.7% less time at 1 to 4 rows (126.2 to 122.8 us at
+  2 rows). The other codecs ran flat or slower, and the grouped GLU slower on every codec, so they
+  keep one chunk.
+
+Four chunks ahead ran slower than two on every codec.
+
+- `KQ_MOE_STEP` - the chunks ahead in the score-mixed downs above: `1` keeps one, `2` takes two on
+  each of those forms whose codec compiles the step. Unset takes the defaults above. Read per call.
+  A/B lever.
+- `KQ_MOE_GLU_STEP` - the same for the plain and dedupe GLU. Read per call. A/B lever.
 
 ### Shared experts wider than a routed expert
 

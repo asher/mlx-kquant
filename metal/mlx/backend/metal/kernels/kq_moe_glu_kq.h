@@ -1141,12 +1141,158 @@ METAL_FUNC float4 kq_ext_dot64_rows(
   return out;
 }
 
+// Chunks a lane of a gather decodes ahead of its sums (function constant
+// 400, 1 when unset, 2 otherwise): the loads of two chunks issue before
+// their products, and each sum still adds its chunks in order, so the step
+// leaves the bits as they are.
+constant int kq_ext_step_fc [[function_constant(400)]];
+constant bool kq_ext_step =
+    is_function_constant_defined(kq_ext_step_fc) && kq_ext_step_fc > 1;
+
+// The codecs that carry the step: in the down sums the ones the host turns
+// it on for (q6_k, q5_k, q8_0, iq3_xxs, iq2_xxs), in the GLU sums q8_0.
+// The row helpers below take it only under their Step argument, which only
+// the kernels the host can give the constant pass: the slot-parallel, loop
+// and grouped score-mixed downs and the plain and dedupe GLU. Every other
+// kernel and codec compiles the one-chunk loop alone and ignores the
+// constant, which keeps the metallib small.
+template <typename Codec>
+struct KqExtStep {
+  MLX_MTL_CONST bool down = false;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqQ6_KExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqQ5_KExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqQ8_0Ext> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = true;
+};
+template <>
+struct KqExtStep<KqIq3_xxsExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqIq2_xxsExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+
+// Chunks ich, ich + NX, ... of weight row w_row against rows xs[0..NR),
+// two at a time, while two remain; returns the first chunk left.
+template <typename T, typename Codec, int NX, int NR>
+METAL_FUNC int kq_ext_rows_chunks(
+    const device uint8_t* w_row,
+    const thread array<const device T*, 4>& xs,
+    int ich,
+    int K,
+    thread float4& acc,
+    const threadgroup uint8_t* luts) {
+  constexpr short chpb = Codec::superblock / 16;
+  for (; 16 * (ich + NX) < K; ich += 2 * NX) {
+    float4x4 lw[2];
+    float sc[2];
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+      const int c = ich + u * NX;
+      KqTgLuts<Codec>::deq_chunk16s(
+          w_row + (int64_t)(c / chpb) * Codec::block_bytes,
+          short(c % chpb),
+          lw[u],
+          luts,
+          sc[u]);
+    }
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        const device T* xp = xs[r] + (ich + u * NX) * 16;
+        acc[r] += sc[u] *
+            (dot(lw[u][0], kq_ld4(xp + 0)) + dot(lw[u][1], kq_ld4(xp + 4)) +
+             dot(lw[u][2], kq_ld4(xp + 8)) + dot(lw[u][3], kq_ld4(xp + 12)));
+      }
+    }
+  }
+  return ich;
+}
+
+// The GLU form of kq_ext_rows_chunks: gate and up sums of rows xs[0..NR)
+// in ag and au.
+template <typename T, typename Codec, int NX, int NR>
+METAL_FUNC int kq_ext_glu_chunks(
+    const device uint8_t* g_row,
+    const device uint8_t* u_row,
+    const thread array<const device T*, 4>& xs,
+    int ich,
+    int K,
+    thread float4& ag,
+    thread float4& au,
+    const threadgroup uint8_t* luts,
+    const threadgroup uint8_t* uluts) {
+  typedef typename KqGluTraits<Codec>::gate G;
+  typedef typename KqGluTraits<Codec>::up Up;
+  constexpr short gch = G::superblock / 16;
+  constexpr short uch = Up::superblock / 16;
+  for (; 16 * (ich + NX) < K; ich += 2 * NX) {
+    float4x4 lg[2], lu[2];
+    float sg[2], su[2];
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+      const int c = ich + u * NX;
+      KqTgLuts<G>::deq_chunk16s(
+          g_row + (int64_t)(c / gch) * G::block_bytes,
+          short(c % gch),
+          lg[u],
+          luts,
+          sg[u]);
+      KqTgLuts<Up>::deq_chunk16s(
+          u_row + (int64_t)(c / uch) * Up::block_bytes,
+          short(c % uch),
+          lu[u],
+          uluts,
+          su[u]);
+    }
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        const device T* xp = xs[r] + (ich + u * NX) * 16;
+        const float4 a0 = kq_ld4(xp + 0);
+        const float4 a1 = kq_ld4(xp + 4);
+        const float4 a2 = kq_ld4(xp + 8);
+        const float4 a3 = kq_ld4(xp + 12);
+        ag[r] += sg[u] *
+            (dot(lg[u][0], a0) + dot(lg[u][1], a1) + dot(lg[u][2], a2) +
+             dot(lg[u][3], a3));
+        au[r] += su[u] *
+            (dot(lu[u][0], a0) + dot(lu[u][1], a1) + dot(lu[u][2], a2) +
+             dot(lu[u][3], a3));
+      }
+    }
+  }
+  return ich;
+}
+
 // Partial dot of x (one activation row) against wire-byte weight row `row`,
 // this thread's K-stripe only (chunks tx, tx + NX, ...). `luts` is the
 // codec's threadgroup-staged table block (KqTgLuts; unused for table-free
 // codecs). With C32 a lane steps one 32-weight group at a time through
 // KqExtC32 (the "_c32" kernels).
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float kq_ext_span_partial(
     const device uint8_t* w_row,
     const device T* x,
@@ -1175,7 +1321,14 @@ METAL_FUNC float kq_ext_span_partial(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::down && kq_ext_step) {
+    const array<const device T*, 4> xa = {x, x, x, x};
+    float4 a4 = float4(acc, 0.0f, 0.0f, 0.0f);
+    ich0 = kq_ext_rows_chunks<T, Codec, NX, 1>(w_row, xa, ich0, K, a4, luts);
+    acc = a4.x;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     float4x4 lw;
@@ -1190,7 +1343,12 @@ METAL_FUNC float kq_ext_span_partial(
 }
 
 // kq_ext_span_partial over weight row `row`, K weights wide.
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float kq_ext_row_partial(
     const device uint8_t* w,
     const device T* x,
@@ -1199,13 +1357,18 @@ METAL_FUNC float kq_ext_row_partial(
     short tx,
     const threadgroup uint8_t* luts) {
   const int nb = K / Codec::superblock;
-  return kq_ext_span_partial<T, Codec, NX, C32>(
+  return kq_ext_span_partial<T, Codec, NX, C32, Step>(
       w + row * (int64_t)nb * Codec::block_bytes, x, K, tx, luts);
 }
 
 // Piece q of SP of weight row `row`: its blocks [q nb / SP, (q + 1) nb / SP).
 // At SP 1 the one piece is kq_ext_row_partial.
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float kq_ext_piece_partial(
     const device uint8_t* w,
     const device T* x,
@@ -1218,7 +1381,7 @@ METAL_FUNC float kq_ext_piece_partial(
   const int nb = K / Codec::superblock;
   const int b0 = q * nb / SP;
   const int b1 = (q + 1) * nb / SP;
-  return kq_ext_span_partial<T, Codec, NX, C32>(
+  return kq_ext_span_partial<T, Codec, NX, C32, Step>(
       w + (row * nb + b0) * Codec::block_bytes,
       x + b0 * Codec::superblock,
       (b1 - b0) * Codec::superblock,
@@ -1229,7 +1392,12 @@ METAL_FUNC float kq_ext_piece_partial(
 // GLU pair variant: gate and up rows share each activation chunk load.
 // Codec is one codec or a KqGluPair. With C32 the loop steps 32 weights
 // where either codec has the c32 step.
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float2 kq_ext_glu_row_partial(
     const device uint8_t* gw,
     const device uint8_t* uw,
@@ -1283,7 +1451,15 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::glu && kq_ext_step) {
+    const array<const device T*, 4> xa = {x, x, x, x};
+    float4 ag = float4(0.0f), au = float4(0.0f);
+    ich0 = kq_ext_glu_chunks<T, Codec, NX, 1>(
+        g_row, u_row, xa, ich0, K, ag, au, luts, uluts);
+    acc = float2(ag.x, au.x);
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device T* xp = x + ich * 16;
     const float4 a0 = kq_ld4(xp + 0);
     const float4 a1 = kq_ld4(xp + 4);
@@ -1465,7 +1641,7 @@ template <
   out += ((int64_t)tid.z * R + tid.y) * N;
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
-  const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, C32>(
+  const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, C32, true>(
       gw, uw, x, (int64_t)expert * N + out_row, K, tx, kq_luts);
   const float g = kq_ext_reduce<NX>(gu.x);
   const float u = kq_ext_reduce<NX>(gu.y);
@@ -1795,7 +1971,7 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
     result += KQ_MOE_MUL(
                   scores[tid.z * S + slot],
                   kq_moe_row_scale(out_scale, expert, N, out_row)) *
-        kq_ext_row_partial<T, Codec, NX, C32>(
+        kq_ext_row_partial<T, Codec, NX, C32, true>(
                   w, xs, (int64_t)expert * N + out_row, K, tx, kq_luts);
   }
   result = kq_ext_reduce<NX>(result);
@@ -1856,7 +2032,7 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
   const device T* xs = h + ((int64_t)tid.z * S + slot) * K;
   parts[lrow][tx][slot] = (expert & KQ_MOE_ABSENT_ID)
       ? 0.0f
-      : kq_ext_row_partial<T, Codec, NX, C32>(
+      : kq_ext_row_partial<T, Codec, NX, C32, true>(
             w, xs, (int64_t)expert * N + out_row, K, tx, kq_luts);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2108,7 +2284,7 @@ kq_dd_partner(const device uint32_t* indices, int p, int P, uint32_t e) {
   return -1; // sole owner
 }
 
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float2 kq_ext_span_partial_pair(
     const device uint8_t* w_row,
     const device T* x0,
@@ -2127,7 +2303,14 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::down && kq_ext_step) {
+    const array<const device T*, 4> xa = {x0, x1, x0, x0};
+    float4 a4 = float4(0.0f);
+    ich0 = kq_ext_rows_chunks<T, Codec, NX, 2>(w_row, xa, ich0, K, a4, luts);
+    acc = a4.xy;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     float4x4 lw;
@@ -2145,7 +2328,7 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
   return acc;
 }
 
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float2 kq_ext_row_partial_pair(
     const device uint8_t* w,
     const device T* x0,
@@ -2155,12 +2338,12 @@ METAL_FUNC float2 kq_ext_row_partial_pair(
     short tx,
     const threadgroup uint8_t* luts) {
   const int nb = K / Codec::superblock;
-  return kq_ext_span_partial_pair<T, Codec, NX>(
+  return kq_ext_span_partial_pair<T, Codec, NX, Step>(
       w + row * (int64_t)nb * Codec::block_bytes, x0, x1, K, tx, luts);
 }
 
 // kq_ext_piece_partial for two activation rows.
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float2 kq_ext_piece_partial_pair(
     const device uint8_t* w,
     const device T* x0,
@@ -2174,7 +2357,7 @@ METAL_FUNC float2 kq_ext_piece_partial_pair(
   const int nb = K / Codec::superblock;
   const int b0 = q * nb / SP;
   const int b1 = (q + 1) * nb / SP;
-  return kq_ext_span_partial_pair<T, Codec, NX>(
+  return kq_ext_span_partial_pair<T, Codec, NX, Step>(
       w + (row * nb + b0) * Codec::block_bytes,
       x0 + b0 * Codec::superblock,
       x1 + b0 * Codec::superblock,
@@ -2184,7 +2367,7 @@ METAL_FUNC float2 kq_ext_piece_partial_pair(
 }
 
 // GLU pair form: (gate, up) for row x0 in .xy and for row x1 in .zw.
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_glu_row_partial_pair(
     const device uint8_t* gw,
     const device uint8_t* uw,
@@ -2215,7 +2398,15 @@ METAL_FUNC float4 kq_ext_glu_row_partial_pair(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::glu && kq_ext_step) {
+    const array<const device T*, 4> xa = {x0, x1, x0, x0};
+    float4 ag = float4(0.0f), au = float4(0.0f);
+    ich0 = kq_ext_glu_chunks<T, Codec, NX, 2>(
+        g_row, u_row, xa, ich0, K, ag, au, luts, uluts);
+    acc = float4(ag.x, au.x, ag.y, au.y);
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device T* xp = x0 + ich * 16;
     const float4 a0 = kq_ld4(xp + 0);
     const float4 a1 = kq_ld4(xp + 4);
@@ -2291,8 +2482,8 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
   if (q < 0) {
-    const float2 gu =
-        kq_ext_glu_row_partial<T, Codec, NX>(gw, uw, x, wrow, K, tx, kq_luts);
+    const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, false, true>(
+        gw, uw, x, wrow, K, tx, kq_luts);
     const float g = kq_ext_reduce<NX>(gu.x);
     const float u = kq_ext_reduce<NX>(gu.y);
     if (tx == 0) {
@@ -2302,7 +2493,7 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
     return;
   }
   const device T* x1 = x + (int64_t)(q / R - int(tid.z)) * K;
-  const float4 gu = kq_ext_glu_row_partial_pair<T, Codec, NX>(
+  const float4 gu = kq_ext_glu_row_partial_pair<T, Codec, NX, true>(
       gw, uw, x, x1, wrow, K, tx, kq_luts);
   const float g0 = kq_ext_reduce<NX>(gu.x);
   const float u0 = kq_ext_reduce<NX>(gu.y);
@@ -2659,7 +2850,7 @@ METAL_FUNC int kq_grp_run(
    dot(lw[2], kq_ld4(xp + 8)) + dot(lw[3], kq_ld4(xp + 12)))
 
 // kq_ext_row_partial for four activation rows, one sum per component.
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_row_partial_quad(
     const device uint8_t* w,
     const device T* x0,
@@ -2682,7 +2873,12 @@ METAL_FUNC float4 kq_ext_row_partial_quad(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::down && kq_ext_step) {
+    const array<const device T*, 4> xa = {x0, x1, x2, x3};
+    ich0 = kq_ext_rows_chunks<T, Codec, NX, 4>(w_row, xa, ich0, K, acc, luts);
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     float4x4 lw;
     float sc;
     KqTgLuts<Codec>::deq_chunk16s(
@@ -2805,7 +3001,7 @@ METAL_FUNC void kq_ext_glu_row_partial_grp(
   }
 }
 
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_row_partial_grp(
     const device uint8_t* w,
     const device T* x,
@@ -2816,15 +3012,15 @@ METAL_FUNC float4 kq_ext_row_partial_grp(
     short tx,
     const threadgroup uint8_t* luts) {
   if (cnt == 1) {
-    return float4(
-        kq_ext_row_partial<T, Codec, NX>(w, x + xo.x, row, K, tx, luts));
+    return float4(kq_ext_row_partial<T, Codec, NX, false, Step>(
+        w, x + xo.x, row, K, tx, luts));
   }
   if (cnt == 2) {
-    return kq_ext_row_partial_pair<T, Codec, NX>(
+    return kq_ext_row_partial_pair<T, Codec, NX, Step>(
                w, x + xo.x, x + xo.y, row, K, tx, luts)
         .xyxx;
   }
-  return kq_ext_row_partial_quad<T, Codec, NX>(
+  return kq_ext_row_partial_quad<T, Codec, NX, Step>(
       w, x + xo.x, x + xo.y, x + xo.z, x + xo.w, row, K, tx, luts);
 }
 
@@ -3139,7 +3335,7 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
         const int4 m = int4(mem[q0], mem[q0 + 1], mem[q0 + 2], mem[q0 + 3]);
         const int4 r = m / n_route;
         mp = r * S + (m - r * n_route);
-        acc = kq_ext_row_partial_grp<T, Codec, NX>(
+        acc = kq_ext_row_partial_grp<T, Codec, NX, true>(
             w, h, mp * K, qc, (int64_t)expert * N + out_row, K, tx, kq_luts);
       }
       for (int i = 0; i < qc; ++i) {
