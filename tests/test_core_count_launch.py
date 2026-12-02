@@ -87,10 +87,10 @@ def _glu(codec, t):
     return lambda: kq.moe_glu_gather_kq(x, gw, uw, codec, i, act="silu")
 
 
-def _glu_n(codec, t, n, e):
-    gw = _wire(codec, e, n, 6144, seed=4)
-    uw = _wire(codec, e, n, 6144, seed=5)
-    x = _act(t, 6144)
+def _glu_n(codec, t, n, e, k=6144):
+    gw = _wire(codec, e, n, k, seed=4)
+    uw = _wire(codec, e, n, k, seed=5)
+    x = _act(t, k)
     i = _ids(t, e=e)
     return lambda: kq.moe_glu_gather_kq(x, gw, uw, codec, i, act="silu")
 
@@ -179,6 +179,11 @@ OPS = {
     "down_iq3_xxs_t3": (lambda: _down("iq3_xxs", 3), False),
     "down_iq3_xxs_t4": (lambda: _down("iq3_xxs", 4), False),
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
+    # K-lanes past 40 cores: 32 on the q6_k GLU and down at 1 row, 8 on
+    # the q6_k dedupe GLU at 2 rows on K 1536 to 2048.
+    "glu_q6_k_t1": (lambda: _glu("q6_k", 1), False),
+    "glu_q6_k_n768_k2048_t2": (lambda: _glu_n("q6_k", 2, 768, 128, 2048), False),
+    "down_q6_k_t1": (lambda: _down("q6_k", 1), False),
     "per_head_q8_0_h16_n1024_k4096": (lambda: _per_head("q8_0", 16, 1024, 4096), False),
     "per_head_q8_0_h8_n4096_k2048": (lambda: _per_head("q8_0", 8, 4096, 2048), False),
     "per_head_q8_0_h64_n512_k192_m4": (
@@ -300,6 +305,20 @@ PINS = {
             ["kq_q4_k_qf_gather_qmv_mix_ns_sp_bfloat16_t", "groups 1536x1x2 by 32x16x1"]
         ],
     },
+    "down_q6_k_t1": {
+        "40": [
+            [
+                "kq_q6_k_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x1 by 32x16x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q6_k_gather_qmv_mix_ns_nx32_bfloat16_t_st2",
+                "groups 3072x1x1 by 32x2x1",
+            ]
+        ],
+    },
     "faidx_q4": {
         "40": [
             ["kq_sdpa_fa_indexed_nax_2pass_1_bfloat16_t_s8", "groups 2x4x8 by 32x8x1"],
@@ -363,6 +382,34 @@ PINS = {
             ],
             ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s64_k0", "groups 2x1x32 by 32x1x1"],
         ]
+    },
+    "glu_q6_k_t1": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_silu_nx16_bfloat16_t",
+                "groups 512x8x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_silu_nx32_bfloat16_t",
+                "groups 1024x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q6_k_n768_k2048_t2": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t",
+                "groups 96x8x2 by 32x2x1",
+            ]
+        ],
     },
     "glu_iq2_xxs_t4": {
         "40": [

@@ -279,6 +279,51 @@ inline int kq_moe_glu_nx(
   return nx;
 }
 
+// Past the tuned core count, the routed gathers with no shared expert (gate
+// and up in one codec, no bias) change the K-lane pick nx at 1 to 3 tokens.
+// On an 80-core M5 Ultra against the pick, every route distinct (E 128 top
+// 8, N 768 K 2048, q6_k and q8_0; E 256 top 8, N 2048 K 7168, q6_k, q5_k,
+// iq2_xxs; E 512 top 16, N 1536 K 1536, q5_k, iq2_xxs) and on a model's
+// routes (E 512 top 16, N 1536 K 1536, q6_k):
+// - q6_k, q8_0 and q5_k GLU at 1 token: 32 lanes where K is at least 1536,
+//   0.945-0.983 against 16 on all six.
+// - q5_k GLU in the dedupe form at 2 tokens: 32 lanes from K 1536, 0.956
+//   and 0.978 against 16 (at 3 tokens 0.965 at K 7168 but 1.105 at K 1536:
+//   the pick stays).
+// - q6_k and iq2_xxs GLU in the dedupe form at 2 and 3 tokens: 8 lanes
+//   at K 1536 to 2048, 0.951-0.971 (q6_k) and 0.824-0.874 (iq2_xxs)
+//   against 16 (q6_k at K 1536 and 3 tokens picks 8 already). At K 7168
+//   q6_k ran 0.983 at 8 lanes and 0.967-0.976 at 32, iq2_xxs 1.04-1.09 at
+//   8, and q8_0 at K 2048 ran 1.03-1.04 at 8: those keep the pick, as do
+//   the untimed K under 1536.
+// - q6_k score-mixed down at 1 token: 32 lanes where K (its input width)
+//   is at least 1536, 0.951 and 0.968 against the 8-lane slot-parallel
+//   form; at K 768 32 lanes ran 1.58.
+// KQ_MOE_NX overrides them.
+inline int
+kq_moe_glu_nx_tuned(const std::string& t, int T, int K, bool dd, int nx) {
+  if (kq_moe_nx_env() != 0 || gpu_core_count() <= kq_tuned_cores) {
+    return nx;
+  }
+  if ((t == "q6_k" || t == "q8_0" || t == "q5_k") && T == 1 && K >= 1536) {
+    return 32;
+  }
+  if (t == "q5_k" && dd && T == 2 && K >= 1536) {
+    return 32;
+  }
+  if ((t == "q6_k" || t == "iq2_xxs") && dd && (T == 2 || T == 3) &&
+      K >= 1536 && K <= 2048) {
+    return 8;
+  }
+  return nx;
+}
+inline int kq_moe_mix_nx_tuned(const std::string& t, int T, int K, int nx) {
+  if (kq_moe_nx_env() != 0 || gpu_core_count() <= kq_tuned_cores) {
+    return nx;
+  }
+  return t == "q6_k" && T == 1 && K >= 1536 ? 32 : nx;
+}
+
 inline const char* kq_nx_suffix(int nx) {
   return nx == 32 ? "_nx32" : (nx == 16 ? "_nx16" : "");
 }
@@ -1480,10 +1525,13 @@ void KQuantMoEGLUKQ::eval_gpu(
       !kq_moe_c64_dd_off(kt) && kq_moe_dedup(T, KQ_DD_MAX_T);
   const bool c32 = !qf && !biased && !use_half && !dd &&
       kq_moe_c32_glu(kquant_type_, up_type_, T);
+  const int nx_pick =
+      kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, !c64, false);
   const int nx = qf || use_half ? 8
-      : c32
-      ? kq_moe_c32_nx()
-      : kq_moe_glu_nx(kquant_type_, T, (int64_t)N * R * T, K, !c64, false);
+      : c32                     ? kq_moe_c32_nx()
+      : kt == kquant_type_ && !biased
+      ? kq_moe_glu_nx_tuned(kt, T, K, dd, nx_pick)
+      : nx_pick;
   std::string stem = qf ? kt + "_qf" : kq_gather_stem_nx(kt, K, nx);
   if (dd && (stem == "q6_k" || stem == "q8_0")) {
     stem += "_ext"; // the dedupe kernels are Ext-only
@@ -2106,21 +2154,30 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
   const bool c32_ok = !qf && kq_moe_c32(kquant_type_, T);
   const bool sp_ok =
       (c32_ok ? kq_moe_c32_down_nx()
-              : kq_moe_pick_nx(
+              : kq_moe_mix_nx_tuned(
                     kquant_type_,
-                    (int64_t)N * T,
+                    T,
                     K,
-                    kq_moe_mix_ns_wide(kquant_type_, T, K))) == 8 &&
+                    kq_moe_pick_nx(
+                        kquant_type_,
+                        (int64_t)N * T,
+                        K,
+                        kq_moe_mix_ns_wide(kquant_type_, T, K)))) == 8 &&
       kq_moe_sp((int64_t)T * (N / 8), S, kq_moe_sp_scales(kquant_type_));
   const bool dd = kq_moe_mix_form(sp_ok, dd_ok) == KQ_MIX_DD;
   // c32 serves the loop and slot-parallel forms, not the dedupe form.
   const bool c32 = c32_ok && !dd;
-  const int nx = c32 ? kq_moe_c32_down_nx()
-                     : kq_moe_pick_nx(
-                           kquant_type_,
-                           (int64_t)N * T,
-                           K,
-                           kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K));
+  const int nx = c32
+      ? kq_moe_c32_down_nx()
+      : kq_moe_mix_nx_tuned(
+            kquant_type_,
+            T,
+            K,
+            kq_moe_pick_nx(
+                kquant_type_,
+                (int64_t)N * T,
+                K,
+                kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K)));
   // Ids that name no expert (absent_) skip the tile and grouped kernels.
   const int gform =
       !absent_ && !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)

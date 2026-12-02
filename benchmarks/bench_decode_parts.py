@@ -465,9 +465,14 @@ def experts_part(name, cfg, args, dt, which):
 
     def ensure():
         if "g" not in state:
-            for key, seed in (("g", 21), ("u", 22), ("d", 23)):
-                w = tiled(quantize_rows(codec, args.seed_rows, K, seed), E * N)
-                state[key] = w.reshape(E, N, w.shape[-1])
+            # gate and up map K to N, the down N back to K.
+            for key, seed, rows, cols in (
+                ("g", 21, N, K),
+                ("u", 22, N, K),
+                ("d", 23, K, N),
+            ):
+                w = tiled(quantize_rows(codec, args.seed_rows, cols, seed), E * rows)
+                state[key] = w.reshape(E, rows, w.shape[-1])
                 mx.eval(state[key])
             state["ebytes"] = state["g"].nbytes // E
 
