@@ -927,8 +927,12 @@ On units of 128 weights at 544 and 576 (K 2560 and 3072), 2 ran 1.10-1.13x the t
 and 0.98-1.02x on `q5_k`, `q6_k` and `q8_0`, which take 4.
 
 On a GPU of exactly 80 cores, an unsplit call takes its nsg from a table of picks timed on an
-80-core M5 Ultra first: a codec, unit count and threadgroup count the table lists take its nsg. An
-entry spans only threadgroup counts on or between cells where its nsg ran faster than the rule's
+80-core M5 Ultra first: a codec, unit count and threadgroup count the table lists take its nsg. The
+table holds only for the form it was timed on: the `verify_nax` row kernel at the codec's own K step,
+on bfloat16 x with the 16-byte x loads enabled (`KQ_VNAX_X16`). The `_gen` and `_gen1` row kernels
+(`q8_0` takes `_gen1`, a step of 32, where K is not whole 128-weight steps) and float16 x keep the
+rule. Whether x starts on a 16-byte boundary does not move the pick, so a row's bits do not depend
+on it. An entry spans only threadgroup counts on or between cells where its nsg ran faster than the rule's
 pick at 4 and 8 rows (and at 2 where timed), with ranges apart at one row count at least, and at 12
 and 16 rows at its first and last count. The nsg serves every row count of the weight and its
 multi dispatch, so a row keeps its bits across row counts. Every codec, unit count and threadgroup
@@ -964,8 +968,8 @@ where none of it was timed. Time against the rule's pick, over each entry's cell
 Between two entries the rule stays: 48 units of `q6_k` keep 4 at 353 to 399 threadgroups. Taking
 2 in place of 3 lost on `q3_k` (1.05-1.27x at 400 to 496 threadgroups on 12, 24 and 30 units) and
 at 400 threadgroups on `q5_k` (1.10-1.13x). At 12 and 16 rows the picks that won at 4 and 8 did not
-beat the rule at 400 threadgroups on 18 and 24 units of `q8_0` or at 416 to 480 on 36 units of
-`q6_k`, which keep the rule.
+beat the rule at 400 threadgroups on 18 and 24 units of `q8_0`, which keep the rule. 36 units of
+`q6_k` keep the rule at 416 to 480 threadgroups, where 8 was not timed at 12 and 16 rows.
 
 On every GPU, a grid above N 1024 of at most 256 threadgroups (232 on 9 units) where that count
 puts fewer than 960 simdgroups over the grid is starved: its simdgroups go to the most of 8, the

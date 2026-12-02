@@ -161,9 +161,9 @@ def _faidx(Q):
     return lambda: kq.sdpa_fa_indexed(q, kv, idx, 0.0417)
 
 
-def _qmm(codec, m, n, k):
+def _qmm(codec, m, n, k, dtype=mx.bfloat16):
     w = _wire(codec, n, k, seed=11)
-    x = _act(m, k)
+    x = _act(m, k, dtype=dtype)
     return lambda: kq.quantized_matmul(x, w, Z1, codec)
 
 
@@ -284,6 +284,15 @@ OPS = {
     "rows_q8_0_m4_n15872_k3072": (lambda: _qmm("q8_0", 4, 15872, 3072), False),
     "rows_q8_0_m4_n16128_k3072": (lambda: _qmm("q8_0", 4, 16128, 3072), False),
     "rows_q8_0_m12_n13312_k3072": (lambda: _qmm("q8_0", 12, 13312, 3072), False),
+    # The table holds for its timed form alone: q8_0 at K 576 takes the
+    # _gen1 kernel (18 units of 32) and float16 x the same kernel at another
+    # x type, and both keep the rule's 3 at 80 cores, where the timed form
+    # takes 2 and 4 on those unit and threadgroup counts.
+    "rows_q8_0_m4_n14336_k576": (lambda: _qmm("q8_0", 4, 14336, 576), False),
+    "rows_q8_0_m4_n14336_k3072_f16": (
+        lambda: _qmm("q8_0", 4, 14336, 3072, dtype=mx.float16),
+        False,
+    ),
     "rows_q4_k_m4_n13824_k4608": (lambda: _qmm("q4_k", 4, 13824, 4608), False),
     "rows_q4_k_m4_n14336_k3840": (lambda: _qmm("q4_k", 4, 14336, 3840), False),
     "rows_q3_k_m4_n13312_k3840": (lambda: _qmm("q3_k", 4, 13312, 3840), False),
@@ -821,6 +830,14 @@ PINS = {
         "80": [
             ["kquant_q8_0_rows_bfloat16_t_x16_r16_nsg4", "groups 416x1x1 by 128x1x1"]
         ],
+    },
+    "rows_q8_0_m4_n14336_k576": {
+        "40": [
+            ["kquant_q8_0_gen1_rows_bfloat16_t_x16_r8_nsg3", "groups 448x1x1 by 96x1x1"]
+        ]
+    },
+    "rows_q8_0_m4_n14336_k3072_f16": {
+        "40": [["kquant_q8_0_rows_float16_t_x16_r8_nsg3", "groups 448x1x1 by 96x1x1"]]
     },
     "rows_q8_0_m4_n16128_k3072": {
         "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3", "groups 504x1x1 by 96x1x1"]]
@@ -1488,8 +1505,8 @@ def test_launch_shapes_by_core_count(name, monkeypatch):
         assert got[setting] == _pin(name, setting), (name, setting)
 
 
-# The 80-core pick table fires at 80 cores alone: at 64 and 96 cores its
-# cells keep the rule's pick (nsg by op).
+# The 80-core pick table fires at 80 cores alone: at 64, 79, 81 and 96
+# cores its cells keep the rule's pick (nsg by op).
 OFF80 = {
     "rows_q3_k_m4_n13312_k3840": 3,
     "rows_q4_k_m4_n8192_k2560": 5,
@@ -1503,8 +1520,9 @@ OFF80 = {
 
 @pytest.mark.parametrize("name", sorted(OFF80))
 def test_rows_picks_fire_at_80_cores_only(name, monkeypatch):
-    got = shapes_by_setting(name, ("64", "96"), monkeypatch)
-    for setting in ("64", "96"):
+    off = ("64", "79", "81", "96")
+    got = shapes_by_setting(name, off, monkeypatch)
+    for setting in off:
         assert len(got[setting]) == 1, (name, setting, got[setting])
         kname = got[setting][0][0]
         assert kname.endswith(f"_nsg{OFF80[name]}"), (name, setting, kname)

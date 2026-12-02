@@ -2147,16 +2147,22 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // and 192 (0.93 against 6).
 //
 // The timed picks of an 80-core GPU (kq_rows_picks_80, below): on an
-// unsplit call at exactly 80 cores, a weight whose codec, unit count and
-// threadgroup count the table lists takes the listed nsg before any rule
-// here. An entry spans only threadgroup counts on or between cells where its
-// nsg ran faster than the rule's pick on an 80-core M5 Ultra at 4 and 8 rows
-// (and 2 where timed), with ranges apart at one row count at least, and at
-// 12 and 16 rows at its first and last count. Codecs, unit counts and
-// threadgroup counts the table does not list keep the rule, as does every
-// other core count past the tuned one, where none of it was timed. The nsg
-// serves every row count of the weight and its multi dispatch, so a row's
-// bits do not change with the row count.
+// unsplit call at exactly 80 cores in the timed form (kq_rows_timed_form:
+// the verify_nax row kernel at the codec's own K step, on bfloat16 x with
+// the 16-byte x loads on), a weight whose codec, unit count and threadgroup
+// count the table lists takes the listed nsg before any rule here. The
+// _gen and _gen1 row kernels (q8_0 takes _gen1, a step of 32, where K is
+// not whole 128-weight steps), float16 x and the 8-byte loads were not timed
+// and keep the rule. The loads count as on where KQ_VNAX_X16 enables them, so
+// the pick, and with it a row's bits, never depends on where x starts. An entry
+// spans only threadgroup counts on or between cells where its nsg ran faster
+// than the rule's pick on an 80-core M5 Ultra at 4 and 8 rows (and 2 where
+// timed), with ranges apart at one row count at least, and at 12 and 16 rows at
+// its first and last count. Codecs, unit counts and threadgroup counts the
+// table does not list keep the rule, as does every other core count past the
+// tuned one, where none of it was timed. The nsg serves every row count of the
+// weight and its multi dispatch, so a row's bits do not change with the row
+// count.
 //
 // Starved grids, on every GPU: above N 1024 and at most 256 threadgroups, where
 // the pick puts fewer than 960 simdgroups over the grid, the simdgroups go to
@@ -2213,15 +2219,31 @@ constexpr KqRowsPick kq_rows_picks_80[] = {
     {"q8_0", 30, 416, 496, 2}, // 3: 0.84-0.95
 };
 
-static int
-kq_rows_nsg(const std::string& t, int N, int units, int step, int split = 1) {
+// Whether a row-class call runs the form the 80-core table was timed on
+// (above).
+static bool kq_rows_timed_form(
+    const KqRowsKernel& rk,
+    const std::string& t,
+    const array& x) {
+  return x.dtype() == mx::bfloat16 && kq_vnax_x16_enabled() &&
+      rk.unit == codec_verify_nax_kstep(t) &&
+      rk.name == kq_verify_nax_prefix(t, rk.unit) + "rows_";
+}
+
+static int kq_rows_nsg(
+    const std::string& t,
+    int N,
+    int units,
+    int step,
+    bool timed,
+    int split = 1) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
   if (pinned > 0) {
     return std::max(1, std::min({pinned, units, 32}));
   }
   const int tgs = (N + 31) / 32;
   // The timed picks of an 80-core GPU (above).
-  if (split == 1 && gpu_core_count() == kq_timed_cores) {
+  if (timed && split == 1 && gpu_core_count() == kq_timed_cores) {
     for (const KqRowsPick& p : kq_rows_picks_80) {
       if (t == p.codec && units == p.units && tgs >= p.tg_lo &&
           tgs <= p.tg_hi) {
@@ -2357,7 +2379,13 @@ void dense_rows(
   const int units = K / rk.unit;
   const int split = kq_rows_split(kquant_type, N, K, units);
   const int nsg = pipes.fit(
-      kq_rows_nsg(kquant_type, N * split, units / split, rk.unit, split),
+      kq_rows_nsg(
+          kquant_type,
+          N * split,
+          units / split,
+          rk.unit,
+          kq_rows_timed_form(rk, kquant_type, x),
+          split),
       split);
   auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
   auto& ce = mx::metal::get_command_encoder(s);
@@ -2441,7 +2469,12 @@ bool dense_rows_multi(
         return false;
       }
       n_rows[i] = N;
-      nsgs[i] = pipes.fit(kq_rows_nsg(kquant_type, N, K / rk.unit, rk.unit));
+      nsgs[i] = pipes.fit(kq_rows_nsg(
+          kquant_type,
+          N,
+          K / rk.unit,
+          rk.unit,
+          kq_rows_timed_form(rk, kquant_type, x)));
       nsg_max = std::max(nsg_max, nsgs[i]);
       same = same && nsgs[i] == nsgs[0];
       tgs += (N + 31) / 32;
