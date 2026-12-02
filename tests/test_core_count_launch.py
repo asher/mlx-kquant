@@ -281,10 +281,11 @@ OPS = {
     ),
     # 20 units of 128 weights at 544 threadgroups take 4 past 40 cores.
     "rows_q3_k_m4_n17408_k2560": (lambda: _qmm("q3_k", 4, 17408, 2560), False),
-    # K split bounds past 40 cores: 80 threadgroups split (not q8_0 up to K
-    # 12288); 96 split from 64 units (q8_0) and not at 32 (q4_k); 112 do not.
+    # K split bounds past 40 cores: 80 threadgroups split (not q8_0, at any
+    # K); 96 split from 64 units (q8_0) and not at 32 (q4_k); 112 do not.
     "rows_q4_k_m4_n2560_k8192": (lambda: _qmm("q4_k", 4, 2560, 8192), False),
     "rows_q8_0_m4_n2560_k8192": (lambda: _qmm("q8_0", 4, 2560, 8192), False),
+    "rows_q8_0_m4_n2560_k12800": (lambda: _qmm("q8_0", 4, 2560, 12800), False),
     "rows_q4_k_m4_n3072_k8192": (lambda: _qmm("q4_k", 4, 3072, 8192), False),
     "rows_q8_0_m4_n3072_k8192": (lambda: _qmm("q8_0", 4, 3072, 8192), False),
     "rows_q8_0_m4_n3584_k8192": (lambda: _qmm("q8_0", 4, 3584, 8192), False),
@@ -298,6 +299,10 @@ OPS = {
     # keep the pick.
     "rows_q4_k_m4_n1056_k2816": (lambda: _qmm("q4_k", 4, 1056, 2816), False),
     "rows_q4_k_m4_n8224_k2816": (lambda: _qmm("q4_k", 4, 8224, 2816), False),
+    # 9 units take 5 to 232 threadgroups: 233 and 256 keep 3.
+    "rows_q4_0_m4_n7424_k2304": (lambda: _qmm("q4_0", 4, 7424, 2304), False),
+    "rows_q4_0_m4_n7456_k2304": (lambda: _qmm("q4_0", 4, 7456, 2304), False),
+    "rows_q4_k_m4_n8192_k2304": (lambda: _qmm("q4_k", 4, 8192, 2304), False),
     # Under 32 units a pick of 2 at 576 threadgroups keeps 2.
     "rows_q4_k_m4_n18432_k5120": (lambda: _qmm("q4_k", 4, 18432, 5120), False),
 }
@@ -651,11 +656,27 @@ PINS = {
             ["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg4", "groups 544x1x1 by 128x1x1"]
         ],
     },
+    "rows_q4_0_m4_n7424_k2304": {
+        "40": [
+            ["kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg5", "groups 232x1x1 by 160x1x1"]
+        ]
+    },
+    "rows_q4_0_m4_n7456_k2304": {
+        "40": [
+            ["kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg3", "groups 233x1x1 by 96x1x1"]
+        ]
+    },
     "rows_q4_k_m4_n1056_k2816": {
         "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg6", "groups 33x1x1 by 192x1x1"]]
     },
+    "rows_q4_k_m4_n8192_k2304": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg3", "groups 256x1x1 by 96x1x1"]]
+    },
     "rows_q4_k_m4_n8224_k2816": {
         "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg1", "groups 257x1x1 by 32x1x1"]]
+    },
+    "rows_q8_0_m4_n2560_k12800": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8", "groups 80x1x1 by 256x1x1"]]
     },
     "rows_q8_0_m4_n896_k2048": {
         "40": [

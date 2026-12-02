@@ -1894,8 +1894,9 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // keeps the other routes, 1 takes it on any GPU at M 2 to 8, unset takes it
 // in place of the row-class kernel (a NAX GPU, KQ_DENSE_ROWS not 0) past the
 // tuned core count: at N 768 and under through M 6, but at N 512 to 576 not
-// at M 6, nor at M 5 where K is 2560 or less; at N 960 and under through
-// M 4, at M 5 where K is at least 2560 and at M 6 where K is at least 4096;
+// at M 6, nor at M 5 where K is 2560 or less; at N 831 and under through
+// M 5 and at M 6 where K is at least 2560; at N 960 and under through M 4,
+// at M 5 where K is at least 2560 and at M 6 where K is at least 4096;
 // at N 1024 and under at M 2 and at M 3 where K is at least 4096; and at
 // M 2 where K is at least 3072.
 //
@@ -1915,11 +1916,16 @@ constexpr int kq_q8_0_splitk_rows_max_m = 8;
 // the row-class kernel ran 1.16-1.64 against it at 3 and 4 rows and
 // 0.99-1.29 at 5 and 6. At N 512 and 576 the row-class kernel ran 0.83-0.97
 // at 6 rows and 0.91-0.98 at 5 rows where K is 2560 or less, so those take
-// the row-class kernel. At N 832, 896 and 960 the row-class kernel ran
+// the row-class kernel. At N 800 (for N 769 to 831) the row-class kernel ran
+// 1.06-1.62 against it at 3 to 5 rows and 1.03-1.19 at 6 rows where K is
+// 2560 or more; 0.96-0.97 at 6 rows where K is 2048, which takes the
+// row-class kernel. At N 832, 896 and 960 the row-class kernel ran
 // 1.05-1.49 against it at 3 and 4 rows, 1.02-1.24 at 5 rows where K is 2560
 // or more and 1.04-1.10 at 6 rows where K is 4096 or more; 0.89-0.99 at 5
 // rows where K is 2048 and at 6 rows where K is 2560 or less, which keep the
-// row-class kernel. Between N 960 and 1024 the N 1024 bands hold.
+// row-class kernel. At N 992 and 1008 (for N 961 to 1023) the N 1024 bands
+// hold: 0.66-0.92 at 4 to 6 rows, 0.92-0.96 at 3 rows where K is 2560 or
+// less, and 1.01-1.04 at 3 rows where K is 4096 or 6144.
 static bool kq_qmv_splitk_rows_takes(
     const std::string& t,
     int M,
@@ -1941,6 +1947,9 @@ static bool kq_qmv_splitk_rows_takes(
   }
   if (N <= 768 && M <= 6) {
     return !(N >= 512 && N <= 576 && (M == 6 || (M == 5 && K <= 2560)));
+  }
+  if (N <= 831 && (M <= 5 || (M == 6 && K >= 2560))) {
+    return true;
   }
   if (N <= 960 && (M <= 4 || (M == 5 && K >= 2560) || (M == 6 && K >= 4096))) {
     return true;
@@ -1979,7 +1988,8 @@ static bool kq_dense_rows_serves(
 // unsplit call:
 // - 48 to 80 threadgroups (N 1536 to 2560): q4_k 0.69-0.97 at K 8192 to
 //   16384, q8_0 0.83-0.88 at N 1536, iq4_nl 0.87-0.93 at N 2560. q8_0 at
-//   80 threadgroups ran 1.01-1.04 at K 8192 and 12288 and stays whole there.
+//   80 threadgroups ran 1.01-1.04 at K 8192, 12288 and 12800 and stays
+//   whole at every K.
 // - 88 and 96 threadgroups: 0.92-0.95 at 64 units and more (q4_k K 16384,
 //   q8_0 K 8192 and 12288), 1.00-1.12 under (q4_k K 8192 and 12288),
 //   iq4_nl 0.975-0.997 at 32 and 56 units (N 3072, 2 to 8 rows).
@@ -1998,7 +2008,7 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
   const bool few = tgs > 32 &&
       (tgs <= cores ||
        (tgs <= cores + cores / 5 && (units >= 64 || t == "iq4_nl"))) &&
-      !(t == "q8_0" && tgs == 80 && K <= 12288);
+      !(t == "q8_0" && tgs == 80);
   return cores > kq_tuned_cores && few && K >= 8192 && units >= 2 ? 2 : 1;
 }
 
@@ -2062,8 +2072,10 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // 0.82-0.98 at 7 and 8, and 0.98-1.01 on q8_0 with K split; with one K share at
 // 40 cores, q4_k, q6_k and q8_0 at K 12800 ran 0.77-0.85 at 8. At 218 to
 // 256 threadgroups (q4_0 at K 2304, q4_k, q6_k and q8_0 at K 2816)
-// 0.50-0.99 at both core counts. At 288 threadgroups q4_k at K 2304 ran
-// 1.07-1.08 at 5 against 3, at both core counts, so larger grids keep the
+// 0.50-0.99 at both core counts. At 256 threadgroups, at 4 to 8 rows,
+// q4_0 and q4_k at K 2304 ran 1.03-1.08 at 5 against 3, at both core
+// counts, so 9 units take 5 at most at 232 threadgroups (timed there on
+// q4_0); at 288 q4_k at K 2304 ran 1.07-1.08, so larger grids keep the
 // pick.
 static int kq_rows_nsg(int N, int units, int step, int split = 1) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
@@ -2093,7 +2105,7 @@ static int kq_rows_nsg(int N, int units, int step, int split = 1) {
     return 4;
   }
   // Starved grids (above), on every GPU.
-  if (cap == 8 && tgs <= 256 && best * tgs < 960) {
+  if (cap == 8 && tgs <= (units == 9 ? 232 : 256) && best * tgs < 960) {
     const int lim = std::min({cap, units, std::max(1, 2048 / tgs)});
     if (lim > best) {
       const int steps = (units + lim - 1) / lim;
