@@ -20,24 +20,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18%.
 - MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2
   rows (M5 Ultra).
-- `quantized_matmul` at verify widths runs up to 3.5x faster on every GPU where few K steps meet a
-  small grid (N 1025 to 8192), such as q4_k, q6_k and q8_0 weights at K 2816.
-- The per-head q8_0 query projections of an absorbed MLA (`gather_qmm` at K under 256) take the
-  one-read row kernel at 2 to 8 rows on every GPU, up to 4.8x faster on 40 cores or fewer.
-- On GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows on weights of N 769 to
-  1024 takes the row kernel, 5-32% faster.
+- On M5 GPUs, `quantized_matmul` at verify widths runs up to 3.5x faster where few K steps meet a
+  small grid (N 1025 to 8192), as q4_k, q6_k, q8_0 at K 2816 (M5 Ultra, also `KQ_GPU_CORES=40`).
+- On GPUs of 40 cores or fewer too, the per-head q8_0 query projections of an absorbed MLA take the
+  one-read row kernel at 2 to 8 rows, up to 4.8x faster (M5 Ultra under `KQ_GPU_CORES=40`).
+- On GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows takes the row kernel at N
+  961 to 1024 (K under 4096 at 3 rows), 5-32% faster, and up to 17% at 5-6 rows on parts of 512-960.
 - MoE layers with q6_k, iq2_xxs or iq1_m experts and no shared expert run their GLU gather up to 14%
-  faster at 2 and 3 rows on every GPU (K 1536 to 4096 on q6_k, 1536 to 2560 on the others).
-- On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts run their GLU gather up
-  to 11% faster at 2 rows on wide routes (E 896, top 16).
+  faster at 2 and 3 rows (M5 Ultra, also `KQ_GPU_CORES=40`; K 1536-4096 q6_k, 1536-2560 others).
+- On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts and no shared expert
+  run their GLU gather up to 11% faster at 2 rows on wide routes (E 896, top 16).
 - Recorded graphs (`fuse_graph(direct=True)`) holding `gather_qmm`, such as the per-head query
   projections of an absorbed MLA, replay their Metal calls in place of running the graph.
 
 ### Fixed
 - A long-running process that drops direct-replay recordings (`fuse_graph(direct=True)`), as a
   server does on a new width or another model, no longer keeps their GPU memory until it exits.
-- A direct-replay recording holding an mlx matmul of more than one row, or a convolution, no longer
-  refuses at random ("two recordings differ in their Metal calls").
+- Under `KQ_FUSED_DIRECT_CHECK=1` a direct-replay recording holding an mlx matmul of more than one
+  row, or a convolution, no longer refuses at random ("two recordings differ in their Metal calls").
 
 ## [0.5.17]
 

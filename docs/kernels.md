@@ -440,11 +440,15 @@ Tuning levers (defaults are right for normal use):
 - `KQ_QMV_SPLITK_ROWS` - the `q8_0` split-K kernel over 2 to 8 activation rows
   (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
   place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
-  cores (`KQ_GPU_CORES` sets the count) at N 768 and under through 6 rows, at N 1024 and under
-  at 2 rows and at 3 rows where K is at least 4096, and at 2 rows where K is at least 3072;
-  elsewhere the row-class kernel runs. `0` keeps the
-  row-class kernel, `1` takes the kernel at 2 to 8 rows on any GPU. A lever that forces another
-  route, such as `KQ_VERIFY_NAX`, takes precedence. Read live per call.
+  cores (`KQ_GPU_CORES` sets the count): at N 768 and under through 6 rows, except N 512 to 576
+  at 6 rows and at 5 where K is 2560 or less; at N 769 to 960 through 4 rows, at 5 where K is at
+  least 2560 and at 6 where K is at least 4096; at N 1024 and under at 2 rows and at 3 rows where
+  K is at least 4096; and at 2 rows where K is at least 3072. Elsewhere the row-class kernel runs.
+  On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.83-0.98x the time
+  on the rows it takes at N 512 and 576, 0.89-0.99x at N 832 to 960 and 0.68-0.95x at N 1024, and
+  1.02-1.49x on the rows it leaves at N 832 to 960. `0` keeps the row-class kernel, `1` takes the
+  kernel at 2 to 8 rows on any GPU. A lever that forces another route, such as `KQ_VERIFY_NAX`, takes
+  precedence. Read live per call.
 - `KQ_QMV_SPLITK_TRIM` - `0` launches the `q6_k` and `q8_0` split-K kernels with all eight
   simdgroups at every K, as before, with the same output. Read live per call.
 - `KQ_LORA_SPLIT` - `0` runs the LoRA epilogue of the rows routes as one dispatch after the base
@@ -886,7 +890,8 @@ at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipe
 classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the count), a
 weight whose units 4 divides takes 4 from 32 units at 176 threadgroups and more, and from 12 units
 at 256 and more, except where the rule takes 3 over at most 384 threadgroups or, under 32 units, 2
-over at most 576. A call that splits K keeps a floor of 32 units of its share. On an 80-core M5
+over at most 512 (576 on units of 256 weights). A call that splits K keeps a floor of 32 units of
+its share. On an 80-core M5
 Ultra at 2 to 8 rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 6144
 to 16384 (`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k`
 at N 6144 K 6144, 1.11x at 8 rows (0.995x at 4). Under 32 units (`q8_0`, `q5_k` and `q6_k` at K
@@ -894,8 +899,10 @@ at N 6144 K 6144, 1.11x at 8 rows (0.995x at 4). Under 32 units (`q8_0`, `q5_k` 
 0.88-1.01x from 256 threadgroups and 0.78-1.01x on lm heads (N 151936). N 12288 at K 3072 and 6144
 keeps 3 (4 ran 1.02-1.19x), and N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and
 `q6_k`). Under 32 units, 176 to 255 threadgroups keep the rule (4 ran 1.02-1.11x on `q5_k`, `q6_k`
-and `iq4_nl`), and so does a pick of 2 at 512 to 576 (4 ran 1.02-1.03x on 20 units of `iq4_nl`
-and `q4_k` at 512, and on 20 and 24 units of `q4_0` and `q4_k` at 544 and 576; 0.94-0.95x at 800).
+and `iq4_nl`), and so does a pick of 2 at 512 (4 ran 1.02-1.03x on 20 units of `iq4_nl` and `q4_k`)
+and, on units of 256 weights, at 544 and 576 (4 ran 1.02-1.03x on 20 and 24 units of `q4_0` and
+`q4_k`; 0.94-0.95x at 800). On units of 128 weights at 544 and 576 (K 2560 and 3072), 2 ran
+1.10-1.13x the time of 4 on `q3_k` and 0.98-1.02x on `q5_k`, `q6_k` and `q8_0`, which take 4.
 
 On every GPU, a grid above N 1024 of at most 256 threadgroups where that count puts fewer than 960
 simdgroups over the grid is starved: its simdgroups go to the most of 8, the unit count and
@@ -910,6 +917,7 @@ count, and within 0.03 of it with the 40-core launches on the same grids:
 | `q8_0` K 2816, N 8192 (256 threadgroups) | 2 | 8 | 0.96-0.99 |
 | `q4_0`, `q4_k`, `q5_0` at 9 units | 3 | 5 | 0.80-0.87 |
 | 20 to 100 units, K 2112 to 25600, 36 to 160 threadgroups | 4 to 6 | 7, 8 | 0.82-0.98 |
+| `q4_0` K 2304, `q4_k`, `q6_k`, `q8_0` K 2816, 218 to 248 threadgroups | 1 to 3 | 5 to 8 | 0.50-0.93 |
 
 `q8_0` with K split ran 0.98-1.01; at 40 cores, where K 12800 keeps one share, `q4_k`, `q6_k` and
 `q8_0` there ran 0.77-0.85 at 8. At 288 threadgroups `q4_k` at K 2304 ran 1.07-1.08x at 5 against
@@ -917,7 +925,7 @@ count, and within 0.03 of it with the 40-core launches on the same grids:
 
 On a GPU of more than 40 cores, a weight of K 8192 or more splits K in two where its grid holds
 more than 32 threadgroups and at most one a core, or at most 1.2 a core where K has 64 units or
-more, except `q8_0` at 80 threadgroups and K up to 12288. Threadgroup row j of a ceil(N / 32) by 2
+more (any unit count on `iq4_nl`), except `q8_0` at 80 threadgroups and K up to 12288. Threadgroup row j of a ceil(N / 32) by 2
 grid takes the j-th half of the units and stores float32 partials, and the split-K fold adds the
 halves in order and applies the output scale. The simdgroup count follows the rule above for the
 split grid. On an 80-core M5 Ultra at 2 to 8 rows (`benchmarks/bench_decode_parts.py`), against
@@ -927,7 +935,7 @@ the unsplit call:
 |---|---|
 | 48 to 80 (N 1536 to 2560) | `q4_k` 0.69-0.97 at K 8192 to 16384, `q8_0` 0.83-0.88 at N 1536, `iq4_nl` 0.87-0.93 at N 2560; `q8_0` at N 2560 1.01-1.04 at K 8192 and 12288, kept whole |
 | 88 and 96, 64 units and more | 0.92-0.95 (`q4_k` K 16384, `q8_0` K 8192 and 12288) |
-| 88 and 96, under 64 units | 1.00-1.12 (`q4_k` K 8192 and 12288); `iq4_nl` 0.98-1.00 |
+| 88 and 96, under 64 units | 1.00-1.12 (`q4_k` K 8192 and 12288), kept whole; `iq4_nl` 0.975-0.997 at N 3072, split |
 | 112 and 128 | 0.99-1.23 |
 | 32 and under (N 1024 and under, where nsg runs to 32) | 0.99-1.26 |
 
@@ -2103,7 +2111,9 @@ Tuning levers (defaults are right for normal use):
   The `iq2_xxs` GLU gathers keep the tuned target at 2 and 4 tokens and run 16 K-lanes in the
   grouped form at 8 while the grid stays under twice the scaled target, where the M5 Ultra measured
   the scaled pick 0.8-9.4% slower at 2, 0.7-0.8% slower at 4 and 0.7-5.0% slower at 8. The `iq1_m`
-  GLU gathers keep the tuned target at 2 tokens (the scaled pick 3.1-12.1% slower).
+  GLU gathers keep the tuned target at 2 tokens (the scaled pick 3.1-12.1% slower). At 2 tokens
+  only the gathers with no shared expert were timed, so a shared-expert gather keeps the scaled
+  pick there.
   Past 40 cores the routed gathers with no shared expert (gate and up in one codec, no bias) change
   the K-lane width at 1 to 3 tokens, at the K they were timed on. At 1 token the `q6_k`, `q8_0` and
   `q5_k` GLU gathers at K 1536 to 7168 and the `q6_k` score-mixed down at K 1536 to 2048 run 32
@@ -2123,7 +2133,8 @@ Tuning levers (defaults are right for normal use):
   On every GPU the `iq3_xxs` score-mixed down at 2 tokens and K 2048 to 5120 keeps 8 K-lanes, so it
   runs the slot-parallel kernel rather than the 16-lane dedupe form: on an 80-core M5 Ultra it took
   0.666-0.879 of the dedupe form's time at E 128 to 896 (every route distinct), and the same with
-  the 40-core launches. A forced `KQ_MOE_MIX_FORM` or `KQ_MOE_NX` keeps the pick.
+  the 40-core launches. A call that runs the loop form (no dedupe, a slot-parallel grid too large)
+  and a forced `KQ_MOE_MIX_FORM` or `KQ_MOE_NX` keep the pick.
 
 ## Recorded graphs
 
