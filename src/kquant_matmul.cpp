@@ -1978,9 +1978,10 @@ static int kq_rows_split(int N, int K, int units) {
 // lever, read live).
 //
 // Past the tuned core count, a weight of at least 176 threadgroups (N from
-// 5601) and at least 32 units that 4 divides takes 4, except where the rule
-// above takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2
-// to 8 rows, time against the rule above (its nsg in parentheses), for
+// 5601) and of units that 4 divides takes 4, from 16 units, or from 12 at
+// 256 threadgroups and more, except where the rule above takes 3 over at
+// most 384 threadgroups. On an 80-core M5 Ultra at 2 to 8 rows, time
+// against the rule above (its nsg in parentheses), for
 // q5_k, q8_0, q6_k and q4_k: N 16384 K 6144 (3) 0.79-0.81, 0.89-0.91,
 // 0.88 and 0.87-0.89; N 6144 K 16384 (8) 0.93-0.95, 0.89-0.91, 0.93-0.95
 // and 0.91-0.92. For q5_k and q8_0: N 6144 K 6144 and 12288 (6)
@@ -1991,7 +1992,18 @@ static int kq_rows_split(int N, int K, int units) {
 // 12288 (6) 0.95-0.97, at N 6144 K 6144 (6) 0.995 at 4 rows and 1.11 at 8.
 // N 12288 K 6144 keeps 3, where 4 ran 1.05-1.19x; N 5120 and under keep 8,
 // where 4 ran 1.18-1.61x on q5_k and q6_k.
-static int kq_rows_nsg(int N, int units) {
+//
+// A call that splits K (split > 1, N and units of the split grid) keeps the
+// 32-unit floor: under it, only unsplit calls were timed.
+//
+// Under 32 units, at 2, 4 and 6 rows on q8_0 (12 to 24 units) and at 4 and
+// 6 rows on q4_k (12 to 24) and q6_k (24), over N 6144 to 24576: 0.88-1.00
+// against nsg 2 and 3 at 512 and 768 threadgroups, 0.90-1.01 against 5 and
+// 6 at 256, and 0.93-1.00 against 5, 6 and 8 at 192 from 16 units. 12 units
+// at 192 threadgroups keep 6, where 4 ran 1.02-1.03x; N 12288 K 3072 keeps
+// 3, where 4 ran 1.02-1.04x; q4_k at N 16384 K 4096 (16 units, nsg 2) ran
+// 1.00-1.01x.
+static int kq_rows_nsg(int N, int units, int split = 1) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
   if (pinned > 0) {
     return std::max(1, std::min({pinned, units, 32}));
@@ -2011,7 +2023,8 @@ static int kq_rows_nsg(int N, int units) {
       best_d = dist;
     }
   }
-  if (gpu_core_count() > kq_tuned_cores && tgs >= 176 && units >= 32 &&
+  const int min_units = split > 1 ? 32 : tgs >= 256 ? 12 : 16;
+  if (gpu_core_count() > kq_tuned_cores && tgs >= 176 && units >= min_units &&
       units % 4 == 0 && !(best == 3 && tgs <= 384)) {
     return 4;
   }
@@ -2112,7 +2125,8 @@ void dense_rows(
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
   const int units = K / rk.unit;
   const int split = kq_rows_split(N, K, units);
-  const int nsg = pipes.fit(kq_rows_nsg(N * split, units / split), split);
+  const int nsg =
+      pipes.fit(kq_rows_nsg(N * split, units / split, split), split);
   auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);

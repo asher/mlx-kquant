@@ -884,12 +884,15 @@ both, from 2 to 16 rows, except `pq2_0` from 9 rows.
 The simdgroup count nsg is the divisor of the unit count nearest by ratio to 1280 / ceil(N / 32),
 at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipelines of both
 row classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
-count), a weight of at least 176 threadgroups and at least 32 units that 4 divides takes 4,
-except where the rule takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2 to 8
-rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 6144 to 16384
-(`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k` at N
-6144 K 6144, 1.11x at 8 rows (0.995x at 4). N 12288 at K 6144 keeps 3 (4 ran 1.05-1.19x), and
-N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and `q6_k`).
+count), a weight of at least 176 threadgroups whose units 4 divides takes 4 from 16 units, or
+from 12 at 256 threadgroups and more, except where the rule takes 3 over at most 384
+threadgroups. A call that splits K keeps a floor of 32 units of its share. On an 80-core M5
+Ultra at 2 to 8 rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K
+6144 to 16384 (`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss:
+`q6_k` at N 6144 K 6144, 1.11x at 8 rows (0.995x at 4). Under 32 units (`q8_0` at K 1536 to
+3072, `q4_k` at K 3072 to 6144, `q6_k` at K 3072) it ran 0.88-1.01x over N 6144 to 24576. N
+12288 at K 3072 and 6144 keeps 3 (4 ran 1.02-1.19x), 12 units at 192 threadgroups keep 6 (4 ran
+1.02-1.03x), and N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and `q6_k`).
 
 On a GPU of more than 40 cores, a weight of K 8192 or more whose grid holds fewer than two
 threadgroups a core splits K in two. Threadgroup row j of a ceil(N / 32) by 2 grid takes the j-th

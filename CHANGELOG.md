@@ -13,6 +13,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   weights of K 8192 or more, about 10% faster on an attention output projection of N 3072 K 16384.
 - On GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K kernel
   from K 3072 (was 4096), about 10% faster at N 16384 K 3072.
+- On GPUs with more than 40 cores, the verify-width row kernel is up to 12% faster on weights of N
+  6144 and up with K under 4096, or under 8192 on q4_k.
 
 ## [0.5.17]
 

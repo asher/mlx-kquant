@@ -207,8 +207,15 @@ OPS = {
     # so only the core-count term keeps the K split off there.
     "rows_q6_k_m4_n1024_k8192": (lambda: _qmm("q6_k", 4, 1024, 8192), False),
     "rows_q8_0_m8_n576_k6144": (lambda: _qmm("q8_0", 8, 576, 6144), False),
-    # The split-K rows kernel at 2 rows from K 3072 past 40 cores.
+    # Under 32 units: 24 units over 512 threadgroups take 4 past 40 cores,
+    # and the split-K rows kernel at 2 rows from K 3072.
     "rows_q8_0_m2_n16384_k3072": (lambda: _qmm("q8_0", 2, 16384, 3072), False),
+    "rows_q8_0_m4_n16384_k3072": (lambda: _qmm("q8_0", 4, 16384, 3072), False),
+    # 12 units over 192 threadgroups keep the rule's 6 at every count.
+    "rows_q8_0_m4_n6144_k1536": (lambda: _qmm("q8_0", 4, 6144, 1536), False),
+    # A K split keeps the 32-unit floor: 16 units a share over 192
+    # threadgroups keep 8.
+    "rows_q4_k_m4_n3072_k8192": (lambda: _qmm("q4_k", 4, 3072, 8192), False),
 }
 
 
@@ -676,6 +683,46 @@ PINS = {
             [
                 "kquant_q8_0_qmv_splitk_rows_bfloat16_t_gs_32_b_8_batch_0",
                 "groups 1x8192x1 by 32x8x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n16384_k3072": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3",
+                "groups 512x1x1 by 96x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4",
+                "groups 512x1x1 by 128x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n6144_k1536": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg6",
+                "groups 192x1x1 by 192x1x1",
+            ],
+        ],
+    },
+    "rows_q4_k_m4_n3072_k8192": {
+        "40": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 96x1x1 by 256x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg8_ks2",
+                "groups 96x2x1 by 256x1x1",
+            ],
+            [
+                "kquant_qmm_splitk_accum_bfloat16_t_pf32",
+                "threads 12288x1x1 by 256x1x1",
             ],
         ],
     },
