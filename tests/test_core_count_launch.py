@@ -213,6 +213,14 @@ OPS = {
     "rows_q8_0_m4_n16384_k3072": (lambda: _qmm("q8_0", 4, 16384, 3072), False),
     # 12 units over 192 threadgroups keep the rule's 6 at every count.
     "rows_q8_0_m4_n6144_k1536": (lambda: _qmm("q8_0", 4, 6144, 1536), False),
+    # Under 32 units 4 from 256 threadgroups: 12 units at 256 take it, 16
+    # units at 192 keep 8, and 20 units at 512 keep the rule's 2.
+    "rows_q8_0_m4_n8192_k1536": (lambda: _qmm("q8_0", 4, 8192, 1536), False),
+    "rows_q8_0_m4_n6144_k2048": (lambda: _qmm("q8_0", 4, 6144, 2048), False),
+    "rows_iq4_nl_m4_n16384_k5120": (
+        lambda: _qmm("iq4_nl", 4, 16384, 5120),
+        False,
+    ),
     # A K split keeps the 32-unit floor: 16 units a share over 192
     # threadgroups keep 8.
     "rows_q4_k_m4_n3072_k8192": (lambda: _qmm("q4_k", 4, 3072, 8192), False),
@@ -705,6 +713,36 @@ PINS = {
             [
                 "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg6",
                 "groups 192x1x1 by 192x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n8192_k1536": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg6",
+                "groups 256x1x1 by 192x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4",
+                "groups 256x1x1 by 128x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n6144_k2048": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 192x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_iq4_nl_m4_n16384_k5120": {
+        "40": [
+            [
+                "kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg2",
+                "groups 512x1x1 by 64x1x1",
             ],
         ],
     },
