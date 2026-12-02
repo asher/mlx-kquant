@@ -541,9 +541,9 @@ import numpy as np
 import mlx.core as mx
 import mlx_kquant as kq
 
-codec = sys.argv[1]
+codec, K = sys.argv[1], int(sys.argv[2])
 rng = np.random.default_rng(43)
-E, N, K = 24, 256, 512
+E, N = 24, 256
 w = mx.array((rng.standard_normal((E, N, K)) * 0.1).astype(np.float32))
 im = mx.ones((K,), dtype=mx.float32) if codec.startswith("iq") else None
 dw, _ = kq.quantize(w, codec, im)
@@ -552,7 +552,8 @@ mx.eval(dw)
 # routes over a small pool, so rows share most experts, past the dedupe and
 # grouped widths; rows that route one expert in several slots.
 cases = ((1, 16, E, True), (2, 16, E, True), (3, 16, 20, True),
-         (4, 16, 18, True), (4, 8, 3, False), (8, 8, 10, True))
+         (4, 16, 18, True), (4, 8, 3, False), (6, 8, 10, True),
+         (8, 8, 10, True))
 bad = []
 for T, S, pool, distinct in cases:
     if distinct:
@@ -588,29 +589,44 @@ print("RESULT " + json.dumps(bad))
 """
 
 
-@pytest.mark.parametrize("codec", ["q6_k", "q5_k", "q8_0", "iq3_xxs", "iq2_xxs"])
-def test_mix_ns_step_bit_identical(codec):
+_STEP_CODECS = ["q6_k", "q5_k", "q8_0", "iq3_xxs", "iq2_xxs"]
+
+
+# (codec, K, KQ_MOE_NX): K 512 pairs every lane's chunks; K 2816 leaves each
+# of 16 lanes an odd chunk count, so the sums end on one chunk; q8_0 at K
+# 1184 gives the lanes unequal chunk counts; iq3_xxs at K 2816 with the
+# width unset takes 16 lanes at 1 and 2 rows.
+@pytest.mark.parametrize(
+    ("codec", "k", "nx"),
+    [(c, 512, "8") for c in _STEP_CODECS]
+    + [(c, 2816, "16") for c in _STEP_CODECS]
+    + [("q8_0", 1184, "8"), ("q8_0", 1184, "16"), ("iq3_xxs", 2816, "")],
+)
+def test_mix_ns_step_bit_identical(codec, k, nx):
     """KQ_MOE_STEP, the chunks a lane of the score-mixed down decodes ahead,
     at 2 and at the codec's default against 1, on the loop and slot-parallel
     kernels and on the policy's pick (the grouped form from 5 rows), for the
     codecs that carry the step: identical bytes from 1 to 8 rows, with
     absent ids. The c32 step is off, so one row takes the chunk loop as
     well."""
+    env = {
+        "KQ_MOE_NX_LOG": "1",
+        "KQ_MOE_C32": "0",
+        "KQ_MOE_GROUP": "1",
+        "KQ_MOE_DEDUP": "1",
+        "KQ_MOE_MIX_FORM": "loop",
+    }
+    if nx:
+        env["KQ_MOE_NX"] = nx
     r = _run_child(
-        [sys.executable, "-c", _STEP_SNIPPET, codec],
-        {
-            "KQ_MOE_NX_LOG": "1",
-            "KQ_MOE_NX": "8",
-            "KQ_MOE_C32": "0",
-            "KQ_MOE_GROUP": "1",
-            "KQ_MOE_DEDUP": "1",
-            "KQ_MOE_MIX_FORM": "loop",
-        },
-        f"down step {codec}",
+        [sys.executable, "-c", _STEP_SNIPPET, codec, str(k)],
+        env,
+        f"down step {codec} K {k} nx {nx or 'unset'}",
     )
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")][-1]
     assert json.loads(line[len("RESULT ") :]) == [], line
-    for form in ("_gather_qmv_mix_ns_sp_", "_gather_qmv_mix_grp_"):
+    want = {"8": "_gather_qmv_mix_ns_sp_", "16": "_gather_qmv_mix_ns_nx16_"}
+    for form in (want.get(nx, "_gather_qmv_mix_ns_nx16_"), "_gather_qmv_mix_grp"):
         assert form in r.stderr, r.stderr
 
 
@@ -622,9 +638,9 @@ import numpy as np
 import mlx.core as mx
 import mlx_kquant as kq
 
-codec, up = sys.argv[1], sys.argv[2]
+codec, up, K = sys.argv[1], sys.argv[2], int(sys.argv[3])
 rng = np.random.default_rng(44)
-E, N, K, S = 24, 256, 512, 8
+E, N, S = 24, 256, 8
 def stack(c, seed):
     w = mx.array(
         (np.random.default_rng(seed).standard_normal((E, N, K)) * 0.1)
@@ -666,26 +682,196 @@ print("RESULT " + json.dumps(bad))
 """
 
 
-def test_glu_step_bit_identical():
+# (K, KQ_MOE_NX): K 512 at the width unset and at 16 lanes; K 2816 leaves
+# each of 16 lanes an odd chunk count; K 1184 gives the lanes unequal chunk
+# counts at 8 and at 16 lanes.
+@pytest.mark.parametrize(
+    ("k", "nx"), [(512, ""), (512, "16"), (2816, "16"), (1184, "8"), (1184, "16")]
+)
+def test_glu_step_bit_identical(k, nx):
     """KQ_MOE_GLU_STEP, gate and up chunks decoded two ahead in the routed
     GLU of q8_0 (the one codec that carries it), at 2 and at the default
     against 1: identical bytes from 1 to 8 rows on the plain, dedupe and
     grouped kernels, with silu and silu_limit, with absent ids."""
     codec, up = "q8_0", "q8_0"
+    env = {
+        "KQ_MOE_NX_LOG": "1",
+        "KQ_MOE_C32": "0",
+        "KQ_MOE_GROUP": "1",
+        "KQ_MOE_DEDUP": "1",
+    }
+    if nx:
+        env["KQ_MOE_NX"] = nx
     r = _run_child(
-        [sys.executable, "-c", _GLU_STEP_SNIPPET, codec, up],
-        {
-            "KQ_MOE_NX_LOG": "1",
-            "KQ_MOE_C32": "0",
-            "KQ_MOE_GROUP": "1",
-            "KQ_MOE_DEDUP": "1",
-        },
-        f"glu step {codec}/{up}",
+        [sys.executable, "-c", _GLU_STEP_SNIPPET, codec, up, str(k)],
+        env,
+        f"glu step {codec}/{up} K {k} nx {nx or 'unset'}",
     )
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")][-1]
     assert json.loads(line[len("RESULT ") :]) == [], line
     for form in ("_moe_glu_gather_dd_", "_moe_glu_gather_shexp_grp_"):
         assert form in r.stderr, r.stderr
+    if k != 512 or nx == "16":
+        # The plain kernel at one row is the Ext one, which carries the step.
+        assert "kq_q8_0_ext_moe_glu_gather_silu" in r.stderr, r.stderr
+
+
+_NOSTEP_SNIPPET = r"""
+import json
+import os
+import sys
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+rng = np.random.default_rng(45)
+E, N, K, S = 24, 256, 512, 8
+stacks = {}
+def stack(c):
+    if c not in stacks:
+        w = mx.array((rng.standard_normal((E, N, K)) * 0.1).astype(np.float32))
+        im = mx.ones((K,), dtype=mx.float32) if c.startswith("iq") else None
+        stacks[c] = kq.quantize(w, c, im)[0]
+        mx.eval(stacks[c])
+    return stacks[c]
+def traced(fn):
+    mx.eval(fn())
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    y = fn()
+    mx.async_eval(y)
+    lines = kq.encoder_trace_end()
+    mx.eval(y)
+    return [ln[4:] for ln in lines if ln.startswith("pso kq_")]
+out = {}
+for name, op, codec, T, nx, lever in json.loads(sys.argv[1]):
+    os.environ["KQ_MOE_NX"] = nx
+    w = stack(codec)
+    ids = np.stack([rng.choice(E, S, False) for _ in range(T)])
+    ids = mx.array(ids.astype(np.uint32))
+    if op == "down":
+        h = mx.array((rng.standard_normal((T, S, K)) * 0.05).astype(np.float16))
+        sc = mx.array(rng.uniform(0.05, 0.9, size=(T, S)).astype(np.float32))
+        fn = lambda: kq.gather_qmv_mix_ns_kq(h, w, codec, ids, sc)
+    else:
+        x = mx.array((rng.standard_normal((T, K)) * 0.5).astype(np.float16))
+        fn = lambda: kq.moe_glu_gather_kq(
+            x, w, w, codec, ids, act="silu", up_kquant_type=codec)
+    for setting in ("", "2"):
+        os.environ[lever] = setting
+        out[f"{name} {setting or 'unset'}"] = traced(fn)
+    os.environ[lever] = ""
+print("RESULT " + json.dumps(out))
+"""
+
+
+# name: (op, codec, rows, KQ_MOE_NX, the gather's pipeline unset, pinned to
+# 2). Kernels that do not compile the step (q4_k; the tuned 8-lane q8_0
+# GLU; the q6_k GLU) and rows past the timed counts fetch the step-1
+# pipeline, unset and pinned alike; the step kernels at a timed row count
+# fetch the step-2 one.
+_NOSTEP_CASES = {
+    "down q4_k 2 rows": (
+        "down",
+        "q4_k",
+        2,
+        "8",
+        "kq_q4_k_gather_qmv_mix_ns_float16_t",
+        "kq_q4_k_gather_qmv_mix_ns_float16_t",
+    ),
+    "down q6_k 2 rows": (
+        "down",
+        "q6_k",
+        2,
+        "8",
+        "kq_q6_k_gather_qmv_mix_ns_float16_t_st2",
+        "kq_q6_k_gather_qmv_mix_ns_float16_t_st2",
+    ),
+    "down q6_k 5 rows": (
+        "down",
+        "q6_k",
+        5,
+        "8",
+        "kq_q6_k_gather_qmv_mix_ns_float16_t",
+        "kq_q6_k_gather_qmv_mix_ns_float16_t_st2",
+    ),
+    "down iq3_xxs 1 row": (
+        "down",
+        "iq3_xxs",
+        1,
+        "8",
+        "kq_iq3_xxs_gather_qmv_mix_ns_float16_t",
+        "kq_iq3_xxs_gather_qmv_mix_ns_float16_t_st2",
+    ),
+    "glu q8_0 8 lanes": (
+        "glu",
+        "q8_0",
+        1,
+        "8",
+        "kq_q8_0_moe_glu_gather_silu_float16_t",
+        "kq_q8_0_moe_glu_gather_silu_float16_t",
+    ),
+    "glu q6_k 16 lanes": (
+        "glu",
+        "q6_k",
+        1,
+        "16",
+        "kq_q6_k_ext_moe_glu_gather_silu_nx16_float16_t",
+        "kq_q6_k_ext_moe_glu_gather_silu_nx16_float16_t",
+    ),
+    "glu q8_0 16 lanes": (
+        "glu",
+        "q8_0",
+        1,
+        "16",
+        "kq_q8_0_ext_moe_glu_gather_silu_nx16_float16_t_st2",
+        "kq_q8_0_ext_moe_glu_gather_silu_nx16_float16_t_st2",
+    ),
+    "glu q8_0 5 rows": (
+        "glu",
+        "q8_0",
+        5,
+        "16",
+        "kq_q8_0_ext_moe_glu_gather_dd_silu_nx16_float16_t",
+        "kq_q8_0_ext_moe_glu_gather_dd_silu_nx16_float16_t_st2",
+    ),
+}
+
+
+def test_step_only_on_kernels_that_compile_it():
+    """A kernel that does not compile the decode-ahead step, or a row count
+    past the timed ones, fetches the step-1 pipeline with the step levers
+    unset and with them pinned to 2, so no pipeline is built with a step it
+    ignores. The step kernels at a timed row count fetch the step-2 one."""
+    cases = [
+        [
+            name,
+            op,
+            codec,
+            rows,
+            nx,
+            "KQ_MOE_STEP" if op == "down" else "KQ_MOE_GLU_STEP",
+        ]
+        for name, (op, codec, rows, nx, _, _) in _NOSTEP_CASES.items()
+    ]
+    r = _run_child(
+        [sys.executable, "-c", _NOSTEP_SNIPPET, json.dumps(cases)],
+        {
+            "KQ_MOE_NX": "8",
+            "KQ_MOE_C32": "0",
+            "KQ_MOE_GROUP": "0",
+            "KQ_MOE_DEDUP": "1",
+            "KQ_MOE_MIX_FORM": "loop",
+            "KQ_MOE_STEP": "",
+            "KQ_MOE_GLU_STEP": "",
+        },
+        "step pipelines",
+    )
+    line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")][-1]
+    got = json.loads(line[len("RESULT ") :])
+    for name, (_, _, _, _, unset, pinned) in _NOSTEP_CASES.items():
+        assert got[f"{name} unset"] == [unset], (name, got[f"{name} unset"])
+        assert got[f"{name} 2"] == [pinned], (name, got[f"{name} 2"])
 
 
 _SP_COVER_SNIPPET = r"""

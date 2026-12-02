@@ -1152,10 +1152,12 @@ constant bool kq_ext_step =
 // The codecs that carry the step: in the down sums the ones the host turns
 // it on for (q6_k, q5_k, q8_0, iq3_xxs, iq2_xxs), in the GLU sums q8_0.
 // The row helpers below take it only under their Step argument, which only
-// the kernels the host can give the constant pass: the slot-parallel, loop
-// and grouped score-mixed downs and the plain and dedupe GLU. Every other
-// kernel and codec compiles the one-chunk loop alone and ignores the
-// constant, which keeps the metallib small.
+// the kernels the host can give the constant pass: the slot-parallel and
+// loop score-mixed downs, the grouped one where the shared codec is the
+// routed one (the call with no shared expert), and the plain and dedupe
+// GLU. Every other kernel and codec compiles the one-chunk loop alone and
+// ignores the constant, which keeps the metallib small. The host
+// (kq_moe_step, kq_moe_glu_step) asks a step only of these kernels.
 template <typename Codec>
 struct KqExtStep {
   MLX_MTL_CONST bool down = false;
@@ -1363,12 +1365,7 @@ METAL_FUNC float kq_ext_row_partial(
 
 // Piece q of SP of weight row `row`: its blocks [q nb / SP, (q + 1) nb / SP).
 // At SP 1 the one piece is kq_ext_row_partial.
-template <
-    typename T,
-    typename Codec,
-    int NX,
-    bool C32 = false,
-    bool Step = false>
+template <typename T, typename Codec, int NX, bool C32 = false>
 METAL_FUNC float kq_ext_piece_partial(
     const device uint8_t* w,
     const device T* x,
@@ -1381,7 +1378,7 @@ METAL_FUNC float kq_ext_piece_partial(
   const int nb = K / Codec::superblock;
   const int b0 = q * nb / SP;
   const int b1 = (q + 1) * nb / SP;
-  return kq_ext_span_partial<T, Codec, NX, C32, Step>(
+  return kq_ext_span_partial<T, Codec, NX, C32>(
       w + (row * nb + b0) * Codec::block_bytes,
       x + b0 * Codec::superblock,
       (b1 - b0) * Codec::superblock,
@@ -2343,7 +2340,7 @@ METAL_FUNC float2 kq_ext_row_partial_pair(
 }
 
 // kq_ext_piece_partial for two activation rows.
-template <typename T, typename Codec, int NX, bool Step = false>
+template <typename T, typename Codec, int NX>
 METAL_FUNC float2 kq_ext_piece_partial_pair(
     const device uint8_t* w,
     const device T* x0,
@@ -2357,7 +2354,7 @@ METAL_FUNC float2 kq_ext_piece_partial_pair(
   const int nb = K / Codec::superblock;
   const int b0 = q * nb / SP;
   const int b1 = (q + 1) * nb / SP;
-  return kq_ext_span_partial_pair<T, Codec, NX, Step>(
+  return kq_ext_span_partial_pair<T, Codec, NX>(
       w + (row * nb + b0) * Codec::block_bytes,
       x0 + b0 * Codec::superblock,
       x1 + b0 * Codec::superblock,
@@ -3335,7 +3332,11 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
         const int4 m = int4(mem[q0], mem[q0 + 1], mem[q0 + 2], mem[q0 + 3]);
         const int4 r = m / n_route;
         mp = r * S + (m - r * n_route);
-        acc = kq_ext_row_partial_grp<T, Codec, NX, true>(
+        acc = kq_ext_row_partial_grp<
+            T,
+            Codec,
+            NX,
+            metal::is_same_v<Codec, SCodec>>(
             w, h, mp * K, qc, (int64_t)expert * N + out_row, K, tx, kq_luts);
       }
       for (int i = 0; i < qc; ++i) {

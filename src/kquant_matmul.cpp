@@ -2051,14 +2051,15 @@ struct KqRowsPipes {
   }
 
   // The device's thread limit bounds nsg. Both row classes take the nsg
-  // that fits both of their pipelines, so the sum order, and with it a
-  // row's bits, stays the same on either side of 8 rows. Cached per kernel
-  // and requested nsg.
-  int fit(int nsg) const {
+  // that fits both of their pipelines at the call's K split, so the sum
+  // order, and with it a row's bits, stays the same on either side of 8
+  // rows. Cached per kernel, requested nsg and split.
+  int fit(int nsg, int split = 1) const {
     static std::mutex fit_mu;
     static std::unordered_map<std::string, int> fits;
     const std::string key = kname + (x16 ? "_x16_" : "_x8_") +
-        std::to_string(nsg) + "_" + std::to_string(os ? os.mode : -1);
+        std::to_string(nsg) + "_" + std::to_string(os ? os.mode : -1) + "_ks" +
+        std::to_string(split);
     std::lock_guard<std::mutex> lk(fit_mu);
     auto it = fits.find(key);
     if (it != fits.end()) {
@@ -2067,9 +2068,9 @@ struct KqRowsPipes {
     while (nsg > 1) {
       const int lim = std::min(
           static_cast<int>(
-              get(false, nsg).first->maxTotalThreadsPerThreadgroup()),
+              get(false, nsg, 1, split).first->maxTotalThreadsPerThreadgroup()),
           static_cast<int>(
-              get(true, nsg).first->maxTotalThreadsPerThreadgroup()));
+              get(true, nsg, 1, split).first->maxTotalThreadsPerThreadgroup()));
       if (lim >= 32 * nsg) {
         break;
       }
@@ -2109,7 +2110,7 @@ void dense_rows(
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
   const int units = K / rk.unit;
   const int split = kq_rows_split(N, K, units);
-  const int nsg = pipes.fit(kq_rows_nsg(N * split, units / split));
+  const int nsg = pipes.fit(kq_rows_nsg(N * split, units / split), split);
   auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);

@@ -203,6 +203,9 @@ OPS = {
     "rows_q5_k_m8_n5120_k17408": (lambda: _qmm("q5_k", 8, 5120, 17408), False),
     "rows_q8_0_m4_n576_k6144": (lambda: _qmm("q8_0", 4, 576, 6144), False),
     "rows_q8_0_m4_n3072_k16384": (lambda: _qmm("q8_0", 4, 3072, 16384), False),
+    # 32 threadgroups of 32 rows: under 2 a core at 40 and 20 cores as well,
+    # so only the core-count term keeps the K split off there.
+    "rows_q6_k_m4_n1024_k8192": (lambda: _qmm("q6_k", 4, 1024, 8192), False),
     "rows_q8_0_m8_n576_k6144": (lambda: _qmm("q8_0", 8, 576, 6144), False),
 }
 
@@ -631,6 +634,24 @@ PINS = {
             [
                 "kquant_qmm_splitk_accum_bfloat16_t_pf32",
                 "threads 12288x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q6_k_m4_n1024_k8192": {
+        "40": [
+            [
+                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg32",
+                "groups 32x1x1 by 1024x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8_ks2",
+                "groups 32x2x1 by 256x1x1",
+            ],
+            [
+                "kquant_qmm_splitk_accum_bfloat16_t_pf32",
+                "threads 4096x1x1 by 256x1x1",
             ],
         ],
     },

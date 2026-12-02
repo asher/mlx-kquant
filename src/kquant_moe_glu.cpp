@@ -516,14 +516,16 @@ inline void kq_moe_bind_scales(
 
 // Chunks a lane of a gather decodes ahead of its sums (function constant
 // 400 of the Ext row helpers): 1, or 2, which issues two chunks' loads
-// before their products. The bits do not depend on it. KQ_MOE_STEP=<n>
-// pins it for the slot-parallel, loop and grouped downs with no shared
-// expert and KQ_MOE_GLU_STEP=<n> for the plain and dedupe GLU, 1 for off
-// (levers, read per call). Unset, the codecs and forms below take 2. Only
-// the codecs of KqExtStep (the down codecs below, and q8_0 in the GLU)
-// compile the step; the rest run 1 at any setting. On an 80-core M5 Ultra
-// at the Hy4-flash expert shapes (512 of 1536 x 1536, top 16), us at 1 and
-// 2 a call:
+// before their products. The bits do not depend on it. Only the kernels
+// that compile the step take 2 (KqExtStep in kq_moe_glu_kq.h): the
+// slot-parallel, loop and grouped Ext downs with no shared expert on q6_k,
+// q5_k, q8_0, iq3_xxs and iq2_xxs, and the plain and dedupe Ext GLU of
+// q8_0 on one codec. Every other kernel takes 1 at any setting, so no
+// pipeline is built with a step it ignores. On those kernels
+// KQ_MOE_STEP=<n> pins it for the downs and KQ_MOE_GLU_STEP=<n> for the
+// GLU, 1 for off (levers, read per call). Unset, 2 runs at the row counts
+// timed faster on an 80-core M5 Ultra at the Hy4-flash expert shapes (512
+// of 1536 x 1536, top 16), us at 1 and 2 a call:
 //   slot-parallel and loop down: q6_k at 1 to 4 rows 37.1 35.2, 56.8 54.3,
 //     87.2 79.0, 108.2 99.2; iq3_xxs at 2 to 4 rows 40.6 36.6, 59.2 52.7,
 //     72.0 64.5; iq2_xxs 34.2 32.7, 49.0 48.6, 60.4 59.6; q5_k at 1 and 2
@@ -532,32 +534,52 @@ inline void kq_moe_bind_scales(
 //   grouped down at 5 and 6 rows: q5_k 101.8 99.6, 121.4 119.9; q8_0 132.6
 //     131.0, 161.4 160.1; iq3_xxs 78.9 78.0, 91.8 90.8; iq2_xxs 78.2 77.8,
 //     91.4 89.7; q6_k 108.6 114.8, 121.0 130.4.
-//   GLU, plain and dedupe forms: q8_0 at 1 to 4 rows 74.6 73.8, 126.2
-//     122.8, 179.1 174.7, 222.8 220.0; q6_k, q5_k, iq3_xxs and iq2_xxs
-//     flat or slower. The grouped GLU was slower at 2 on every codec, and
-//     takes 1.
-// Step 4 ran slower than 2 on every codec. The qf kernels and the c32 and
-// c64 steps have no decode-ahead form.
+//   GLU, plain (16 K-lanes) and dedupe forms: q8_0 at 1 to 4 rows 74.6
+//     73.8, 126.2 122.8, 179.1 174.7, 222.8 220.0; q6_k, q5_k, iq3_xxs and
+//     iq2_xxs flat or slower. The grouped GLU was slower at 2 on every
+//     codec, and has no step.
+// Other row counts were not timed and take 1. Step 4 ran slower than 2 on
+// every codec. The qf kernels and the c32 and c64 steps have no
+// decode-ahead form.
+inline bool kq_moe_step_codec(const std::string& t) {
+  return t == "q6_k" || t == "q5_k" || t == "q8_0" || t == "iq3_xxs" ||
+      t == "iq2_xxs";
+}
+
 enum KqStepForm { KQ_STEP_ROWS, KQ_STEP_GRP };
 
+// The step of a score-mixed down with no shared expert on the Ext kernels
+// of codec t: the slot-parallel and loop kernels other than c32
+// (KQ_STEP_ROWS) or the grouped Ext kernel (KQ_STEP_GRP).
 inline int kq_moe_step(const std::string& t, int T, KqStepForm form) {
+  if (!kq_moe_step_codec(t)) {
+    return 1;
+  }
   const int pinned = kq_env_lever_from("KQ_MOE_STEP", 0, 1);
   if (pinned > 0) {
     return pinned >= 2 ? 2 : 1;
   }
-  const bool iq = t == "iq3_xxs" || t == "iq2_xxs";
-  if (form == KQ_STEP_ROWS) {
-    return t == "q6_k" || iq || (t == "q5_k" && T <= 2) ? 2 : 1;
+  if (form == KQ_STEP_GRP) {
+    return t != "q6_k" && T >= 5 && T <= 6 ? 2 : 1;
   }
-  return t == "q5_k" || t == "q8_0" || iq ? 2 : 1;
+  const bool iq = t == "iq3_xxs" || t == "iq2_xxs";
+  const bool on = (t == "q6_k" && T <= 4) || (iq && T >= 2 && T <= 4) ||
+      (t == "q5_k" && T <= 2);
+  return on ? 2 : 1;
 }
 
-inline int kq_moe_glu_step(const std::string& kt) {
+// The step of the plain and dedupe GLU on kernel stem `stem` (the Ext,
+// non-half, non-c32, unbiased kernels): only "q8_0_ext" compiles it; the
+// tuned q8_0 kernel and a split pair do not.
+inline int kq_moe_glu_step(const std::string& stem, int T) {
+  if (stem != "q8_0_ext") {
+    return 1;
+  }
   const int pinned = kq_env_lever_from("KQ_MOE_GLU_STEP", 0, 1);
   if (pinned > 0) {
     return pinned >= 2 ? 2 : 1;
   }
-  return kt == "q8_0" ? 2 : 1;
+  return T <= 4 ? 2 : 1;
 }
 
 // kname's pipeline at decode-ahead step `step` under the output scale bits
@@ -603,10 +625,8 @@ inline void kq_gather_qmv_pair_gpu(
     int NS,
     int SP,
     const std::vector<mx::array>& inputs,
-    int os_bits,
-    int step = 1) {
-  auto kernel =
-      kq_get_kernel_step(d, kname, os_bits, step, kq_moe_nx_setting());
+    int os_bits) {
+  auto kernel = kq_get_kernel_os(d, kname, os_bits, kq_moe_nx_setting());
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -1482,7 +1502,7 @@ void KQuantMoEGLUKQ::eval_gpu(
             d,
             kname,
             out_scale_bits_,
-            kq_moe_glu_step(kt),
+            kq_moe_glu_step(stem, T),
             kq_moe_nx_setting());
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);

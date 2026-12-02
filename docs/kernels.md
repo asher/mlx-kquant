@@ -1528,16 +1528,17 @@ two 2-byte loads, and in that form the gate/up gather took 4.1% longer, in all 2
 A lane of the Ext gathers can issue the loads of two 16-weight chunks before their products
 (function constant 400), which keeps more weight reads in flight. Each sum still adds its chunks
 in order, so the output is the same bit for bit. Only `q6_k`, `q5_k`, `q8_0`, `iq3_xxs` and
-`iq2_xxs` compile the step in their down sums, and only `q8_0` in its GLU sums; the qf kernels and
-the c32 and c64 steps have none. The host takes it on every GPU where it ran faster on an 80-core
-M5 Ultra at Hy4-flash expert shapes (512 experts of 1536 by 1536, top 16), timed by
-`benchmarks/bench_decode_parts.py`:
+`iq2_xxs` compile the step in their down sums, and only `q8_0` in its GLU sums; the qf kernels, the
+tuned 8-lane `q8_0` GLU and the c32 and c64 steps have none. The host takes it on every GPU, only
+at the forms and row counts where it ran faster on an 80-core M5 Ultra at Hy4-flash expert shapes
+(512 experts of 1536 by 1536, top 16), timed by `benchmarks/bench_decode_parts.py`. Other row
+counts were not timed and take one chunk:
 
 - The slot-parallel and loop score-mixed downs with no shared expert: `q6_k` at 1 to 4 rows (37.1
-  to 35.2 us a call at 1 row, 108.2 to 99.2 at 4), `iq3_xxs` and `iq2_xxs` from 2 rows (`iq3_xxs`
-  40.6 to 36.6 at 2 rows, 72.0 to 64.5 at 4; `iq2_xxs` 34.2 to 32.7 at 2), and `q5_k` at 1 and 2
-  rows (36.5 to 35.0, 55.5 to 53.4). `q5_k` from 3 rows and `q8_0` ran 1.6 to 2.6% slower and
-  keep one chunk.
+  to 35.2 us a call at 1 row, 108.2 to 99.2 at 4), `iq3_xxs` and `iq2_xxs` at 2 to 4 rows
+  (`iq3_xxs` 40.6 to 36.6 at 2 rows, 72.0 to 64.5 at 4; `iq2_xxs` 34.2 to 32.7 at 2), and `q5_k` at
+  1 and 2 rows (36.5 to 35.0, 55.5 to 53.4). `q5_k` from 3 rows and `q8_0` ran 1.6 to 2.6% slower
+  and keep one chunk.
 - The grouped score-mixed down with no shared expert: `q5_k`, `q8_0`, `iq3_xxs` and `iq2_xxs`, 0.6
   to 2.2% less time at 5 and 6 rows. `q6_k` ran 6 to 8% slower and keeps one chunk.
 - The plain and dedupe GLU of `q8_0`: 1.0 to 2.7% less time at 1 to 4 rows (126.2 to 122.8 us at

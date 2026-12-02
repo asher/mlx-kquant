@@ -374,7 +374,8 @@ All optional; the defaults are right for normal use.
 - `KQ_MOE_STEP=1`, `KQ_MOE_GLU_STEP=1` - on Metal, decode one 16-weight chunk at a time in the
   fused MoE score-mixed downs and in the GLU, instead of issuing two chunks' loads ahead of their
   products where that ran faster (q6_k, q5_k, q8_0, iq3_xxs and iq2_xxs downs, the q8_0 GLU). `2`
-  takes two on every form of those codecs. Read per call. Outputs are bit-identical either way.
+  takes two on each of those forms whose codec compiles the step. Read per call. Outputs are
+  bit-identical either way.
   See [kernels.md](docs/kernels.md#two-chunks-ahead). A/B lever.
 - `KQ_QMV_C32` - on Metal, the same 32-weight step for the one-row `quantized_matmul` of a grid
   codec, on by default on M5 and later GPUs. `0` restores the per-row kernels, `1` runs it on any
