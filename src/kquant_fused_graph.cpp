@@ -2730,7 +2730,8 @@ FusedBindingInfo fused_binding_info(const FusedBinding& b) {
   info.blob_bytes = b.blob.size();
   info.scratch_bytes = b.prog->scratch_bytes;
   {
-    // A completion handler frees pool buffers on another thread.
+    // Under the pool's lock like every read of its fields, though no
+    // program leaves a binding's own pool, so its bytes stay as assigned.
     std::lock_guard<std::mutex> lk(b.pool->mtx);
     info.pool_bytes = b.pool->bytes;
   }
