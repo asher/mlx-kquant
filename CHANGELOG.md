@@ -8,9 +8,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - MoE layers with no shared expert run faster at up to 6 rows on q6_k, q5_k, q8_0, iq3_xxs and
-  iq2_xxs experts: their down gathers, and the q8_0 GLU, load two weight chunks ahead, same output.
-- On M5 GPUs with more than 40 cores, `quantized_matmul` at verify widths splits K in two on most
-  weights of N 1025 to 3072 and K 8192 or more, up to 31% faster (M5 Ultra).
+  iq2_xxs experts, same output: down gathers and the q8_0 GLU load two chunks ahead (M5 Ultra).
+- On M5 GPUs with more than 40 cores, verify-width `quantized_matmul` splits K in two on q4_k,
+  q5_k, q6_k, q8_0, q4_0 and iq4_nl at N 1505-3072 and K 8192 or more, up to 31% faster (M5 Ultra).
 - On M5 GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K
   kernel from K 3072 (was 4096), about 10% faster at N 16384 K 3072 (M5 Ultra).
 - On M5 GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12
@@ -18,13 +18,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their expert gathers 2-5% faster at 1 to 3 rows, iq2_xxs up to 18% (M5 Ultra).
 - MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2
-  rows (M5 Ultra).
+  rows (M5 Ultra, also `KQ_GPU_CORES=40`).
 - On M5 GPUs, `quantized_matmul` at verify widths runs up to 3.5x faster where few K steps meet a
   small grid (N 1025 to 8192), as q4_k, q6_k, q8_0 at K 2816 (M5 Ultra, also `KQ_GPU_CORES=40`).
 - On GPUs of 40 cores or fewer too, the per-head q8_0 query projections of an absorbed MLA take the
   one-read row kernel at 2 to 8 rows, up to 4.8x faster (M5 Ultra under `KQ_GPU_CORES=40`).
 - On M5 GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows takes the row kernel
-  at N 961-1024 (K under 4096 at 3 rows), 5-34% faster, to 17% at 5-6 rows on N 512-960 (M5 Ultra).
+  on parts of N 512-1024 (most at N 992-1024 and 5-6 rows), up to 34% faster (M5 Ultra).
 - MoE layers with q6_k, iq2_xxs or iq1_m experts and no shared expert run their GLU gather up to 14%
   faster at 2 and 3 rows (M5 Ultra, also `KQ_GPU_CORES=40`; K 1536-4096 q6_k, 1536-2560 others).
 - On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts and no shared expert
