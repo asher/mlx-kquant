@@ -7,6 +7,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- `moe_router_topk` runs faster at every top k, same output: 4.0-5.8 us less a call at 512 experts
+  and top 16 (about 10 to 5.5 us), 0.8-2.9 us less at top 6 to 10, 0.3-0.5 us at top 4 (M5 Ultra).
 - MoE layers with no shared expert run faster at up to 6 rows on q6_k, q5_k, q8_0, iq3_xxs and
   iq2_xxs experts, same output: down gathers and the q8_0 GLU load two chunks ahead (M5 Ultra).
 - On M5 GPUs with more than 40 cores, verify-width `quantized_matmul` on q4_k, q5_k, q6_k, q8_0,

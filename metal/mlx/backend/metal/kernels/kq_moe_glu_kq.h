@@ -3443,6 +3443,44 @@ template <typename T>
 // ---------------------------------------------------------------------------
 #define KQ_ROUTER_MAX_E 1024
 #define KQ_ROUTER_MAX_R 16
+// Up to this R each simdgroup lists its own top R; past it a row lists
+// the entries over a bound.
+#define KQ_ROUTER_LIST_R 4
+// Largest J (see the kernel) a row bounds its list at; past it every
+// candidate is listed.
+#define KQ_ROUTER_BOUND_J 2
+
+// Ranks list entry i of the router's list (nb float4s of ranking values
+// and experts) and, when it is in the top R, puts it in its slot.
+METAL_FUNC void kq_router_rank(
+    const threadgroup float4* dv,
+    const threadgroup uint4* di,
+    const threadgroup float* dp,
+    int nb,
+    int i,
+    int R,
+    uint tid,
+    device uint32_t* indices,
+    threadgroup float* win_v,
+    threadgroup uint* win_i) {
+  const float4 cv4 = float4(reinterpret_cast<const threadgroup float*>(dv)[i]);
+  const uint ci = reinterpret_cast<const threadgroup uint*>(di)[i];
+  const uint4 ci4 = uint4(ci);
+  uint4 acc = uint4(0);
+  for (int b = 0; b < nb; b++) {
+    const uint4 gt = select(uint4(0), uint4(1), dv[b] > cv4);
+    const uint4 eq = select(uint4(0), uint4(1), dv[b] == cv4);
+    const uint4 lo = select(uint4(0), uint4(1), di[b] < ci4);
+    acc += gt | (eq & lo);
+  }
+  const uint rank = acc.x + acc.y + acc.z + acc.w;
+  if (rank < uint(R)) {
+    indices[(int64_t)tid * R + rank] = ci;
+    // Emitted score is the unbiased one.
+    win_v[rank] = dp[i];
+    win_i[rank] = ci;
+  }
+}
 
 template <typename T>
 [[kernel]] void kq_moe_router_topk(
@@ -3470,10 +3508,15 @@ template <typename T>
   constexpr uint NONE = 0xffffffffu;
   threadgroup float red_m[NSG];
   threadgroup float red_s[NSG];
-  // Each simdgroup's own top R, in order: ranking value, expert, score.
-  threadgroup float cand_v[NSG * KQ_ROUTER_MAX_R];
-  threadgroup uint cand_i[NSG * KQ_ROUTER_MAX_R];
-  threadgroup float cand_p[NSG * KQ_ROUTER_MAX_R];
+  // The list (ranking value, expert, score): each simdgroup's top R in
+  // turn, or the entries over the row's bound, with each simdgroup's bound,
+  // the list's length and the bits of the entries at the bound.
+  threadgroup float sg_t[NSG];
+  threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];
+  threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];
+  threadgroup float mem_p[KQ_ROUTER_MAX_E];
+  threadgroup atomic_uint n_mem;
+  threadgroup uint eqm[KQ_ROUTER_MAX_E / 32];
   threadgroup float win_v[KQ_ROUTER_MAX_R];
   threadgroup uint win_i[KQ_ROUTER_MAX_R];
 
@@ -3542,81 +3585,167 @@ template <typename T>
   }
 
   // The order is: candidates by value, the lower expert first on a tie,
-  // then the entries that are not candidates by expert. An expert in the
-  // row's top R is in its simdgroup's top R, so each simdgroup lists its
-  // own top R with simd reductions and no barrier.
-  uint taken = 0;
-  for (int r = 0; r < R; r++) {
-    float bv = -INFINITY;
-    uint bi = NONE;
-    uint fi = NONE;
-    for (int k = 0, e = lid; e < E; k++, e += NT) {
-      if ((taken >> k) & 1u) {
-        continue;
+  // then the entries that are not candidates by expert. The slot of a
+  // listed entry is how many listed entries come before it.
+  threadgroup float* mem_v = reinterpret_cast<threadgroup float*>(mem_v4);
+  threadgroup uint* mem_i = reinterpret_cast<threadgroup uint*>(mem_i4);
+  if (R <= KQ_ROUTER_LIST_R) {
+    // An expert in the row's top R is in its simdgroup's top R, so each
+    // simdgroup lists its own top R with simd reductions and no barrier.
+    uint taken = 0;
+    for (int r = 0; r < R; r++) {
+      float bv = -INFINITY;
+      uint bi = NONE;
+      uint fi = NONE;
+      for (int k = 0, e = lid; e < E; k++, e += NT) {
+        if ((taken >> k) & 1u) {
+          continue;
+        }
+        const float v = kv[k];
+        if (as_type<uint>(v) == NEG_INF) {
+          fi = metal::min(fi, uint(e));
+        } else if (bi == NONE || v > bv || (v == bv && uint(e) < bi)) {
+          bv = v;
+          bi = uint(e);
+        }
       }
-      const float v = kv[k];
-      if (as_type<uint>(v) == NEG_INF) {
-        fi = metal::min(fi, uint(e));
-      } else if (bi == NONE || v > bv || (v == bv && uint(e) < bi)) {
-        bv = v;
-        bi = uint(e);
+      const float sv = simd_max(bv);
+      uint wi = simd_min((bi != NONE && bv == sv) ? bi : NONE);
+      float wv = sv;
+      if (wi == NONE) {
+        wi = simd_min(fi);
+        wv = as_type<float>(NEG_INF);
+      }
+      const int c = int(simd_gid) * R + r;
+      if (wi == NONE) {
+        if (simd_lid == 0) {
+          mem_v[c] = wv;
+          mem_i[c] = NONE;
+          mem_p[c] = 0.0f;
+        }
+      } else if (wi % uint(NT) == lid) {
+        const uint k = wi / uint(NT);
+        taken |= 1u << k;
+        mem_v[c] = wv;
+        mem_i[c] = wi;
+        mem_p[c] = pl[k];
       }
     }
-    const float sv = simd_max(bv);
-    uint wi = simd_min((bi != NONE && bv == sv) ? bi : NONE);
-    float wv = sv;
-    if (wi == NONE) {
-      wi = simd_min(fi);
-      wv = as_type<float>(NEG_INF);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // One thread per list entry, one barrier for any R.
+    const int NC = NSG * R;
+    if (int(lid) < NC && mem_i[lid] != NONE) {
+      kq_router_rank(
+          mem_v4, mem_i4, mem_p, NC / 4, lid, R, tid, indices, win_v, win_i);
     }
-    const int c = int(simd_gid) * R + r;
-    if (wi == NONE) {
+  } else {
+    // A bound t with at least R entries at or above it holds the row's top
+    // R: each of the S simdgroups with experts finds the J-th best ranking
+    // value of its own (J = ceil(R / S)) and t is the least of those.
+    // Entries over t are listed and each ranks itself among them; the
+    // entries at t follow by expert. Rows of all one value or of no
+    // candidates have nothing over t.
+    constexpr uint WORD = 32;
+    const int S = metal::min(NSG, (E + int(WORD) - 1) / int(WORD));
+    const int J = (R + S - 1) / S;
+    if (lid == 0) {
+      atomic_store_explicit(&n_mem, 0u, memory_order_relaxed);
+    }
+    // List slots past its end rank after every entry on it.
+    for (int i = lid; i < KQ_ROUTER_MAX_E / 4; i += NT) {
+      mem_v4[i] = float4(-INFINITY);
+      mem_i4[i] = uint4(NONE);
+    }
+    if (J <= KQ_ROUTER_BOUND_J && int(simd_gid) < S) {
+      // The largest value of the simdgroup under the last, until J entries
+      // are at or above it. Each step adds an entry or finds none under
+      // the last and gives -inf, so a simdgroup of fewer bounds at -inf.
+      float cur = 0.0f;
+      int c = 0;
+      for (int j = 0; j < J && c < J; j++) {
+        float lm = -INFINITY;
+        for (int k = 0, e = lid; e < E; k++, e += NT) {
+          if (j == 0 || kv[k] < cur) {
+            lm = metal::max(lm, kv[k]);
+          }
+        }
+        cur = simd_max(lm);
+        int n = 0;
+        for (int k = 0, e = lid; e < E; k++, e += NT) {
+          n += kv[k] >= cur ? 1 : 0;
+        }
+        c = simd_sum(n);
+      }
       if (simd_lid == 0) {
-        cand_v[c] = wv;
-        cand_i[c] = NONE;
-        cand_p[c] = 0.0f;
+        sg_t[simd_gid] = cur;
       }
-    } else if (wi % uint(NT) == lid) {
-      const uint k = wi / uint(NT);
-      taken |= 1u << k;
-      cand_v[c] = wv;
-      cand_i[c] = wi;
-      cand_p[c] = pl[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float t = as_type<float>(NEG_INF);
+    if (J <= KQ_ROUTER_BOUND_J) {
+      t = sg_t[0];
+      for (int i = 1; i < S; i++) {
+        t = metal::min(t, sg_t[i]);
+      }
+    }
+    uint mine = 0;
+    for (int k = 0, e = lid; e < E; k++, e += NT) {
+      mine += kv[k] > t ? 1u : 0u;
+    }
+    const uint pre = simd_prefix_exclusive_sum(mine);
+    const uint tot = simd_sum(mine);
+    uint at = 0;
+    if (simd_lid == 0 && tot > 0) {
+      at = atomic_fetch_add_explicit(&n_mem, tot, memory_order_relaxed);
+    }
+    at = simd_broadcast_first(at) + pre;
+    // A simdgroup's k-th experts are one word of the bits at t.
+    for (int k = 0, e0 = int(lid - simd_lid); e0 < E; k++, e0 += NT) {
+      const int e = e0 + int(simd_lid);
+      const bool in = e < E;
+      const uint w = uint(uint64_t(simd_ballot(in && kv[k] == t)));
+      if (simd_lid == 0) {
+        eqm[e0 / int(WORD)] = w;
+      }
+      if (in && kv[k] > t) {
+        mem_v[at] = kv[k];
+        mem_i[at] = uint(e);
+        mem_p[at] = pl[k];
+        at++;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int g = int(atomic_load_explicit(&n_mem, memory_order_relaxed));
+    for (int i = lid; i < g; i += NT) {
+      kq_router_rank(
+          mem_v4, mem_i4, mem_p, (g + 3) / 4, i, R, tid, indices, win_v, win_i);
+    }
+    if (g < R) {
+      for (int k = 0, e = lid; e < E; k++, e += NT) {
+        if (kv[k] == t) {
+          const uint wd = uint(e) / WORD;
+          uint rank = uint(g) +
+              metal::popcount(eqm[wd] & ((1u << (uint(e) % WORD)) - 1u));
+          for (uint i = 0; i < wd && rank < uint(R); i++) {
+            rank += metal::popcount(eqm[i]);
+          }
+          if (rank < uint(R)) {
+            indices[(int64_t)tid * R + rank] = uint(e);
+            win_v[rank] = pl[k];
+            win_i[rank] = uint(e);
+          }
+        }
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Merge: the slot of a listed expert is how many listed experts come
-  // before it. One thread per list entry, one barrier for any R.
-  const int NC = NSG * R;
-  if (int(lid) < NC) {
-    const uint ci = cand_i[lid];
-    if (ci != NONE) {
-      const float4 cv4 = float4(cand_v[lid]);
-      const uint4 ci4 = uint4(ci);
-      const threadgroup float4* dv =
-          reinterpret_cast<const threadgroup float4*>(cand_v);
-      const threadgroup uint4* di =
-          reinterpret_cast<const threadgroup uint4*>(cand_i);
-      uint4 acc = uint4(0);
-      for (int b = 0; b < NC / 4; b++) {
-        const uint4 gt = select(uint4(0), uint4(1), dv[b] > cv4);
-        const uint4 eq = select(uint4(0), uint4(1), dv[b] == cv4);
-        const uint4 lo = select(uint4(0), uint4(1), di[b] < ci4);
-        acc += gt | (eq & lo);
-      }
-      const uint rank = acc.x + acc.y + acc.z + acc.w;
-      if (rank < uint(R)) {
-        indices[(int64_t)tid * R + rank] = ci;
-        // Emitted score is the unbiased one.
-        win_v[rank] = cand_p[lid];
-        win_i[rank] = ci;
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (lid == 0) {
+  // One thread a slot. Each sums the picked scores in slot order, as one
+  // thread did before.
+  device float* srow = scores + (int64_t)tid * (R + SHARED);
+  if (int(lid) < R) {
     float gsum = 1.0f;
     if (SCORING == 0) {
       gsum = 0;
@@ -3629,17 +3758,13 @@ template <typename T>
       ps += win_v[r];
     }
     const float denom = NORM ? (SCORING != 0 ? ps + 1e-20f : ps) : gsum;
-    device float* srow = scores + (int64_t)tid * (R + SHARED);
-    for (int r = 0; r < R; r++) {
-      float sv = win_v[r] / denom;
-      if (HAS_PES) {
-        sv *= pes[win_i[r]];
-      }
-      srow[r] = sv * SCALE;
+    float sv = win_v[lid] / denom;
+    if (HAS_PES) {
+      sv *= pes[win_i[lid]];
     }
-    if (SHARED) {
-      srow[R] = 1.0f / (1.0f + metal::exp(-float(lrow[E])));
-    }
+    srow[lid] = sv * SCALE;
+  } else if (SHARED && int(lid) == R) {
+    srow[R] = 1.0f / (1.0f + metal::exp(-float(lrow[E])));
   }
 }
 

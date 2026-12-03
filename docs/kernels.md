@@ -1445,6 +1445,10 @@ load feeds both projections.
   DeepSeek-V4), top-k with a min-index tie-break, optional bias-ranked selection, optional
   renormalization, and an optional per-expert scale. Indices are always in range: a row whose
   remaining logits are all NaN takes the lowest expert ids not yet picked, with NaN scores.
+  Up to top 4, each simdgroup lists its own top k and the lists merge by rank. Past top 4, a bound
+  with at least k experts at or above it (the least of each simdgroup's ceil(k / simdgroups)-th
+  best value) lists only the experts over it, each ranks itself among them, and the experts at
+  the bound fill the remaining slots by expert id, so ties and all-NaN rows cost no more.
 
 The GLU activation is selected per model: plain SwiGLU/GELU, the clamped `silu_limit`
 (`silu(min(g, limit)) * clip(u, -limit, limit)`) that DeepSeek-V4's `LimitedSwiGLU` needs, or
