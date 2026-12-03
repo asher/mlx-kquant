@@ -433,9 +433,6 @@ Tuning levers (defaults are right for normal use):
 - `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at a K under 256, at 1 to
   8 activation rows on every GPU, reading each weight once for all rows. `0` restores
   `gather_qmv`. Read live per call.
-- `KQ_GATHER_ID` - the index-free form of the `gather_qmv` and row-per-thread kernels for a
-  `gather_qmm` call with `identity_indices=True` (`KQuantMultiLinear` on a per-head x). `0`
-  keeps the index loads. Read live per call.
 - `KQ_QMV_SPLITK` - the `q6_k` and `q8_0` split-K kernels for one activation row. `0` restores
   the per-row kernels, as does a set `KQ_QMV_FINE`, so a tiling A/B keeps measuring the tiling it
   names. A lever that forces another route at one row, such as `KQ_VERIFY_NAX=1`, takes

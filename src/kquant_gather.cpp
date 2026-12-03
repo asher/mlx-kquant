@@ -211,39 +211,7 @@ void gather_qmm(
   ce.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-// Function constant 392 (kq_gather_id in kq_quantized.h): the gather_qmv
-// kernels of a call whose indices are the per-matrix identity skip the index
-// loads. KQ_GATHER_ID, read per call: 0 keeps the index loads.
-constexpr int kq_fc_gather_id = 392;
-
-bool kq_gather_id_on(bool identity) {
-  return identity && kq_env_flag("KQ_GATHER_ID", -1) != 0;
-}
-
-// The gather_qmv family's pipeline, with the identity constant on when on.
-// The constant is always set: a function that declares one builds only
-// from a specialized function.
-MTL::ComputePipelineState* kq_gather_qmv_kernel(
-    Device& d,
-    const std::string& kname,
-    bool on,
-    const KqOutScale& os) {
-  static const bool values[2] = {false, true};
-  mx::metal::MTLFCList fc;
-  fc.emplace_back(
-      &values[on ? 1 : 0], MTL::DataType::DataTypeBool, kq_fc_gather_id);
-  return kq_get_kernel_os(d, kname, on ? kname + "_id" : kname, fc, os);
-}
-
-// The trailing arguments of the gather_qmv family: the activation rows M and
-// the weight matrix count w_mats, after the index strides at slot c.
-void kq_bind_gather_mw(CommandEncoder& ce, int M, int w_mats, int c) {
-  ce.set_bytes(M, c++);
-  ce.set_bytes(w_mats, c++);
-}
-
 // Gathered (MoE) matrix-times-vector quantized kernel dispatch (no biases).
-// identity says the indices are the per-matrix identity (KQuantGatherQMM).
 void gather_qmv(
     const array& x,
     const array& w,
@@ -256,8 +224,6 @@ void gather_qmv(
     int M,
     int N,
     int K,
-    int w_mats,
-    bool identity,
     Device& d,
     const Stream& s,
     const std::string& kquant_type,
@@ -283,7 +249,7 @@ void gather_qmv(
       "_b_",
       bits);
 
-  auto kernel = kq_gather_qmv_kernel(d, kname, kq_gather_id_on(identity), os);
+  auto kernel = kq_get_kernel_os(d, kname, os);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
 
@@ -297,8 +263,7 @@ void gather_qmv(
   ce.set_bytes(K, c++);
   ce.set_bytes(N, c++);
   c = add_strides_and_shapes(ce, false, x, w, scales, c);
-  c = add_gather_strides_and_shapes(ce, lhs_indices, rhs_indices, c);
-  kq_bind_gather_mw(ce, M, w_mats, c);
+  add_gather_strides_and_shapes(ce, lhs_indices, rhs_indices, c);
   kq_bind_out_scale(ce, os);
 
   kq_log_dispatch(kname, x, out, grid_dims, group_dims);
@@ -443,8 +408,6 @@ bool gather_qmv_rows(
     int M,
     int N,
     int K,
-    int w_mats,
-    bool identity,
     Device& d,
     const Stream& s,
     const std::string& kquant_type) {
@@ -467,8 +430,7 @@ bool gather_qmv_rows(
       group_size,
       "_b_",
       bits);
-  auto kernel =
-      kq_gather_qmv_kernel(d, kname, kq_gather_id_on(identity), KqOutScale{});
+  auto kernel = kq_get_kernel(d, kname);
   const MTL::Size grid_dims(1, (N + 63) / 64, B);
   const MTL::Size group_dims(32, 2, 1);
   auto& ce = mx::metal::get_command_encoder(s);
@@ -483,8 +445,7 @@ bool gather_qmv_rows(
   ce.set_bytes(K, c++);
   ce.set_bytes(N, c++);
   c = add_strides_and_shapes(ce, false, x, w, scales, c);
-  c = add_gather_strides_and_shapes(ce, lhs_indices, rhs_indices, c);
-  kq_bind_gather_mw(ce, M, w_mats, c);
+  add_gather_strides_and_shapes(ce, lhs_indices, rhs_indices, c);
   kq_log_dispatch(kname, x, out, grid_dims, group_dims);
   ce.dispatch_threadgroups(grid_dims, group_dims);
   return true;
@@ -703,7 +664,7 @@ bool KQuantGatherQMM::is_equivalent(const mx::Primitive& other) const {
   return kquant_type_ == o.kquant_type_ && group_size_ == o.group_size_ &&
       bits_ == o.bits_ && transpose_ == o.transpose_ &&
       left_sorted_ == o.left_sorted_ && right_sorted_ == o.right_sorted_ &&
-      out_scale_mode_ == o.out_scale_mode_ && identity_ == o.identity_;
+      out_scale_mode_ == o.out_scale_mode_;
 }
 
 void KQuantGatherQMM::eval_cpu(
@@ -1054,7 +1015,6 @@ std::vector<mx::array> KQuantGatherQMM::vjp(
           !transpose_,
           sorted,
           std::nullopt,
-          false,
           stream());
       if (out_scale_mode_ != 0) {
         // A float16 x gets a bfloat16 cotangent, and its gradient back.
@@ -1238,8 +1198,6 @@ void KQuantGatherQMM::eval_gpu(
              M,
              N,
              K,
-             E,
-             identity_,
              d,
              s,
              kquant_type_))) {
@@ -1257,8 +1215,6 @@ void KQuantGatherQMM::eval_gpu(
         M,
         N,
         K,
-        E,
-        identity_,
         d,
         s,
         kquant_type_,

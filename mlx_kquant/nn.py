@@ -416,8 +416,6 @@ class KQuantMultiLinear(nn.Module):
             lhs_indices=lhs,
             rhs_indices=rhs,
             transpose=transpose,
-            # A per-head x pairs entry (b, h) with head h: the identity.
-            identity_indices=Hx == nh,
         )
 
     def _extra_repr(self):

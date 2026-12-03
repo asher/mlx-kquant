@@ -792,7 +792,6 @@ mx::array gather_qmm(
     bool transpose,
     bool sorted_indices,
     std::optional<mx::array> out_scale,
-    bool identity_indices,
     mx::StreamOrDevice s_) {
   // No indices on one matrix -> a plain quantized matmul. A stack of
   // matrices takes the gathered path below, which runs each one.
@@ -881,23 +880,6 @@ mx::array gather_qmm(
 
   // Full output shape: lhs_indices batch dims, then [M, w_outer_dims].
   auto out_shape = lhs_indices.shape();
-
-  // The identity form reads x entry b and weight matrix b % w_mats, so x's
-  // batch dims must be the output's and w's its trailing ones.
-  if (identity_indices) {
-    const mx::Shape xb(x.shape().begin(), x.shape().end() - 2);
-    const mx::Shape wb(w.shape().begin(), w.shape().end() - 2);
-    if (xb != out_shape || wb.size() > out_shape.size() ||
-        !std::equal(wb.rbegin(), wb.rend(), out_shape.rbegin())) {
-      std::ostringstream msg;
-      msg << "[mlx_kquant.gather_qmm] identity_indices needs x batch dims "
-          << "equal to the index shape " << out_shape
-          << " and w batch dims its trailing dims, got x " << x.shape()
-          << " and w " << w.shape() << ".";
-      throw std::invalid_argument(msg.str());
-    }
-  }
-
   out_shape.push_back(x.shape(-2));
   out_shape.push_back(w_outer_dims);
 
@@ -953,8 +935,7 @@ mx::array gather_qmm(
           transpose,
           left_sorted,
           right_sorted,
-          out_scale_mode,
-          identity_indices),
+          out_scale_mode),
       std::move(inputs));
 }
 
