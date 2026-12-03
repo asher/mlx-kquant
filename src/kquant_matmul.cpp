@@ -1977,8 +1977,8 @@ constexpr KqRowsBand kq_q8_0_rows_bands[] = {
 // and K 4096 to 28672: 0.78-0.97 over 24 shapes; N 2048 to 24576 at K 3072
 // and 3584: 0.76-0.98 over 14 shapes, and faster than the row kernel at
 // nsg 4 on each; lm heads at N 128256 K 3072, N 152064 K 3584 and N 262144
-// K 3840: 0.91-0.97. Past N 1024 at 3 rows or more, untimed here, the
-// row-class kernel stays. At 2 rows on bfloat16 x, N 1056,
+// K 3840: 0.91-0.97. Past N 1024 at 3 rows or more the row-class kernel
+// stays. At 2 rows on bfloat16 x, N 1056,
 // 1280, 1536 and 2048 (33 to 64 row-class threadgroups, under one a core at
 // 80 cores) and K 1024 to 2560 it ran 0.77-0.94 (9 rounds, ranges apart but
 // at N 2048 K 1024, 0.94 here and 0.95 apart in a second run); N 1026 to

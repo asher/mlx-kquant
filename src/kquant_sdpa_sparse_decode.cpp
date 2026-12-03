@@ -320,8 +320,9 @@ void KQSdpaSparseDecode::eval_gpu(
   ce.set_input_array(sinks ? *sinks : q, 3);
   ce.set_output_array(o, 4);
   ce.set_bytes(params, 5);
-  // A thread for each 4 output columns: a score-only tail has none, and the
-  // split kernels leave its partial columns unwritten.
+  // A thread for each 4 output columns: a score-only tail has none (the NAX
+  // split kernel leaves its partial columns unwritten), and the merge needs
+  // only the output columns.
   ce.dispatch_threadgroups(MTL::Size(H, L, B), MTL::Size(params.Do / 4, 1, 1));
 }
 

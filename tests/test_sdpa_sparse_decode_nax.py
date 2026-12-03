@@ -287,8 +287,8 @@ def test_routing():
 @pytest.mark.parametrize("d", [512, 576])
 def test_merge_reads_only_the_output_columns(d, lever, monkeypatch):
     # The merge runs a thread for each 4 output columns: under the 64-wide
-    # score-only tail the split kernels leave a partial's last 64 columns
-    # unwritten, and the merge must not read them.
+    # score-only tail the NAX split kernel leaves a partial's last 64 columns
+    # unwritten; the merge needs only the output columns.
     if lever is None:
         monkeypatch.delenv(LEVER, raising=False)
     else:

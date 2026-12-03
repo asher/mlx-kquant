@@ -341,7 +341,8 @@ kq_sdpa_sparse_decode_split(
 // One threadgroup of Do / 4 threads per (head, query, batch): every thread
 // owns one float4 of the output row and renormalizes the n_splits partials
 // with the running-max identity; the sink (if any) is one more logit. The
-// columns of a score-only tail are never read.
+// columns of a score-only tail are never read: the NAX split kernel leaves
+// them unwritten, and the merge needs only the output columns.
 template <typename T, int D>
 [[kernel]] void kq_sdpa_sparse_decode_merge(
     const device float* Oacc [[buffer(0)]],
