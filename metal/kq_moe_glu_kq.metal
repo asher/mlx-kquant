@@ -341,6 +341,4 @@ KQ_GLU_SPLIT_PAIRS(instantiate_kq_glu2)
 instantiate_kernel("kq_moe_router_topk_float", kq_moe_router_topk, float)
 instantiate_kernel("kq_moe_router_topk_bfloat16_t", kq_moe_router_topk, bfloat16_t)
 instantiate_kernel("kq_moe_router_topk_float16_t", kq_moe_router_topk, float16_t)
-instantiate_kernel("kq_moe_router_logits_kq_x16", kq_moe_router_logits, kq_x16)
-instantiate_kernel("kq_moe_router_gate_topk_kq_x16", kq_moe_router_gate_topk, kq_x16)
     // clang-format on
