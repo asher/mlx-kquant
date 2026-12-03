@@ -67,18 +67,18 @@ def _sparse(L, total, W):
     )
 
 
-def _sparse_window(L):
-    # A window layer's step: 64 heads over a 511 + L row window, no picks
-    # (one listed slot of -1).
-    n = 511 + L
+def _sparse_window(L, H=64, n=None):
+    # A window layer's step: H heads over an n row window (511 + L, the
+    # window at 512), no picks (one listed slot of -1).
+    n = n or 511 + L
     win = _act(1, 1, n, 576)
     pool = win[:, 0, :1]
     idx = mx.full((1, L, 1), -1, dtype=mx.int32)
-    q_pos = np.arange(L)[:, None] + 511
+    q_pos = np.arange(L)[:, None] + n - L
     k_pos = np.arange(n)[None, :]
     wm = mx.array((k_pos <= q_pos) & (k_pos > q_pos - 512)) if L > 1 else None
-    sinks = mx.zeros((64,), dtype=mx.float32)
-    q = _act(1, 64, L, 576)
+    sinks = mx.zeros((H,), dtype=mx.float32)
+    q = _act(1, H, L, 576)
     return lambda: kq.sdpa_sparse_decode(
         q, win, pool, idx, 0.06, sinks=sinks, win_mask=wm, score_tail=64
     )
@@ -197,6 +197,8 @@ OPS = {
     **{
         f"sparse_window_l{L}": (lambda L=L: _sparse_window(L), False) for L in (1, 2, 3)
     },
+    "sparse_window_l2_h48": (lambda: _sparse_window(2, H=48), False),
+    "sparse_window_l2_n1025": (lambda: _sparse_window(2, n=1025), False),
     "score_h32_l1_p16384": (lambda: _score(32, 1, 16384, True), False),
     "score_h32_l4_p65536": (lambda: _score(32, 4, 65536, True), False),
     "score_h64_l1_p2048": (lambda: _score(64, 1, 2048, False), False),
@@ -1469,6 +1471,28 @@ PINS = {
     "sparse_window_l2": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+    },
+    # The timed shape alone: 48 heads and a 1025-row window keep the 80-core
+    # aim at 2 queries.
+    "sparse_window_l2_h48": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 48x2x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 48x2x1 by 128x1x1"],
+        ],
+    },
+    "sparse_window_l2_n1025": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 22x2x2 by 32x8x1"],
             ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
     },

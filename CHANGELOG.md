@@ -15,8 +15,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kernel from K 3072 (was 4096), about 10% faster at N 16384 K 3072 (M5 Ultra).
 - On 80-core M5 GPUs, `q8_0` `quantized_matmul` at 2 rows on bfloat16 activations also takes the
   split-K kernel at N 1056-2048 and K 1024-2560, up to 22% faster (M5 Ultra).
-- On 80-core M5 GPUs, `sdpa_sparse_decode` over a window with no picks at 2 queries runs about 3%
-  faster: it keeps the 40-core split count (M5 Ultra).
+- On 80-core M5 GPUs, `sdpa_sparse_decode` of 64 heads over a 512-row window with no picks at 2
+  queries runs about 3% faster: it keeps the 40-core split count (M5 Ultra).
 - On M5 GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12
   rows) at N 8192 and up and K 1536-3072 (q4_k 3072-7168, iq4_nl 5120), lm heads too (M5 Ultra).
 - On 80-core M5 GPUs, the verify-width row kernel on q3_k, q4_k, q5_k, q6_k and q8_0 is up to 19%
