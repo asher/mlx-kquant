@@ -436,6 +436,8 @@ Tuning levers (defaults are right for normal use):
 - `KQ_GATHER_ID` - the index-free form of the `gather_qmv` and row-per-thread kernels for a
   `gather_qmm` call with `identity_indices=True` (`KQuantMultiLinear` on a per-head x). `0`
   keeps the index loads. Read live per call.
+- `KQ_ROUTER_FOLD` - `moe_router_gate_topk` in one dispatch. `0` runs its logits kernel and the
+  `moe_router_topk` kernel apart, with the same bits. Read live per call.
 - `KQ_QMV_SPLITK` - the `q6_k` and `q8_0` split-K kernels for one activation row. `0` restores
   the per-row kernels, as does a set `KQ_QMV_FINE`, so a tiling A/B keeps measuring the tiling it
   names. A lever that forces another route at one row, such as `KQ_VERIFY_NAX=1`, takes
@@ -1454,6 +1456,13 @@ load feeds both projections.
   the bound fill the remaining slots by expert id, so ties and all-NaN rows cost no more. A list
   longer than 128, as when one simdgroup's experts all score far under the rest, is bounded again
   the same way over its own entries before the ranking.
+- **`moe_router_gate_topk`** - one row's f32 gate mat-vec and `moe_router_topk` in one dispatch
+  (16-bit x, f32 gate `[E, K]`, K a multiple of 256, E a multiple of 4 up to 1024). Each
+  threadgroup computes four experts' logits, 64 threads an expert, and the last threadgroup to
+  arrive at a counter runs the top-k over the row. The logits sum in the order of a one-row kernel
+  that gives each expert 64 threads over K / 64 runs of float4. The counter is a buffer the host
+  zeroes per call, so the op is not on the direct replay list. `KQ_ROUTER_FOLD=0` splits it into
+  the logits kernel and the `moe_router_topk` kernel, with the same bits.
 
 The GLU activation is selected per model: plain SwiGLU/GELU, the clamped `silu_limit`
 (`silu(min(g, limit)) * clip(u, -limit, limit)`) that DeepSeek-V4's `LimitedSwiGLU` needs, or

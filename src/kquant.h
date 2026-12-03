@@ -1182,6 +1182,25 @@ std::vector<mx::array> moe_router_topk(
     float scale = 1.0f,
     mx::StreamOrDevice s = {});
 
+// moe_router_topk of one token's router logits x @ gate.T, computed here:
+// x one float16 or bfloat16 row [1, K] (or [K]), gate the float32 router
+// weight [E, K]. Each logit sums its row in 64 runs of K / 64 (float4
+// steps), two simdgroups of 32 runs added last. One dispatch: the
+// threadgroup that writes the last logits runs the top-k.
+// KQ_ROUTER_FOLD=0 (read per call) runs the logits and the top-k as two
+// dispatches; the outputs are the same. K a multiple of 256, E a multiple
+// of 4 up to 1024, no shared gate. Metal-only.
+std::vector<mx::array> moe_router_gate_topk(
+    mx::array x,
+    mx::array gate,
+    int top_k,
+    bool norm_topk_prob,
+    const std::optional<mx::array>& per_expert_scale = std::nullopt,
+    const std::optional<mx::array>& bias = std::nullopt,
+    const std::string& scoring = "softmax",
+    float scale = 1.0f,
+    mx::StreamOrDevice s = {});
+
 // Fused residual + RMSNorm glue (one dispatch each; see kq_norm_fused.h).
 // rms_norm(x, w) = w * x * rsqrt(mean(x^2) + eps) over the last axis, all
 // math in f32, matching mx::fast::rms_norm. float16/bfloat16 only; weights
@@ -3647,6 +3666,51 @@ class KQuantMoERouterTopK : public mx::Primitive {
   int top_k_;
   bool norm_;
   bool shared_;
+  bool has_pes_;
+  bool has_bias_;
+  int scoring_;
+  float scale_;
+};
+
+// moe_router_gate_topk: the router logits of one row and its top-k.
+// Inputs x, gate, then pes and bias when set. Not replayed by fused_direct:
+// the one-dispatch form takes a fresh host-zeroed arrival counter a call.
+class KQuantMoERouterGateTopK : public mx::Primitive {
+ public:
+  explicit KQuantMoERouterGateTopK(
+      mx::Stream stream,
+      int top_k,
+      bool norm,
+      bool has_pes,
+      bool has_bias,
+      int scoring,
+      float scale)
+      : mx::Primitive(stream),
+        top_k_(top_k),
+        norm_(norm),
+        has_pes_(has_pes),
+        has_bias_(has_bias),
+        scoring_(scoring),
+        scale_(scale) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantMoERouterGateTopK";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  int top_k_;
+  bool norm_;
   bool has_pes_;
   bool has_bias_;
   int scoring_;

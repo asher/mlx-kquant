@@ -2434,6 +2434,90 @@ void KQuantMoERouterTopK::eval_gpu(
   ce.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+void KQuantMoERouterGateTopK::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  auto& indices = outputs[0];
+  auto& scores = outputs[1];
+  const mx::array x = kq_row_major_gpu(inputs[0], s);
+  const mx::array gate = kq_row_major_gpu(inputs[1], s);
+  indices.set_data(mx::allocator::malloc(indices.nbytes()));
+  scores.set_data(mx::allocator::malloc(scores.nbytes()));
+
+  int K = x.shape(-1);
+  int E = gate.shape(0);
+  int R = top_k_;
+  int NORM = norm_ ? 1 : 0;
+  int SHARED = 0;
+  int HAS_PES = has_pes_ ? 1 : 0;
+  int HAS_BIAS = has_bias_ ? 1 : 0;
+  int SCORING = scoring_;
+  float SCALE = scale_;
+  // pes/bias must be bound buffers even when unused; gate stands in.
+  const auto& pes = has_pes_ ? inputs[2] : gate;
+  const auto& bias = has_bias_ ? inputs[2 + (has_pes_ ? 1 : 0)] : gate;
+
+  mx::array logits({E}, mx::float32, nullptr, {});
+  logits.set_data(mx::allocator::malloc(logits.nbytes()));
+  auto& ce = mx::metal::get_command_encoder(s);
+  ce.add_temporary(logits);
+  auto bind_topk = [&]() {
+    ce.set_output_array(indices, 1);
+    ce.set_output_array(scores, 2);
+    ce.set_bytes(E, 3);
+    ce.set_bytes(R, 4);
+    ce.set_bytes(NORM, 5);
+    ce.set_bytes(SHARED, 6);
+    ce.set_input_array(pes, 7);
+    ce.set_bytes(HAS_PES, 8);
+    ce.set_input_array(bias, 9);
+    ce.set_bytes(HAS_BIAS, 10);
+    ce.set_bytes(SCORING, 11);
+    ce.set_bytes(SCALE, 12);
+  };
+  const std::string ts = kq_type_string(x.dtype());
+
+  if (kq_env_flag("KQ_ROUTER_FOLD", 1) != 0) {
+    // A fresh counter a dispatch, zeroed here (kq_hc_front_expand_collapse).
+    mx::array arrive({1}, mx::uint32, nullptr, {});
+    arrive.set_data(mx::allocator::malloc(arrive.nbytes()));
+    std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
+    ce.add_temporary(arrive);
+    const std::string kname = "kq_moe_router_gate_topk_" + ts;
+    auto kernel = kq_get_kernel(d, kname);
+    kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(x, 0);
+    bind_topk();
+    ce.set_input_array(gate, 13);
+    ce.set_output_array(logits, 14);
+    ce.set_output_array(arrive, 15);
+    ce.set_bytes(K, 16);
+    ce.dispatch_threadgroups(MTL::Size(E / 4, 1, 1), MTL::Size(256, 1, 1));
+    return;
+  }
+
+  const std::string lname = "kq_moe_router_logits_" + ts;
+  auto lkernel = kq_get_kernel(d, lname);
+  kq_moe_log_kname(lname, int(lkernel->maxTotalThreadsPerThreadgroup()));
+  ce.set_compute_pipeline_state(lkernel);
+  ce.set_input_array(x, 0);
+  ce.set_input_array(gate, 1);
+  ce.set_output_array(logits, 2);
+  ce.set_bytes(K, 3);
+  ce.dispatch_threadgroups(MTL::Size(E, 1, 1), MTL::Size(64, 1, 1));
+
+  const std::string tname = "kq_moe_router_topk_float";
+  auto tkernel = kq_get_kernel(d, tname);
+  kq_moe_log_kname(tname, int(tkernel->maxTotalThreadsPerThreadgroup()));
+  ce.set_compute_pipeline_state(tkernel);
+  ce.set_input_array(logits, 0);
+  bind_topk();
+  ce.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+}
+
 #else // !_METAL_
 
 void KQuantMoEGLU::eval_gpu(
@@ -2489,6 +2573,12 @@ void KQuantMoERouterTopK::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
   throw std::runtime_error("[mlx_kquant.moe_router_topk] requires Metal.");
+}
+
+void KQuantMoERouterGateTopK::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error("[mlx_kquant.moe_router_gate_topk] requires Metal.");
 }
 
 #endif
@@ -2639,6 +2729,24 @@ std::vector<mx::Shape> KQuantMoERouterTopK::output_shapes(
     const std::vector<mx::array>& inputs) {
   int T = inputs[0].shape(0);
   return {{T, top_k_}, {T, top_k_ + (shared_ ? 1 : 0)}};
+}
+
+void KQuantMoERouterGateTopK::eval_cpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.moe_router_gate_topk] has no CPU implementation.");
+}
+
+bool KQuantMoERouterGateTopK::is_equivalent(const mx::Primitive& other) const {
+  const auto& o = static_cast<const KQuantMoERouterGateTopK&>(other);
+  return top_k_ == o.top_k_ && norm_ == o.norm_ && has_pes_ == o.has_pes_ &&
+      has_bias_ == o.has_bias_ && scoring_ == o.scoring_ && scale_ == o.scale_;
+}
+
+std::vector<mx::Shape> KQuantMoERouterGateTopK::output_shapes(
+    const std::vector<mx::array>&) {
+  return {{1, top_k_}, {1, top_k_}};
 }
 
 std::vector<mx::Shape> KQuantGatherQMVKQ::output_shapes(
@@ -3926,6 +4034,81 @@ std::vector<mx::array> moe_router_topk(
           top_k,
           norm_topk_prob,
           shared_gate,
+          per_expert_scale.has_value(),
+          bias.has_value(),
+          scoring_i,
+          scale),
+      std::move(inputs));
+}
+
+std::vector<mx::array> moe_router_gate_topk(
+    mx::array x,
+    mx::array gate,
+    int top_k,
+    bool norm_topk_prob,
+    const std::optional<mx::array>& per_expert_scale,
+    const std::optional<mx::array>& bias,
+    const std::string& scoring,
+    float scale,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.moe_router_gate_topk]";
+  int scoring_i;
+  if (scoring == "softmax") {
+    scoring_i = 0;
+  } else if (scoring == "sqrtsoftplus") {
+    scoring_i = 1;
+  } else if (scoring == "sigmoid") {
+    scoring_i = 2;
+  } else {
+    throw std::invalid_argument(
+        op + " scoring must be softmax, sqrtsoftplus or sigmoid.");
+  }
+  if (scoring_i == 1 && !norm_topk_prob) {
+    throw std::invalid_argument(op + " sqrtsoftplus requires norm_topk_prob.");
+  }
+  if (x.dtype() != mx::float16 && x.dtype() != mx::bfloat16) {
+    throw std::invalid_argument(op + " x must be float16 or bfloat16.");
+  }
+  if (gate.dtype() != mx::float32 || gate.ndim() != 2) {
+    throw std::invalid_argument(op + " gate must be float32 [E, K].");
+  }
+  const int K = gate.shape(1);
+  const int E = gate.shape(0);
+  if (x.size() != static_cast<size_t>(K) || x.shape(-1) != K) {
+    throw std::invalid_argument(op + " x must be one row of the gate's K.");
+  }
+  if (K % 256 != 0) {
+    throw std::invalid_argument(op + " K must be a multiple of 256.");
+  }
+  if (E % 4 != 0 || E > 1024) {
+    throw std::invalid_argument(op + " E must be a multiple of 4 up to 1024.");
+  }
+  if (top_k < 1 || top_k > 16 || top_k > E) {
+    throw std::invalid_argument(op + " top_k must be in [1, min(E, 16)].");
+  }
+  std::vector<mx::array> inputs = {mx::reshape(x, {1, K}, s), std::move(gate)};
+  if (per_expert_scale.has_value()) {
+    const auto& pes = *per_expert_scale;
+    if (pes.ndim() != 1 || pes.shape(0) != E) {
+      throw std::invalid_argument(op + " per_expert_scale must be 1-D [E].");
+    }
+    inputs.push_back(prep_scores(pes, s));
+  }
+  if (bias.has_value()) {
+    const auto& b = *bias;
+    if (b.ndim() != 1 || b.shape(0) != E) {
+      throw std::invalid_argument(op + " bias must be 1-D [E].");
+    }
+    inputs.push_back(prep_scores(b, s));
+  }
+  return mx::array::make_arrays(
+      {{1, top_k}, {1, top_k}},
+      {mx::uint32, mx::float32},
+      std::make_shared<KQuantMoERouterGateTopK>(
+          s,
+          top_k,
+          norm_topk_prob,
           per_expert_scale.has_value(),
           bias.has_value(),
           scoring_i,

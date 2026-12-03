@@ -3519,46 +3519,62 @@ METAL_FUNC float kq_router_jth(const thread float* v, int n, int J, uint lid) {
   return cur;
 }
 
-template <typename T>
-[[kernel]] void kq_moe_router_topk(
-    const device T* logits [[buffer(0)]],
-    device uint32_t* indices [[buffer(1)]],
-    device float* scores [[buffer(2)]],
-    const constant int& E [[buffer(3)]],
-    const constant int& R [[buffer(4)]],
-    const constant int& NORM [[buffer(5)]],
-    const constant int& SHARED [[buffer(6)]],
-    const device float* pes [[buffer(7)]],
-    const constant int& HAS_PES [[buffer(8)]],
-    const device float* bias [[buffer(9)]],
-    const constant int& HAS_BIAS [[buffer(10)]],
-    const constant int& SCORING [[buffer(11)]],
-    const constant float& SCALE [[buffer(12)]],
-    uint tid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+// The router's threadgroup memory: the shared reductions and the list
+// (ranking value, expert, score): each simdgroup's top R in turn, or the
+// entries over the row's bound, with each simdgroup's bound, the list's
+// length (one counter a pass) and the bits of the entries at the bound.
+#define KQ_ROUTER_TG_DECL                            \
+  threadgroup float red_m[KQ_ROUTER_NSG];            \
+  threadgroup float red_s[KQ_ROUTER_NSG];            \
+  threadgroup float sg_t[KQ_ROUTER_NSG];             \
+  threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];    \
+  threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];     \
+  threadgroup float mem_p[KQ_ROUTER_MAX_E];          \
+  threadgroup atomic_uint n_mem[2];                  \
+  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32]; \
+  threadgroup float win_v[KQ_ROUTER_MAX_R];          \
+  threadgroup uint win_i[KQ_ROUTER_MAX_R];
+#define KQ_ROUTER_TG_ARGS \
+  red_m, red_s, sg_t, mem_v4, mem_i4, mem_p, n_mem, eqm, win_v, win_i
+#define KQ_ROUTER_NSG 8
+
+// One row of the router top-k: lrow the row's logits, tid the row's
+// place in indices and scores, run by a threadgroup of 256 threads.
+template <typename LP>
+METAL_FUNC void kq_router_topk_row(
+    LP lrow,
+    device uint32_t* indices,
+    device float* scores,
+    const int E,
+    const int R,
+    const int NORM,
+    const int SHARED,
+    const device float* pes,
+    const int HAS_PES,
+    const device float* bias,
+    const int HAS_BIAS,
+    const int SCORING,
+    const float SCALE,
+    uint tid,
+    uint lid,
+    uint simd_gid,
+    uint simd_lid,
+    threadgroup float* red_m,
+    threadgroup float* red_s,
+    threadgroup float* sg_t,
+    threadgroup float4* mem_v4,
+    threadgroup uint4* mem_i4,
+    threadgroup float* mem_p,
+    threadgroup atomic_uint* n_mem,
+    threadgroup atomic_uint* eqm,
+    threadgroup float* win_v,
+    threadgroup uint* win_i) {
   constexpr int NT = 256;
   constexpr int NSG = NT / 32;
+  static_assert(NSG == KQ_ROUTER_NSG, "router simdgroups");
   constexpr int OWN = KQ_ROUTER_MAX_E / NT;
   constexpr uint NEG_INF = 0xff800000u;
   constexpr uint NONE = 0xffffffffu;
-  threadgroup float red_m[NSG];
-  threadgroup float red_s[NSG];
-  // The list (ranking value, expert, score): each simdgroup's top R in
-  // turn, or the entries over the row's bound, with each simdgroup's bound,
-  // the list's length (one counter a pass) and the bits of the entries at
-  // the bound.
-  threadgroup float sg_t[NSG];
-  threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];
-  threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];
-  threadgroup float mem_p[KQ_ROUTER_MAX_E];
-  threadgroup atomic_uint n_mem[2];
-  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
-  threadgroup float win_v[KQ_ROUTER_MAX_R];
-  threadgroup uint win_i[KQ_ROUTER_MAX_R];
-
-  const device T* lrow = logits + (int64_t)tid * (E + SHARED);
 
   // This thread's experts are lid, lid + NT, ...: their scores stay in
   // registers. SCORING is threadgroup-uniform, so the barrier inside the
@@ -3841,6 +3857,176 @@ template <typename T>
   } else if (SHARED && int(lid) == R) {
     srow[R] = 1.0f / (1.0f + metal::exp(-float(lrow[E])));
   }
+}
+
+template <typename T>
+[[kernel]] void kq_moe_router_topk(
+    const device T* logits [[buffer(0)]],
+    device uint32_t* indices [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    const constant int& E [[buffer(3)]],
+    const constant int& R [[buffer(4)]],
+    const constant int& NORM [[buffer(5)]],
+    const constant int& SHARED [[buffer(6)]],
+    const device float* pes [[buffer(7)]],
+    const constant int& HAS_PES [[buffer(8)]],
+    const device float* bias [[buffer(9)]],
+    const constant int& HAS_BIAS [[buffer(10)]],
+    const constant int& SCORING [[buffer(11)]],
+    const constant float& SCALE [[buffer(12)]],
+    uint tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  KQ_ROUTER_TG_DECL
+  kq_router_topk_row(
+      logits + (int64_t)tid * (E + SHARED),
+      indices,
+      scores,
+      E,
+      R,
+      NORM,
+      SHARED,
+      pes,
+      HAS_PES,
+      bias,
+      HAS_BIAS,
+      SCORING,
+      SCALE,
+      tid,
+      lid,
+      simd_gid,
+      simd_lid,
+      KQ_ROUTER_TG_ARGS);
+}
+
+// The router logit of expert e: an fp32 gate row of K against the 16-bit
+// row x, read by 64 threads (two simdgroups), each a 64th of the row in
+// float4 steps, the two simdgroup sums added last. part holds this
+// expert's two sums; the caller barriers before adding them.
+template <typename T>
+METAL_FUNC void kq_router_logit_part(
+    const device T* x,
+    const device float* gate,
+    int K,
+    uint e,
+    uint t64,
+    uint simd_lid,
+    threadgroup float* part) {
+  const int CH = K / 64;
+  const device float* wr = gate + (int64_t)e * K + t64 * CH;
+  const device T* xr = x + t64 * CH;
+  float acc = 0;
+  for (int i = 0; i < CH; i += 4) {
+    const float4 wv = *(const device packed_float4*)(wr + i);
+    acc += wv.x * float(xr[i]) + wv.y * float(xr[i + 1]) +
+        wv.z * float(xr[i + 2]) + wv.w * float(xr[i + 3]);
+  }
+  acc = simd_sum(acc);
+  if (simd_lid == 0) {
+    part[t64 / 32] = acc;
+  }
+}
+
+// The one-row router logits on their own: expert tg in a threadgroup of
+// 64 threads (the split form of kq_moe_router_gate_topk).
+template <typename T>
+[[kernel]] void kq_moe_router_logits(
+    const device T* x [[buffer(0)]],
+    const device float* gate [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  threadgroup float part[2];
+  kq_router_logit_part(x, gate, K, tg, lid, simd_lid, part);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid == 0) {
+    logits[tg] = part[0] + part[1];
+  }
+}
+
+// The one-row router in one dispatch: threadgroup tg of 256 threads
+// writes the logits of experts 4 tg to 4 tg + 3 (64 threads each, as
+// kq_moe_router_logits), publishes them and arrives at the counter; the
+// threadgroup whose arrival completes the count of E / 4 runs the top-k
+// over the row. The logits pass between threadgroups through a
+// coherent(device) pointer and the fences of kq_hc_front_expand_collapse;
+// the counter is zero on entry (the host clears a fresh one a dispatch).
+template <typename T>
+[[kernel]] void kq_moe_router_gate_topk(
+    const device T* x [[buffer(0)]],
+    device uint32_t* indices [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    const constant int& E [[buffer(3)]],
+    const constant int& R [[buffer(4)]],
+    const constant int& NORM [[buffer(5)]],
+    const constant int& SHARED [[buffer(6)]],
+    const device float* pes [[buffer(7)]],
+    const constant int& HAS_PES [[buffer(8)]],
+    const device float* bias [[buffer(9)]],
+    const constant int& HAS_BIAS [[buffer(10)]],
+    const constant int& SCORING [[buffer(11)]],
+    const constant float& SCALE [[buffer(12)]],
+    const device float* gate [[buffer(13)]],
+    device coherent(device) float* logits [[buffer(14)]],
+    device atomic_uint* arrive [[buffer(15)]],
+    const constant int& K [[buffer(16)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  KQ_ROUTER_TG_DECL
+  threadgroup float part[8];
+  // An array, which lid 0 writes before the barrier that precedes every
+  // read (see kq_hc_front_expand_collapse).
+  threadgroup uint last_flag[1];
+
+  kq_router_logit_part(
+      x, gate, K, tg * 4 + lid / 64, lid % 64, simd_lid, part + 2 * (lid / 64));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid < 4) {
+    logits[tg * 4 + lid] = part[2 * lid] + part[2 * lid + 1];
+  }
+
+  threadgroup_barrier(mem_flags::mem_device);
+  if (lid == 0) {
+    atomic_thread_fence(
+        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint prev =
+        atomic_fetch_add_explicit(arrive, 1u, memory_order_relaxed);
+    const uint last = (prev == uint(E / 4 - 1)) ? 1u : 0u;
+    if (last != 0u) {
+      atomic_thread_fence(
+          mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    last_flag[0] = last;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (last_flag[0] == 0u) {
+    return;
+  }
+
+  kq_router_topk_row(
+      logits,
+      indices,
+      scores,
+      E,
+      R,
+      NORM,
+      SHARED,
+      pes,
+      HAS_PES,
+      bias,
+      HAS_BIAS,
+      SCORING,
+      SCALE,
+      0,
+      lid,
+      simd_gid,
+      simd_lid,
+      KQ_ROUTER_TG_ARGS);
 }
 
 // ---------------------------------------------------------------------------

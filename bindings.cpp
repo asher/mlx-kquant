@@ -3216,6 +3216,39 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "moe_router_gate_topk",
+      &mlx_kquant::moe_router_gate_topk,
+      "x"_a,
+      "gate"_a,
+      "top_k"_a,
+      "norm_topk_prob"_a = true,
+      "per_expert_scale"_a = nb::none(),
+      "bias"_a = nb::none(),
+      "scoring"_a = "softmax",
+      "scale"_a = 1.0f,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        moe_router_topk of one token's router logits x @ gate.T, computed
+        in the same dispatch: the threadgroup that writes the last logits
+        runs the top-k. Each logit sums its row in 64 runs of K / 64
+        weights in float4 steps, the two simdgroups' sums added last.
+        KQ_ROUTER_FOLD=0 (read per call) runs the logits and the top-k as
+        two dispatches with the same outputs. fused_direct does not replay
+        it (the one-dispatch form takes a fresh arrival counter a call).
+
+        Args:
+            x (array): one float16 or bfloat16 row, [K] or [1, K].
+            gate (array): float32 router weight [E, K]; K a multiple of
+                256, E a multiple of 4 up to 1024.
+            top_k, norm_topk_prob, per_expert_scale, bias, scoring, scale:
+                as moe_router_topk (no shared gate).
+
+        Returns:
+            tuple: (indices [1, top_k] uint32, scores [1, top_k] float32).
+      )");
+
+  m.def(
       "hadamard_rotate",
       &mlx_kquant::hadamard_rotate,
       "x"_a,
