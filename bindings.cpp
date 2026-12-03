@@ -1695,6 +1695,44 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "quantized_matmul_rms_norm",
+      &mlx_kquant::quantized_matmul_rms_norm,
+      "x"_a,
+      "w"_a,
+      "scales"_a,
+      "kquant_type"_a,
+      "norm_weight"_a,
+      "eps"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Quantized matmul with an RMSNorm epilogue:
+        y = rms_norm(x @ W^T, norm_weight, eps).
+
+        A low-rank projection and the norm on its output, as an MLA query
+        path has them. For a q8_0 weight, one row of a float16 or bfloat16
+        x, norm_weight in x's dtype, K a multiple of 256 and N even and at
+        most 4096, on a GPU where quantized_matmul takes the split-K
+        mat-vec, one dispatch computes the product and the norm, with the
+        bits of quantized_matmul then mx.fast.rms_norm. KQ_QMV_NORM=0 turns
+        the kernel off. Every other case builds those two ops. mx.grad,
+        mx.jvp and mx.vmap run on the two ops; the weight is frozen, as in
+        quantized_matmul.
+
+        Args:
+            x (array): [..., K], float16/bfloat16. float32 runs in bfloat16.
+            w (array): [N, K bytes] uint8 wire bytes.
+            scales (array): vestigial placeholder, as quantized_matmul
+                takes it; ignored by the kernel.
+            kquant_type (str): the codec of w.
+            norm_weight (array): [N], the norm's weight.
+            eps (float): the norm's epsilon.
+
+        Returns:
+            array: [..., N] in the dtype quantized_matmul gives for x.
+      )");
+
+  m.def(
       "kda_conv",
       &mlx_kquant::kda_conv,
       "x"_a,

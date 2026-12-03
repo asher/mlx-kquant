@@ -2501,6 +2501,65 @@ class KQuantMatmulResid : public mx::Primitive {
   std::string kquant_type_;
 };
 
+// Quantized matmul with an RMSNorm epilogue:
+//   y = rms_norm(x @ W^T, norm_weight, eps)
+// x [..., K] (float16/bfloat16; float32 runs in bfloat16), w 2-D uint8 wire
+// bytes [N, K bytes], scales as quantized_matmul takes them, norm_weight
+// [N]. For a q8_0 weight, one row of a float16 or bfloat16 x, norm_weight
+// in x's dtype, K a multiple of 256 and N even and at most 4096, on a GPU
+// where quantized_matmul takes the split-K mat-vec, one dispatch computes
+// the product and the norm with the bits of quantized_matmul then
+// mx.fast.rms_norm. KQ_QMV_NORM=0 turns the kernel off. Every other case
+// builds those two ops.
+mx::array quantized_matmul_rms_norm(
+    mx::array x,
+    mx::array w,
+    mx::array scales,
+    const std::string& kquant_type,
+    mx::array norm_weight,
+    float eps,
+    mx::StreamOrDevice s = {});
+
+// Quantized matmul with an RMSNorm epilogue (see quantized_matmul_rms_norm).
+// Inputs are x, w, scales and the norm weight. vjp, jvp and vmap are those
+// of the unfused ops; the quantized weight is frozen, as in KQuantMatmul.
+class KQuantQmvNorm : public mx::Primitive {
+ public:
+  KQuantQmvNorm(mx::Stream stream, float eps)
+      : mx::Primitive(stream), eps_(eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantQmvNorm";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+  std::vector<mx::array> vjp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<mx::array>& outputs) override;
+  std::vector<mx::array> jvp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& tangents,
+      const std::vector<int>& argnums) override;
+  std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+      const std::vector<mx::array>& inputs,
+      const std::vector<int>& axes) override;
+
+ private:
+  float eps_;
+};
+
 // Fused causal short convolution for gated-delta prefill (KDA, GDN):
 //   y[t] = silu(sum_j w[:, j] * in[t - K + 1 + j]),  in = [state; x]
 // over x [B, T, C] (float16/bfloat16), state [B, K - 1, C] (the carried

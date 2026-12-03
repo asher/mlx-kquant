@@ -161,6 +161,7 @@ target_sources(
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_matmul_fused.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_matmul_lora.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_matmul_resid.cpp
+         ${CMAKE_CURRENT_LIST_DIR}/src/kquant_qmv_norm.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_conv_nax.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_dense.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_hadamard.cpp
@@ -296,6 +297,7 @@ if(MLX_BUILD_METAL)
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_moe_store.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_moe_store_seg.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_norm_fused.metal
+    ${CMAKE_CURRENT_LIST_DIR}/metal/kq_qmv_norm.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_qk_norm_rope.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_hadamard.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_lora_epilogue.metal

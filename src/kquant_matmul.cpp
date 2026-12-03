@@ -4224,6 +4224,60 @@ void KQuantMatmulMulti::eval_gpu(
   }
 }
 
+// Whether quantized_matmul on one row of a float16 or bfloat16 x, a q8_0
+// weight w [N, K bytes] and no output scale or LoRA, takes the split-K
+// mat-vec (kq_q8_0_qmv_splitk). The branches eval_gpu_base walks before
+// qmv, in its order, at M 1; a branch that could take another route
+// answers false.
+bool kq_one_row_q8_0_splitk(
+    const array& w,
+    int N,
+    int K,
+    mx::Dtype xt,
+    Device& d) {
+  const std::string t = "q8_0";
+  if (xt == mx::float32 || w.ndim() != 2 || N % kq_q8_0_splitk_rps != 0 ||
+      K % qmv_fast_k_align() != 0 || kq_force_qmm_min_m() == 1 ||
+      kq_qmm_route_forced() || kq_dense_rows_serves(w, t, 1, N, K, xt)) {
+    return false;
+  }
+  const KqSmallMRoute route =
+      kq_nax_small_m_route(t, 1, N, K, xt == mx::float16);
+  if (route == KqSmallMRoute::verify_nax) {
+    return false;
+  }
+  if (route == KqSmallMRoute::other) {
+    const bool nax = kq_is_nax_available();
+    const int vmma_env = kq_env_int("KQ_VERIFY_MMA", -1);
+    const int vmma_min_m = vmma_env >= 2 ? vmma_env
+        : vmma_env == -1                 ? (nax ? kq_verify_mma_min_m_nax(t)
+                                                : kq_verify_mma_min_m(t, xt == mx::float16))
+                                         : 0;
+    const bool vmma_route = codec_verify_mma_rows(t) > 0 && vmma_min_m == 1;
+    const int sk_nax_env = kq_env_int("KQ_QMM_SPLITK_NAX", -1);
+    const int sk_nax_min_m = kq_splitk_nax_min_m(t, N);
+    const int ext_env = kq_verify_ext_env();
+    const bool sk_nax_yields =
+        vmma_route || kq_qmm_splitk_env() > 1 || ext_env == 0 || ext_env == 1;
+    const bool sk_nax_route = sk_nax_env >= 1 ||
+        (sk_nax_env == -1 && sk_nax_min_m == 1 && !sk_nax_yields);
+    const int qmm_splitk_env = kq_qmm_splitk_env();
+    const int splitk_min_m = kq_splitk_min_m(t);
+    const bool nax_path = nax && codec_has_nax(t);
+    const bool splitk_route = qmm_splitk_env > 1 ||
+        (qmm_splitk_env == -1 && splitk_min_m == 1 && !nax_path);
+    const int smallm_min = kq_smallm_route_min(t, N, K);
+    if (vmma_route || (sk_nax_route && codec_has_nax(t) && nax) ||
+        (splitk_route && kq_splitk_codec(t)) ||
+        (kq_nax_small_bm_mode() != 0 && smallm_min == 1 && nax) ||
+        get_qmv_batch_limit(K, N, d) <= 1) {
+      return false;
+    }
+  }
+  return kq_env_int("KQ_QMV_SPLITK", 1) != 0 &&
+      kq_env_int("KQ_QMV_FINE", -1) == -1;
+}
+
 void KQuantMatmul::eval_gpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {

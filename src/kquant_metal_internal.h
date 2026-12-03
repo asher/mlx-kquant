@@ -99,6 +99,16 @@ constexpr int kq_q8_0_splitk_nsg = 8;
 // (read live) dispatches the full nsg at every K.
 int kq_qmv_splitk_sgs(bool q6, int K);
 
+// Whether quantized_matmul on one row of a float16 or bfloat16 x of type
+// xt and a q8_0 weight w [N, K bytes], with no output scale or LoRA, takes
+// the split-K mat-vec (kq_q8_0_qmv_splitk) under the levers set now.
+bool kq_one_row_q8_0_splitk(
+    const array& w,
+    int N,
+    int K,
+    mx::Dtype xt,
+    Device& d);
+
 // quantized.cpp:63-65 (kquant branch). KQuant blocks are 32 or 256 weights.
 inline int qmv_fast_k_align() {
   return 256;
