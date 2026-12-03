@@ -313,3 +313,54 @@ def test_merge_reads_only_the_output_columns(d, lever, monkeypatch):
         elif line.startswith("groups") and pso and "sparse_decode_merge" in pso:
             groups.append(line)
     assert groups == ["groups 32x2x1 by 128x1x1"], groups
+
+
+@pytest.mark.parametrize("lever", [None, "0"])
+@pytest.mark.parametrize("S", range(1, 33))
+def test_merge_adds_the_splits_in_order(S, lever, monkeypatch):
+    # q = 0 scores every key 0, so a split's partial is its one live row and
+    # whole splits masked leave a power of two live: every merge weight is
+    # exact. Rows of 2^25, -2^25 and 1 cancel or vanish by the order they are
+    # added in, so only the split-order f32 sum matches.
+    if lever is None:
+        monkeypatch.delenv(LEVER, raising=False)
+    else:
+        monkeypatch.setenv(LEVER, lever)
+    rng = np.random.default_rng(S)
+    D, W, big = 512, 16 * S, np.float32(2.0**25)
+    live = sorted(rng.permutation(S)[: 1 << (S.bit_length() - 1)])
+    rows = rng.choice(np.array([big, -big, 1.0], np.float32), (S, D))
+    win = np.zeros((1, 1, W, D), np.float32)
+    wm = np.zeros((1, W), bool)
+    for s in live:
+        j = 16 * s + int(rng.integers(16))
+        win[0, 0, j] = rows[s]
+        wm[0, j] = True
+    w = np.float32(1.0 / len(live))
+    want = np.zeros(D, np.float32)
+    for s in live:
+        want = want + rows[s] * w
+    want = np.array(mx.array(want).astype(mx.bfloat16).astype(mx.float32))
+    q = mx.zeros((1, 32, 1, D), mx.bfloat16)
+    pool = mx.zeros((1, 16, D), mx.bfloat16)
+    idx = mx.zeros((1, 1, 0), mx.int32)
+    winm = mx.array(win).astype(mx.bfloat16)
+    kw = {"splits": S, "win_mask": mx.array(wm)}
+    mx.eval(q, pool, idx, winm, kw["win_mask"])
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    got = kq.sdpa_sparse_decode(q, winm, pool, idx, 1.0, **kw)
+    mx.async_eval(got)
+    lines = kq.encoder_trace_end()
+    mx.eval(got)
+    # The split kernel's grid x is the split count (y its head groups).
+    pso, splits = None, []
+    for line in lines:
+        if line.startswith("pso "):
+            pso = line[4:]
+        elif line.startswith("groups") and pso and "_merge" not in pso:
+            splits.append(line.split()[1].split("x")[0])
+    assert splits == [str(S)], splits
+    np.testing.assert_array_equal(
+        np.array(got.astype(mx.float32))[0, :, 0], np.broadcast_to(want, (32, D))
+    )

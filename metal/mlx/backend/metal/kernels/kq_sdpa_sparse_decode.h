@@ -383,9 +383,20 @@ template <typename T, int D>
   const device float4* acc4 =
       reinterpret_cast<const device float4*>(Oacc + ml_base * D) + t;
   const size_t split_step = size_t(Hp) * D / 4;
+  // Four splits' loads issue before their adds, so the walk waits on one
+  // load latency a step instead of one a split; the adds keep split order,
+  // so the sum is the one a split at a time gives.
   float4 acc = 0.0f;
-  for (int s = 0; s < S; ++s) {
-    acc += acc4[size_t(s) * split_step] * w_sh[s];
+  for (int s0 = 0; s0 < S; s0 += 4) {
+    float4 v[4];
+    for (int i = 0; i < 4; ++i) {
+      v[i] = s0 + i < S ? acc4[size_t(s0 + i) * split_step] : float4(0.0f);
+    }
+    for (int i = 0; i < 4; ++i) {
+      if (s0 + i < S) {
+        acc += v[i] * w_sh[s0 + i];
+      }
+    }
   }
   device T* out = O + size_t(b) * p->o_strides[0] +
       size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2];

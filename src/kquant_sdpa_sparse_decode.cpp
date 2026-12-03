@@ -176,7 +176,8 @@ void KQSdpaSparseDecode::eval_gpu(
   // At exactly 80 cores (kq_timed_cores) one shape keeps the tuned aim of
   // 8 splits, the one timed: a window-only call (at most one listed slot)
   // of one batch row, 2 queries and 64 heads, bfloat16 q with the 64-wide
-  // score-only tail, over 513 or 514 keys (a 512-row window at 2 queries).
+  // score-only tail and int32 idx, over 513 or 514 keys (a 512-row window
+  // at 2 queries).
   // There 9 splits (8 asked, whole tiles) ran in 0.972 of the time of 17
   // (23.20 against 23.87 us a call, ranges apart). At 1 and 3 queries 9
   // splits ran 1.09x and a tie against 17, so 17 stay there, as at every
@@ -186,7 +187,8 @@ void KQSdpaSparseDecode::eval_gpu(
     const int cores = gpu_core_count();
     const bool window_pair = cores == kq_timed_cores && use_nax && band_ == 0 &&
         N <= 1 && B == 1 && L == 2 && H == 64 && score_tail_ == 64 &&
-        q.dtype() == mx::bfloat16 && total >= 513 && total <= 514;
+        q.dtype() == mx::bfloat16 && idx.dtype() == mx::int32 && total >= 513 &&
+        total <= 514;
     if (use_nax && cores > kq_tuned_cores && !window_pair) {
       nax_cap = static_cast<int64_t>(cores) * 8 / 5;
     }
