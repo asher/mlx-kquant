@@ -709,6 +709,72 @@ METAL_FUNC uint32_t kq_adjust_matrix_offsets(
   return w_idx;
 }
 
+// Function constant 392, set by the host for a gather whose indices are the
+// per-matrix identity: lhs an arange over x's batch, rhs an arange over the
+// w_mats weight matrices broadcast over the leading batch dims. Entry tid.z
+// then reads x entry tid.z and weight matrix tid.z % w_mats, and the index
+// buffers go unread. A pipeline fetched without the constant gathers.
+constant bool kq_gather_id_fc [[function_constant(392)]];
+constant bool kq_gather_id =
+    is_function_constant_defined(kq_gather_id_fc) && kq_gather_id_fc;
+
+// kq_adjust_matrix_offsets with the indices, or without them under
+// kq_gather_id. Returns the weight matrix index.
+template <typename T>
+METAL_FUNC uint32_t kq_gather_offsets(
+    const device T*& x,
+    const device uint8_t*& w,
+    const device uint32_t* lhs_indices,
+    const device uint32_t* rhs_indices,
+    device T*& y,
+    int output_stride,
+    const constant int& batch_ndims,
+    const constant int* batch_shape,
+    const constant int64_t* lhs_strides,
+    const constant int64_t* rhs_strides,
+    const constant int& x_batch_ndims,
+    const constant int* x_shape,
+    const constant int64_t* x_strides,
+    const constant int& w_batch_ndims,
+    const constant int* w_shape,
+    const constant int64_t* w_strides,
+    const constant int& w_mats,
+    uint3 tid) {
+  if (!kq_gather_id) {
+    return kq_adjust_matrix_offsets<T>(
+        x,
+        w,
+        lhs_indices,
+        rhs_indices,
+        y,
+        output_stride,
+        batch_ndims,
+        batch_shape,
+        lhs_strides,
+        rhs_strides,
+        x_batch_ndims,
+        x_shape,
+        x_strides,
+        w_batch_ndims,
+        w_shape,
+        w_strides,
+        tid);
+  }
+  const uint32_t w_idx = tid.z % static_cast<uint32_t>(w_mats);
+  if (x_batch_ndims == 1) {
+    x += tid.z * x_strides[0];
+  } else {
+    x += elem_to_loc(tid.z, x_shape, x_strides, x_batch_ndims);
+  }
+  if (w_batch_ndims == 1) {
+    w += w_idx * w_strides[0];
+  } else {
+    w += elem_to_loc(w_idx, w_shape, w_strides, w_batch_ndims);
+  }
+  y += tid.z * output_stride;
+  return w_idx;
+}
+
 // Scaled chunk dequant for the ext mat-vec loops, reading constant-space
 // tables. Same contract as KqTgLuts::deq_chunk16s without staging. Codecs
 // with no hoistable scale pass scale = 1 and unchanged weights.
@@ -3281,11 +3347,12 @@ inline uchar2 kq_get_scale_min_k4_just2(int j, int k, const device uint8_t* q) {
       const constant int* batch_shape,                                       \
       const constant int64_t* lhs_strides,                                   \
       const constant int64_t* rhs_strides,                                   \
+      const constant int& M,                                                 \
+      const constant int& w_mats,                                            \
       uint3 tid [[threadgroup_position_in_grid]],                            \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {          \
-    int M = x_shape[x_batch_ndims];                                          \
-    const uint32_t kq_e = kq_adjust_matrix_offsets<T>(                       \
+    const uint32_t kq_e = kq_gather_offsets<T>(                              \
         x,                                                                   \
         w,                                                                   \
         lhs_indices,                                                         \
@@ -3302,6 +3369,7 @@ inline uchar2 kq_get_scale_min_k4_just2(int j, int k, const device uint8_t* q) {
         w_batch_ndims,                                                       \
         w_shape,                                                             \
         w_strides,                                                           \
+        w_mats,                                                              \
         tid);                                                                \
     (void)kq_e;                                                              \
     kq_##CODEC##_qmv_fast_impl<T, group_size, bits KQ_GATHER_QMV_TPL_##OS>(  \
@@ -3336,11 +3404,12 @@ inline uchar2 kq_get_scale_min_k4_just2(int j, int k, const device uint8_t* q) {
       const constant int* batch_shape,                                       \
       const constant int64_t* lhs_strides,                                   \
       const constant int64_t* rhs_strides,                                   \
+      const constant int& M,                                                 \
+      const constant int& w_mats,                                            \
       uint3 tid [[threadgroup_position_in_grid]],                            \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {          \
-    int M = x_shape[x_batch_ndims];                                          \
-    const uint32_t kq_e = kq_adjust_matrix_offsets<T>(                       \
+    const uint32_t kq_e = kq_gather_offsets<T>(                              \
         x,                                                                   \
         w,                                                                   \
         lhs_indices,                                                         \
@@ -3357,6 +3426,7 @@ inline uchar2 kq_get_scale_min_k4_just2(int j, int k, const device uint8_t* q) {
         w_batch_ndims,                                                       \
         w_shape,                                                             \
         w_strides,                                                           \
+        w_mats,                                                              \
         tid);                                                                \
     (void)kq_e;                                                              \
     kq_##CODEC##_qmv_impl<T, group_size, bits KQ_GATHER_QMV_TPL_##OS>(       \
@@ -3699,14 +3769,15 @@ template <typename T, int group_size, int bits>
     const constant int* batch_shape,
     const constant int64_t* lhs_strides,
     const constant int64_t* rhs_strides,
+    const constant int& M,
+    const constant int& w_mats,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   static_assert(
       group_size == KQ_Q8_0_GROUP, "Q8_0 kernel requires group_size=32");
   static_assert(bits == 8, "Q8_0 kernel requires bits=8");
-  const int M = x_shape[x_batch_ndims];
-  kq_adjust_matrix_offsets<T>(
+  kq_gather_offsets<T>(
       x,
       w,
       lhs_indices,
@@ -3723,6 +3794,7 @@ template <typename T, int group_size, int bits>
       w_batch_ndims,
       w_shape,
       w_strides,
+      w_mats,
       tid);
   const int row = tid.y * 64 + simd_gid * 32 + simd_lid;
   if (row >= out_vec_size) {

@@ -4305,6 +4305,7 @@ NB_MODULE(_ext, m) {
       "sorted_indices"_a = false,
       nb::kw_only(),
       "out_scale"_a = nb::none(),
+      "identity_indices"_a = false,
       "stream"_a = nb::none(),
       R"(
         Gather (mixture-of-experts) quantized matmul for GGUF K-quant weights.
@@ -4327,6 +4328,12 @@ NB_MODULE(_ext, m) {
                 a row is the scale of the expert it is indexed by. nvfp4
                 with ``transpose=True`` only (the ``.scale`` of an NVFP4
                 GGUF).
+            identity_indices (bool): the caller's word that ``lhs_indices``
+                is an arange over x's batch dims and ``rhs_indices`` an
+                arange over w's batch dims broadcast over the leading ones
+                (a per-head projection). The mat-vec kernels then skip the
+                index loads. The values are not checked; the shapes are.
+                Default False.
 
         Returns:
             array: the gathered matmul result (x.dtype, float32 -> bfloat16).

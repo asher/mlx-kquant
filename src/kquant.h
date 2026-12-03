@@ -193,7 +193,11 @@ mx::array quantized_matmul_qmv_bias(
 // group_size/bits are derived from `kquant_type`. out_scale (nvfp4,
 // transpose only) is float32 (1,), (N,), (E, 1) or (E, N) for E weight
 // matrices: the result of an entry on matrix e is its product times
-// out_scale, at row e for the last two shapes.
+// out_scale, at row e for the last two shapes. identity_indices is the
+// caller's word that the indices are the per-matrix identity: lhs_indices an
+// arange over x's batch dims, rhs_indices an arange over w's batch dims
+// broadcast over the leading ones (a per-head projection). The mat-vec
+// kernels then skip the index loads; the values are not checked.
 mx::array gather_qmm(
     mx::array x,
     mx::array w,
@@ -204,6 +208,7 @@ mx::array gather_qmm(
     bool transpose = true,
     bool sorted_indices = false,
     std::optional<mx::array> out_scale = std::nullopt,
+    bool identity_indices = false,
     mx::StreamOrDevice s = {});
 
 // Build the gather_qmm_seg tile map from expert-sorted routing indices, on
@@ -4217,7 +4222,8 @@ class KQuantGatherQMM : public mx::Primitive {
       bool transpose,
       bool left_sorted,
       bool right_sorted,
-      int out_scale_mode = 0)
+      int out_scale_mode = 0,
+      bool identity = false)
       : mx::Primitive(stream),
         kquant_type_(std::move(kquant_type)),
         group_size_(group_size),
@@ -4225,7 +4231,8 @@ class KQuantGatherQMM : public mx::Primitive {
         transpose_(transpose),
         left_sorted_(left_sorted),
         right_sorted_(right_sorted),
-        out_scale_mode_(out_scale_mode) {}
+        out_scale_mode_(out_scale_mode),
+        identity_(identity) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -4260,6 +4267,9 @@ class KQuantGatherQMM : public mx::Primitive {
   bool right_sorted_;
   // The output scale (kq_out_scale.h), the last input when not 0.
   int out_scale_mode_;
+  // The indices are the per-matrix identity (gather_qmm identity_indices):
+  // the mat-vec kernels skip the index loads.
+  bool identity_;
 };
 
 // Tile-map builder (see expert_tile_map). Multi-output: {map, counts}.
