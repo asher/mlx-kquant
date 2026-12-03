@@ -173,10 +173,18 @@ void KQSdpaSparseDecode::eval_gpu(
   // an 80-core M5 Ultra, 2048 selected keys and a 128-key window took 47.3
   // us at 4 queries in 16 splits (128 threadgroups) against 100.4 in 4,
   // and a grid of 132 to 144 ran up to 1.45x slower than one of 120 or 128.
+  // At exactly 80 cores (kq_timed_cores) a window-only call (at most one
+  // listed slot) of one batch row, 2 queries and 33 to 64 heads keeps the
+  // tuned aim of 8 splits: there, 64 heads over a 513-row window ran 9
+  // splits (8 asked, whole tiles) in 0.972 of the time of 17 (23.20 against
+  // 23.87 us a call, ranges apart). At 1 and 3 queries the 17 stay (1.09
+  // and a tie), as does every other count past the tuned one.
   int64_t nax_cap = 0;
   if (n_splits <= 0) {
     const int cores = gpu_core_count();
-    if (use_nax && cores > kq_tuned_cores) {
+    const bool window_pair = cores == kq_timed_cores && use_nax && band_ == 0 &&
+        N <= 1 && B == 1 && L == 2 && hgroups == 2;
+    if (use_nax && cores > kq_tuned_cores && !window_pair) {
       nax_cap = static_cast<int64_t>(cores) * 8 / 5;
     }
     // The NAX kernel fans a lone query out over splits; queries enough to

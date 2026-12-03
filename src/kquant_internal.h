@@ -81,6 +81,10 @@ int gpu_core_count();
 // a GPU with more cores than that; one with 40 or fewer, or an unknown
 // count, keeps the tuned value. KQ_GPU_CORES sets the count, read live.
 constexpr int kq_tuned_cores = 40;
+// The one core count past the tuned one where the launch picks that hold
+// only where they were timed fire (an 80-core M5 Ultra); every other count
+// past the tuned one keeps the rule around them.
+constexpr int kq_timed_cores = 80;
 inline int64_t kq_fill_scaled(int64_t tuned) {
   const int cores = gpu_core_count();
   return cores > kq_tuned_cores ? tuned * cores / kq_tuned_cores : tuned;

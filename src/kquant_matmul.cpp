@@ -1887,11 +1887,6 @@ static bool kq_dense_rows_yields(const std::string& t, int M) {
 // Most rows of x kq_q8_0_qmv_splitk_rows takes (KQ_Q8_0_SPLITK_ROWS_MAX_M).
 constexpr int kq_q8_0_splitk_rows_max_m = 8;
 
-// The one core count past the tuned one where the launch picks below that
-// hold only where they were timed fire (an 80-core M5 Ultra); every other
-// count past the tuned one keeps the rule around them.
-constexpr int kq_timed_cores = 80;
-
 // The bands, past the tuned core count, where q8_0 at 3 to 6 rows and N
 // 1024 or under takes the row-class kernel in place of the split-K rows
 // kernel: rows, N from and to, K from and to (inclusive). Each band holds

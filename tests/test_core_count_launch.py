@@ -67,6 +67,23 @@ def _sparse(L, total, W):
     )
 
 
+def _sparse_window(L):
+    # A window layer's step: 64 heads over a 511 + L row window, no picks
+    # (one listed slot of -1).
+    n = 511 + L
+    win = _act(1, 1, n, 576)
+    pool = win[:, 0, :1]
+    idx = mx.full((1, L, 1), -1, dtype=mx.int32)
+    q_pos = np.arange(L)[:, None] + 511
+    k_pos = np.arange(n)[None, :]
+    wm = mx.array((k_pos <= q_pos) & (k_pos > q_pos - 512)) if L > 1 else None
+    sinks = mx.zeros((64,), dtype=mx.float32)
+    q = _act(1, 64, L, 576)
+    return lambda: kq.sdpa_sparse_decode(
+        q, win, pool, idx, 0.06, sinks=sinks, win_mask=wm, score_tail=64
+    )
+
+
 def _score(H, L, d, wf):
     keys = _act(1, d + L, 128)
     w = _act(1, L, H, dtype=mx.float32 if wf else mx.bfloat16)
@@ -176,6 +193,9 @@ OPS = {
         )
         for L in (1, 2, 4, 8)
         for total, W in ((2048, 0), (512, 128))
+    },
+    **{
+        f"sparse_window_l{L}": (lambda L=L: _sparse_window(L), False) for L in (1, 2, 3)
     },
     "score_h32_l1_p16384": (lambda: _score(32, 1, 16384, True), False),
     "score_h32_l4_p65536": (lambda: _score(32, 4, 65536, True), False),
@@ -1438,6 +1458,30 @@ PINS = {
             ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
     },
+    "sparse_window_l1": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x1 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
+        ],
+    },
+    # At 2 queries 80 cores keep the tuned 8 splits (9 whole-tile splits);
+    # test_window_pair_fires_at_80_cores_only holds the other counts.
+    "sparse_window_l2": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+    },
+    "sparse_window_l3": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 6x2x3 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x3x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x3 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x3x1 by 128x1x1"],
+        ],
+    },
     "sparse_l8_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 3x2x8 by 32x8x1"],
@@ -1526,6 +1570,18 @@ def test_rows_picks_fire_at_80_cores_only(name, monkeypatch):
         assert len(got[setting]) == 1, (name, setting, got[setting])
         kname = got[setting][0][0]
         assert kname.endswith(f"_nsg{OFF80[name]}"), (name, setting, kname)
+
+
+def test_window_pair_fires_at_80_cores_only(monkeypatch):
+    # Past the tuned count, every count but 80 aims the window call at 2
+    # queries at 1.6 threadgroups a core, as before: 17 splits.
+    off = ("64", "79", "81", "96")
+    got = shapes_by_setting("sparse_window_l2", off, monkeypatch)
+    for setting in off:
+        assert got[setting][0] == [
+            "kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64",
+            "groups 17x2x2 by 32x8x1",
+        ], (setting, got[setting])
 
 
 @pytest.mark.parametrize("name", sorted(OPS))
