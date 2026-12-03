@@ -1,12 +1,15 @@
-// Quantized matmul of one row with an RMSNorm epilogue (see
-// kq_qmv_norm.h for the kernel).
+// Quantized matmul of 1 to 8 rows with an RMSNorm epilogue (kernels:
+// kq_qmv_norm.h at one row, kq_rms_rows.h at 2 to 8).
 //
 //   y = rms_norm(x @ W^T, norm_weight, eps)
 //
-// For a q8_0 weight and one float16 or bfloat16 row on a GPU, where
-// quantized_matmul takes the split-K mat-vec, one dispatch computes the
-// product and the norm with the bits of quantized_matmul then
-// mx.fast.rms_norm. Every other case builds those two ops.
+// For a q8_0 weight and float16 or bfloat16 rows on a GPU, where
+// quantized_matmul takes the split-K mat-vec (one row) or the row-class
+// kernel with no K split (2 to 8 rows), one dispatch computes the product
+// and the norm with the bits of quantized_matmul then mx.fast.rms_norm. Over
+// 2 to 8 rows where the row-class kernel does not take the call at build,
+// past 8 rows, and off the GPU, the op builds the two ops. On another route
+// at eval the two run as quantized_matmul and a norm pass.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -40,6 +43,9 @@ const char* kQmvNormOp = "[mlx_kquant.quantized_matmul_rms_norm]";
 
 // The widest row mlx's rms_single_row norms in one threadgroup.
 constexpr int kQmvNormMaxN = 4096;
+
+// The most rows of x the op runs as one kernel.
+constexpr int kQmvNormMaxM = 8;
 
 mx::array qmv_norm_composed(
     const mx::array& x,
@@ -84,13 +90,34 @@ void KQuantQmvNorm::eval_gpu(
   const int max_sgs = int(kernel->maxTotalThreadsPerThreadgroup()) / 32;
   const mx::array nw = kq_row_major_gpu(inputs[3], s);
   auto& ce = mx::metal::get_command_encoder(s);
-  const int norm_only = max_sgs < kq_q8_0_splitk_nsg ||
+  const int M = static_cast<int>(inputs[0].size()) / K;
+  // A fresh arrival counter per dispatch, cleared on the CPU, kept until
+  // the command buffer completes (kq_hc_front_expand_collapse).
+  auto counter = []() {
+    mx::array arrive({1}, mx::uint32, nullptr, {});
+    arrive.set_data(mx::allocator::malloc(arrive.nbytes()));
+    std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
+    return arrive;
+  };
+  if (M > 1) {
+    const mx::array x =
+        kq_x_aligned_gpu(inputs[0], s, "quantized_matmul x", 16);
+    kq_check_weight_base(w, "q8_0", "quantized_matmul_rms_norm");
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    mx::array arrive = counter();
+    if (kq_q8_0_rows_rms(
+            x, w, inputs[2], out, nw, arrive, eps_, M, N, K, d, s)) {
+      ce.add_temporary(arrive);
+      return;
+    }
+  }
+  const int norm_only = M > 1 || max_sgs < kq_q8_0_splitk_nsg ||
           !kq_one_row_q8_0_splitk(w, N, K, inputs[0].dtype(), d)
       ? 1
       : 0;
   if (norm_only != 0) {
-    // quantized_matmul's own route into out, then the norm in place: the
-    // bits of the two ops.
+    // quantized_matmul's own route into out, then each row normed in
+    // place: the bits of the two ops.
     KQuantMatmul(s, "q8_0", 32, 8, true)
         .eval_gpu({inputs[0], inputs[1], inputs[2]}, outputs);
     const MTL::Size group_dims(32, std::min(kq_q8_0_splitk_nsg, max_sgs), 1);
@@ -104,18 +131,14 @@ void KQuantQmvNorm::eval_gpu(
     ce.set_bytes(N, 6);
     ce.set_bytes(eps_, 7);
     ce.set_bytes(norm_only, 8);
-    ce.dispatch_threadgroups(MTL::Size(1, 1, 1), group_dims);
+    ce.dispatch_threadgroups(MTL::Size(1, M, 1), group_dims);
     return;
   }
 
   const mx::array x = kq_x_aligned_gpu(inputs[0], s, "quantized_matmul x", 16);
   kq_check_weight_base(w, "q8_0", "quantized_matmul_rms_norm");
   out.set_data(mx::allocator::malloc(out.nbytes()));
-  // A fresh arrival counter per dispatch, cleared on the CPU, kept until
-  // the command buffer completes (kq_hc_front_expand_collapse).
-  mx::array arrive({1}, mx::uint32, nullptr, {});
-  arrive.set_data(mx::allocator::malloc(arrive.nbytes()));
-  std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
+  mx::array arrive = counter();
   ce.add_temporary(arrive);
 
   const MTL::Size grid_dims(1, N / kq_q8_0_splitk_rps, 1);
@@ -244,17 +267,21 @@ mx::array quantized_matmul_rms_norm(
   auto s = mx::to_stream(s_);
   // The checks of quantized_matmul run where it builds; the kernel's own
   // terms follow. quantized_matmul's dequantize route has no q8_0 row, and
-  // its route at one row is checked where the call runs
-  // (kq_one_row_q8_0_splitk), since it reads the weight's address.
+  // its route is checked where the call runs (kq_one_row_q8_0_splitk,
+  // kq_q8_0_rows_rms), since it reads the weight's address.
   const bool x16 = x.dtype() == mx::float16 || x.dtype() == mx::bfloat16;
   const int K = x.ndim() >= 1 ? x.shape(-1) : 0;
   bool fused = s.device == mx::Device::gpu && kquant_type == "q8_0" && x16 &&
-      x.ndim() >= 1 && x.size() == static_cast<size_t>(K) &&
+      x.ndim() >= 1 && K > 0 && x.size() > 0 &&
+      x.size() <= static_cast<size_t>(K) * kQmvNormMaxM &&
       w.shape(-1) % codec->bytes_per_block == 0 &&
       (w.shape(-1) / codec->bytes_per_block) * codec->weights_per_block == K &&
       K > 0 && K % 256 == 0 && N > 0 && N <= kQmvNormMaxN && N % 2 == 0 &&
       norm_weight.dtype() == x.dtype() && kq_env_flag("KQ_QMV_NORM", 1) != 0;
-#ifndef _METAL_
+#ifdef _METAL_
+  const int M = fused ? static_cast<int>(x.size() / K) : 0;
+  fused = fused && (M == 1 || kq_q8_0_rows_rms_route(M, N, K, x.dtype()));
+#else
   fused = false;
 #endif
   if (!fused) {

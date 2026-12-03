@@ -2296,10 +2296,15 @@ struct KqRowsPipes {
   bool x16;
   KqOutScale os;
 
-  std::pair<MTL::ComputePipelineState*, std::string>
-  get(bool rows16, int nsg, int multi = 1, int split = 1) const {
+  std::pair<MTL::ComputePipelineState*, std::string> get(
+      bool rows16,
+      int nsg,
+      int multi = 1,
+      int split = 1,
+      bool rms = false) const {
     bool r = rows16;
     bool x = x16;
+    bool e = rms;
     mx::metal::MTLFCList fc = {
         {&x, MTL::DataType::DataTypeBool, 40},
         {&r, MTL::DataType::DataTypeBool, 41},
@@ -2317,6 +2322,10 @@ struct KqRowsPipes {
     if (os) {
       fc.emplace_back(&os.mode, MTL::DataType::DataTypeInt, kq_fc_out_scale);
       name += "_os" + std::to_string(os.mode);
+    }
+    if (rms) {
+      fc.emplace_back(&e, MTL::DataType::DataTypeBool, kq_fc_rms_epi);
+      name += "_rms";
     }
     return std::make_pair(kq_get_kernel(d, kname, name, fc), name);
   }
@@ -2365,7 +2374,18 @@ static KqRowsPipes kq_rows_pipes(
       os};
 }
 
-void dense_rows(
+// The RMSNorm epilogue of a q8_0 call over 2 to 8 rows (kq_rms_rows.h):
+// the norm weight, eps and a zeroed arrival counter.
+struct KqRmsEpi {
+  const array& nw;
+  array& arrive;
+  float eps;
+};
+
+// The row-class call, or with epi its RMSNorm epilogue in the same
+// dispatch. With epi, returns false and dispatches nothing where the call
+// takes a K split, more than 8 rows, or a pipeline that does not fit its nsg.
+static bool dense_rows_run(
     const array& x,
     const array& w,
     const array& scales,
@@ -2376,11 +2396,15 @@ void dense_rows(
     Device& d,
     const Stream& s,
     const std::string& kquant_type,
-    const KqOutScale& os = {}) {
+    const KqOutScale& os,
+    const KqRmsEpi* epi) {
   const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
   const int units = K / rk.unit;
   const int split = kq_rows_split(kquant_type, N, K, units);
+  if (epi != nullptr && (split > 1 || M > 8)) {
+    return false;
+  }
   const int nsg = pipes.fit(
       kq_rows_nsg(
           kquant_type,
@@ -2390,7 +2414,11 @@ void dense_rows(
           kq_rows_timed_form(rk, kquant_type, x),
           split),
       split);
-  auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split);
+  auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split, epi != nullptr);
+  if (epi != nullptr &&
+      int(kernel->maxTotalThreadsPerThreadgroup()) < 32 * nsg) {
+    return false;
+  }
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   // Under a K split the kernel stores float32 partials [split, M, N] in
@@ -2409,6 +2437,12 @@ void dense_rows(
   ce.set_bytes(N, c++);
   ce.set_bytes(M, c++);
   kq_bind_out_scale(ce, os);
+  if (epi != nullptr) {
+    ce.set_output_array(out, 16);
+    ce.set_input_array(epi->nw, 17);
+    ce.set_output_array(epi->arrive, 18);
+    ce.set_bytes(epi->eps, 19);
+  }
   ce.set_threadgroup_memory_length(
       static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
   MTL::Size group_dims(32 * nsg, 1, 1);
@@ -2420,6 +2454,22 @@ void dense_rows(
         ce, d, part, out, kq_type_string(out.dtype()), pp, split, M, N, os);
     ce.add_temporary(part);
   }
+  return true;
+}
+
+void dense_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const Stream& s,
+    const std::string& kquant_type,
+    const KqOutScale& os = {}) {
+  dense_rows_run(x, w, scales, out, M, N, K, d, s, kquant_type, os, nullptr);
 }
 
 // KQ_DENSE_ROWS_MULTI, read live: 1 runs the weights of a
@@ -4276,6 +4326,45 @@ bool kq_one_row_q8_0_splitk(
   }
   return kq_env_int("KQ_QMV_SPLITK", 1) != 0 &&
       kq_env_int("KQ_QMV_FINE", -1) == -1;
+}
+
+bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt) {
+  const std::string t = "q8_0";
+  // eval_gpu_base's branches before the row-class kernel, at M 2 to 8, then
+  // its own terms but the weight's kernel and dense_rows_run's K split, read
+  // here on a unit of 128 weights. On the split-K rows kernel the epilogue
+  // ran slower than the two ops on an 80-core M5 Ultra, so that route keeps
+  // them.
+  const int force_qmm_min_m = kq_force_qmm_min_m();
+  return M >= 2 && M <= 8 && (xt == mx::float16 || xt == mx::bfloat16) &&
+      !(force_qmm_min_m > 0 && M >= force_qmm_min_m) &&
+      !kq_qmm_route_forced() && !kq_qmv_splitk_rows_takes(t, M, N, K, xt) &&
+      kq_is_nax_available() && kq_dense_rows_on() &&
+      kq_dense_rows_m_served(t, M) && !kq_dense_rows_yields(t, M) &&
+      kq_rows_split(t, N, K, K / 128) == 1;
+}
+
+bool kq_q8_0_rows_rms(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    const array& nw,
+    array& arrive,
+    float eps,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const Stream& s) {
+  const std::string t = "q8_0";
+  const mx::Dtype xt = x.dtype();
+  if (w.ndim() != 2 || !kq_q8_0_rows_rms_route(M, N, K, xt) ||
+      !kq_dense_rows_serves(w, t, M, N, K, xt)) {
+    return false;
+  }
+  const KqRmsEpi epi{nw, arrive, eps};
+  return dense_rows_run(x, w, scales, out, M, N, K, d, s, t, {}, &epi);
 }
 
 void KQuantMatmul::eval_gpu(

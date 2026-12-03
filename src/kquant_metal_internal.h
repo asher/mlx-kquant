@@ -109,6 +109,36 @@ bool kq_one_row_q8_0_splitk(
     mx::Dtype xt,
     Device& d);
 
+// Function constant 46 (kq_rms_rows.h): the q8_0 row-class kernel norms its
+// output rows in place in the same dispatch.
+constexpr int kq_fc_rms_epi = 46;
+
+// Whether kq_q8_0_rows_rms can take M rows under the levers set now, from
+// the shape alone: the weight's kernel and the pipeline are checked where it
+// runs.
+bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt);
+
+// quantized_matmul over M rows (2 to 8) of a float16 or bfloat16 x (row
+// contiguous, on a 16-byte boundary) and a q8_0 weight w [N, K bytes], with
+// no output scale or LoRA, then mx.fast.rms_norm with nw and eps, in one
+// dispatch: where quantized_matmul takes the row-class kernel with no K
+// split under the levers set now, that kernel with the RMSNorm epilogue
+// into out, with arrive a zeroed uint32 counter. Returns false, dispatching
+// nothing, on any other route.
+bool kq_q8_0_rows_rms(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    const array& nw,
+    array& arrive,
+    float eps,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const mx::Stream& s);
+
 // quantized.cpp:63-65 (kquant branch). KQuant blocks are 32 or 256 weights.
 inline int qmv_fast_k_align() {
   return 256;

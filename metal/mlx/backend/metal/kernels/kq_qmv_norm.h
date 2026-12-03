@@ -14,8 +14,8 @@
 // threadgroups through a coherent(device) pointer and fences at device
 // scope, the pattern of kq_hc_front_expand_collapse (kq_hc_glue.h). The
 // counter is zero on entry (the host clears a fresh one per dispatch).
-// With norm_only set, one threadgroup norms the row y already holds, in
-// place (the host ran quantized_matmul's own route into y).
+// With norm_only set, threadgroup tid.y norms row tid.y of y, in place
+// (the host ran quantized_matmul's own route into y).
 // Needs N % rps == 0, K % 256 == 0 and N <= 4096.
 #pragma once
 
@@ -161,6 +161,7 @@ kq_q8_0_qmv_splitk_norm(
 
   // rms_single_row over the out_vec_size values of the row.
   const uint D = uint(out_vec_size);
+  const int64_t base = norm_only != 0 ? int64_t(tid.y) * D : 0;
   const uint runs = (D + 127) / 128;
   if (simd_gid == 0) {
     local_sums[simd_lid] = 0;
@@ -172,7 +173,7 @@ kq_q8_0_qmv_splitk_norm(
     float acc = 0;
     for (int i = 0; i < 4; i++) {
       if (whole || (at + i) < D) {
-        float xi = kq_x16_float(y[at + i]);
+        float xi = kq_x16_float(y[base + at + i]);
         acc += xi * xi;
       }
     }
@@ -192,8 +193,8 @@ kq_q8_0_qmv_splitk_norm(
   // w * T(x * inv) in T: the product of two 16-bit values is exact in
   // float, so one rounding of it is T's multiply.
   for (uint i = simd_gid * 32 + simd_lid; i < D; i += sgs * 32) {
-    const float xn =
-        kq_x16_float(kq_x16_bits(kq_x16_float(y[i]) * local_inv_mean[0]));
-    y[i] = kq_x16_bits(float(nw[i]) * xn);
+    const float xn = kq_x16_float(
+        kq_x16_bits(kq_x16_float(y[base + i]) * local_inv_mean[0]));
+    y[base + i] = kq_x16_bits(float(nw[i]) * xn);
   }
 }

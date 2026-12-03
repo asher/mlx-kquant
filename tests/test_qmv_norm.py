@@ -1,11 +1,13 @@
 """Quantized matmul with an RMSNorm epilogue (quantized_matmul_rms_norm).
 
-One row of a float16 or bfloat16 x by a q8_0 weight, on a GPU where
-quantized_matmul takes the split-K mat-vec, runs as one dispatch with the
-bits of quantized_matmul then mx.fast.rms_norm. Where a lever moves
-quantized_matmul to another route, that route runs and the same kernel
-norms its output in place, so the bits stay the two ops'. Every other case
-builds the two ops.
+1 to 8 rows of a float16 or bfloat16 x by a q8_0 weight run as one dispatch
+with the bits of quantized_matmul then mx.fast.rms_norm, on a GPU where
+quantized_matmul takes the split-K mat-vec (one row) or the row-class kernel
+with no K split (2 to 8 rows). Over 2 to 8 rows on another route (the
+split-K rows kernel among them) the op builds the two ops, as it does past
+8 rows and off the GPU. On one row on another route, quantized_matmul's own
+route runs and the norm kernel norms the row in place, so the bits stay the
+two ops'.
 """
 
 from __future__ import annotations
@@ -24,6 +26,14 @@ gpu_only = pytest.mark.skipif(not GPU, reason="Metal kernel")
 
 NO_SCALES = mx.zeros((1,), mx.uint8)
 KERNEL = "qmv_splitk_norm"
+# The levers that pick quantized_matmul's route over 2 to 8 rows.
+ROUTE_LEVERS = (
+    "KQ_QMV_SPLITK_ROWS",
+    "KQ_DENSE_ROWS",
+    "KQ_DENSE_ROWS_SPLIT",
+    "KQ_DENSE_ROWS_NSG",
+    "KQ_QMM_ROUTE",
+)
 
 
 def _weight(n, k, codec="q8_0", seed=0):
@@ -77,13 +87,21 @@ def _kernels(fn):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize(
     "n,k",
-    [(1024, 4096), (1536, 7168), (4096, 2048), (1000, 512), (2, 256), (130, 768)],
+    [
+        (1024, 3072),
+        (1024, 4096),
+        (1536, 7168),
+        (4096, 2048),
+        (1000, 512),
+        (2, 256),
+        (130, 768),
+    ],
 )
 def test_one_row_gives_the_two_ops_bits(n, k, dtype):
-    # The deployed MLA query projection (1024 by 4096) and another; the
-    # widest row a norm takes in one threadgroup; rows whose last run of
-    # 128 is partial or whose last thread holds part of four; a K under
-    # the 8 steps the simdgroups split.
+    # An MLA query projection (1024 by 3072) and others; the widest row a
+    # norm takes in one threadgroup; rows whose last run of 128 is partial
+    # or whose last thread holds part of four; a K under the 8 steps the
+    # simdgroups split.
     w = _weight(n, k)
     nw = _nw(n, dtype)
     for seed in range(3):
@@ -154,12 +172,147 @@ def test_a_route_lever_keeps_the_two_ops_bits(monkeypatch, lever, value):
     assert "1x1x1" in runs[1][1], runs[1]
 
 
+def _calls(x, w, nw):
+    """The fused call, quantized_matmul alone and the two ops, at eps 1e-6."""
+    return (
+        functools.partial(
+            kq.quantized_matmul_rms_norm, x, w, NO_SCALES, "q8_0", nw, 1e-6
+        ),
+        functools.partial(kq.quantized_matmul, x, w, NO_SCALES, "q8_0", transpose=True),
+        functools.partial(_ops, x, w, nw, 1e-6),
+    )
+
+
+def _rows_runs(fn_fused, fn_mm, fn_ops):
+    """True where the fused call is one dispatch, the matmul's own kernel and
+    grid with the epilogue; False where it runs the two ops' dispatches."""
+    fused, mm = _kernels(fn_fused), _kernels(fn_mm)
+    if len(fused) == 1:
+        assert len(mm) == 1, (fused, mm)
+        assert fused[0][0] == mm[0][0] + "_rms" and fused[0][1] == mm[0][1], (
+            fused,
+            mm,
+        )
+        return True
+    assert fused == _kernels(fn_ops), fused
+    return False
+
+
+@pytest.fixture
+def route_levers(monkeypatch):
+    for k in ROUTE_LEVERS:
+        monkeypatch.delenv(k, raising=False)
+
+    def set_(**kv):
+        for k in ROUTE_LEVERS:
+            monkeypatch.delenv(k, raising=False)
+        for k, v in kv.items():
+            monkeypatch.setenv(k, str(v))
+
+    return set_
+
+
+# N, K: an MLA query projection (1024 by 3072) and an indexer key (128 by
+# 3072), whose routes at 2 to 8 rows on an 80-core GPU are the split-K rows
+# kernel (the two ops) and the row-class kernel (the epilogue); a 4096-wide
+# row; N under one row tile of 32 and not a multiple of it; a K of 3 steps
+# of 256.
+ROW_SHAPES = [(1024, 3072), (128, 3072), (4096, 1024), (130, 768), (66, 768)]
+
+
+@gpu_only
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("n,k", ROW_SHAPES)
+@pytest.mark.parametrize(
+    "levers",
+    [{}, {"KQ_QMV_SPLITK_ROWS": 1}, {"KQ_QMV_SPLITK_ROWS": 0}],
+    ids=["default", "splitk_rows", "row_class"],
+)
+def test_rows_give_the_two_ops_bits(route_levers, levers, n, k, dtype):
+    # Every row count from 2 to 8 on the default routes, then with the
+    # split-K rows kernel forced on (the two ops at every row count) and
+    # off, which moves rows to the row-class kernel on a NAX GPU.
+    route_levers(**levers)
+    w = _weight(n, k)
+    nw = _nw(n, dtype)
+    covered = 0
+    for m in range(2, 9):
+        for seed in range(2):
+            x = _x((1, m, k), dtype, seed)
+            got = kq.quantized_matmul_rms_norm(x, w, NO_SCALES, "q8_0", nw, 1e-6)
+            assert _same(got, _ops(x, w, nw, 1e-6)), (m, seed)
+        covered += _rows_runs(*_calls(x, w, nw))
+    if levers.get("KQ_QMV_SPLITK_ROWS") == 1:
+        assert covered == 0, covered
+    elif levers.get("KQ_QMV_SPLITK_ROWS") == 0 and kq.nax_available():
+        assert covered == 7, covered
+
+
+@gpu_only
+@pytest.mark.parametrize("m", [2, 4, 7])
+def test_rows_sum_the_norm_as_mlx_does(route_levers, m):
+    # The row-class kernel at 4 and 7 rows and the split-K rows kernel at 2
+    # (the two ops) on an 80-core GPU, over 48 seeds of float16 each.
+    w = _weight(1024, 3072)
+    nw = _nw(1024, mx.float16)
+    for seed in range(48):
+        x = _x((m, 3072), mx.float16, seed)
+        got = kq.quantized_matmul_rms_norm(x, w, NO_SCALES, "q8_0", nw, 1e-6)
+        assert _same(got, _ops(x, w, nw, 1e-6)), seed
+
+
+@gpu_only
+@pytest.mark.parametrize(
+    "levers",
+    [
+        {"KQ_DENSE_ROWS_SPLIT": 2, "KQ_QMV_SPLITK_ROWS": 0},
+        {"KQ_DENSE_ROWS": 0},
+        {"KQ_QMM_ROUTE": "qmv"},
+        {"KQ_DENSE_ROWS_NSG": 1, "KQ_QMV_SPLITK_ROWS": 0},
+        {"KQ_DENSE_ROWS_NSG": 32, "KQ_QMV_SPLITK_ROWS": 0},
+    ],
+    ids=["k_split", "dense_rows_off", "route_qmv", "nsg1", "nsg32"],
+)
+def test_a_rows_route_lever_keeps_the_two_ops_bits(route_levers, levers):
+    # A K split, the row-class kernel off, a forced route: the two ops. One
+    # simdgroup a threadgroup, whose rows store
+    # without the threadgroup sum, and the most simdgroups the units allow:
+    # the epilogue on a NAX GPU.
+    route_levers(**levers)
+    w = _weight(1024, 3072)
+    nw = _nw(1024, mx.bfloat16)
+    for m in (2, 4, 7):
+        x = _x((1, m, 3072), mx.bfloat16, m)
+        got = kq.quantized_matmul_rms_norm(x, w, NO_SCALES, "q8_0", nw, 1e-6)
+        assert _same(got, _ops(x, w, nw, 1e-6)), m
+        covered = _rows_runs(*_calls(x, w, nw))
+        if "KQ_DENSE_ROWS_NSG" in levers:
+            assert covered or not kq.nax_available(), (levers, m)
+        else:
+            assert not covered, (levers, m)
+
+
+@gpu_only
+def test_the_rows_counter_starts_clear_on_every_call(route_levers):
+    w = _weight(1024, 3072)
+    nw = _nw(1024, mx.bfloat16)
+    xs = [_x((m, 3072), mx.bfloat16, m) for m in (2, 3, 4, 7, 8, 4)]
+    for _ in range(3):
+        got = [
+            kq.quantized_matmul_rms_norm(x, w, NO_SCALES, "q8_0", nw, 1e-6) for x in xs
+        ]
+        want = [_ops(x, w, nw, 1e-6) for x in xs]
+        mx.eval(got, want)
+        for g, r in zip(got, want, strict=True):
+            assert _same(g, r)
+
+
 @gpu_only
 def test_the_off_lever_and_other_calls_build_the_two_ops(monkeypatch):
-    # KQ_QMV_NORM=0, two rows, a float32 x, another codec, a norm weight in
+    # KQ_QMV_NORM=0, nine rows, a float32 x, another codec, a norm weight in
     # another dtype, a row wider than one threadgroup norms, an odd N.
     cases = [
-        (_weight(1024, 4096), _x((1, 2, 4096), mx.bfloat16), "q8_0", mx.bfloat16),
+        (_weight(1024, 4096), _x((1, 9, 4096), mx.bfloat16), "q8_0", mx.bfloat16),
         (_weight(1024, 4096), _x((1, 4096), mx.float32), "q8_0", mx.bfloat16),
         (_weight(1024, 4096, "q4_k"), _x((1, 4096), mx.bfloat16), "q4_k", mx.bfloat16),
         (_weight(1024, 4096), _x((1, 4096), mx.bfloat16), "q8_0", mx.float32),

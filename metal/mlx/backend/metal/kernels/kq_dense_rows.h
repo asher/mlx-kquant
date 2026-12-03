@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mlx/backend/metal/kernels/kq_rms_rows.h"
 #include "mlx/backend/metal/kernels/kq_verify_nax.h"
 
 // Dense row-class kernels: quantized_matmul at 1 to 16 rows of x on NAX
@@ -94,12 +95,14 @@ METAL_FUNC vec<T, 4> kq_rows_xnat(
 // M. A simdgroup at or past nsg (the multi form) holds a zero tile, meets
 // the barriers and stores nothing. Lane (fm, fn) holds rows fm + 8h, columns
 // 16f + fn + j, at element 8f + 4h + j. red holds nsg tiles of 8 rows;
-// rows 8..15 go through it after rows 0..7, in the same order.
+// rows 8..15 go through it after rows 0..7, in the same order. Under
+// kq_rms_epi the 16-bit stores go to yc (kq_rms_store).
 template <typename U, bool kOutScale, typename CC>
 METAL_FUNC void kq_rows_store(
     thread CC& cc,
     threadgroup float* red,
     device U* y,
+    kq_rms_cptr yc,
     const int N,
     const int M,
     const int n0,
@@ -128,7 +131,8 @@ METAL_FUNC void kq_rows_store(
                 v *= kq_out_scale_col(out_scale, n);
               }
             }
-            y[static_cast<int64_t>(m) * N + n] = static_cast<U>(v);
+            kq_rms_store(
+                y, yc, static_cast<int64_t>(m) * N + n, static_cast<U>(v));
           }
         }
       }
@@ -160,7 +164,7 @@ METAL_FUNC void kq_rows_store(
           v *= kq_out_scale_col(out_scale, n);
         }
       }
-      y[static_cast<int64_t>(m) * N + n] = static_cast<U>(v);
+      kq_rms_store(y, yc, static_cast<int64_t>(m) * N + n, static_cast<U>(v));
     }
   }
 }
@@ -172,6 +176,7 @@ METAL_FUNC void kq_rows_store_out(
     thread CC& cc,
     threadgroup float* red,
     device U* y,
+    kq_rms_cptr yc,
     const int N,
     const int M,
     const int n0,
@@ -189,6 +194,7 @@ METAL_FUNC void kq_rows_store_out(
         red,
         reinterpret_cast<device float*>(y) +
             static_cast<int64_t>(tid.y) * M * N,
+        yc,
         N,
         M,
         n0,
@@ -205,6 +211,7 @@ METAL_FUNC void kq_rows_store_out(
       cc,
       red,
       y,
+      yc,
       N,
       M,
       n0,
@@ -264,6 +271,7 @@ METAL_FUNC void kq_rows_nax_impl(
     const device uint8_t* w,
     const device T* x,
     device T* y,
+    kq_rms_cptr yc,
     const int K,
     const int N,
     const int M,
@@ -336,6 +344,7 @@ METAL_FUNC void kq_rows_nax_impl(
       cc,
       red,
       y,
+      yc,
       N,
       M,
       n0,
@@ -381,6 +390,7 @@ METAL_FUNC void kq_rows_gen_impl(
     const device uint8_t* w,
     const device T* x,
     device T* y,
+    kq_rms_cptr yc,
     const int K,
     const int N,
     const int M,
@@ -457,6 +467,7 @@ METAL_FUNC void kq_rows_gen_impl(
       cc,
       red,
       y,
+      yc,
       N,
       M,
       n0,
@@ -477,6 +488,7 @@ METAL_FUNC void kq_rows_gen1_impl(
     const device uint8_t* w,
     const device T* x,
     device T* y,
+    kq_rms_cptr yc,
     const int K,
     const int N,
     const int M,
@@ -487,7 +499,7 @@ METAL_FUNC void kq_rows_gen1_impl(
     uint simd_lid,
     const device float* out_scale = nullptr) {
   kq_rows_gen_impl<T, Ext, kOutScale, 1, kWide>(
-      w, x, y, K, N, M, nsg, red, tid, simd_gid, simd_lid, out_scale);
+      w, x, y, yc, K, N, M, nsg, red, tid, simd_gid, simd_lid, out_scale);
 }
 
 // Entry points: grid (ceil(N / 32), split, 1), 32 * nsg threads, nsg * 1
@@ -495,11 +507,32 @@ METAL_FUNC void kq_rows_gen1_impl(
 // multi form (kq_rows_multi) binds up to four weights and outputs that
 // share x: weight i takes ceil(N_i / 32) threadgroups after those of the
 // weights before it, with its own N and nsg, so each output holds the
-// bits of its single call.
+// bits of its single call. EPI 1 adds the RMSNorm epilogue of
+// kq_rms_rows.h (function constant 46, one weight, no K split): the
+// threadgroup that arrives last norms the M rows of y in place.
 #define KQ_ROWS_MULTI_BUF(TYPE, NAME, SLOT) \
   TYPE NAME [[buffer(SLOT), function_constant(kq_rows_multi)]]
+#define KQ_RMS_BUF(TYPE, NAME, SLOT) \
+  TYPE NAME [[buffer(SLOT), function_constant(kq_rms_epi)]]
+#define KQ_RMS_ARG_0
+#define KQ_RMS_ARG_1                               \
+  , KQ_RMS_BUF(const device T*, nw, 17),           \
+      KQ_RMS_BUF(device atomic_uint*, arrive, 18), \
+      KQ_RMS_BUF(const constant float&, eps, 19),  \
+      uint3 tgs [[threadgroups_per_grid]]
+#define KQ_RMS_TAIL_0
+#define KQ_RMS_TAIL_1                                                         \
+  if (kq_rms_epi &&                                                           \
+      kq_rms_arrive(                                                          \
+          arrive,                                                             \
+          tgs.x,                                                              \
+          reinterpret_cast<threadgroup uint*>(red + 40),                      \
+          simd_gid,                                                           \
+          simd_lid)) {                                                        \
+    kq_rms_rows<T>(yc, nw, M, N0, eps, red, simd_gid, simd_lid, kq_rows_nsg); \
+  }
 
-#define KQ_DEFINE_ROWS_KERNEL_ARGS(NAME, IMPL, OS, ...)                        \
+#define KQ_DEFINE_ROWS_KERNEL_ARGS(NAME, IMPL, OS, EPI, ...)                   \
   template <typename T>                                                        \
   [[kernel]] void kq_##NAME##_rows(                                            \
       const device uint8_t* w0,                                                \
@@ -518,15 +551,18 @@ METAL_FUNC void kq_rows_gen1_impl(
       KQ_ROWS_MULTI_BUF(const constant int4&, n_rows, 13),                     \
       KQ_ROWS_MULTI_BUF(const constant int4&, tg_end, 14),                     \
       KQ_ROWS_MULTI_BUF(const constant int4&, nsgs, 15),                       \
+      KQ_RMS_BUF(kq_rms_cptr, yc, 16),                                         \
       threadgroup float* red [[threadgroup(0)]],                               \
       uint3 tid [[threadgroup_position_in_grid]],                              \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
-      uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {            \
+      uint simd_lid                                                            \
+      [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS KQ_RMS_ARG_##EPI) {         \
     if (!kq_rows_multi) {                                                      \
       IMPL<T, __VA_ARGS__>(                                                    \
           w0,                                                                  \
           x,                                                                   \
           y0,                                                                  \
+          yc,                                                                  \
           K,                                                                   \
           N0,                                                                  \
           M,                                                                   \
@@ -535,6 +571,7 @@ METAL_FUNC void kq_rows_gen1_impl(
           tid,                                                                 \
           simd_gid,                                                            \
           simd_lid KQ_OS_PTR_##OS);                                            \
+      KQ_RMS_TAIL_##EPI;                                                       \
       return;                                                                  \
     }                                                                          \
     const int t = int(tid.x);                                                  \
@@ -552,6 +589,7 @@ METAL_FUNC void kq_rows_gen1_impl(
             : i == 1 ? y1                                                      \
             : i == 2 ? y2                                                      \
                      : y3,                                                     \
+        yc,                                                                    \
         K,                                                                     \
         n_rows[i],                                                             \
         M,                                                                     \
@@ -563,7 +601,7 @@ METAL_FUNC void kq_rows_gen1_impl(
   }
 
 #define KQ_DEFINE_ROWS_KERNEL(NAME, IMPL, TRAITS, OS) \
-  KQ_DEFINE_ROWS_KERNEL_ARGS(NAME, IMPL, OS, TRAITS, OS)
+  KQ_DEFINE_ROWS_KERNEL_ARGS(NAME, IMPL, OS, 0, TRAITS, OS)
 
 // kq_verify_nax.h decode forms.
 KQ_DEFINE_ROWS_KERNEL(pq2_0, kq_rows_nax_impl, KqPq2_0Nax, 0)
@@ -574,7 +612,8 @@ KQ_DEFINE_ROWS_KERNEL(q4_0, kq_rows_nax_impl, KqQ4_0Nax, 0)
 KQ_DEFINE_ROWS_KERNEL(q4_0_sb, kq_rows_nax_impl, KqQ4_0SbNax, 0)
 KQ_DEFINE_ROWS_KERNEL(q4_1, kq_rows_nax_impl, KqQ4_1Nax, 0)
 KQ_DEFINE_ROWS_KERNEL(q4_1_sb, kq_rows_nax_impl, KqQ4_1SbNax, 0)
-KQ_DEFINE_ROWS_KERNEL(q8_0, kq_rows_nax_impl, KqQ8_0Nax, 0)
+// q8_0 carries the RMSNorm epilogue (EPI 1).
+KQ_DEFINE_ROWS_KERNEL_ARGS(q8_0, kq_rows_nax_impl, 0, 1, KqQ8_0Nax, 0)
 KQ_DEFINE_ROWS_KERNEL(q4_k, kq_rows_nax_impl, KqQ4_KNax, 0)
 KQ_DEFINE_ROWS_KERNEL(q5_k, kq_rows_nax_impl, KqQ5_KNax, 0)
 KQ_DEFINE_ROWS_KERNEL(q6_k, kq_rows_nax_impl, KqQ6_KNax, 0)
@@ -612,6 +651,7 @@ KQ_DEFINE_ROWS_KERNEL_ARGS(
     mxfp4_gen,
     kq_rows_gen_impl,
     0,
+    0,
     KqMxfp4Ext,
     false,
     0,
@@ -629,6 +669,7 @@ KQ_DEFINE_ROWS_KERNEL(q2_0_gen1, kq_rows_gen1_impl, KqQ2_0Ext, 0)
 KQ_DEFINE_ROWS_KERNEL_ARGS(
     mxfp4_gen1,
     kq_rows_gen1_impl,
+    0,
     0,
     KqMxfp4Ext,
     false,
