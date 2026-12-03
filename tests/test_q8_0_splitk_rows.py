@@ -108,14 +108,14 @@ _CHILD = r"""
 import json, os, sys
 import mlx.core as mx
 import mlx_kquant as kq
-for i, (n, k, m, lever, cores, rows) in enumerate(json.loads(sys.argv[1])):
+for i, (n, k, m, lever, cores, rows, xt) in enumerate(json.loads(sys.argv[1])):
     os.environ.pop("KQ_QMV_SPLITK_ROWS", None)
     if lever is not None:
         os.environ["KQ_QMV_SPLITK_ROWS"] = lever
     os.environ["KQ_GPU_CORES"] = cores
     os.environ["KQ_DENSE_ROWS"] = rows
     w, _ = kq.quantize(mx.random.normal((n, k), key=mx.random.key(k)) * 0.1, "q8_0")
-    x = mx.random.normal((1, m, k), key=mx.random.key(1)).astype(mx.bfloat16)
+    x = mx.random.normal((1, m, k), key=mx.random.key(1)).astype(getattr(mx, xt))
     mx.eval(w, x)
     print(f"[case] {i}", file=sys.stderr, flush=True)
     mx.eval(kq.quantized_matmul(x, w, mx.zeros((1,), mx.uint8), "q8_0",
@@ -123,7 +123,7 @@ for i, (n, k, m, lever, cores, rows) in enumerate(json.loads(sys.argv[1])):
 """
 _LOG = re.compile(r"^\[kq qmm\] (\S+) ")
 # N, K, activation rows, lever, KQ_GPU_CORES, KQ_DENSE_ROWS, whether the
-# kernel runs.
+# kernel runs, and the x type where it is not bfloat16.
 ROUTES = [
     (576, 2048, 2, None, "80", "1", True),
     (576, 2048, 4, None, "80", "1", True),
@@ -225,7 +225,7 @@ ROUTES = [
     (992, 4096, 3, None, "80", "1", True),
     (1024, 2048, 2, None, "80", "1", True),
     # Past N 1024: 2 rows where K is at least 3072, and at exactly 80 cores
-    # where N is 2048 or under and K is 1024 to 2560.
+    # on bfloat16 x where N is 1056 to 2048 and K is 1024 to 2560.
     (2048, 4096, 2, None, "80", "1", True),
     (2048, 3072, 2, None, "80", "1", True),
     (2048, 4096, 3, None, "80", "1", False),
@@ -234,12 +234,19 @@ ROUTES = [
     (2048, 1024, 2, None, "80", "1", True),
     (1536, 1536, 2, None, "80", "1", True),
     (1056, 1024, 2, None, "80", "1", True),
+    (1280, 2560, 2, None, "80", "1", True),
+    (1040, 1024, 2, None, "80", "1", False),
     (2080, 1536, 2, None, "80", "1", False),
     (2048, 768, 2, None, "80", "1", False),
     (2048, 2816, 2, None, "80", "1", False),
     (2048, 2048, 3, None, "80", "1", False),
+    (2048, 2048, 2, None, "40", "1", False),
     (2048, 2048, 2, None, "64", "1", False),
+    (2048, 2048, 2, None, "79", "1", False),
+    (2048, 2048, 2, None, "81", "1", False),
     (2048, 2048, 2, None, "96", "1", False),
+    # The class was timed on bfloat16 x: float16 x keeps the row kernel.
+    (2048, 2048, 2, None, "80", "1", False, "float16"),
     (2048, 4096, 2, None, "40", "1", False),
     (2048, 3072, 2, None, "40", "1", False),
     (576, 2048, 4, None, "40", "1", False),
@@ -259,7 +266,9 @@ ROUTES = [
 def test_routing():
     env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
     env["KQ_QMM_LOG"] = "1"
-    spec = json.dumps([list(r[:6]) for r in ROUTES])
+    spec = json.dumps(
+        [list(r[:6]) + [r[7] if len(r) > 7 else "bfloat16"] for r in ROUTES]
+    )
     r = subprocess.run(
         [sys.executable, "-c", _CHILD, spec],
         env=env,
@@ -282,5 +291,5 @@ def test_routing():
         assert names, f"no dispatch logged for {route}"
         took = any("qmv_splitk_rows" in nm for nm in names)
         # Unset, it runs only on a GPU with the row-class kernel.
-        want = route[-1] and (route[3] == "1" or kq.nax_available())
+        want = route[6] and (route[3] == "1" or kq.nax_available())
         assert took == want, f"{route}: {names}"

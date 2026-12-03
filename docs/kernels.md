@@ -441,9 +441,9 @@ Tuning levers (defaults are right for normal use):
   (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
   place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
   cores (`KQ_GPU_CORES` sets the count): at 2 rows where N is 1024 or under or K is at least
-  3072, and on a GPU of exactly 80 cores also where N is 2048 or under and K is 1024 to 2560;
-  and at 3 to 6 rows where N is 1024 or under, outside these bands, where the row-class kernel
-  runs (rows: N at K):
+  3072, and on a GPU of exactly 80 cores also on bfloat16 x where N is 1056 to 2048 and K is
+  1024 to 2560; and at 3 to 6 rows where N is 1024 or under, outside these bands, where the
+  row-class kernel runs (rows: N at K):
   - 3: 992-1024 at 2048-2560, 992 at 2816-3840, 1024 at 1536-3328.
   - 4: 384 and 576 at 2304, 992-1024 at 2048-6144, 1024 at 256-8192, 10752 and 16384.
   - 5: 512-576 at 2048-2560, 576 at 1536-2560, 832-1024 at 2048-2304, 992-1024 at 2048-6144,
@@ -461,16 +461,16 @@ Tuning levers (defaults are right for normal use):
   the float64 result is about 1.02x that of the split-K kernel on bfloat16 x, and 1.6x on float16
   x, which runs only where the user asks for float16.
 
-  On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the
-  time in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
+  On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the time
+  in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
   (`kq_q8_0_rows_bands` in `src/kquant_matmul.cpp` gives the cells). At 2 rows the split-K kernel
-  took 0.91-0.97x the time of the row-class kernel on the lm heads N 128256 K 3072, N 152064 K
-  3584 and N 262144 K 3840, and 0.79-0.94x at N 1536 and 2048 and K 1024 to 2560 (under one
-  row-class threadgroup a core at 80 cores); at N 2560 it took 0.94-1.08x, and the row-class
-  kernel stays there. An untimed shape between a band cell and a split-K cell keeps the
-  split-K kernel. `0` keeps the row-class kernel, `1` takes the kernel at 2 to 8 rows on any GPU.
-  A lever that forces another route, such as `KQ_VERIFY_NAX`, takes precedence. Read live per
-  call.
+  took 0.91-0.97x the time of the row-class kernel on the lm heads N 128256 K 3072, N 152064 K 3584
+  and N 262144 K 3840, and 0.77-0.94x at N 1056 to 2048 and K 1024 to 2560 on bfloat16 x (under one
+  row-class threadgroup a core at 80 cores); at N 2560 to 3584 it took 0.92-1.08x and at N 4096 to
+  8192 1.02-1.15x, and the row-class kernel stays there. An untimed shape between a band cell and a
+  split-K cell keeps the split-K kernel. `0` keeps the row-class kernel, `1` takes the kernel at 2
+  to 8 rows on any GPU. A lever that forces another route, such as `KQ_VERIFY_NAX`, takes
+  precedence. Read live per call.
 - `KQ_QMV_SPLITK_TRIM` - `0` launches the `q6_k` and `q8_0` split-K kernels with all eight
   simdgroups at every K, as before, with the same output. Read live per call.
 - `KQ_LORA_SPLIT` - `0` runs the LoRA epilogue of the rows routes as one dispatch after the base
