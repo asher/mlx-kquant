@@ -1061,11 +1061,15 @@ void KQuantGatherQMM::eval_gpu(
   auto& d = mx::metal::device(s.device);
   auto& out = outputs[0];
 
-  // inputs are row-contiguous (ensured by the op):
+  // inputs (made dense by the op):
   //   x (float), w (uint8), scales, lhs_indices (uint32), rhs_indices (uint32),
   //   and with an output scale, the scale last.
-  // x is bound from a 16-byte boundary (kq_x_aligned_gpu).
-  const mx::array x = kq_x_aligned_gpu(inputs[0], s, "gather_qmm x");
+  // x has dense matrix rows, its batch dims at any stride where the rhs is
+  // not sorted. It is bound from a 16-byte boundary, each batch stride a
+  // multiple of 16 bytes.
+  const mx::array x = inputs[0].flags().row_contiguous
+      ? kq_x_aligned_gpu(inputs[0], s, "gather_qmm x")
+      : kq_strides_aligned_gpu(inputs[0], s, "gather_qmm x");
   const auto& w = inputs[1];
   const auto& scales = inputs[2];
   const auto& lhs_indices = inputs[3];

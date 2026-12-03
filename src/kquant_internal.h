@@ -204,8 +204,10 @@ inline bool kq_matrix_rows_dense(const mx::array& a) {
   if (nd < 2) {
     return a.strides()[0] == 1;
   }
+  // A matrix of one row has no row stride to read.
   return a.strides()[nd - 1] == 1 &&
-      a.strides()[nd - 2] == static_cast<int64_t>(a.shape(nd - 1));
+      (a.shape(nd - 2) == 1 ||
+       a.strides()[nd - 2] == static_cast<int64_t>(a.shape(nd - 1)));
 }
 
 // Op-builder form. An x with memory comes back as it is when its matrix

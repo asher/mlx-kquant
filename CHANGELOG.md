@@ -7,6 +7,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- `gather_qmm` without sorted indices reads a one-row x whose heads sit apart (an absorbed MLA's
+  q_nope view) in place: one copy less a call, same output.
 - `sdpa_sparse_decode` over several key splits runs up to 19% faster at 1 query and up to 16% at
   2 to 6, same output: its merge loads four splits before it adds them (M5 Ultra, also 40 cores).
 - `moe_router_topk` runs faster at every top k, same output: 2.8-6.0 us less a call at 512 experts
