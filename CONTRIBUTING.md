@@ -95,7 +95,7 @@ new function must be reached by one.
 Compile the one source you changed, in seconds, before a full build:
 
 ```sh
-MLX_INC=$(python -c 'import mlx, os; print(os.path.join(os.path.dirname(mlx.__file__), "include"))')
+MLX_INC=$(python -c 'import mlx, os; print(os.path.join(list(mlx.__path__)[0], "include"))')
 xcrun -sdk macosx metal -Imetal -I"$MLX_INC" -Wall -Wextra -fno-fast-math \
   -Wno-c++17-extensions -Wmetal-addr-spaces \
   -c metal/kq_moe_glu_kq.metal -o /tmp/kq_moe_glu_kq.air
