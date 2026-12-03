@@ -1966,8 +1966,9 @@ constexpr KqRowsBand kq_q8_0_rows_bands[] = {
 // keeps the other routes, 1 takes it on any GPU at M 2 to 8, unset takes it
 // in place of the row-class kernel (a NAX GPU, KQ_DENSE_ROWS not 0) past the
 // tuned core count: at M 2 where N is 1024 or under or K is at least 3072,
-// and at M 3 to 6 where N is 1024 or under, outside the bands of
-// kq_q8_0_rows_bands.
+// and at exactly 80 cores (kq_timed_cores) also where N is 2048 or under and
+// K is 1024 to 2560; and at M 3 to 6 where N is 1024 or under, outside the
+// bands of kq_q8_0_rows_bands.
 //
 // On an 80-core M5 Ultra against the row-class kernel, per forward of the 78
 // layers of a model: N 576 K 6144 0.72, 0.77, 0.82 and 0.97 at 2, 3, 4 and
@@ -1979,7 +1980,12 @@ constexpr KqRowsBand kq_q8_0_rows_bands[] = {
 // K 3840: 0.91-0.97. Past N 1024 it ran 0.88-1.11 at 2 rows where K is
 // 2048 or 2560, 0.87-2.12 at 3 rows, 1.05-1.60 at 4 and 1.30-3.09 at 8:
 // past 2 rows the per-lane sums of every row cost more than the row-class
-// kernel's matrix units.
+// kernel's matrix units. At 2 rows on N 1536 and 2048 (48 and 64 row-class
+// threadgroups, under one a core at 80 cores) and K 1024, 1280, 1536, 2048
+// and 2560 it ran 0.79-0.94 (9 rounds, ranges apart but at N 2048 K 1024,
+// 0.94 here and 0.95 apart in a second run); at N 2560 (80 threadgroups) it
+// ran 0.94-1.08 and stays off. Under K 1024 and on other core counts past
+// 40, untimed, the row-class kernel stays.
 static bool kq_qmv_splitk_rows_takes(
     const std::string& t,
     int M,
@@ -2000,7 +2006,9 @@ static bool kq_qmv_splitk_rows_takes(
     return false;
   }
   if (M == 2) {
-    return N <= 1024 || K >= 3072;
+    return N <= 1024 || K >= 3072 ||
+        (gpu_core_count() == kq_timed_cores && N <= 2048 && K >= 1024 &&
+         K <= 2560);
   }
   if (M > 6 || N > 1024) {
     return false;
@@ -2153,8 +2161,10 @@ static int kq_rows_split(const std::string& t, int N, int K, int units) {
 // count the table lists takes the listed nsg before any rule here. The
 // _gen and _gen1 row kernels (q8_0 takes _gen1, a step of 32, where K is
 // not whole 128-weight steps), float16 x and the 8-byte loads were not timed
-// and keep the rule. The loads count as on where KQ_VNAX_X16 enables them, so
-// the pick, and with it a row's bits, never depends on where x starts. An entry
+// and keep the rule. This route binds x from a 16-byte boundary (it copies
+// an x that starts off one), so the loads are x16 wherever KQ_VNAX_X16
+// enables them, and the pick, and with it a row's bits, never depends on
+// where x starts. An entry
 // spans only threadgroup counts on or between cells where its nsg ran faster
 // than the rule's pick on an 80-core M5 Ultra at 4 and 8 rows (and 2 where
 // timed), with ranges apart at one row count at least, and at 12 and 16 rows at

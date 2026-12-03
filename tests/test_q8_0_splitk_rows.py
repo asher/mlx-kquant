@@ -4,7 +4,8 @@ Transposed quantized_matmul on q8_0 runs the split-K mat-vec of one row
 over several activation rows, with each weight step decoded once and
 applied to every row: in place of the row-class kernel (a NAX GPU,
 KQ_DENSE_ROWS not 0) past 40 GPU cores (KQ_GPU_CORES) at 2 rows where N is
-1024 or under or K is at least 3072, and at 3 to 6 rows where N is 1024 or
+1024 or under or K is at least 3072, and at exactly 80 cores also where N is
+2048 or under and K is 1024 to 2560; and at 3 to 6 rows where N is 1024 or
 under outside the bands of kq_q8_0_rows_bands, where the row-class kernel
 runs; and at 2 to 8 rows under KQ_QMV_SPLITK_ROWS=1. KQ_QMV_SPLITK_ROWS=0
 keeps the row-class kernel. A row's output does not depend on the row
@@ -223,12 +224,22 @@ ROUTES = [
     (992, 3840, 3, None, "80", "1", False),
     (992, 4096, 3, None, "80", "1", True),
     (1024, 2048, 2, None, "80", "1", True),
-    # Past N 1024: 2 rows where K is at least 3072.
+    # Past N 1024: 2 rows where K is at least 3072, and at exactly 80 cores
+    # where N is 2048 or under and K is 1024 to 2560.
     (2048, 4096, 2, None, "80", "1", True),
     (2048, 3072, 2, None, "80", "1", True),
     (2048, 4096, 3, None, "80", "1", False),
-    (2048, 2560, 2, None, "80", "1", False),
-    (2048, 2048, 2, None, "80", "1", False),
+    (2048, 2560, 2, None, "80", "1", True),
+    (2048, 2048, 2, None, "80", "1", True),
+    (2048, 1024, 2, None, "80", "1", True),
+    (1536, 1536, 2, None, "80", "1", True),
+    (1056, 1024, 2, None, "80", "1", True),
+    (2080, 1536, 2, None, "80", "1", False),
+    (2048, 768, 2, None, "80", "1", False),
+    (2048, 2816, 2, None, "80", "1", False),
+    (2048, 2048, 3, None, "80", "1", False),
+    (2048, 2048, 2, None, "64", "1", False),
+    (2048, 2048, 2, None, "96", "1", False),
     (2048, 4096, 2, None, "40", "1", False),
     (2048, 3072, 2, None, "40", "1", False),
     (576, 2048, 4, None, "40", "1", False),

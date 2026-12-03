@@ -441,8 +441,9 @@ Tuning levers (defaults are right for normal use):
   (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
   place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
   cores (`KQ_GPU_CORES` sets the count): at 2 rows where N is 1024 or under or K is at least
-  3072, and at 3 to 6 rows where N is 1024 or under, outside these bands, where the row-class
-  kernel runs (rows: N at K):
+  3072, and on a GPU of exactly 80 cores also where N is 2048 or under and K is 1024 to 2560;
+  and at 3 to 6 rows where N is 1024 or under, outside these bands, where the row-class kernel
+  runs (rows: N at K):
   - 3: 992-1024 at 2048-2560, 992 at 2816-3840, 1024 at 1536-3328.
   - 4: 384 and 576 at 2304, 992-1024 at 2048-6144, 1024 at 256-8192, 10752 and 16384.
   - 5: 512-576 at 2048-2560, 576 at 1536-2560, 832-1024 at 2048-2304, 992-1024 at 2048-6144,
@@ -464,7 +465,9 @@ Tuning levers (defaults are right for normal use):
   time in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
   (`kq_q8_0_rows_bands` in `src/kquant_matmul.cpp` gives the cells). At 2 rows the split-K kernel
   took 0.91-0.97x the time of the row-class kernel on the lm heads N 128256 K 3072, N 152064 K
-  3584 and N 262144 K 3840. An untimed shape between a band cell and a split-K cell keeps the
+  3584 and N 262144 K 3840, and 0.79-0.94x at N 1536 and 2048 and K 1024 to 2560 (under one
+  row-class threadgroup a core at 80 cores); at N 2560 it took 0.94-1.08x, and the row-class
+  kernel stays there. An untimed shape between a band cell and a split-K cell keeps the
   split-K kernel. `0` keeps the row-class kernel, `1` takes the kernel at 2 to 8 rows on any GPU.
   A lever that forces another route, such as `KQ_VERIFY_NAX`, takes precedence. Read live per
   call.
@@ -928,13 +931,14 @@ and 0.98-1.02x on `q5_k`, `q6_k` and `q8_0`, which take 4.
 
 On a GPU of exactly 80 cores, an unsplit call takes its nsg from a table of picks timed on an
 80-core M5 Ultra first: a codec, unit count and threadgroup count the table lists take its nsg. The
-table holds only for the form it was timed on: the `verify_nax` row kernel at the codec's own K step,
-on bfloat16 x with the 16-byte x loads enabled (`KQ_VNAX_X16`). The `_gen` and `_gen1` row kernels
-(`q8_0` takes `_gen1`, a step of 32, where K is not whole 128-weight steps) and float16 x keep the
-rule. Whether x starts on a 16-byte boundary does not move the pick, so a row's bits do not depend
-on it. An entry spans only threadgroup counts on or between cells where its nsg ran faster than the rule's
-pick at 4 and 8 rows (and at 2 where timed), with ranges apart at one row count at least, and at 12
-and 16 rows at its first and last count. The nsg serves every row count of the weight and its
+table holds only for the form it was timed on: the `verify_nax` row kernel at the codec's own K
+step, on bfloat16 x with the 16-byte x loads enabled (`KQ_VNAX_X16`). The `_gen` and `_gen1` row
+kernels (`q8_0` takes `_gen1`, a step of 32, where K is not whole 128-weight steps) and float16 x
+keep the rule. This route binds x from a 16-byte boundary (it copies an x that starts off one), so
+the loads are x16 wherever `KQ_VNAX_X16` enables them, and a row's bits do not depend on where x
+starts. An entry spans only threadgroup counts on or between cells where its nsg ran faster than the
+rule's pick at 4 and 8 rows (and at 2 where timed), with ranges apart at one row count at least, and
+at 12 and 16 rows at its first and last count. The nsg serves every row count of the weight and its
 multi dispatch, so a row keeps its bits across row counts. Every codec, unit count and threadgroup
 count the table does not list keeps the rule, and so does every core count past 40 other than 80,
 where none of it was timed. Time against the rule's pick, over each entry's cells and row counts:
