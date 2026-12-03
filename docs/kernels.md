@@ -1448,7 +1448,9 @@ load feeds both projections.
   Up to top 4, each simdgroup lists its own top k and the lists merge by rank. Past top 4, a bound
   with at least k experts at or above it (the least of each simdgroup's ceil(k / simdgroups)-th
   best value) lists only the experts over it, each ranks itself among them, and the experts at
-  the bound fill the remaining slots by expert id, so ties and all-NaN rows cost no more.
+  the bound fill the remaining slots by expert id, so ties and all-NaN rows cost no more. A list
+  longer than 128, as when one simdgroup's experts all score far under the rest, is bounded again
+  the same way over its own entries before the ranking.
 
 The GLU activation is selected per model: plain SwiGLU/GELU, the clamped `silu_limit`
 (`silu(min(g, limit)) * clip(u, -limit, limit)`) that DeepSeek-V4's `LimitedSwiGLU` needs, or

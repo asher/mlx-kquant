@@ -3449,14 +3449,16 @@ template <typename T>
 // Largest J (see the kernel) a row bounds its list at; past it every
 // candidate is listed.
 #define KQ_ROUTER_BOUND_J 2
+// Longest list a row ranks as it is; a longer one is bounded again.
+#define KQ_ROUTER_LIST_CAP 128
 
-// Ranks list entry i of the router's list (nb float4s of ranking values
-// and experts) and, when it is in the top R, puts it in its slot.
+// Ranks entry i of the router's list of n (ranking values and experts)
+// and, when it is in the top R, puts it in its slot.
 METAL_FUNC void kq_router_rank(
     const threadgroup float4* dv,
     const threadgroup uint4* di,
     const threadgroup float* dp,
-    int nb,
+    int n,
     int i,
     int R,
     uint tid,
@@ -3467,11 +3469,21 @@ METAL_FUNC void kq_router_rank(
   const uint ci = reinterpret_cast<const threadgroup uint*>(di)[i];
   const uint4 ci4 = uint4(ci);
   uint4 acc = uint4(0);
+  const int nb = n / 4;
   for (int b = 0; b < nb; b++) {
     const uint4 gt = select(uint4(0), uint4(1), dv[b] > cv4);
     const uint4 eq = select(uint4(0), uint4(1), dv[b] == cv4);
     const uint4 lo = select(uint4(0), uint4(1), di[b] < ci4);
     acc += gt | (eq & lo);
+  }
+  if (n % 4) {
+    // The slots past the list's end hold stale entries.
+    const uint4 in =
+        select(uint4(0), uint4(1), int4(4 * nb) + int4(0, 1, 2, 3) < int4(n));
+    const uint4 gt = select(uint4(0), uint4(1), dv[nb] > cv4);
+    const uint4 eq = select(uint4(0), uint4(1), dv[nb] == cv4);
+    const uint4 lo = select(uint4(0), uint4(1), di[nb] < ci4);
+    acc += in & (gt | (eq & lo));
   }
   const uint rank = acc.x + acc.y + acc.z + acc.w;
   if (rank < uint(R)) {
@@ -3480,6 +3492,31 @@ METAL_FUNC void kq_router_rank(
     win_v[rank] = dp[i];
     win_i[rank] = ci;
   }
+}
+
+// The J-th best of a simdgroup's values v[k] (of entries lid + k * NT under
+// n), counted with repeats: the largest value under the last, until J
+// entries are at or above it. Each step adds an entry or finds none under
+// the last and gives -inf, so a simdgroup of fewer than J gives -inf.
+template <int NT>
+METAL_FUNC float kq_router_jth(const thread float* v, int n, int J, uint lid) {
+  float cur = 0.0f;
+  int c = 0;
+  for (int j = 0; j < J && c < J; j++) {
+    float lm = -INFINITY;
+    for (int k = 0, x = lid; x < n; k++, x += NT) {
+      if (j == 0 || v[k] < cur) {
+        lm = metal::max(lm, v[k]);
+      }
+    }
+    cur = simd_max(lm);
+    int m = 0;
+    for (int k = 0, x = lid; x < n; k++, x += NT) {
+      m += v[k] >= cur ? 1 : 0;
+    }
+    c = simd_sum(m);
+  }
+  return cur;
 }
 
 template <typename T>
@@ -3510,13 +3547,14 @@ template <typename T>
   threadgroup float red_s[NSG];
   // The list (ranking value, expert, score): each simdgroup's top R in
   // turn, or the entries over the row's bound, with each simdgroup's bound,
-  // the list's length and the bits of the entries at the bound.
+  // the list's length (one counter a pass) and the bits of the entries at
+  // the bound.
   threadgroup float sg_t[NSG];
   threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];
   threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];
   threadgroup float mem_p[KQ_ROUTER_MAX_E];
-  threadgroup atomic_uint n_mem;
-  threadgroup uint eqm[KQ_ROUTER_MAX_E / 32];
+  threadgroup atomic_uint n_mem[2];
+  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
   threadgroup float win_v[KQ_ROUTER_MAX_R];
   threadgroup uint win_i[KQ_ROUTER_MAX_R];
 
@@ -3636,7 +3674,7 @@ template <typename T>
     const int NC = NSG * R;
     if (int(lid) < NC && mem_i[lid] != NONE) {
       kq_router_rank(
-          mem_v4, mem_i4, mem_p, NC / 4, lid, R, tid, indices, win_v, win_i);
+          mem_v4, mem_i4, mem_p, NC, lid, R, tid, indices, win_v, win_i);
     }
   } else {
     // A bound t with at least R entries at or above it holds the row's top
@@ -3648,34 +3686,11 @@ template <typename T>
     constexpr uint WORD = 32;
     const int S = metal::min(NSG, (E + int(WORD) - 1) / int(WORD));
     const int J = (R + S - 1) / S;
-    if (lid == 0) {
-      atomic_store_explicit(&n_mem, 0u, memory_order_relaxed);
-    }
-    // List slots past its end rank after every entry on it.
-    for (int i = lid; i < KQ_ROUTER_MAX_E / 4; i += NT) {
-      mem_v4[i] = float4(-INFINITY);
-      mem_i4[i] = uint4(NONE);
+    if (lid < 2) {
+      atomic_store_explicit(&n_mem[lid], 0u, memory_order_relaxed);
     }
     if (J <= KQ_ROUTER_BOUND_J && int(simd_gid) < S) {
-      // The largest value of the simdgroup under the last, until J entries
-      // are at or above it. Each step adds an entry or finds none under
-      // the last and gives -inf, so a simdgroup of fewer bounds at -inf.
-      float cur = 0.0f;
-      int c = 0;
-      for (int j = 0; j < J && c < J; j++) {
-        float lm = -INFINITY;
-        for (int k = 0, e = lid; e < E; k++, e += NT) {
-          if (j == 0 || kv[k] < cur) {
-            lm = metal::max(lm, kv[k]);
-          }
-        }
-        cur = simd_max(lm);
-        int n = 0;
-        for (int k = 0, e = lid; e < E; k++, e += NT) {
-          n += kv[k] >= cur ? 1 : 0;
-        }
-        c = simd_sum(n);
-      }
+      const float cur = kq_router_jth<NT>(kv, E, J, lid);
       if (simd_lid == 0) {
         sg_t[simd_gid] = cur;
       }
@@ -3693,20 +3708,18 @@ template <typename T>
     for (int k = 0, e = lid; e < E; k++, e += NT) {
       mine += kv[k] > t ? 1u : 0u;
     }
-    const uint pre = simd_prefix_exclusive_sum(mine);
-    const uint tot = simd_sum(mine);
-    uint at = 0;
-    if (simd_lid == 0 && tot > 0) {
-      at = atomic_fetch_add_explicit(&n_mem, tot, memory_order_relaxed);
+    uint at = simd_sum(mine);
+    if (simd_lid == 0 && at > 0) {
+      at = atomic_fetch_add_explicit(&n_mem[0], at, memory_order_relaxed);
     }
-    at = simd_broadcast_first(at) + pre;
+    at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(mine);
     // A simdgroup's k-th experts are one word of the bits at t.
     for (int k = 0, e0 = int(lid - simd_lid); e0 < E; k++, e0 += NT) {
       const int e = e0 + int(simd_lid);
       const bool in = e < E;
       const uint w = uint(uint64_t(simd_ballot(in && kv[k] == t)));
       if (simd_lid == 0) {
-        eqm[e0 / int(WORD)] = w;
+        atomic_store_explicit(&eqm[e0 / int(WORD)], w, memory_order_relaxed);
       }
       if (in && kv[k] > t) {
         mem_v[at] = kv[k];
@@ -3717,25 +3730,87 @@ template <typename T>
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const int g = int(atomic_load_explicit(&n_mem, memory_order_relaxed));
-    for (int i = lid; i < g; i += NT) {
-      kq_router_rank(
-          mem_v4, mem_i4, mem_p, (g + 3) / 4, i, R, tid, indices, win_v, win_i);
-    }
-    if (g < R) {
+    int g = int(atomic_load_explicit(&n_mem[0], memory_order_relaxed));
+    if (g > KQ_ROUTER_LIST_CAP) {
+      // A long list (most of the row over t, as when a simdgroup's experts
+      // all score far under the rest) is bounded again over its own slots:
+      // entry i to thread i % NT.
+      float rv[OWN];
+      uint ri[OWN];
+      float rp[OWN];
+      for (int k = 0, i = lid; i < g; k++, i += NT) {
+        rv[k] = mem_v[i];
+        ri[k] = mem_i[i];
+        rp[k] = mem_p[i];
+      }
+      const int S2 = metal::min(NSG, g / int(WORD));
+      const int J2 = (R + S2 - 1) / S2;
+      if (int(simd_gid) < S2) {
+        const float cur = kq_router_jth<NT>(rv, g, J2, lid);
+        if (simd_lid == 0) {
+          sg_t[simd_gid] = cur;
+        }
+      }
+      if (lid < KQ_ROUTER_MAX_E / WORD) {
+        atomic_store_explicit(&eqm[lid], 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      // The new bound is never under t: the list is all over it.
+      float t2 = sg_t[0];
+      for (int i = 1; i < S2; i++) {
+        t2 = metal::min(t2, sg_t[i]);
+      }
+      t = metal::max(t, t2);
+      mine = 0;
+      for (int k = 0, i = lid; i < g; k++, i += NT) {
+        mine += rv[k] > t ? 1u : 0u;
+      }
+      at = simd_sum(mine);
+      if (simd_lid == 0 && at > 0) {
+        at = atomic_fetch_add_explicit(&n_mem[1], at, memory_order_relaxed);
+      }
+      at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(mine);
+      for (int k = 0, i = lid; i < g; k++, i += NT) {
+        if (rv[k] > t) {
+          mem_v[at] = rv[k];
+          mem_i[at] = ri[k];
+          mem_p[at] = rp[k];
+          at++;
+        }
+      }
       for (int k = 0, e = lid; e < E; k++, e += NT) {
         if (kv[k] == t) {
-          const uint wd = uint(e) / WORD;
-          uint rank = uint(g) +
-              metal::popcount(eqm[wd] & ((1u << (uint(e) % WORD)) - 1u));
-          for (uint i = 0; i < wd && rank < uint(R); i++) {
-            rank += metal::popcount(eqm[i]);
-          }
-          if (rank < uint(R)) {
-            indices[(int64_t)tid * R + rank] = uint(e);
-            win_v[rank] = pl[k];
-            win_i[rank] = uint(e);
-          }
+          atomic_fetch_or_explicit(
+              &eqm[uint(e) / WORD],
+              1u << (uint(e) % WORD),
+              memory_order_relaxed);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      g = int(atomic_load_explicit(&n_mem[1], memory_order_relaxed));
+    }
+
+    for (int i = lid; i < g; i += NT) {
+      kq_router_rank(
+          mem_v4, mem_i4, mem_p, g, i, R, tid, indices, win_v, win_i);
+    }
+    if (g < R) {
+      // The entries at t follow, the lower expert first: lane l holds word
+      // l of the bits and the count of the words before it.
+      const uint wl =
+          atomic_load_explicit(&eqm[simd_lid], memory_order_relaxed);
+      const uint before = simd_prefix_exclusive_sum(uint(metal::popcount(wl)));
+      for (int k = 0, e0 = int(lid - simd_lid); e0 < E; k++, e0 += NT) {
+        const ushort wd = ushort(e0 / int(WORD));
+        const uint w = simd_shuffle(wl, wd);
+        const uint rank = uint(g) + simd_shuffle(before, wd) +
+            metal::popcount(w & ((1u << simd_lid) - 1u));
+        if (e0 + int(simd_lid) < E && ((w >> simd_lid) & 1u) &&
+            rank < uint(R)) {
+          indices[(int64_t)tid * R + rank] = uint(e0) + simd_lid;
+          win_v[rank] = pl[k];
+          win_i[rank] = uint(e0) + simd_lid;
         }
       }
     }
