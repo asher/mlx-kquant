@@ -1381,81 +1381,81 @@ PINS = {
     "sparse_l1_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 26x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
     },
     "sparse_l1_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 14x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 20x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
     },
     "sparse_l2_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 26x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
     },
     "sparse_l2_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 20x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
     },
     "sparse_l4_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 5x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 15x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
     },
     "sparse_l4_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 4x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 14x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
     },
     "sparse_l8_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 3x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
     },
     "sparse_l8_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 2x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
     },
     "topk_l16_k16384": {

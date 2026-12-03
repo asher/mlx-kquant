@@ -320,7 +320,9 @@ void KQSdpaSparseDecode::eval_gpu(
   ce.set_input_array(sinks ? *sinks : q, 3);
   ce.set_output_array(o, 4);
   ce.set_bytes(params, 5);
-  ce.dispatch_threadgroups(MTL::Size(H, L, B), MTL::Size(D / 4, 1, 1));
+  // A thread for each 4 output columns: a score-only tail has none, and the
+  // split kernels leave its partial columns unwritten.
+  ce.dispatch_threadgroups(MTL::Size(H, L, B), MTL::Size(params.Do / 4, 1, 1));
 }
 
 #else // !_METAL_

@@ -41,6 +41,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server does on a new width or another model, no longer keeps their GPU memory until it exits.
 - Under `KQ_FUSED_DIRECT_CHECK=1` a direct-replay recording holding an mlx matmul of more than one
   row, or a convolution, no longer refuses at random ("two recordings differ in their Metal calls").
+- `sdpa_sparse_decode` with a `score_tail` no longer reads the tail columns of its split partials
+  in the merge, which the split kernels leave unwritten.
 
 ## [0.5.17]
 

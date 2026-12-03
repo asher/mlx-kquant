@@ -281,3 +281,35 @@ def test_routing():
         assert took == (want and nax), f"{ROUTES[i]}: {names}"
         if d == 576 and took:
             assert any(n.endswith("_t64") for n in names), names
+
+
+@pytest.mark.parametrize("lever", [None, "0"])
+@pytest.mark.parametrize("d", [512, 576])
+def test_merge_reads_only_the_output_columns(d, lever, monkeypatch):
+    # The merge runs a thread for each 4 output columns: under the 64-wide
+    # score-only tail the split kernels leave a partial's last 64 columns
+    # unwritten, and the merge must not read them.
+    if lever is None:
+        monkeypatch.delenv(LEVER, raising=False)
+    else:
+        monkeypatch.setenv(LEVER, lever)
+    r = np.random.default_rng(5)
+    q = mx.array(r.normal(size=(1, 32, 2, d)).astype(np.float32)).astype(mx.bfloat16)
+    pool = mx.array(r.normal(size=(1, 300, d)).astype(np.float32)).astype(mx.bfloat16)
+    win = pool[:, -40:][:, None]
+    idx = mx.array(r.integers(0, 300, size=(1, 2, 200)).astype(np.int32))
+    kw = {"splits": 4, "score_tail": d - 512}
+    mx.eval(kq.sdpa_sparse_decode(q, win, pool, idx, 0.06, **kw))
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    y = kq.sdpa_sparse_decode(q, win, pool, idx, 0.06, **kw)
+    mx.async_eval(y)
+    lines = kq.encoder_trace_end()
+    mx.eval(y)
+    pso, groups = None, []
+    for line in lines:
+        if line.startswith("pso "):
+            pso = line[4:]
+        elif line.startswith("groups") and pso and "sparse_decode_merge" in pso:
+            groups.append(line)
+    assert groups == ["groups 32x2x1 by 128x1x1"], groups

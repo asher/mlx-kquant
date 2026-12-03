@@ -338,9 +338,10 @@ kq_sdpa_sparse_decode_split(
   }
 }
 
-// One threadgroup of D / 4 threads per (head, query, batch): every thread
-// owns one float4 of the row and renormalizes the n_splits partials with the
-// running-max identity; the sink (if any) is one more logit.
+// One threadgroup of Do / 4 threads per (head, query, batch): every thread
+// owns one float4 of the output row and renormalizes the n_splits partials
+// with the running-max identity; the sink (if any) is one more logit. The
+// columns of a score-only tail are never read.
 template <typename T, int D>
 [[kernel]] void kq_sdpa_sparse_decode_merge(
     const device float* Oacc [[buffer(0)]],
@@ -387,9 +388,7 @@ template <typename T, int D>
   }
   device T* out = O + size_t(b) * p->o_strides[0] +
       size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2];
-  if (int(t) * 4 < p->Do) {
-    reinterpret_cast<device V4*>(out)[t] = V4(acc);
-  }
+  reinterpret_cast<device V4*>(out)[t] = V4(acc);
 }
 
 constant constexpr int kSdpaSparsePrefillPass = 1024; // row-table entries
