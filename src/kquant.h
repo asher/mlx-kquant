@@ -1465,7 +1465,8 @@ class KQuantDequantize : public mx::Primitive {
 // reports a dense layout whatever view it becomes. An input whose last two
 // dims are dense rows passes through with its buffer, strides and offset.
 // Any other input is copied row-major. With `whole`, an input passes
-// through only when all of its dims are row-major. Inference-only.
+// through only when all of its dims are row-major. The vjp passes the
+// cotangent through, as the values pass.
 class KQuantMatrixDense : public mx::Primitive {
  public:
   explicit KQuantMatrixDense(mx::Stream stream, bool whole = false)
@@ -1477,6 +1478,11 @@ class KQuantMatrixDense : public mx::Primitive {
   void eval_gpu(
       const std::vector<mx::array>& inputs,
       std::vector<mx::array>& outputs) override;
+  std::vector<mx::array> vjp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<mx::array>& outputs) override;
 
   std::vector<mx::Shape> output_shapes(
       const std::vector<mx::array>& inputs) override {
