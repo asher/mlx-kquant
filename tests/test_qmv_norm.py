@@ -32,6 +32,7 @@ ROUTE_LEVERS = (
     "KQ_DENSE_ROWS",
     "KQ_DENSE_ROWS_SPLIT",
     "KQ_DENSE_ROWS_NSG",
+    "KQ_DENSE_ROWS_FORM",
     "KQ_QMM_ROUTE",
 )
 
@@ -324,6 +325,42 @@ def test_a_rows_route_lever_keeps_the_two_ops_bits(route_levers, levers):
             assert covered or not kq.nax_available(), (levers, m)
         else:
             assert not covered, (levers, m)
+
+
+def _offset_view(w):
+    """w's bytes in a view whose base is 2 mod 4 (one q8_0 block into a
+    fresh buffer), which the verify_nax rows kernel does not fit."""
+    flat = w.reshape(-1)
+    buf = mx.concatenate([flat[:34], flat])
+    mx.eval(buf)
+    view = buf[34:].reshape(w.shape)
+    mx.eval(view)
+    return view
+
+
+@gpu_only
+@pytest.mark.parametrize("pick", ["form2", "offset_base"])
+def test_a_gen_rows_pick_keeps_the_two_ops_bits(route_levers, pick):
+    # The row-class call on the chunk decode form (_gen), which has no
+    # epilogue: KQ_DENSE_ROWS_FORM=2, or a weight base 2 mod 4. The matmul
+    # runs on its own route, then the norm.
+    if not kq.nax_available():
+        pytest.skip("row-class kernel")
+    levers = {"KQ_QMV_SPLITK_ROWS": 0}
+    if pick == "form2":
+        levers["KQ_DENSE_ROWS_FORM"] = 2
+    route_levers(**levers)
+    w = _weight(1024, 3072)
+    if pick == "offset_base":
+        w = _offset_view(w)
+    nw = _nw(1024, mx.bfloat16)
+    for m in (2, 4, 7):
+        x = _x((1, m, 3072), mx.bfloat16, m)
+        fused, mm, ops = _calls(x, w, nw)
+        assert _same(fused(), ops()), m
+        mm_runs = _kernels(mm)
+        assert len(mm_runs) == 1 and "_gen_rows_" in mm_runs[0][0], mm_runs
+        assert not any(p.endswith("_rms") for p, _ in _kernels(fused)), m
 
 
 @gpu_only

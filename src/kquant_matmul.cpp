@@ -2384,7 +2384,9 @@ struct KqRmsEpi {
 
 // The row-class call, or with epi its RMSNorm epilogue in the same
 // dispatch. With epi, returns false and dispatches nothing where the call
-// takes a K split, more than 8 rows, or a pipeline that does not fit its nsg.
+// takes a kernel other than the verify_nax rows kernel (only that form
+// carries the epilogue; the _gen forms would store the product un-normed),
+// a K split, more than 8 rows, or a pipeline that does not fit its nsg.
 static bool dense_rows_run(
     const array& x,
     const array& w,
@@ -2399,6 +2401,11 @@ static bool dense_rows_run(
     const KqOutScale& os,
     const KqRmsEpi* epi) {
   const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
+  if (epi != nullptr &&
+      (rk.unit <= 0 ||
+       rk.name != kq_verify_nax_prefix(kquant_type, rk.unit) + "rows_")) {
+    return false;
+  }
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
   const int units = K / rk.unit;
   const int split = kq_rows_split(kquant_type, N, K, units);

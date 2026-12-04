@@ -238,6 +238,42 @@ def test_off_levers_and_other_routes_keep_the_two_ops(monkeypatch, env, m):
 
 
 @gpu_only
+@pytest.mark.parametrize("pick", ["form2", "offset_base"])
+def test_a_gen_rows_pick_keeps_the_plain_ops_bits(monkeypatch, pick):
+    # Off the split-K rows route the pair builds quantized_matmul_rms_norm,
+    # whose row-class call can land on the chunk decode form (_gen), which
+    # has no epilogue: KQ_DENSE_ROWS_FORM=2, or a weight base 2 mod 4. The
+    # bits are quantized_matmul then mx.fast.rms_norm.
+    if not kq.nax_available():
+        pytest.skip("row-class kernel")
+    monkeypatch.setenv("KQ_QMV_SPLITK_ROWS", "0")
+    w, w2, nw = _weight(1024, 3072), _weight(576, 3072, seed=1), _nw(1024, mx.bfloat16)
+    if pick == "form2":
+        monkeypatch.setenv("KQ_DENSE_ROWS_FORM", "2")
+    else:
+        flat = w.reshape(-1)
+        buf = mx.concatenate([flat[:34], flat])
+        mx.eval(buf)
+        w = buf[34:].reshape(w.shape)
+        mx.eval(w)
+    for m in (2, 4, 7):
+        x = _x((m, 3072), mx.bfloat16, m)
+        want = [
+            mx.fast.rms_norm(
+                kq.quantized_matmul(x, w, NO_SCALES, "q8_0", transpose=True), nw, 1e-6
+            ),
+            kq.quantized_matmul(x, w2, NO_SCALES, "q8_0", transpose=True),
+        ]
+        assert _same(_pair(x, w, nw, 1e-6, w2), want), m
+        mm = _kernels(
+            functools.partial(
+                kq.quantized_matmul, x, w, NO_SCALES, "q8_0", transpose=True
+            )
+        )
+        assert len(mm) == 1 and "_gen_rows_" in mm[0][0], mm
+
+
+@gpu_only
 def test_other_calls_build_the_two_ops():
     # Nine rows, a float32 x, another codec, a norm weight in another
     # dtype, a row wider than one threadgroup norms, an odd N, an odd N2.
