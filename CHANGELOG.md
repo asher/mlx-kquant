@@ -12,6 +12,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `hc_lowrank_mix` takes `mixed_dtype`: on float32 streams it writes the mixed row in the gamma dtype,
   the bits of a cast of the float32 row, so the cast after each mixer is no longer a launch.
 
+### Fixed
+- `skinny_matmul` inside a `mx.compile(shapeless=True)` function called with more than 16 rows
+  returned wrong values. It now raises, as the call itself does.
+
 ## [0.5.17]
 
 ### Changed

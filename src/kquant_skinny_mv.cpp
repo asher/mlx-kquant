@@ -168,6 +168,13 @@ bool KQuantSkinnyMV::is_equivalent(const mx::Primitive&) const {
 std::vector<mx::Shape> KQuantSkinnyMV::output_shapes(
     const std::vector<mx::array>& inputs) {
   auto shape = inputs[0].shape();
+  // A shapeless compiled graph comes here without skinny_matmul's checks.
+  const int M = shape.size() < 2 ? 0 : shape[shape.size() - 2];
+  if (M < 1 || M > 16) {
+    throw std::invalid_argument(
+        "[mlx_kquant.skinny_matmul] x rows (second-to-last axis) must be "
+        "1..16.");
+  }
   shape.back() = inputs[1].shape(0);
   return {shape};
 }

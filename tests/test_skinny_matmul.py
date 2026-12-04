@@ -128,3 +128,18 @@ def test_skinny_matmul_rejects():
             mx.zeros((2, 4096), dtype=mx.float32),
             mx.zeros((8, 4096), dtype=mx.int32),
         )  # f32 x with an integer w
+
+
+def test_skinny_matmul_shapeless_compile_keeps_the_row_cap():
+    """A shapeless compiled graph called with more than 16 rows raises as
+    the call itself does."""
+    mx.random.seed(5)
+    x = (mx.random.normal((20, 256)) * 0.5).astype(mx.bfloat16)
+    w = (mx.random.normal((32, 256)) * 0.5).astype(mx.float32)
+    mx.eval(x, w)
+    f = mx.compile(kq.skinny_matmul, shapeless=True)
+    got, want = f(x[:4], w), kq.skinny_matmul(x[:4], w)
+    mx.eval(got, want)
+    assert mx.array_equal(got, want).item()
+    with pytest.raises(ValueError):
+        mx.eval(f(x, w))
