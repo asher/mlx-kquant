@@ -2616,8 +2616,31 @@ void kq_param_site(
 #endif
 }
 
+#ifdef _METAL_
+namespace {
+// mlx's words for a failed command buffer (CommandEncoder::commit), so a
+// caller takes it as it takes mlx's; empty when it did not fail.
+std::string bound_failure(MTL::CommandBuffer* cbuf, const std::string& forced) {
+  std::string why;
+  if (!forced.empty()) {
+    why = forced;
+  } else if (
+      cbuf != nullptr && cbuf->status() == MTL::CommandBufferStatusError) {
+    auto* e = cbuf->error();
+    why = e != nullptr ? e->localizedDescription()->utf8String() : "unknown";
+  } else {
+    return why;
+  }
+  return "[METAL] Command buffer execution failed: " + why + ".";
+}
+} // namespace
+#endif
+
 struct FusedBinding {
 #ifdef _METAL_
+  // A command buffer the binding was encoded into failed: its arrival
+  // counters may hold a partial count, so it is not encoded again.
+  std::atomic<bool> failed{false};
   std::shared_ptr<const FusedTape> tape;
   std::shared_ptr<const DirectProgram> prog;
   std::shared_ptr<DirectPool> pool;
@@ -2771,6 +2794,9 @@ int32_t* fused_params(FusedBinding& b) noexcept {
 
 bool fused_encode(FusedBinding& b, void* compute_encoder) noexcept {
 #ifdef _METAL_
+  if (b.failed.load(std::memory_order_acquire)) {
+    return false;
+  }
   const DirectProgram& d = *b.prog;
   if (b.params != nullptr) {
     if (param_outside(*b.tape, b.params) >= 0) {
@@ -2822,10 +2848,20 @@ void* fused_command_queue(mx::Stream s) {
 
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
-    mx::Stream s) {
+    mx::Stream s,
+    const std::string& fail) {
   std::vector<bool> ok(bindings.size(), false);
 #ifdef _METAL_
+  for (auto& b : bindings) {
+    if (b->failed.load(std::memory_order_acquire)) {
+      throw std::runtime_error(
+          "[mlx_kquant.fused_commit_detached] a command buffer a binding was "
+          "encoded into failed, so its counters may hold a partial count: "
+          "release the binding and bind again.");
+    }
+  }
   auto* queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
+  std::string what;
   std::thread worker([&] {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     MTL::CommandBuffer* cb = queue->commandBufferWithUnretainedReferences();
@@ -2837,11 +2873,21 @@ std::vector<bool> fused_commit_detached(
     enc->endEncoding();
     cb->commit();
     cb->waitUntilCompleted();
+    what = bound_failure(cb, fail);
   });
   worker.join();
+  if (!what.empty()) {
+    // The buffer may have stopped partway: no binding of it is encoded
+    // again.
+    for (auto& b : bindings) {
+      b->failed.store(true, std::memory_order_release);
+    }
+    throw std::runtime_error(what);
+  }
 #else
   (void)bindings;
   (void)s;
+  (void)fail;
 #endif
   return ok;
 }
@@ -3006,22 +3052,6 @@ int bound_attach(BoundSession& b, mx::Stream s) {
     return 1;
   }
   return b.ce->encoder_.get() != nullptr ? 10 : 0;
-}
-
-// mlx's words for a failed command buffer (CommandEncoder::commit), so a
-// caller takes it as it takes mlx's; empty when it did not fail.
-std::string bound_failure(MTL::CommandBuffer* cbuf, const std::string& forced) {
-  std::string why;
-  if (!forced.empty()) {
-    why = forced;
-  } else if (
-      cbuf != nullptr && cbuf->status() == MTL::CommandBufferStatusError) {
-    auto* e = cbuf->error();
-    why = e != nullptr ? e->localizedDescription()->utf8String() : "unknown";
-  } else {
-    return why;
-  }
-  return "[METAL] Command buffer execution failed: " + why + ".";
 }
 
 void bound_note(BoundSession::Failure& f, std::string what) {

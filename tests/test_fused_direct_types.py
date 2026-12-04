@@ -671,8 +671,9 @@ def test_row_keep_cut_rows(name, lever_cache):
 
 
 # The q8_0 matmuls with an RMSNorm after them, at the shapes an absorbed
-# MLA serves: the one-row pair (q_a and kv_a) and the four-row epilogue on
-# q_a (N 1024, K 3072). Each call counts its threadgroups in a counter that
+# MLA serves: the one-row pair (q_a and kv_a), the one-row single op and
+# the four-row epilogue on q_a (N 1024, K 3072), each on its own kernel's
+# arrival. Each call counts its threadgroups in a counter that
 # its last threadgroup returns to zero, so a replay holds one counter and
 # replays queued together, in a bound session or in one binding committed
 # again must each find it at zero.
@@ -693,14 +694,19 @@ def _psos(fn):
     return [line[4:] for line in lines if line.startswith("pso ")]
 
 
-def _norm_case(M):
+# (case, rows): the pair kernel, the one-row single op's split-K kernel and
+# the row-class kernel's epilogue.
+NORM_CASES = [("pair", 1), ("single", 1), ("rows", 4)]
+
+
+def _norm_case(case, M):
     wa = _wire((1024, NORM_K), "q8_0", 70)
     wb = _wire((576, NORM_K), "q8_0", 71)
     rng = np.random.default_rng(72)
     nw = mx.array(rng.uniform(0.5, 1.5, (1024,)).astype(np.float32))
     nw = nw.astype(mx.bfloat16)
     mx.eval(nw)
-    if M == 1:
+    if case == "pair":
 
         def build(x):
             return kq.quantized_matmul_rms_norm_pair(
@@ -718,8 +724,19 @@ def _norm_case(M):
                 kq.quantized_matmul_rms_norm(x, wa, NORM_NO_SCALES, "q8_0", nw, 1e-6)
             ]
 
-        def took(names):
-            return len(names) == 1 and names[0].endswith("_rms")
+        if case == "single":
+
+            def took(names):
+                return (
+                    len(names) == 1
+                    and "qmv_splitk_norm_" in names[0]
+                    and "pair" not in names[0]
+                )
+
+        else:
+
+            def took(names):
+                return len(names) == 1 and names[0].endswith("_rms")
 
         name = "KQuantQmvNorm"
 
@@ -730,11 +747,11 @@ def _norm_case(M):
     return build, inputs_of, name, took
 
 
-@pytest.mark.parametrize("M", [1, 4])
-def test_quantized_matmul_rms_norm(M, lever_cache):
+@pytest.mark.parametrize("case,M", NORM_CASES)
+def test_quantized_matmul_rms_norm(case, M, lever_cache):
     if M > 1 and not NAX:
         pytest.skip("the row-class epilogue is a NAX GPU route")
-    build, inputs_of, name, took = _norm_case(M)
+    build, inputs_of, name, took = _norm_case(case, M)
     ins = inputs_of(0)
     names = _psos(lambda: build(*ins))
     assert took(names), names
@@ -780,13 +797,13 @@ def _same_as_plain(build, inputs_of, seeds, got):
             assert _same(a, b), s
 
 
-@pytest.mark.parametrize("M", [1, 4])
-def test_quantized_matmul_rms_norm_binds(M, lever_cache):
+@pytest.mark.parametrize("case,M", NORM_CASES)
+def test_quantized_matmul_rms_norm_binds(case, M, lever_cache):
     # Two bindings of one record, each with its own counter, committed
     # again and again, one of them twice in a command buffer.
     if M > 1 and not NAX:
         pytest.skip("the row-class epilogue is a NAX GPU route")
-    build, inputs_of, _, _ = _norm_case(M)
+    build, inputs_of, _, _ = _norm_case(case, M)
     ins = inputs_of(0)
     handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
     binds = []
@@ -805,6 +822,41 @@ def test_quantized_matmul_rms_norm_binds(M, lever_cache):
             for (_, outs), x in zip(binds, xs, strict=True):
                 for a, b in zip(outs, build(*x), strict=True):
                     assert _same(a, b), order
+    finally:
+        for b, _ in binds:
+            kq.fused_unbind(b)
+        kq.fuse_release(handle)
+
+
+def test_a_failed_commit_refuses_its_bindings(lever_cache):
+    # A buffer that fails may leave a held counter at a partial count, so
+    # its bindings are refused until bound again. The failure is the test
+    # hook's: the buffer ran, and is taken as failed once it completed.
+    build, inputs_of, _, _ = _norm_case("single", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    binds = []
+    try:
+        _learn_norm(handle, inputs_of)
+        xs = [inputs_of(s) for s in (40, 41)]
+        mx.synchronize()
+        binds = [kq.fused_bind(handle, x) for x in xs]
+        with pytest.raises(RuntimeError, match="execution failed: test"):
+            kq.fused_commit_detached([binds[0][0]], fail="test")
+        # Refused before anything is encoded: the other binding, not in the
+        # failed buffer, is not marked.
+        with pytest.raises(RuntimeError, match="bind again"):
+            kq.fused_commit_detached([binds[1][0], binds[0][0]])
+        with pytest.raises(RuntimeError, match="bind again"):
+            kq.fused_commit_detached([binds[0][0]])
+        assert kq.fused_commit_detached([binds[1][0]]) == [True]
+        kq.fused_unbind(binds[0][0])
+        binds[0] = kq.fused_bind(handle, xs[0])
+        mx.synchronize()
+        assert kq.fused_commit_detached([b for b, _ in binds]) == [True, True]
+        for (_, outs), x in zip(binds, xs, strict=True):
+            for a, b in zip(outs, build(*x), strict=True):
+                assert _same(a, b)
     finally:
         for b, _ in binds:
             kq.fused_unbind(b)

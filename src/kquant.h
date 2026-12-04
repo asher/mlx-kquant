@@ -4649,7 +4649,15 @@ std::vector<bool> fused_used_inputs(
 // recorded layout; otherwise fused_bind throws. Each binding owns a pool of
 // the buffers between the record's kernels, scratch_bytes in all
 // (fused_binding_info), so stages in flight on separate command buffers
-// share none; the pool is freed with the binding.
+// share none; the pool is freed with the binding. The pool also holds the
+// arrival counters of kernels that count their threadgroups
+// (quantized_matmul_rms_norm and quantized_matmul_rms_norm_pair), zeroed
+// when bound and returned to zero by the kernels on every call. A command
+// buffer that fails partway can leave a partial count, which every later
+// call of the binding would carry as wrong bits with no error: after a
+// command buffer a binding was encoded into fails, release the binding and
+// bind again. fused_commit_detached marks the bindings of a failed buffer,
+// and fused_encode then sends nothing for them.
 //
 // fused_patch writes one slot of the binding's parameter block (the buffer
 // of the block passed to fused_bind) and returns false, writing nothing,
@@ -4661,7 +4669,8 @@ std::vector<bool> fused_used_inputs(
 // MTLComputeCommandEncoder of a command buffer of fused_command_queue's
 // queue, concurrent dispatch type as mlx's). It takes no lock, allocates
 // nothing and touches no mlx state: any thread may call it. It returns
-// false and sends nothing when a slot is outside its range. Rules for the
+// false and sends nothing when a slot is outside its range or the binding
+// is marked failed. Rules for the
 // caller: one binding is encoded by one thread at a time; the block is not
 // written between fused_encode and the completion of that command buffer
 // (kernels may read it on the GPU), so each stage in flight has its own
@@ -4685,15 +4694,21 @@ struct FusedBindingInfo {
   size_t param_bytes{0};
   size_t blob_bytes{0}; // the binding's copy of the kernel arguments
   size_t scratch_bytes{0}; // bytes between kernels the record uses
-  size_t pool_bytes{0}; // the binding's own buffers between kernels
+  // the binding's own buffers between kernels and its arrival counters
+  size_t pool_bytes{0};
 };
 FusedBindingInfo fused_binding_info(const FusedBinding& binding);
 // Test helper: encodes the bindings in order into one command buffer of
 // its own on a new thread, commits and waits. The caller has no mlx work
-// in flight on the stream (mx::synchronize first).
+// in flight on the stream (mx::synchronize first). When the buffer fails
+// it marks every binding of it failed and throws mlx's words for the
+// failure; it throws, encoding nothing, when a binding is marked failed.
+// Test hook: with `fail` nonempty the buffer, once completed, is taken as
+// failed with Metal's description `fail`.
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
-    mx::Stream s);
+    mx::Stream s,
+    const std::string& fail = {});
 
 // Bound session: direct records replayed one after another onto command
 // buffers the session owns, with no mlx graph and no mlx eval, for a caller

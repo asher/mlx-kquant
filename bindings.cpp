@@ -3905,7 +3905,12 @@ NB_MODULE(_ext, m) {
         (binding, outputs): the outputs are evaluated arrays over buffers
         allocated here, filled each time the binding is encoded and its
         command buffer completes. The binding holds its own buffers between
-        kernels, so two stages in flight share none.
+        kernels and its own arrival counters (quantized_matmul_rms_norm and
+        its pair count their threadgroups), so two stages in flight share
+        none. A counter returns to zero at the end of every call, but a
+        command buffer that fails partway can leave a partial count that
+        every later call would carry: after a command buffer the binding was
+        encoded into fails, release the binding and bind again.
       )");
   m.def(
       "fused_patch",
@@ -3923,7 +3928,7 @@ NB_MODULE(_ext, m) {
       "written, when the value is outside the range the record covers.");
   m.def(
       "fused_commit_detached",
-      [](const std::vector<int>& bindings) {
+      [](const std::vector<int>& bindings, const std::string& fail) {
         auto& bt = kq_binding_table();
         std::vector<std::shared_ptr<mlx_kquant::FusedBinding>> bs;
         for (int b : bindings) {
@@ -3935,12 +3940,17 @@ NB_MODULE(_ext, m) {
         }
         nb::gil_scoped_release release;
         return mlx_kquant::fused_commit_detached(
-            bs, mx::default_stream(mx::Device::gpu));
+            bs, mx::default_stream(mx::Device::gpu), fail);
       },
       "bindings"_a,
+      "fail"_a = "",
       "Test helper: encode the bindings in order into one command buffer on "
       "a new thread without the GIL, commit and wait. Call mx.synchronize() "
-      "first. Returns one bool a binding (False: a slot was out of range).");
+      "first. Returns one bool a binding (False: a slot was out of range). "
+      "A failed buffer marks every binding of it failed and raises, and a "
+      "commit of a binding so marked raises: release it and bind again. "
+      "Test hook: with `fail` set, the buffer is taken as failed with "
+      "Metal's description `fail`.");
   m.def(
       "bound_session",
       []() {
