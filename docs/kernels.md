@@ -24,12 +24,12 @@ two leave on the table (single-row decode, expert-sorted prefill, fused bias/mix
 
 - **`quantized_matmul_qmv_bias`** - `x @ dequant(w) + bias` with the bias add fused into the matvec.
   Decode-only (single row); `q8_0` for now, other codecs fall through to matmul-then-add.
-- **`quantized_matmul_rms_norm`** - `rms_norm(x @ dequant(w)^T, norm_weight, eps)` for a `q8_0`
+- `quantized_matmul_rms_norm` - `rms_norm(x @ dequant(w)^T, norm_weight, eps)` for a `q8_0`
   weight and 1 to 8 rows of float16 or bfloat16 x, with the bits of `quantized_matmul` then
   `mx.fast.rms_norm`. One dispatch where `quantized_matmul` takes the split-K mat-vec (one row)
   or the `verify_nax` form of the row-class kernel with no K split (the rows `KQ_QMV_NORM_M`
   names); the two ops elsewhere.
-- **`quantized_matmul_rms_norm_pair`** - two `q8_0` projections of one x, the first normed as in
+- `quantized_matmul_rms_norm_pair` - two `q8_0` projections of one x, the first normed as in
   `quantized_matmul_rms_norm` (the q_a and kv_a projections of an MLA attention), in one dispatch
   where each weight alone takes a split-K route at the rows `KQ_QMV_NORM_PAIR_M` names, with the
   bits of the two ops; the two ops elsewhere.
@@ -2260,9 +2260,9 @@ with the same bits. With `direct=True` and `env_cache(True)` a record whose prim
 the direct list replays its Metal calls from the second eval on; `fused_direct_info` reports its
 state. A record runs its kernels in barrier groups (`level=2`, the default), and a replay takes a
 memory barrier ahead of its kernels only where mlx would put one ahead of a kernel that reads or
-writes the same buffers. `quantized_matmul_rms_norm` and `quantized_matmul_rms_norm_pair` count in
-a zeroed buffer, which a replay makes new on every call, so `fused_bind` refuses a record that holds
-them. Debug levers:
+writes the same buffers. `quantized_matmul_rms_norm` and `quantized_matmul_rms_norm_pair` count
+their threadgroups in a counter that the last one returns to zero, so a replay keeps its counter
+from call to call and `fused_bind` takes a record that holds them. Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.
