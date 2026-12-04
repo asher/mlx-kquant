@@ -13,9 +13,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the bits of a cast of the float32 row, so the cast after each mixer is no longer a launch.
 
 ### Changed
-- Decode at 5 to 16 rows (concurrent requests, a speculative verify block) is faster on MoE models
-  with q2_k, q3_k, q4_k, q4_0, q4_1, q5_0, q5_1, q2_0, mxfp4 or nvfp4 expert stacks: their fused
-  gathers keep the kernels of 1 to 4 rows there. `KQ_MOE_GROUP_QF=1` restores the grouped ones.
+- MoE decode at 5 to 16 rows (concurrent requests, a verify block) was slower per row than at 4 rows
+  for q2_k, q3_k, q4_k, q4_0, q4_1, q5_0, q5_1, q2_0, mxfp4 and nvfp4 experts. See `KQ_MOE_GROUP_QF`.
 
 ### Fixed
 - `skinny_matmul` inside a `mx.compile(shapeless=True)` function called with more than 16 rows
