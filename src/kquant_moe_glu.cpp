@@ -169,9 +169,11 @@ constexpr int KQ_DD_MAX_T = 8;
 // expert once per eight (row, slot) pairs that route to it, where the pair
 // kernels read it once per two. Each kernel finds its pairs' runs from the
 // indices, so no table goes ahead of it. Every codec and shared-expert codec of
-// the fused gathers has them (kq_moe_group_form). KQ_MOE_GROUP_MIN_T and
-// KQ_MOE_GROUP_MIX_MIN_T set the fewest rows of the grouped GLU and of the
-// grouped score-mixed down (read per call). On M5 Max the grouped forms
+// the fused gathers has them; a qf codec whose grouped loops lose to its
+// plain kernels keeps the plain ones (kq_moe_group_form).
+// KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T set the fewest rows of the
+// grouped GLU and of the grouped score-mixed down (read per call). On M5
+// Max the grouped forms
 // lose at 3 rows, tie at 4 and win from 5 (Qwen3.8-Flash-Next verify
 // forward). They are on by default on GPUs with the tensor-op units, the
 // GPUs they were timed on; KQ_MOE_GROUP=1 turns them on elsewhere and 0 off
@@ -804,16 +806,32 @@ inline bool kq_qf_shexp_ok(const std::string& t, const std::string& st, int K) {
 // st ("" for a call with no shared expert). qf_shape says the plain call
 // could take the qf kernels (a score-mixed down with other than one shared
 // slot cannot).
-//   KQ_GRP_QF: the plain call takes the qf kernels. The grouped qf kernels
-//     run the same loop over four rows a pass, so a row keeps the bits of the
-//     plain qf kernels at every call width.
-//   KQ_GRP_NONE: the half-dot kernels (KQ_MOE_HALF) have no grouped form.
+//   KQ_GRP_QF: the plain call takes the qf kernels and the codec's grouped
+//     qf loops pay (kq_qf_grp). They run the same loop over four rows a
+//     pass, so a row keeps the bits of the plain qf kernels at every call
+//     width.
+//   KQ_GRP_NONE: no grouped form. The half-dot kernels (KQ_MOE_HALF) have
+//     none, and the other qf codecs keep their plain qf kernels, with the
+//     same bits.
 //   KQ_GRP_EXT: every other call, on the grouped Ext loops.
 // KQ_MOE_GROUP_QF=0 puts every qf codec on the grouped Ext loops, whose
-// rows differ from a one-row call by rounding (read per call).
+// rows differ from a one-row call by rounding, and 1 puts every qf codec on
+// the grouped qf loops (read per call).
 constexpr int KQ_GRP_NONE = 0;
 constexpr int KQ_GRP_EXT = 1;
 constexpr int KQ_GRP_QF = 2;
+
+// qf codecs whose grouped qf loops beat their plain qf kernels at 5 to 16
+// rows. On M5 Max the grouped GLU of iq4_xs took 0.63 to 0.78 of the plain
+// kernel's time and that of iq4_nl 0.86 to 0.98 when rows share experts (a
+// verify block), at 2048 and 2560 columns. The k-quants took 3 to 6 times
+// the plain kernel's time there and 1.3 to 2.3 times with rows on their
+// own experts (concurrent decode); q4_0, q4_1, q5_0 and q5_1 took 1.2 to
+// 2.6 times and 1.0 to 1.3.
+inline bool kq_qf_grp(const std::string& t) {
+  return t == "iq4_xs" || t == "iq4_nl";
+}
+
 inline int kq_moe_group_form(
     const std::string& t,
     const std::string& st,
@@ -825,8 +843,15 @@ inline int kq_moe_group_form(
   }
   const bool qf = qf_shape && kq_moe_qf(t, N, K) &&
       (st.empty() || kq_qf_shexp_ok(t, st, K));
-  if (!qf || kq_env_lever_from("KQ_MOE_GROUP_QF", 1, 0) == 0) {
+  if (!qf) {
     return KQ_GRP_EXT;
+  }
+  const int lever = kq_env_lever_from("KQ_MOE_GROUP_QF", -1, 0);
+  if (lever == 0) {
+    return KQ_GRP_EXT;
+  }
+  if (lever < 0 && !kq_qf_grp(t)) {
+    return KQ_GRP_NONE;
   }
   return KQ_GRP_QF;
 }

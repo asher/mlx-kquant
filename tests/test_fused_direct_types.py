@@ -201,14 +201,18 @@ def test_gather_qmv_mix(codec, T, dtype, lever_cache):
         sc = mx.array(rng.uniform(0.05, 0.3, size=(T, R + 1)).astype(np.float32))
         return _evaled([x, _routes(rng, T), sc])
 
+    before = set(kq.kernel_keys())
     info = _check(build, inputs_of, "KQuantGatherQMVMixKQ")
     keys = kq.kernel_keys()
     if NAX and T >= 8:
         # The tiled down: plan, tile and combine, with per-call temporaries.
         assert any("_gather_qmv_mix_tl_" in k for k in keys)
         assert info["dispatches"] >= 3
-    elif NAX and T >= 5:
+    elif NAX and T >= 5 and codec == "iq4_xs":
         assert any("_gather_qmv_mix_grp" in k for k in keys)
+    else:
+        # q4_k keeps its plain qf down where iq4_xs runs the grouped one.
+        assert not [k for k in set(keys) - before if "_grp" in k]
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
@@ -233,8 +237,10 @@ def test_gather_qmv_mix_ns(codec, T, dtype, lever_cache):
     "act", [("silu", {}), ("situ", {"limit": 4.0, "alpha": 25.0})], ids=str
 )
 @pytest.mark.parametrize("T", [1, 3, 6, 16])
-@pytest.mark.parametrize("codec", ["q4_0", "q4_k"])
+@pytest.mark.parametrize("codec", ["q4_0", "q4_k", "iq4_xs"])
 def test_moe_glu_gather(codec, T, act, lever_cache):
+    # iq4_xs runs the grouped qf GLU at 6 and 16 rows; the others keep
+    # their plain qf GLU.
     K, N = 512, 256
     gw, uw = _wire((E, N, K), codec, 31), _wire((E, N, K), codec, 32)
     name, kw = act
@@ -253,8 +259,9 @@ def test_moe_glu_gather(codec, T, act, lever_cache):
     "act", [("silu", {}), ("swiglu_oai", {"limit": 7.0, "alpha": 1.702})], ids=str
 )
 @pytest.mark.parametrize("T", [1, 3, 6, 16])
-def test_moe_glu_gather_shexp(T, act, lever_cache):
-    codec, K, N = "q4_k", 512, 256
+@pytest.mark.parametrize("codec", ["q4_k", "iq4_xs"])
+def test_moe_glu_gather_shexp(codec, T, act, lever_cache):
+    K, N = 512, 256
     gw, uw = _wire((E, N, K), codec, 21), _wire((E, N, K), codec, 22)
     sg, su = _wire((N, K), codec, 23), _wire((N, K), codec, 24)
     name, kw = act
