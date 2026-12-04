@@ -2641,6 +2641,9 @@ struct FusedBinding {
   // A command buffer the binding was encoded into failed: its arrival
   // counters may hold a partial count, so it is not encoded again.
   std::atomic<bool> failed{false};
+  // Test hook (fused_fail): the next detached commit of the binding takes
+  // its buffer as failed with this description.
+  std::string fail_next;
   std::shared_ptr<const FusedTape> tape;
   std::shared_ptr<const DirectProgram> prog;
   std::shared_ptr<DirectPool> pool;
@@ -2848,8 +2851,7 @@ void* fused_command_queue(mx::Stream s) {
 
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
-    mx::Stream s,
-    const std::string& fail) {
+    mx::Stream s) {
   std::vector<bool> ok(bindings.size(), false);
 #ifdef _METAL_
   for (auto& b : bindings) {
@@ -2859,6 +2861,13 @@ std::vector<bool> fused_commit_detached(
           "encoded into failed, so its counters may hold a partial count: "
           "release the binding and bind again.");
     }
+  }
+  std::string fail;
+  for (auto& b : bindings) {
+    if (fail.empty()) {
+      fail = b->fail_next;
+    }
+    b->fail_next.clear();
   }
   auto* queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
   std::string what;
@@ -2887,9 +2896,17 @@ std::vector<bool> fused_commit_detached(
 #else
   (void)bindings;
   (void)s;
-  (void)fail;
 #endif
   return ok;
+}
+
+void fused_fail(FusedBinding& b, const std::string& what) {
+#ifdef _METAL_
+  b.fail_next = what;
+#else
+  (void)b;
+  (void)what;
+#endif
 }
 
 // ---------------------------------------------------------------------------

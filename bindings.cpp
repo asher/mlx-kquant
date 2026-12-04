@@ -3928,7 +3928,7 @@ NB_MODULE(_ext, m) {
       "written, when the value is outside the range the record covers.");
   m.def(
       "fused_commit_detached",
-      [](const std::vector<int>& bindings, const std::string& fail) {
+      [](const std::vector<int>& bindings) {
         auto& bt = kq_binding_table();
         std::vector<std::shared_ptr<mlx_kquant::FusedBinding>> bs;
         for (int b : bindings) {
@@ -3940,17 +3940,28 @@ NB_MODULE(_ext, m) {
         }
         nb::gil_scoped_release release;
         return mlx_kquant::fused_commit_detached(
-            bs, mx::default_stream(mx::Device::gpu), fail);
+            bs, mx::default_stream(mx::Device::gpu));
       },
       "bindings"_a,
-      "fail"_a = "",
       "Test helper: encode the bindings in order into one command buffer on "
       "a new thread without the GIL, commit and wait. Call mx.synchronize() "
       "first. Returns one bool a binding (False: a slot was out of range). "
       "A failed buffer marks every binding of it failed and raises, and a "
-      "commit of a binding so marked raises: release it and bind again. "
-      "Test hook: with `fail` set, the buffer is taken as failed with "
-      "Metal's description `fail`.");
+      "commit of a binding so marked raises: release it and bind again.");
+  m.def(
+      "_binding_fail",
+      [](int binding, const std::string& what) {
+        auto& bt = kq_binding_table();
+        if (binding < 0 || binding >= int(bt.size()) || !bt[binding]) {
+          throw std::invalid_argument(
+              "[mlx_kquant._binding_fail] bad binding.");
+        }
+        mlx_kquant::fused_fail(*bt[binding], what.empty() ? "test" : what);
+      },
+      "binding"_a,
+      "what"_a,
+      "Test hook: the next fused_commit_detached of the binding takes its "
+      "buffer, once completed, as failed with Metal's description `what`.");
   m.def(
       "bound_session",
       []() {

@@ -4703,12 +4703,13 @@ FusedBindingInfo fused_binding_info(const FusedBinding& binding);
 // in flight on the stream (mx::synchronize first). When the buffer fails
 // it marks every binding of it failed and throws mlx's words for the
 // failure; it throws, encoding nothing, when a binding is marked failed.
-// Test hook: with `fail` nonempty the buffer, once completed, is taken as
-// failed with Metal's description `fail`.
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
-    mx::Stream s,
-    const std::string& fail = {});
+    mx::Stream s);
+// Test hook (bindings: _binding_fail): the next fused_commit_detached of
+// the binding takes its buffer, once completed, as failed with Metal's
+// description `what`.
+void fused_fail(FusedBinding& binding, const std::string& what);
 
 // Bound session: direct records replayed one after another onto command
 // buffers the session owns, with no mlx graph and no mlx eval, for a caller
