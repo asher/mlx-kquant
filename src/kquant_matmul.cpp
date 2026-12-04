@@ -4328,6 +4328,35 @@ bool kq_one_row_q8_0_splitk(
       kq_env_int("KQ_QMV_FINE", -1) == -1;
 }
 
+// The rows of x (bit m for m rows) the row-class rms epilogue takes unless
+// KQ_QMV_NORM_M, read live, lists others: a comma list of row counts 2 to
+// 8, or "none". On an 80-core M5 Ultra, an MLA query projection (q8_0, N
+// 1024, K 3072, bfloat16) in a whole verify of 4 rows ran 0.040 ms a
+// verify faster with it (11 of 12 paired blocks; two reads before gave
+// +0.044 and -0.003). Other counts are untimed on this route.
+constexpr unsigned kq_rows_rms_widths = 1u << 4;
+
+static bool kq_rows_rms_width(int M) {
+  unsigned mask = kq_rows_rms_widths;
+  const char* e = kq_getenv("KQ_QMV_NORM_M");
+  if (e != nullptr && e[0] != '\0') {
+    mask = 0;
+    for (const char* p = e; *p != '\0';) {
+      char* end = nullptr;
+      const long v = std::strtol(p, &end, 10);
+      if (end == p) {
+        ++p;
+        continue;
+      }
+      if (v >= 2 && v <= 8) {
+        mask |= 1u << v;
+      }
+      p = end;
+    }
+  }
+  return M >= 2 && M <= 8 && ((mask >> M) & 1u) != 0;
+}
+
 bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt) {
   const std::string t = "q8_0";
   // eval_gpu_base's branches before the row-class kernel, at M 2 to 8, then
@@ -4336,7 +4365,7 @@ bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt) {
   // ran slower than the two ops on an 80-core M5 Ultra, so that route keeps
   // them.
   const int force_qmm_min_m = kq_force_qmm_min_m();
-  return M >= 2 && M <= 8 && (xt == mx::float16 || xt == mx::bfloat16) &&
+  return kq_rows_rms_width(M) && (xt == mx::float16 || xt == mx::bfloat16) &&
       !(force_qmm_min_m > 0 && M >= force_qmm_min_m) &&
       !kq_qmm_route_forced() && !kq_qmv_splitk_rows_takes(t, M, N, K, xt) &&
       kq_is_nax_available() && kq_dense_rows_on() &&

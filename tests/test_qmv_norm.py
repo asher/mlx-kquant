@@ -198,10 +198,16 @@ def _rows_runs(fn_fused, fn_mm, fn_ops):
     return False
 
 
+ALL_ROWS = "2,3,4,5,6,7,8"
+
+
 @pytest.fixture
 def route_levers(monkeypatch):
+    # The epilogue at every row count it can take (KQ_QMV_NORM_M), so the
+    # route terms are tested apart from the default row set.
     for k in ROUTE_LEVERS:
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("KQ_QMV_NORM_M", ALL_ROWS)
 
     def set_(**kv):
         for k in ROUTE_LEVERS:
@@ -210,6 +216,34 @@ def route_levers(monkeypatch):
             monkeypatch.setenv(k, str(v))
 
     return set_
+
+
+@gpu_only
+@pytest.mark.parametrize(
+    "rows,want",
+    [(None, {4}), ("2,7", {2, 7}), ("none", set()), (ALL_ROWS, set(range(2, 9)))],
+    ids=["default", "listed", "none", "all"],
+)
+def test_the_row_set_names_the_rows_the_epilogue_takes(monkeypatch, rows, want):
+    # 4 rows by default; KQ_QMV_NORM_M lists others. The row-class kernel
+    # forced (KQ_QMV_SPLITK_ROWS=0); every row count keeps the two ops' bits.
+    if not kq.nax_available():
+        pytest.skip("row-class kernel")
+    monkeypatch.setenv("KQ_QMV_SPLITK_ROWS", "0")
+    if rows is None:
+        monkeypatch.delenv("KQ_QMV_NORM_M", raising=False)
+    else:
+        monkeypatch.setenv("KQ_QMV_NORM_M", rows)
+    w = _weight(1024, 3072)
+    nw = _nw(1024, mx.bfloat16)
+    took = set()
+    for m in range(2, 9):
+        x = _x((1, m, 3072), mx.bfloat16, m)
+        got = kq.quantized_matmul_rms_norm(x, w, NO_SCALES, "q8_0", nw, 1e-6)
+        assert _same(got, _ops(x, w, nw, 1e-6)), m
+        if _rows_runs(*_calls(x, w, nw)):
+            took.add(m)
+    assert took == want, took
 
 
 # N, K: an MLA query projection (1024 by 3072) and an indexer key (128 by

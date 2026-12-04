@@ -9,6 +9,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - `quantized_matmul_rms_norm` runs a one-row q8_0 matmul and the rms norm after it as one dispatch,
   same output; an MLA query's low-rank norm decodes one dispatch less a layer.
+- `quantized_matmul_rms_norm` at 4 rows on the q8_0 row-class kernel norms in the same dispatch,
+  same output: a 4-row verify of an MLA model 0.04 ms faster (M5 Ultra).
 
 ### Changed
 - `gather_qmm` without sorted indices reads a one-row x whose heads sit apart (an absorbed MLA's

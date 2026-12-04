@@ -1713,11 +1713,11 @@ NB_MODULE(_ext, m) {
         path has them. For a q8_0 weight, 1 to 8 rows of a float16 or
         bfloat16 x, norm_weight in x's dtype, K a multiple of 256 and N even
         and at most 4096, on a GPU where quantized_matmul takes the split-K
-        mat-vec (one row) or the row-class kernel with no K split (2 to 8
-        rows), one dispatch computes the product and the norm, with the bits
-        of quantized_matmul then mx.fast.rms_norm.
-        KQ_QMV_NORM=0 turns the kernels off. Every other case runs those two
-        ops. mx.grad,
+        mat-vec (one row) or the row-class kernel with no K split (4 rows;
+        KQ_QMV_NORM_M, a comma list of row counts 2 to 8, names others),
+        one dispatch computes the product and the norm, with the bits of
+        quantized_matmul then mx.fast.rms_norm. KQ_QMV_NORM=0 turns the
+        kernels off. Every other case runs those two ops. mx.grad,
         mx.jvp and mx.vmap run on the two ops; the weight is frozen, as in
         quantized_matmul.
 
