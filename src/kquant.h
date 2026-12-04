@@ -1343,7 +1343,9 @@ mx::array hc_lowrank_epilogue(
 // hc_lowrank_front and hc_lowrank_epilogue on h [..., 4, D], with a row's
 // bits those of the three ops at every row count. The operands are bound
 // as they are (a row-major operand adds no node and no copy). Returns
-// {mixed [..., D] in the h dtype, inj f32 [..., 4]}.
+// {mixed [..., D] in the h dtype, inj f32 [..., 4]}. On float32 streams
+// mixed_dtype may name the gamma dtype: the epilogue then writes the mixed
+// row in it, the bits of a cast of the float32 row, with no dispatch added.
 std::vector<mx::array> hc_lowrank_mix(
     mx::array h,
     mx::array gamma,
@@ -1354,6 +1356,7 @@ std::vector<mx::array> hc_lowrank_mix(
     const std::string& down_type = "",
     const std::string& inject_type = "",
     const std::string& up_type = "",
+    const std::optional<mx::Dtype>& mixed_dtype = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // The weight codecs hc_lowrank_mix reads: kquant types and f32, f16, bf16.
@@ -4007,12 +4010,14 @@ class KQuantHcLowrankMix : public mx::Primitive {
       float eps,
       std::string down_type,
       std::string inject_type,
-      std::string up_type)
+      std::string up_type,
+      bool mixed_half = false)
       : mx::Primitive(stream),
         eps_(eps),
         down_type_(std::move(down_type)),
         inject_type_(std::move(inject_type)),
-        up_type_(std::move(up_type)) {}
+        up_type_(std::move(up_type)),
+        mixed_half_(mixed_half) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -4031,6 +4036,7 @@ class KQuantHcLowrankMix : public mx::Primitive {
   std::string down_type_;
   std::string inject_type_;
   std::string up_type_;
+  bool mixed_half_; // float32 streams, mixed row in the gamma dtype
 };
 
 // Skinny matmul y = x @ w.T at token widths 1..16 (see skinny_matmul).

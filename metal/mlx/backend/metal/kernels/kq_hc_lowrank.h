@@ -32,6 +32,20 @@ METAL_FUNC float kq_hclr_sigmoid(float x) {
   return 1.0f / (1.0f + metal::precise::exp(-x));
 }
 
+// Function constant 392, which the host sets for every epilogue pipeline:
+// an epilogue of float32 streams writes the mixed row in the half dtype H,
+// the bits of a cast of the float32 row.
+constant bool kq_hc_mixed_half [[function_constant(392)]];
+
+template <typename T, typename H>
+METAL_FUNC void kq_hclr_store_mixed(device T* mixed, int64_t i, float v) {
+  if (sizeof(T) == 4 && kq_hc_mixed_half) {
+    ((device H*)mixed)[i] = H(v);
+  } else {
+    mixed[i] = T(v);
+  }
+}
+
 // One threadgroup of 256 per (stream, row): the stream sum of squares,
 // then xn = h * inv * gamma over that stream with the eager rounding
 // points.
@@ -274,7 +288,7 @@ template <typename T, typename H>
     const float g = float(H(kq_hclr_sigmoid(float(H(acc[s])))));
     m = metal::fma(g, float(xn[int64_t(r) * K + s * D + d]), m);
   }
-  mixed[int64_t(r) * D + d] = T(m * 0.25f);
+  kq_hclr_store_mixed<T, H>(mixed, int64_t(r) * D + d, m * 0.25f);
 }
 
 // Simdgroup epilogue. Up row s * D + d is cut into chunks of four values,
@@ -382,7 +396,7 @@ template <typename T, typename H, int L, int RB, bool FN = false>
           }
           m = metal::fma(g, x, m);
         }
-        mixed[int64_t(r) * D + d] = T(m * 0.25f);
+        kq_hclr_store_mixed<T, H>(mixed, int64_t(r) * D + d, m * 0.25f);
       }
     }
   }
@@ -813,8 +827,9 @@ template <typename H, int F>
     m += simd_shuffle_xor(m, ushort(1));
     m += simd_shuffle_xor(m, ushort(8));
     if (fn == 0 && f * 8 + int(fm) < R) {
-      mixed[int64_t(row) * D + d0] = m.x * 0.25f;
-      mixed[int64_t(row) * D + d0 + 1] = m.y * 0.25f;
+      const int64_t o = int64_t(row) * D + d0;
+      kq_hclr_store_mixed<float, H>(mixed, o, m.x * 0.25f);
+      kq_hclr_store_mixed<float, H>(mixed, o + 1, m.y * 0.25f);
     }
   }
 }

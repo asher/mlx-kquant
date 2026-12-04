@@ -222,6 +222,25 @@ void hclr_front_gpu(
       MTL::Size(LR / 8 + 1, (rows + rb - 1) / rb, 1), MTL::Size(64, 1, 1));
 }
 
+// An epilogue pipeline. Every epilogue kernel declares function constant
+// 392 (kq_hc_lowrank.h): with mixed_half a kernel of float32 streams writes
+// the mixed row in the half dtype.
+constexpr int kq_fc_hc_mixed_half = 392;
+
+MTL::ComputePipelineState* hclr_epilogue_kernel(
+    mx::metal::Device& d,
+    const std::string& kname,
+    bool mixed_half) {
+  static const bool values[2] = {false, true};
+  return kq_get_kernel(
+      d,
+      kname,
+      mixed_half ? kname + "_mh" : kname,
+      {{&values[mixed_half ? 1 : 0],
+        MTL::DataType::DataTypeBool,
+        kq_fc_hc_mixed_half}});
+}
+
 // Epilogue forms. KQ_HC_EPI_LPR=4, 8 or 16 sets the lanes the simdgroup
 // kernel gives the up rows of a d and 0 picks the one-lane kernel (read per
 // call); the two give different bits. The default is 8 on GPUs with the
@@ -246,7 +265,8 @@ void hclr_epilogue_gpu(
     const mx::array& xn,
     mx::array& mixed,
     const mx::array* inv = nullptr,
-    const mx::array* gamma = nullptr) {
+    const mx::array* gamma = nullptr,
+    bool mixed_half = false) {
   int D = xn.shape(-1);
   int rows = int(xn.size() / (int64_t(HC) * D));
   int LR = lo_in.shape(-1);
@@ -266,7 +286,7 @@ void hclr_epilogue_gpu(
     kname = std::string("kq_hc_lowrank_epilogue_") + (inv ? "fn_" : "") + "mr" +
         std::to_string(lpr) + "_r" + std::to_string(rb) + "_" + types;
   }
-  auto kernel = kq_get_kernel(d, kname);
+  auto kernel = hclr_epilogue_kernel(d, kname, mixed_half);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(lo, 0);
@@ -454,14 +474,16 @@ void hclr_epilogue_ext_gpu(
     const mx::array& w_up,
     const std::string& codec,
     const mx::array& xn,
-    mx::array& mixed) {
+    mx::array& mixed,
+    bool mixed_half) {
   int D = xn.shape(-1);
   int rows = int(xn.size() / (int64_t(HC) * D));
   int LR = lo.shape(-1);
-  auto kernel = kq_get_kernel(
+  auto kernel = hclr_epilogue_kernel(
       d,
       "kq_hc_epilogue_ext_" + codec + "_" + kq_type_string(xn.dtype()) + "_" +
-          kq_type_string(lo.dtype()));
+          kq_type_string(lo.dtype()),
+      mixed_half);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(lo, 0);
@@ -554,10 +576,11 @@ void KQuantHcLowrankMix::eval_gpu(
     const int mma_rows = kq_env_lever_from("KQ_HC_EPI_MMA", HC_EPI_MMA_ROWS, 0);
     if (mma_rows > 0 && rows >= mma_rows && rows <= 16 && LR % 64 == 0 &&
         D % 8 == 0) {
-      auto kernel = kq_get_kernel(
+      auto kernel = hclr_epilogue_kernel(
           d,
           std::string("kq_hc_lowrank_epilogue_mma_f") +
-              (rows <= 8 ? "1" : "2") + "_" + kq_type_string(gamma.dtype()));
+              (rows <= 8 ? "1" : "2") + "_" + kq_type_string(gamma.dtype()),
+          mixed_half_);
       auto& ce = mx::metal::get_command_encoder(s);
       ce.set_compute_pipeline_state(kernel);
       ce.set_input_array(lo, 0);
@@ -571,7 +594,7 @@ void KQuantHcLowrankMix::eval_gpu(
       ce.set_input_array(gamma, 8);
       ce.dispatch_threadgroups(MTL::Size(D / 8, 1, 1), MTL::Size(32 * 4, 1, 1));
     } else {
-      hclr_epilogue_gpu(d, s, lo, wu, h, outputs[0], &inv, &gamma);
+      hclr_epilogue_gpu(d, s, lo, wu, h, outputs[0], &inv, &gamma, mixed_half_);
     }
     auto& ce = mx::metal::get_command_encoder(s);
     ce.add_temporary(lo);
@@ -590,9 +613,10 @@ void KQuantHcLowrankMix::eval_gpu(
     hclr_inject_ext_gpu(d, s, xn, wi, inject_type_, outputs[1]);
   }
   if (up_type_ == "q8_0") {
-    hclr_epilogue_gpu(d, s, lo, wu, xn, outputs[0]);
+    hclr_epilogue_gpu(
+        d, s, lo, wu, xn, outputs[0], nullptr, nullptr, mixed_half_);
   } else {
-    hclr_epilogue_ext_gpu(d, s, lo, wu, up_type_, xn, outputs[0]);
+    hclr_epilogue_ext_gpu(d, s, lo, wu, up_type_, xn, outputs[0], mixed_half_);
   }
   auto& ce = mx::metal::get_command_encoder(s);
   ce.add_temporary(xn);
@@ -658,7 +682,8 @@ void KQuantHcLowrankMix::eval_cpu(
 bool KQuantHcLowrankMix::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantHcLowrankMix&>(other);
   return eps_ == o.eps_ && down_type_ == o.down_type_ &&
-      inject_type_ == o.inject_type_ && up_type_ == o.up_type_;
+      inject_type_ == o.inject_type_ && up_type_ == o.up_type_ &&
+      mixed_half_ == o.mixed_half_;
 }
 
 bool KQuantHcLowrankNorm::is_equivalent(const mx::Primitive& other) const {
@@ -778,6 +803,7 @@ std::vector<mx::array> hc_lowrank_mix(
     const std::string& down_type,
     const std::string& inject_type,
     const std::string& up_type,
+    const std::optional<mx::Dtype>& mixed_dtype,
     mx::StreamOrDevice s_) {
   auto s = mx::to_stream(s_);
   const char* op = "[mlx_kquant.hc_lowrank_mix]";
@@ -800,6 +826,14 @@ std::vector<mx::array> hc_lowrank_mix(
   check_hc_weight(w_down, cd, LR, K, op, "w_down");
   check_hc_weight(w_inject, ci, HC, K, op, "w_inject");
   check_hc_weight(w_up, cu, K, LR, op, "w_up");
+  const mx::Dtype mixed_dt = mixed_dtype.value_or(h.dtype());
+  if (mixed_dt != h.dtype() &&
+      (h.dtype() != mx::float32 || mixed_dt != gamma.dtype())) {
+    throw std::invalid_argument(
+        std::string(op) +
+        " mixed_dtype must be the streams' dtype or, for float32 streams, "
+        "the gamma dtype.");
+  }
   // The inject output takes the dtype of the eager matmul: the streams'
   // for wire, else the promotion of the streams' and the weight's.
   const mx::Dtype inj_dtype = w_inject.dtype() == mx::uint8
@@ -815,8 +849,9 @@ std::vector<mx::array> hc_lowrank_mix(
   inj_shape.push_back(HC);
   return mx::array::make_arrays(
       {std::move(mixed_shape), std::move(inj_shape)},
-      {h.dtype(), inj_dtype},
-      std::make_shared<KQuantHcLowrankMix>(s, eps, cd, ci, cu),
+      {mixed_dt, inj_dtype},
+      std::make_shared<KQuantHcLowrankMix>(
+          s, eps, cd, ci, cu, mixed_dt != h.dtype()),
       {std::move(h),
        std::move(gamma),
        std::move(w_down),

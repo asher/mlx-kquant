@@ -181,7 +181,7 @@ template <typename T, typename H, typename Codec, int L>
           const float g = float(H(kq_hclr_sigmoid(float(H(acc[v][s])))));
           m = metal::fma(g, float(xn[int64_t(r) * K + s * D + d]), m);
         }
-        mixed[int64_t(r) * D + d] = T(m * 0.25f);
+        kq_hclr_store_mixed<T, H>(mixed, int64_t(r) * D + d, m * 0.25f);
       }
     }
   }

@@ -618,3 +618,103 @@ def test_hc_lowrank_mix_codec_refusals():
     wu_k, _ = _codec_weight(5, "q4_k", HC * 256, 64 * 4, 0.2)
     with pytest.raises(ValueError):
         kq.hc_lowrank_mix(h, gamma, wd, wi, wu_k, EPS, up_type="q4_k")  # 1024 != LR
+
+
+# The mixed row in the half dtype (mixed_dtype): every epilogue form.
+MIXED_ARMS = {
+    "default": {},
+    "three kernels": {"KQ_HC_MIX_FN": "0"},
+    "lane epilogue": {"KQ_HC_EPI_MMA": "0"},
+    "lpr4": {"KQ_HC_EPI_LPR": "4", "KQ_HC_EPI_MMA": "0"},
+    "lpr16": {"KQ_HC_EPI_LPR": "16", "KQ_HC_EPI_MMA": "0"},
+    "serial": {"KQ_HC_EPI_LPR": "0"},
+}
+
+
+def _bits16(a):
+    mx.eval(a)
+    return a.view(mx.uint16)
+
+
+@pytest.mark.parametrize("arm", list(MIXED_ARMS))
+@pytest.mark.parametrize("half_dtype", [mx.bfloat16, mx.float16], ids=str)
+@pytest.mark.parametrize("R", [1, 2, 5, 8, 9, 16])
+def test_hc_lowrank_mix_mixed_dtype_is_the_cast(R, half_dtype, arm, monkeypatch):
+    """Float32 streams with the mixed row written in the half dtype: the
+    bits of a cast of the float32 row, and the same inject."""
+    for k, v in MIXED_ARMS[arm].items():
+        monkeypatch.setenv(k, v)
+    h, gamma, wd, _, wu, _, wi = _mk(61, R, 2048, 256, mx.float32, half_dtype)
+    want, want_inj = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS)
+    mixed, inj = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, mixed_dtype=half_dtype)
+    assert mixed.dtype == half_dtype and mixed.shape == (R, 2048)
+    assert mx.array_equal(_bits16(mixed), _bits16(want.astype(half_dtype)))
+    assert mx.array_equal(inj, want_inj)
+
+
+@pytest.mark.parametrize("R", [1, 8])
+@pytest.mark.parametrize("down,inject,up", PUBLISHED)
+def test_hc_lowrank_mix_mixed_dtype_codecs(down, inject, up, R):
+    h, gamma, ws, _ = _mk_codecs(
+        71, R, 2560, 320, mx.float32, mx.bfloat16, down, inject, up
+    )
+    kw = _types(down, inject, up)
+    want, want_inj = kq.hc_lowrank_mix(h, gamma, *ws, EPS, **kw)
+    mixed, inj = kq.hc_lowrank_mix(h, gamma, *ws, EPS, mixed_dtype=mx.bfloat16, **kw)
+    assert mixed.dtype == mx.bfloat16
+    assert mx.array_equal(_bits16(mixed), _bits16(want.astype(mx.bfloat16)))
+    assert inj.dtype == want_inj.dtype and mx.array_equal(inj, want_inj)
+
+
+def _dispatches(build):
+    mx.eval(build())
+    y = build()
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    mx.async_eval(y)
+    lines = kq.encoder_trace_end()
+    mx.eval(y)
+    return sum(1 for line in lines if line.split()[0] in ("groups", "threads"))
+
+
+@pytest.mark.parametrize("R", [1, 4])
+def test_hc_lowrank_mix_mixed_dtype_adds_no_dispatch(R):
+    h, gamma, wd, _, wu, _, wi = _mk(63, R, 2048, 256, mx.float32, mx.bfloat16)
+    mx.eval(h)
+
+    def plain():
+        return list(kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS))
+
+    def half():
+        return list(
+            kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, mixed_dtype=mx.bfloat16)
+        )
+
+    def cast():
+        mixed, inj = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS)
+        return [mixed.astype(mx.bfloat16), inj]
+
+    n = _dispatches(plain)
+    assert _dispatches(half) == n
+    assert _dispatches(cast) == n + 1
+
+
+def test_hc_lowrank_mix_mixed_dtype_of_the_streams():
+    """mixed_dtype naming the streams' own dtype changes nothing."""
+    for h_dtype, half_dtype in ((mx.float32, mx.bfloat16), (mx.float16, mx.float16)):
+        h, gamma, wd, _, wu, _, wi = _mk(65, 3, 256, 64, h_dtype, half_dtype)
+        want = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS)
+        got = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, mixed_dtype=h_dtype)
+        assert got[0].dtype == h_dtype
+        assert mx.array_equal(got[0], want[0]) and mx.array_equal(got[1], want[1])
+
+
+def test_hc_lowrank_mix_mixed_dtype_refusals():
+    h, gamma, wd, _, wu, _, wi = _mk(67, 1, 256, 64, mx.float32, mx.bfloat16)
+    with pytest.raises(ValueError):  # not the gamma dtype
+        kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, mixed_dtype=mx.float16)
+    with pytest.raises(ValueError):
+        kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, mixed_dtype=mx.int32)
+    hb = h.astype(mx.bfloat16)
+    with pytest.raises(ValueError):  # half streams keep their dtype
+        kq.hc_lowrank_mix(hb, gamma, wd, wi, wu, EPS, mixed_dtype=mx.float32)

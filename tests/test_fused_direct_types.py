@@ -402,6 +402,30 @@ def test_hc_lowrank_mix(rows, dtype, lever_cache):
     _check(build, inputs_of, "KQuantHcLowrankMix")
 
 
+@pytest.mark.parametrize("rows", [1, 4])
+def test_hc_lowrank_mix_half_row(rows, lever_cache):
+    # float32 streams with the mixed row written in the gamma dtype.
+    D, LR, HC = 256, 64, 4
+    rng = np.random.default_rng(45)
+    gamma = mx.array((rng.standard_normal(HC * D) * 0.3 + 1.0).astype(np.float32))
+    gamma = gamma.astype(mx.bfloat16)
+    wd = _wire((LR, HC * D), "q8_0", 46)
+    wu = _wire((HC * D, LR), "q8_0", 47)
+    wi = mx.array((rng.standard_normal((HC, HC * D)) * 0.02).astype(np.float32))
+    mx.eval(gamma, wi)
+
+    def build(h):
+        return list(
+            kq.hc_lowrank_mix(h, gamma, wd, wi, wu, 1e-6, mixed_dtype=mx.bfloat16)
+        )
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (rows, HC, D), mx.float32, 1.5)])
+
+    _check(build, inputs_of, "KQuantHcLowrankMix")
+
+
 @pytest.mark.parametrize(
     "xt,wt",
     [(mx.bfloat16, mx.bfloat16), (mx.float32, mx.bfloat16), (mx.float16, mx.float32)],

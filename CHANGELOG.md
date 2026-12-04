@@ -9,6 +9,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - `moe_router_matmul_topk` routes from the activations and the float32 router weight: the logits are
   computed inside the op, so a decode step no longer launches a cast and a matmul ahead of the router.
+- `hc_lowrank_mix` takes `mixed_dtype`: on float32 streams it writes the mixed row in the gamma dtype,
+  the bits of a cast of the float32 row, so the cast after each mixer is no longer a launch.
 
 ## [0.5.17]
 

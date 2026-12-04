@@ -3619,6 +3619,7 @@ NB_MODULE(_ext, m) {
       "down_type"_a = "",
       "inject_type"_a = "",
       "up_type"_a = "",
+      "mixed_dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         The low-rank hyper-connection mixer (qwen4exp) as one op:
@@ -3645,9 +3646,13 @@ NB_MODULE(_ext, m) {
                 q8_0. Ignored for a float weight.
             inject_type (str): the same for w_inject.
             up_type (str): the same for w_up.
+            mixed_dtype (Dtype, optional): dtype of the mixed row. On
+                float32 streams the gamma dtype makes the epilogue write
+                the row in it: the bits of mixed.astype(gamma.dtype), with
+                no dispatch added. Default: the h dtype.
 
         Returns:
-            tuple: (mixed [..., D] in the h dtype, inj [..., 4] in the
+            tuple: (mixed [..., D] in mixed_dtype, inj [..., 4] in the
             dtype of h @ w_inject.T: the h dtype for wire).
       )");
 
