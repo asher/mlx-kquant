@@ -340,8 +340,9 @@ All optional; the defaults are right for normal use.
   once for up to eight (row, slot) pairs that route to it. Unset, they run on GPUs with the
   tensor-op units; `1` runs them on any GPU and `0` keeps the dedupe and per-row kernels. Codecs on
   the qf kernels keep their bits; the others differ at rounding level. `KQ_MOE_GROUP_MIN_T` and
-  `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the down. Read live once
-  set. See [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
+  `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the down, and
+  `KQ_MOE_GROUP_MIX_M` (default `4`, a comma list or `none`) names the row counts under the floor
+  the down also takes. Read live once set. See [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
 - `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down at 8 to 16
   rows instead of the tiled one, which sorts the pairs by expert into tiles; a tiled row's bits
   depend on the call's width. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.

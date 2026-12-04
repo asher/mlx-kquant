@@ -171,7 +171,8 @@ constexpr int KQ_DD_MAX_T = 8;
 // indices, so no table goes ahead of it. Every codec and shared-expert codec of
 // the fused gathers has them (kq_moe_group_form). KQ_MOE_GROUP_MIN_T and
 // KQ_MOE_GROUP_MIX_MIN_T set the fewest rows of the grouped GLU and of the
-// grouped score-mixed down (read per call). On M5 Max the grouped forms
+// grouped score-mixed down (read per call); the down also takes the rows
+// KQ_MOE_GROUP_MIX_M names (kq_moe_group_mix_row). On M5 Max the grouped forms
 // lose at 3 rows, tie at 4 and win from 5 (Qwen3.8-Flash-Next verify
 // forward). They are on by default on GPUs with the tensor-op units, the
 // GPUs they were timed on; KQ_MOE_GROUP=1 turns them on elsewhere and 0 off
@@ -225,6 +226,36 @@ inline bool kq_moe_c64_dd_off(const std::string& stem) {
   return kq_moe_c64(stem) && kq_env_flag("KQ_MOE_DEDUP", 0) != 1;
 }
 
+// The rows (bit T) under KQ_MOE_GROUP_MIX_MIN_T the grouped down takes
+// unless KQ_MOE_GROUP_MIX_M, read live, lists others: a comma list of row
+// counts 2 to 16, or "none". On an 80-core M5 Ultra, a q6_k down of E 512,
+// top 16, N 1536, K 1536 (Hy4-flash) in a whole verify of 4 rows ran 0.031
+// and 0.048 ms faster with it (8 and 12 of 12 paired blocks), and of 2 rows
+// 0.371 ms slower. Its rows differ from the slot-parallel down's by
+// rounding: each slot's row is reduced before the slots are summed.
+constexpr unsigned KQ_GRP_MIX_ROWS = 1u << 4;
+
+inline bool kq_moe_group_mix_row(int T) {
+  unsigned mask = KQ_GRP_MIX_ROWS;
+  const char* e = kq_getenv("KQ_MOE_GROUP_MIX_M");
+  if (e != nullptr && e[0] != '\0') {
+    mask = 0;
+    for (const char* p = e; *p != '\0';) {
+      char* end = nullptr;
+      const long v = std::strtol(p, &end, 10);
+      if (end == p) {
+        ++p;
+        continue;
+      }
+      if (v >= 2 && v <= KQ_GRP_MAX_T) {
+        mask |= 1u << v;
+      }
+      p = end;
+    }
+  }
+  return T >= 2 && T <= KQ_GRP_MAX_T && ((mask >> T) & 1u) != 0;
+}
+
 // A forced KQ_MOE_MIX_FORM names one of the ungrouped forms, so the grouped
 // down stands aside for it.
 inline bool kq_moe_group_mix(int T) {
@@ -237,7 +268,8 @@ inline bool kq_moe_group_mix(int T) {
     }
   }
   return kq_moe_group(T) &&
-      T >= kq_env_lever_from("KQ_MOE_GROUP_MIX_MIN_T", KQ_GRP_MIX_MIN_T, 2);
+      (T >= kq_env_lever_from("KQ_MOE_GROUP_MIX_MIN_T", KQ_GRP_MIX_MIN_T, 2) ||
+       kq_moe_group_mix_row(T));
 }
 
 // K-lanes per row of the grouped kernels, which have 8 and 16.

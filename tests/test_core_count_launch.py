@@ -400,6 +400,9 @@ def launches(fn):
 def shapes_by_setting(name, settings, monkeypatch):
     fn = OPS[name][0]()
     got = {}
+    # The pinned 4-row downs are the slot-parallel forms, not the grouped
+    # down 4 rows take by default.
+    monkeypatch.setenv("KQ_MOE_GROUP_MIX_M", "none")
     for setting in settings:
         if setting == "unset":
             monkeypatch.delenv("KQ_GPU_CORES", raising=False)

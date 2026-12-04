@@ -1770,6 +1770,8 @@ tied, so the tiles start at 8.
   with the tensor-op units. Read live once set.
 - `KQ_MOE_GROUP_MIN_T`, `KQ_MOE_GROUP_MIX_MIN_T` - the fewest rows of the grouped GLU and of the
   grouped score-mixed down (default `5` each, at least `2`). Read per call.
+- `KQ_MOE_GROUP_MIX_M` - row counts under `KQ_MOE_GROUP_MIX_MIN_T` that also take the grouped
+  score-mixed down: a comma list of 2 to 16, or `none` (default `4`). Read per call.
 - `KQ_MOE_GROUP_QF=0` puts the qf codecs on the grouped Ext loops. Read per call. A/B lever.
 - `KQ_MOE_GROUP_MIX_NT` - output tiles a grouped score-mixed down threadgroup takes (default `2`);
   a row's bits do not depend on it. Read per call. Tuning lever.

@@ -1300,9 +1300,11 @@ def test_forced_nx_names_setting(nx):
     K-lanes per row. A forced KQ_MOE_NX=32 on them raises an error that
     names the setting and the kernel; 16 runs, and so does 32 on a q8_0
     shared expert, at one row (loop form) and four (dedupe form)."""
+    # KQ_MOE_GROUP_MIX_M=none keeps the 4-row mix on the dedupe form,
+    # off the grouped down it takes by default.
     r = _run_child(
         [sys.executable, "-c", _NX_FORCED_SNIPPET],
-        {"KQ_MOE_NX": nx, "KQ_MOE_NX_LOG": "1"},
+        {"KQ_MOE_NX": nx, "KQ_MOE_NX_LOG": "1", "KQ_MOE_GROUP_MIX_M": "none"},
         f"forced nx {nx}",
     )
     lines = [

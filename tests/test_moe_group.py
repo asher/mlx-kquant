@@ -3,9 +3,10 @@
 The grouped kernels read each routed expert once for up to eight rows that
 route to it and dot its weights with four of them a pass. By default, on GPUs
 with the tensor-op units, the GLU and the score-mixed down run grouped from 5
-rows, up to 16 rows; KQ_MOE_GROUP=1 turns them on on any GPU, the grouped
-arm here.
-KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T move the two floors and
+rows, up to 16 rows, the down at 4 rows too; KQ_MOE_GROUP=1 turns them on on
+any GPU, the grouped arm here.
+KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T move the two floors,
+KQ_MOE_GROUP_MIX_M names the down's rows under its floor, and
 KQ_MOE_GROUP=0 keeps the per-row, pair and qf kernels, the base arm here.
 Every arm runs with KQ_MOE_TILE=0: from 8 rows the tiled down
 (test_moe_tile.py) takes the score-mixed calls ahead of the grouped one.
@@ -392,28 +393,44 @@ def test_group_low_floor(T, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "T,grouped,dense",
+    "T,glu,mix,dense",
     [
-        (1, False, False),
-        (4, False, True),
-        (5, True, True),
-        (8, True, False),
-        (16, True, False),
-        (17, False, True),
+        (1, False, False, False),
+        (2, False, False, False),
+        (3, False, False, False),
+        (4, False, True, True),
+        (5, True, True, True),
+        (8, True, True, False),
+        (16, True, True, False),
+        (17, False, False, True),
     ],
 )
 @pytest.mark.parametrize("arm", ["1", None])
-def test_group_default_floors(T, grouped, dense, arm, tmp_path):
-    """At the default floors both gathers run grouped from 5 to 16 rows, and
-    from 7 rows the grouped kernels take the shared expert themselves. With
-    KQ_MOE_GROUP unset that holds on GPUs with the tensor-op units; other
-    GPUs keep the pair kernels and the dense route from 4 rows."""
+def test_group_default_floors(T, glu, mix, dense, arm, tmp_path):
+    """At the default floors both gathers run grouped from 5 to 16 rows, the
+    score-mixed down at 4 rows too (KQ_MOE_GROUP_MIX_M), and from 7 rows the
+    grouped kernels take the shared expert themselves. With KQ_MOE_GROUP
+    unset that holds on GPUs with the tensor-op units; other GPUs keep the
+    pair kernels and the dense route from 4 rows."""
     _, log = _arm("iq3_xxs", "q6_k", T, arm, tmp_path)
     if arm is None and not NAX:
-        grouped, dense = False, T >= 4
-    assert ("_moe_glu_gather_shexp_grp_" in log) == grouped, log
-    assert ("_gather_qmv_mix_grp" in log) == grouped, log
+        glu, mix, dense = False, False, T >= 4
+    assert ("_moe_glu_gather_shexp_grp_" in log) == glu, log
+    assert ("_gather_qmv_mix_grp" in log) == mix, log
     assert ("kq_moe_shexp_glu_pre" in log) == dense, log
+
+
+@pytest.mark.parametrize(
+    "rows,T,mix",
+    [("2", 2, True), ("2", 4, False), ("none", 4, False), ("3,4", 3, True)],
+)
+def test_group_mix_rows_lever(rows, T, mix, tmp_path):
+    """KQ_MOE_GROUP_MIX_M names the row counts under the down's floor that
+    take the grouped score-mixed down in place of the default 4; the GLU
+    keeps its own floor."""
+    _, log = _arm("iq3_xxs", "q6_k", T, "1", tmp_path, {"KQ_MOE_GROUP_MIX_M": rows})
+    assert ("_gather_qmv_mix_grp" in log) == mix, log
+    assert "_moe_glu_gather_shexp_grp_" not in log, log
 
 
 @pytest.mark.parametrize("codec,scodec", [("iq3_xxs", "q6_k"), ("q5_0", "q8_0")])

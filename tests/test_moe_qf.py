@@ -325,11 +325,14 @@ print("RESULT " + json.dumps(np.array(y.astype(mx.float32)).ravel().tolist()))
 def test_mix_ns_short_rows_take_the_loop(codec, K, sp):
     """q4_0, q4_1 and nvfp4 run the loop mix_ns below K 2048, where it
     beats the slot-parallel kernel. Other codecs and longer rows keep
-    slot-parallel, and KQ_MOE_SP=1 forces it. Both give the same bits."""
+    slot-parallel, and KQ_MOE_SP=1 forces it. Both give the same bits.
+    The 4-row down would take the grouped kernel by default, so
+    KQ_MOE_GROUP_MIX_M=none keeps it on mix_ns."""
     t = "float16_t"
     stem = f"kq_{codec}_qf_gather_qmv_mix_ns_"
-    y, names = _child(_MIX_NS_SNIPPET, [codec, str(K)], {})
-    y_sp, names_sp = _child(_MIX_NS_SNIPPET, [codec, str(K)], {"KQ_MOE_SP": "1"})
+    ns = {"KQ_MOE_GROUP_MIX_M": "none"}
+    y, names = _child(_MIX_NS_SNIPPET, [codec, str(K)], ns)
+    y_sp, names_sp = _child(_MIX_NS_SNIPPET, [codec, str(K)], {**ns, "KQ_MOE_SP": "1"})
     assert (stem + ("sp_" if sp else "") + t) in names, sorted(names)
     assert stem + "sp_" + t in names_sp, sorted(names_sp)
     assert np.array_equal(np.array(y), np.array(y_sp)), codec

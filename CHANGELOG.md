@@ -15,6 +15,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dispatch at one row, same output: Hy4-flash plain decode 0.02-0.07 ms a token faster (M5 Ultra).
 
 ### Changed
+- The score-mixed MoE down at 4 rows runs grouped (`KQ_MOE_GROUP_MIX_M` names other row counts),
+  output within rounding: a 4-row Hy4-flash verify 0.03-0.05 ms faster (M5 Ultra).
 - `gather_qmm` without sorted indices reads a one-row x whose heads sit apart (an absorbed MLA's
   q_nope view) in place: one copy less a call, same output.
 - `sdpa_sparse_decode` over several key splits runs up to 19% faster at 1 query and up to 16% at

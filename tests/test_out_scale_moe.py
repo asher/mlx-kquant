@@ -419,9 +419,11 @@ ARMS = {
             "_qf_sx_q8_0_moe_glu_gather_shexp_",
         ),
     ),
+    # the 4-row down takes the grouped kernel unless KQ_MOE_GROUP_MIX_M
+    # leaves 4 out
     "qf4": (
         4,
-        {"KQ_MOE_QF": "1"},
+        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP_MIX_M": "none"},
         (
             "_qf_moe_glu_gather_dd_silu",
             "_qf_gather_qmv_float16_t",
@@ -431,7 +433,11 @@ ARMS = {
             "_qf_sx_nvfp4_moe_glu_gather_shexp_silu",
         ),
     ),
-    "qf4_sp": (4, {"KQ_MOE_QF": "1", "KQ_MOE_SP": "1"}, ("_qf_gather_qmv_mix_ns_sp_",)),
+    "qf4_sp": (
+        4,
+        {"KQ_MOE_QF": "1", "KQ_MOE_SP": "1", "KQ_MOE_GROUP_MIX_M": "none"},
+        ("_qf_gather_qmv_mix_ns_sp_",),
+    ),
     "grp5": (
         5,
         {"KQ_MOE_GROUP": "1"},
