@@ -1729,9 +1729,11 @@ into a packed layout first.
   never read, so a tail buffer may hold spare rows and the result has the bits of one buffer.
   Pages are 32 rows at head dim
   64/128, 16 at 256 (or 4 with `page_rows=4`), 8 at 512; float16 and bfloat16 K/V only.
-  `tail_page=True` attends each query's partial last page, the one holding key `ends - 1`, after
-  its listed pages. `window=n` lets each window of `n` queries walk the union of their pages once,
-  staging a K/V tile once for all of them, with a per-query mask on the scores; past 2 queries the
+  `tail_page=True` attends page `ends // page_rows` of each query after its listed pages: its
+  partial last page. At an `ends` on a page boundary that page holds no key below `ends`, and the
+  full page before it counts only when the list holds it. `window=n` lets each window of `n`
+  queries walk the union of their pages once, staging a K/V tile once for all of them, with a
+  per-query mask on the scores; past 2 queries the
   default picks windows of up to 4. Head dim 512 always walks per query. On M5 and later GPUs the
   windows run on the tensor-op units, from 2 queries up, with up to 128 query rows a window.
   `KQ_PAGED_ROWS_NAX=0` keeps the simdgroup-matrix kernel. `KQ_PAGED_ROWS_WINDOW` replaces the
