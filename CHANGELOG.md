@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.18]
+
 ### Added
 - `moe_router_matmul_topk` routes from the activations and the float32 router weight: the logits are
   computed inside the op, so a decode step no longer launches a cast and a matmul ahead of the router.
