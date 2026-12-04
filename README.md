@@ -378,10 +378,10 @@ All optional; the defaults are right for normal use.
   on its earlier routes instead of the row-class kernel, which serves each codec from the row count
   in its entry. `KQ_DENSE_ROWS_MIN_M=<m>` serves every codec from m rows. Read per call. See
   [kernels.md](docs/kernels.md). A/B lever.
-- `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8. Unset,
-  it runs on GPUs with the tensor-op units; `1` runs it on any GPU, `0` keeps the column kernel.
-  The two differ at rounding level; in either form a row's bits do not depend on the row count.
-  Read per call. A/B lever.
+- `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8, also
+  inside `moe_router_matmul_topk`. Unset, it runs on GPUs with the tensor-op units; `1` runs it on
+  any GPU, `0` keeps the column kernel. The two differ at rounding level; in either form a row's
+  bits do not depend on the row count. Read per call. A/B lever.
 - `KQ_SDPA_BS_SPLITS` - pieces each page list of `sdpa_prefill_block_sparse` is split into, with the
   partial results merged: `0` picks from the grid and the lists, `1` runs one pass, n splits n
   ways. Unset, `0` on GPUs with the tensor-op units and `1` elsewhere. Split and one-pass outputs
