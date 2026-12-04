@@ -4,7 +4,8 @@ widths.
 From KQ_MOE_TILE_MIN_T rows (8) to 16 the score-mixed downs sort their
 (row, slot) pairs by expert into tiles of up to eight and read each tile's
 expert once (kq_moe_tile.h). It needs the tensor-op units; elsewhere, for
-nvfp4, with output scales and with KQ_MOE_TILE=0 the grouped kernels run.
+nvfp4, with output scales and with KQ_MOE_TILE=0 the grouped kernels run,
+or the plain qf kernels of a codec that keeps them (test_moe_group.py).
 Each arm runs in a subprocess so the levers are read from the first
 dispatch. The base arm is the per-row kernels (KQ_MOE_GROUP=0); the tiled
 arm sets KQ_MOE_TILE_MIN_T=4 unless a test passes its own. A tiled
@@ -214,7 +215,7 @@ def test_tile_every_codec(codec, tmp_path, nax):
     experts and picks that fill several tiles of one: the score-mixed down
     with no shared expert and with each shared codec the codec pairs with,
     with and without a score for the shared slot. The dispatch log names the
-    tiled kernel of each; nvfp4 keeps the grouped kernels."""
+    tiled kernel of each; nvfp4 has none."""
     shared = list(dict.fromkeys((codec, *UPCASTS)))
     cfg = {"cases": [_one(s) for s in shared], "widths": WIDTHS}
     _, names = _both(codec, cfg, tmp_path)
@@ -301,7 +302,7 @@ def test_tile_levers_keep_other_kernels(env, tmp_path):
 
 
 def test_tile_min_rows_lever(tmp_path, nax):
-    """The default floor is 8 rows: a 7-row call keeps the grouped
+    """The default floor is 8 rows: a 7-row call keeps the other
     kernels and an 8-row call is tiled. KQ_MOE_TILE_MIN_T=2 tiles a
     two-row call."""
     cfg = {"cases": [_one("q8_0")], "widths": [[7, "topk"], [2, "topk"], [3, "few"]]}

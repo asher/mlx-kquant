@@ -315,8 +315,8 @@ All optional; the defaults are right for normal use.
   before `quantized_matmul` takes it (default `3`, `0` no floor). Read once per process. A/B lever.
 - `KQ_MOE_DEDUP=0` - on Metal, run the fused MoE gathers at verify widths (2 to 8 rows per
   step) as one dispatch per (row, expert) pair instead of the default dedupe kernels, which
-  dequantize an expert once per pair of rows that select it (2 to 4 rows where the grouped
-  gathers run, `KQ_MOE_GROUP`). Read per call. Outputs are bit-identical either way;
+  dequantize an expert once per pair of rows that select it (2 to 4 rows for a codec whose
+  grouped gathers run, `KQ_MOE_GROUP`). Read per call. Outputs are bit-identical either way;
   `KQ_MOE_HALF=1` keeps its own kernels at every width. A/B lever.
 - `KQ_MOE_QF=0` - on Metal, run the fused MoE gathers of q2_k, q3_k, q4_k, iq4_xs, q4_0, q4_1,
   q5_0, q5_1, iq4_nl, mxfp4, nvfp4 and q2_0 on the generic kernels instead of the kernels built
@@ -338,13 +338,18 @@ All optional; the defaults are right for normal use.
   Read per call. `loop` and `sp` give identical bytes. A/B lever.
 - `KQ_MOE_GROUP` - on Metal, the grouped fused MoE gathers at 5 to 16 rows, which read an expert
   once for up to eight (row, slot) pairs that route to it. Unset, they run on GPUs with the
-  tensor-op units; `1` runs them on any GPU and `0` keeps the dedupe and per-row kernels. Codecs on
-  the qf kernels keep their bits; the others differ at rounding level. `KQ_MOE_GROUP_MIN_T` and
-  `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the down. Read live once
-  set. See [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
-- `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down at 8 to 16
-  rows instead of the tiled one, which sorts the pairs by expert into tiles; a tiled row's bits
-  depend on the call's width. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
+  tensor-op units; `1` runs them on any GPU and `0` keeps the dedupe and per-row kernels. Of the
+  codecs on the qf kernels, iq4_xs and iq4_nl run grouped and the others keep their plain kernels,
+  which are faster, all with the same bits; `KQ_MOE_GROUP_QF=1` groups every qf codec and `0` runs
+  them on the generic grouped kernels (set it before a compiled function is traced: the shared
+  expert's route is chosen when the call is built). The other codecs differ at rounding level.
+  `KQ_MOE_GROUP_MIN_T` and `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the
+  down. Read live once set. See
+  [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
+- `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down (the plain
+  one for a qf codec that is not grouped) at 8 to 16 rows instead of the tiled one, which sorts the
+  pairs by expert into tiles; a tiled row's bits depend on the call's width. Set it before a
+  compiled function is traced. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
   A/B lever. The expert store's levers (`KQ_MOE_STORE_*`) are in
   [kernels.md](docs/kernels.md#expert-store).
 - `KQ_MOE_SX_SPLIT=<n>` - on Metal, run each shared row of `gather_qmv_mix_kq` as n pieces of
@@ -378,10 +383,10 @@ All optional; the defaults are right for normal use.
   on its earlier routes instead of the row-class kernel, which serves each codec from the row count
   in its entry. `KQ_DENSE_ROWS_MIN_M=<m>` serves every codec from m rows. Read per call. See
   [kernels.md](docs/kernels.md). A/B lever.
-- `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8. Unset,
-  it runs on GPUs with the tensor-op units; `1` runs it on any GPU, `0` keeps the column kernel.
-  The two differ at rounding level; in either form a row's bits do not depend on the row count.
-  Read per call. A/B lever.
+- `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8, also
+  inside `moe_router_matmul_topk`. Unset, it runs on GPUs with the tensor-op units; `1` runs it on
+  any GPU, `0` keeps the column kernel. The two differ at rounding level; in either form a row's
+  bits do not depend on the row count. Read per call. A/B lever.
 - `KQ_SDPA_BS_SPLITS` - pieces each page list of `sdpa_prefill_block_sparse` is split into, with the
   partial results merged: `0` picks from the grid and the lists, `1` runs one pass, n splits n
   ways. Unset, `0` on GPUs with the tensor-op units and `1` elsewhere. Split and one-pass outputs

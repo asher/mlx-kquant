@@ -201,19 +201,23 @@ def test_gather_qmv_mix(codec, T, dtype, lever_cache):
         sc = mx.array(rng.uniform(0.05, 0.3, size=(T, R + 1)).astype(np.float32))
         return _evaled([x, _routes(rng, T), sc])
 
+    before = set(kq.kernel_keys())
     info = _check(build, inputs_of, "KQuantGatherQMVMixKQ")
     keys = kq.kernel_keys()
     if NAX and T >= 8:
         # The tiled down: plan, tile and combine, with per-call temporaries.
         assert any("_gather_qmv_mix_tl_" in k for k in keys)
         assert info["dispatches"] >= 3
-    elif NAX and T >= 5:
+    elif NAX and T >= 5 and codec == "iq4_xs":
         assert any("_gather_qmv_mix_grp" in k for k in keys)
+    else:
+        # q4_k keeps its plain qf down where iq4_xs runs the grouped one.
+        assert not [k for k in set(keys) - before if "_grp" in k]
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
 @pytest.mark.parametrize("T", [1, 3, 6, 8, 16])
-@pytest.mark.parametrize("codec", ["q4_0", "q4_k"])
+@pytest.mark.parametrize("codec", ["q4_0", "q4_k", "iq4_xs"])
 def test_gather_qmv_mix_ns(codec, T, dtype, lever_cache):
     w = _wire((E, MIX_OUT, MIX_IN), codec, 13)
 
@@ -233,8 +237,10 @@ def test_gather_qmv_mix_ns(codec, T, dtype, lever_cache):
     "act", [("silu", {}), ("situ", {"limit": 4.0, "alpha": 25.0})], ids=str
 )
 @pytest.mark.parametrize("T", [1, 3, 6, 16])
-@pytest.mark.parametrize("codec", ["q4_0", "q4_k"])
+@pytest.mark.parametrize("codec", ["q4_0", "q4_k", "iq4_xs"])
 def test_moe_glu_gather(codec, T, act, lever_cache):
+    # iq4_xs runs the grouped qf GLU at 6 and 16 rows; the others keep
+    # their plain qf GLU.
     K, N = 512, 256
     gw, uw = _wire((E, N, K), codec, 31), _wire((E, N, K), codec, 32)
     name, kw = act
@@ -253,8 +259,9 @@ def test_moe_glu_gather(codec, T, act, lever_cache):
     "act", [("silu", {}), ("swiglu_oai", {"limit": 7.0, "alpha": 1.702})], ids=str
 )
 @pytest.mark.parametrize("T", [1, 3, 6, 16])
-def test_moe_glu_gather_shexp(T, act, lever_cache):
-    codec, K, N = "q4_k", 512, 256
+@pytest.mark.parametrize("codec", ["q4_k", "iq4_xs"])
+def test_moe_glu_gather_shexp(codec, T, act, lever_cache):
+    K, N = 512, 256
     gw, uw = _wire((E, N, K), codec, 21), _wire((E, N, K), codec, 22)
     sg, su = _wire((N, K), codec, 23), _wire((N, K), codec, 24)
     name, kw = act
@@ -292,6 +299,22 @@ def test_router_topk(T, scoring, dtype, lever_cache):
     def inputs_of(seed):
         rng = np.random.default_rng(seed)
         return _evaled([_normal(rng, (T, n + 1), dtype, 1.0)])
+
+    _check(build, inputs_of, "KQuantMoERouterTopK")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=str)
+@pytest.mark.parametrize("T", [1, 8])
+def test_router_matmul_topk(T, dtype, lever_cache):
+    n, k, D = 64, 8, 512
+    w = _normal(np.random.default_rng(5), (n + 1, D), mx.float32, 0.05)
+    mx.eval(w)
+
+    def build(x):
+        return list(kq.moe_router_matmul_topk(x, w, k))
+
+    def inputs_of(seed):
+        return _evaled([_normal(np.random.default_rng(seed), (T, D), dtype)])
 
     _check(build, inputs_of, "KQuantMoERouterTopK")
 
@@ -382,6 +405,30 @@ def test_hc_lowrank_mix(rows, dtype, lever_cache):
     def inputs_of(seed):
         rng = np.random.default_rng(seed)
         return _evaled([_normal(rng, (rows, HC, D), dtype, 1.5)])
+
+    _check(build, inputs_of, "KQuantHcLowrankMix")
+
+
+@pytest.mark.parametrize("rows", [1, 4])
+def test_hc_lowrank_mix_half_row(rows, lever_cache):
+    # float32 streams with the mixed row written in the gamma dtype.
+    D, LR, HC = 256, 64, 4
+    rng = np.random.default_rng(45)
+    gamma = mx.array((rng.standard_normal(HC * D) * 0.3 + 1.0).astype(np.float32))
+    gamma = gamma.astype(mx.bfloat16)
+    wd = _wire((LR, HC * D), "q8_0", 46)
+    wu = _wire((HC * D, LR), "q8_0", 47)
+    wi = mx.array((rng.standard_normal((HC, HC * D)) * 0.02).astype(np.float32))
+    mx.eval(gamma, wi)
+
+    def build(h):
+        return list(
+            kq.hc_lowrank_mix(h, gamma, wd, wi, wu, 1e-6, mixed_dtype=mx.bfloat16)
+        )
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (rows, HC, D), mx.float32, 1.5)])
 
     _check(build, inputs_of, "KQuantHcLowrankMix")
 

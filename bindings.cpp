@@ -3178,6 +3178,40 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "moe_router_matmul_topk",
+      &mlx_kquant::moe_router_matmul_topk,
+      "x"_a,
+      "weight"_a,
+      "top_k"_a,
+      "norm_topk_prob"_a = true,
+      "shared_gate"_a = true,
+      "per_expert_scale"_a = nb::none(),
+      "bias"_a = nb::none(),
+      "scoring"_a = "softmax",
+      "scale"_a = 1.0f,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        moe_router_topk on the logits x @ weight.T, which the op computes
+        in float32 with the skinny_matmul kernels: two dispatches and no
+        logits array, in place of a cast, a matmul and the router. The
+        logits differ from an mlx matmul's at rounding level, so two
+        experts whose scores are that close may swap.
+
+        Args:
+            x (array): activations [T, D], float32/float16/bfloat16;
+                T <= 16, D a multiple of 4.
+            weight (array): float32 router weight [E + shared_gate, D],
+                the shared-gate row last; E <= 1024.
+            top_k, norm_topk_prob, shared_gate, per_expert_scale, bias,
+            scoring, scale: as for moe_router_topk.
+
+        Returns:
+            tuple: (indices [T, top_k] uint32,
+            scores [T, top_k + shared_gate] float32).
+      )");
+
+  m.def(
       "hadamard_rotate",
       &mlx_kquant::hadamard_rotate,
       "x"_a,
@@ -3585,6 +3619,7 @@ NB_MODULE(_ext, m) {
       "down_type"_a = "",
       "inject_type"_a = "",
       "up_type"_a = "",
+      "mixed_dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         The low-rank hyper-connection mixer (qwen4exp) as one op:
@@ -3611,9 +3646,13 @@ NB_MODULE(_ext, m) {
                 q8_0. Ignored for a float weight.
             inject_type (str): the same for w_inject.
             up_type (str): the same for w_up.
+            mixed_dtype (Dtype, optional): dtype of the mixed row. On
+                float32 streams the gamma dtype makes the epilogue write
+                the row in it: the bits of mixed.astype(gamma.dtype), with
+                no dispatch added. Default: the h dtype.
 
         Returns:
-            tuple: (mixed [..., D] in the h dtype, inj [..., 4] in the
+            tuple: (mixed [..., D] in mixed_dtype, inj [..., 4] in the
             dtype of h @ w_inject.T: the h dtype for wire).
       )");
 

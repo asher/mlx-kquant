@@ -7,8 +7,9 @@ rows, up to 16 rows; KQ_MOE_GROUP=1 turns them on on any GPU, the grouped
 arm here.
 KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T move the two floors and
 KQ_MOE_GROUP=0 keeps the per-row, pair and qf kernels, the base arm here.
-Every arm runs with KQ_MOE_TILE=0: from 8 rows the tiled down
-(test_moe_tile.py) takes the score-mixed calls ahead of the grouped one.
+Every arm but those of the default-form test runs with KQ_MOE_TILE=0: from
+8 rows the tiled down (test_moe_tile.py) takes the score-mixed calls ahead
+of the grouped one.
 Each arm runs in a subprocess so the levers are read from the first
 dispatch.
 
@@ -17,6 +18,10 @@ codec it pairs with, with no shared expert, with a split shared expert and
 with a shared expert several slots wide, in float16 and bfloat16. A codec
 on the qf kernels keeps its bits under grouping. The others match within
 one output step.
+
+Of the qf codecs only iq4_xs and iq4_nl take the grouped qf loops by
+default. The others keep their plain qf kernels, which are faster, and run
+the grouped qf loops here under KQ_MOE_GROUP_QF=1.
 """
 
 import json
@@ -85,6 +90,8 @@ QF = (
     "mxfp4",
     "nvfp4",
 )
+# The qf codecs on the grouped qf loops by default (kq_qf_grp).
+QF_GRP = ("iq4_xs", "iq4_nl")
 UPCASTS = ("q5_k", "q6_k", "q8_0")
 TYPES = {"float16": "float16_t", "bfloat16": "bfloat16_t"}
 # One output step at the largest value.
@@ -203,6 +210,12 @@ def _both(codec, cases, tmp_path, env, exact):
     return names
 
 
+def _qf_env(codec):
+    """The lever that puts a qf codec on the grouped qf loops, for the
+    codecs that keep their plain qf kernels by default."""
+    return {"KQ_MOE_GROUP_QF": "1"} if codec in QF and codec not in QF_GRP else {}
+
+
 def _stem(codec, sx):
     if codec in QF:
         return f"kq_{codec}_qf_sx_{sx}"
@@ -216,13 +229,14 @@ def test_group_every_codec(codec, tmp_path):
     """Each expert codec at 8 and 13 rows, with picks that share some experts
     and not others: both GLUs, both score-mixed downs with and without a
     score for the shared slot, and each shared codec the codec pairs with.
-    The dispatch log names the grouped kernel of each."""
+    The dispatch log names the grouped kernel of each. A qf codec whose
+    default is its plain kernels runs the grouped qf loops by the lever."""
     shared = list(dict.fromkeys((codec, *UPCASTS)))
     names = _both(
         codec,
         [_one(s) for s in shared],
         tmp_path,
-        {"KQ_MOE_SHEXP_DENSE": "0"},
+        {"KQ_MOE_SHEXP_DENSE": "0", **_qf_env(codec)},
         codec in QF,
     )
     sum_stem = "kq_moe_mix_grp_sum_os_" if codec == "nvfp4" else "kq_moe_mix_grp_sum_"
@@ -285,12 +299,12 @@ def test_group_split_shared(codec, sg, su, sd, k, tmp_path):
 def test_group_shared_slots(codec, sx, sd, k, dense, tmp_path):
     """A shared expert k routed experts wide, and the q2_0 stack with an
     iq4_nl shared down, with the shared expert in the kernels and on the
-    dense route."""
+    dense route. The qf codecs here run the grouped qf GLU by the lever."""
     names = _both(
         codec,
         [{"sg": sx, "su": sx, "sd": sd, "k": k}],
         tmp_path,
-        {"KQ_MOE_SHEXP_DENSE": dense},
+        {"KQ_MOE_SHEXP_DENSE": dense, **_qf_env(codec)},
         False,
     )
     for want in ("_moe_glu_gather_shexp_grp_silu", "_gather_qmv_mix_grp"):
@@ -365,10 +379,10 @@ def _arm(codec, scodec, T, arm, tmp_path, env=None, act="silu"):
 @pytest.mark.parametrize("act", ["gelu", "silu_limit", "swiglu_oai", "situ"])
 def test_group_acts_match_per_row(codec, scodec, act, tmp_path):
     """The grouped GLUs apply each activation as the per-row kernels do, on
-    the Ext loops and on the qf loops, with swiglu_oai's and situ's alpha
-    bound."""
+    the Ext loops and on the qf loops (q5_0 by KQ_MOE_GROUP_QF=1), with
+    swiglu_oai's and situ's alpha bound."""
     ref, _ = _arm(codec, scodec, 8, "0", tmp_path, act=act)
-    got, log = _arm(codec, scodec, 8, "1", tmp_path, act=act)
+    got, log = _arm(codec, scodec, 8, "1", tmp_path, _qf_env(codec), act=act)
     for key in ref.files:
         rel = np.abs(got[key] - ref[key]).max() / np.abs(ref[key]).max()
         assert rel < 2e-3, (act, key, rel)
@@ -421,11 +435,198 @@ def test_group_default_floors(T, grouped, dense, arm, tmp_path):
 def test_group_mix_tiles_keep_bits(codec, scodec, T, tmp_path):
     """The output tiles a grouped score-mixed down threadgroup takes
     (KQ_MOE_GROUP_MIX_NT) leave the bits as they are, on the Ext loops and
-    on the qf loops, with a last threadgroup short of tiles."""
+    on the qf loops (q5_0 by KQ_MOE_GROUP_QF=1), with a last threadgroup
+    short of tiles."""
     outs = []
     for nt in ("1", "3", "8"):
-        got, log = _arm(codec, scodec, T, "1", tmp_path, {"KQ_MOE_GROUP_MIX_NT": nt})
+        env = {"KQ_MOE_GROUP_MIX_NT": nt, **_qf_env(codec)}
+        got, log = _arm(codec, scodec, T, "1", tmp_path, env)
         assert "_gather_qmv_mix_grp" in log, log
         outs.append(got["mix"])
     for o in outs[1:]:
         assert np.array_equal(outs[0], o)
+
+
+_QF_SNIPPET = r"""
+import sys
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+codec, scodec, T, out_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+rng = np.random.default_rng(37)
+E, N, K, R = 16, 256, 512, 8
+def wire(lead, n, k, c):
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    im = mx.ones((k,), dtype=mx.float32) if c.startswith("iq") else None
+    wq, _ = kq.quantize(w, c, im)
+    mx.eval(wq)
+    return wq
+gw, uw, dw = wire((E,), N, K, codec), wire((E,), N, K, codec), wire((E,), K, N, codec)
+sgw, suw = wire((), N, K, scodec), wire((), N, K, scodec)
+# a router's picks: distinct within a row, shared between rows
+inds = np.stack([rng.permutation(E)[:R] for _ in range(T)])
+inds = mx.array(inds.astype(np.uint32))
+x = mx.array((rng.standard_normal((T, K)) * 0.05).astype(np.float16))
+h = mx.array((rng.standard_normal((T, R, N)) * 0.05).astype(np.float16))
+sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R)).astype(np.float32))
+
+def ops(a, b):
+    return {
+        "glu": kq.moe_glu_gather_kq(x[a:b], gw, uw, codec, inds[a:b], act="silu"),
+        "shexp": kq.moe_glu_gather_shexp_kq(
+            x[a:b], gw, uw, sgw, suw, codec, inds[a:b], act="silu",
+            shexp_kquant_type=scodec),
+        "mix_ns": kq.gather_qmv_mix_ns_kq(h[a:b], dw, codec, inds[a:b], sc[a:b]),
+    }
+
+wide = ops(0, T)
+mx.eval(wide)
+rows = [ops(t, t + 1) for t in range(T)]
+mx.eval(rows)
+res = dict(wide)
+for k in wide:
+    res[k + "/rows"] = mx.concatenate([r[k] for r in rows])
+np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
+"""
+_QF_R = 8  # routed slots of _QF_SNIPPET
+
+
+def _qf_arm(codec, T, arm, tmp_path, env=None):
+    """One call of T rows beside the same rows one at a time, with the tiled
+    down at its default; arm None leaves KQ_MOE_GROUP unset. Returns the
+    outputs and the kernel names."""
+    out = tmp_path / "qf.npz"
+    cenv = {**os.environ, "KQ_MOE_NX_LOG": "1", **(env or {})}
+    cenv.pop("KQ_MOE_GROUP", None)
+    if arm is not None:
+        cenv["KQ_MOE_GROUP"] = arm
+    r = subprocess.run(
+        [sys.executable, "-c", _QF_SNIPPET, codec, "q6_k", str(T), str(out)],
+        capture_output=True,
+        text=True,
+        env=cenv,
+    )
+    assert r.returncode == 0, (
+        f"{codec} T={T} KQ_MOE_GROUP={arm} exited {r.returncode}\n"
+        f"--- child stdout ---\n{r.stdout}\n--- child stderr ---\n{r.stderr}"
+    )
+    names = {ln.split()[1] for ln in r.stderr.splitlines() if ln[:9] == "[kq_moe] "}
+    return np.load(out), names
+
+
+def _close(got, key):
+    a, b = got[key + "/rows"], got[key]
+    return np.abs(a - b).max() <= STEP["float16"] * np.abs(a).max()
+
+
+@pytest.mark.parametrize("T,arm", [(5, "1"), (8, "1"), (16, "1"), (8, None)])
+@pytest.mark.parametrize("codec", ["q4_k", "iq4_xs"])
+def test_group_qf_default_form(codec, T, arm, tmp_path):
+    """The default form of a qf codec at 5, 8 and 16 rows, each row beside
+    the one-row call. q4_k keeps its plain qf GLUs, with the dense route of
+    the shared expert at every width. iq4_xs runs the grouped qf GLUs,
+    where the route stands down from 7 rows. Both keep the bits of the
+    one-row calls in the routed slots. The down is tiled from 8 rows on
+    GPUs with the tensor-op units, where a row's bits depend on the width;
+    below that it keeps the form and the bits of the GLU."""
+    got, names = _qf_arm(codec, T, arm, tmp_path)
+    grp = codec in QF_GRP and (arm == "1" or NAX)
+    t = "float16_t"
+    for want in (
+        f"kq_{codec}_qf_sx_{codec}_moe_glu_gather_shexp_grp_silu_{t}",
+        f"kq_{codec}_qf_sx_q6_k_moe_glu_gather_shexp_grp_silu_{t}",
+    ):
+        assert (want in names) == grp, (want, sorted(names))
+    if not grp:
+        assert not [n for n in names if "_grp" in n], sorted(names)
+        assert f"kq_{codec}_qf_moe_glu_gather_silu_{t}" in names, sorted(names)
+    dense = any("kq_moe_shexp_glu_pre" in n for n in names)
+    assert dense == (not grp or T < 7), sorted(names)
+    for key in ("glu", "shexp", "mix_ns"):
+        assert np.isfinite(got[key]).all() and np.abs(got[key]).max() > 0, key
+    assert np.array_equal(got["glu"], got["glu/rows"])
+    routed = np.s_[:, :_QF_R]
+    assert np.array_equal(got["shexp"][routed], got["shexp/rows"][routed])
+    tiled = NAX and T >= 8
+    assert any("_gather_qmv_mix_tl_" in n for n in names) == tiled, sorted(names)
+    if tiled:
+        assert _close(got, "mix_ns")
+    else:
+        mix = f"kq_{codec}_qf_sx_{codec}_gather_qmv_mix_grp_{t}"
+        assert (mix in names) == grp, sorted(names)
+        assert np.array_equal(got["mix_ns"], got["mix_ns/rows"])
+
+
+_WIDE_SNIPPET = r"""
+import sys
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+T, NS = int(sys.argv[1]), int(sys.argv[2])
+rng = np.random.default_rng(41)
+E, N, K, R = 12, 256, 512, 5
+def wire(lead, n, k, c):
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, c)
+    mx.eval(wq)
+    return wq
+dw, sdw = wire((E,), K, N, "q4_k"), wire((), K, NS * N, "q6_k")
+inds = np.stack([rng.permutation(E)[:R] for _ in range(T)])
+h = mx.array((rng.standard_normal((T, R + NS, N)) * 0.02).astype(np.float16))
+sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R)).astype(np.float32))
+mx.eval(kq.gather_qmv_mix_kq(
+    h, dw, sdw, "q4_k", mx.array(inds.astype(np.uint32)), sc,
+    shexp_kquant_type="q6_k"))
+print("\n".join(kq.kernel_keys()))
+"""
+
+
+@pytest.mark.parametrize(
+    "T,ns,levers,grouped,routed",
+    [
+        (6, 2, {}, True, True),
+        (7, 2, {}, True, False),
+        (7, 2, {"KQ_MOE_GROUP_MIX_MIN_T": "8"}, False, True),
+        (7, 1, {}, False, True),
+        (7, 1, {"KQ_MOE_GROUP_QF": "0"}, True, False),
+    ],
+)
+def test_group_shared_down_route(T, ns, levers, grouped, routed, tmp_path):
+    """The dense route of a q4_k down's shared expert follows the down's own
+    kernel: it stands down from 7 rows where the down runs grouped, and
+    stays beside a plain down. A shared expert two slots wide has no qf
+    kernel, so that down runs the grouped Ext kernel at the default levers.
+    A down that is handed the route's product has a key ending in "_os32"."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env.update(KQ_MOE_GROUP="1", KQ_MOE_TILE="0", **levers)
+    r = subprocess.run(
+        [sys.executable, "-c", _WIDE_SNIPPET, str(T), str(ns)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    down = [k for k in r.stdout.split() if "_gather_qmv_mix_" in k]
+    assert len(down) == 1, down
+    assert ("_gather_qmv_mix_grp_" in down[0]) == grouped, down
+    assert down[0].endswith("_os32") == routed, down
+
+
+@pytest.mark.parametrize("lever", ["1", "0"])
+def test_group_qf_lever(lever, tmp_path):
+    """KQ_MOE_GROUP_QF=1 puts q4_k on the grouped qf GLUs, with the bits of
+    the one-row calls, and 0 on the grouped Ext GLUs, within one output
+    step of them."""
+    got, names = _qf_arm("q4_k", 8, "1", tmp_path, {"KQ_MOE_GROUP_QF": lever})
+    grp = {n for n in names if "_moe_glu_gather_shexp_grp_silu" in n}
+    stem = "kq_q4_k_qf_sx_" if lever == "1" else "kq_q4_k_sx_"
+    for sx in ("q4_k", "q6_k"):
+        want = f"{stem}{sx}_moe_glu_gather_shexp_grp_silu"
+        assert [n for n in grp if n.startswith(want)], (want, sorted(names))
+    assert all(n.startswith(stem) for n in grp), sorted(grp)
+    if lever == "1":
+        assert np.array_equal(got["glu"], got["glu/rows"])
+    else:
+        assert _close(got, "glu")
