@@ -4396,6 +4396,12 @@ bool kq_q8_0_rows_rms(
   return dense_rows_run(x, w, scales, out, M, N, K, d, s, t, {}, &epi);
 }
 
+bool kq_rows_q8_0_splitk(int M, int N, int K, mx::Dtype xt) {
+  const int force_min_m = kq_force_qmm_min_m();
+  return !kq_qmm_route_forced() && !(force_min_m > 0 && M >= force_min_m) &&
+      kq_qmv_splitk_rows_takes("q8_0", M, N, K, xt);
+}
+
 void KQuantMatmul::eval_gpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {

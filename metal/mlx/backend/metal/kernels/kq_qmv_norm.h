@@ -198,3 +198,220 @@ kq_q8_0_qmv_splitk_norm(
     y[base + i] = kq_x16_bits(float(nw[i]) * xn);
   }
 }
+
+// kq_q8_0_qmv_splitk_rows_impl's sums for the M rows of x on the rps
+// weight rows at out_row, x read as kq_x16, stored rounded into y [M, N].
+template <int rps, int nsg, int MM, typename Y>
+METAL_FUNC void kq_q8_0_splitk_pair_sums(
+    const device uint8_t* w,
+    const device kq_x16* x,
+    Y y,
+    const int in_vec_size,
+    const int out_vec_size,
+    const int M,
+    const int out_row,
+    threadgroup float* red,
+    uint simd_gid,
+    uint simd_lid,
+    uint sgs) {
+  typedef float U;
+  constexpr int group = 32;
+  constexpr int block_bytes = 34;
+  constexpr int q_offset = 2;
+  constexpr int step = 8 * group;
+  thread U result[MM][rps];
+#pragma unroll
+  for (int m = 0; m < MM; m++) {
+#pragma unroll
+    for (int row = 0; row < rps; row++) {
+      result[m][row] = U(0);
+    }
+  }
+  const int row_bytes = in_vec_size * block_bytes / group;
+  const int lane_k = simd_lid * 8;
+  const int quarter = simd_lid % 4;
+  const device uint8_t* w0 = w + static_cast<int64_t>(out_row) * row_bytes +
+      (simd_lid / 4) * block_bytes;
+
+  for (int k = int(simd_gid) * step; k < in_vec_size; k += nsg * step) {
+    const int boff = (k / group) * block_bytes;
+    thread U d[rps];
+    thread float2 q[rps][4];
+#pragma unroll
+    for (int row = 0; row < rps; row++) {
+      const device uint8_t* b = w0 + row * row_bytes + boff;
+      d[row] = U(*(const device half*)b);
+      const device ushort* qs =
+          (const device ushort*)(b + q_offset + quarter * 8);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        q[row][i] = float2(as_type<char2>(qs[i]));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < MM; m++) {
+      if (m >= M) {
+        break;
+      }
+      thread float xs[8];
+      kq_ld8(x + static_cast<int64_t>(m) * in_vec_size + k + lane_k, xs);
+      const U x0 = xs[0], x1 = xs[1], x2 = xs[2], x3 = xs[3];
+      const U x4 = xs[4], x5 = xs[5], x6 = xs[6], x7 = xs[7];
+#pragma unroll
+      for (int row = 0; row < rps; row++) {
+        const U p = q[row][0].x * x0 + q[row][0].y * x1 + q[row][1].x * x2 +
+            q[row][1].y * x3 + q[row][2].x * x4 + q[row][2].y * x5 +
+            q[row][3].x * x6 + q[row][3].y * x7;
+        result[m][row] += d[row] * p;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < MM; m++) {
+    if (m >= M) {
+      break;
+    }
+#pragma unroll
+    for (int row = 0; row < rps; row++) {
+      const U s = simd_sum(result[m][row]);
+      if (simd_lid == 0) {
+        red[(simd_gid * MM + m) * rps + row] = s;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0 && simd_lid < uint(rps * M)) {
+    const int m = simd_lid / rps;
+    const int row = simd_lid % rps;
+    const int used = min(min(int(sgs), nsg), in_vec_size / step);
+    U t = U(0);
+    for (int g = 0; g < used; g++) {
+      t += red[(g * MM + m) * rps + row];
+    }
+    y[static_cast<int64_t>(m) * out_vec_size + out_row + row] = kq_x16_bits(t);
+  }
+}
+
+// Two q8_0 weights on one x of M rows (1 to MM) in one dispatch, the first
+// with an RMSNorm epilogue on each of its rows:
+//   ya = rms_norm(x @ Wa^T, nw, eps), yb = x @ Wb^T
+// with the bits of quantized_matmul_rms_norm and quantized_matmul where
+// each weight alone takes the split-K mat-vec (kq_q8_0_qmv_splitk at one
+// row, kq_q8_0_qmv_splitk_rows past it). Threadgroups 0 to na / rps - 1 take
+// rps rows of Wa each and arrive at the counter as
+// kq_q8_0_qmv_splitk_norm's do; the one that completes the count norms the
+// M rows of ya. The rest take rps rows of Wb each. Needs na and nb
+// multiples of rps, K % 256 == 0 and na <= 4096.
+template <typename T, int rps, int nsg, int MM>
+[[kernel, max_total_threads_per_threadgroup(32 * nsg)]] void
+kq_q8_0_qmv_splitk_norm_pair(
+    const device uint8_t* wa [[buffer(0)]],
+    const device uint8_t* wb [[buffer(1)]],
+    const device T* x [[buffer(2)]],
+    const device T* nw [[buffer(3)]],
+    device coherent(device) ushort* ya [[buffer(4)]],
+    device ushort* yb [[buffer(5)]],
+    device atomic_uint* arrive [[buffer(6)]],
+    const constant int& in_vec_size [[buffer(7)]],
+    const constant int& na [[buffer(8)]],
+    const constant int& nb [[buffer(9)]],
+    const constant int& M [[buffer(10)]],
+    const constant float& eps [[buffer(11)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint sgs [[simdgroups_per_threadgroup]]) {
+  threadgroup float red[nsg * rps * MM];
+  threadgroup float local_sums[32];
+  threadgroup float local_inv_mean[1];
+  threadgroup uint last_flag[1];
+  const uint a_groups = uint(na / rps);
+
+  if (tid.y >= a_groups) {
+    kq_q8_0_splitk_pair_sums<rps, nsg, MM>(
+        wb,
+        x,
+        yb,
+        in_vec_size,
+        nb,
+        M,
+        int(tid.y - a_groups) * rps,
+        red,
+        simd_gid,
+        simd_lid,
+        sgs);
+    return;
+  }
+  kq_q8_0_splitk_pair_sums<rps, nsg, MM>(
+      wa,
+      x,
+      ya,
+      in_vec_size,
+      na,
+      M,
+      int(tid.y) * rps,
+      red,
+      simd_gid,
+      simd_lid,
+      sgs);
+
+  // The arrival of kq_q8_0_qmv_splitk_arrive over the Wa threadgroups.
+  threadgroup_barrier(mem_flags::mem_device);
+  if (simd_gid == 0 && simd_lid == 0) {
+    atomic_thread_fence(
+        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint prev =
+        atomic_fetch_add_explicit(arrive, 1u, memory_order_relaxed);
+    const uint last = (prev == a_groups - 1) ? 1u : 0u;
+    if (last != 0u) {
+      atomic_thread_fence(
+          mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    last_flag[0] = last;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (last_flag[0] == 0u) {
+    return;
+  }
+
+  // rms_single_row over each of the M rows of ya, as
+  // kq_q8_0_qmv_splitk_norm norms its one row.
+  const uint D = uint(na);
+  const uint runs = (D + 127) / 128;
+  for (int m = 0; m < M; m++) {
+    device coherent(device) ushort* y = ya + static_cast<int64_t>(m) * na;
+    if (simd_gid == 0) {
+      local_sums[simd_lid] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = simd_gid; g < runs; g += sgs) {
+      const uint at = g * 128 + simd_lid * 4;
+      const bool whole = at + 4 <= D;
+      float acc = 0;
+      for (int i = 0; i < 4; i++) {
+        if (whole || (at + i) < D) {
+          float xi = kq_x16_float(y[at + i]);
+          acc += xi * xi;
+        }
+      }
+      acc = simd_sum(acc);
+      if (simd_lid == 0) {
+        local_sums[g] = acc;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_gid == 0) {
+      float acc = simd_sum(local_sums[simd_lid]);
+      if (simd_lid == 0) {
+        local_inv_mean[0] = metal::precise::rsqrt(acc / D + eps);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = simd_gid * 32 + simd_lid; i < D; i += sgs * 32) {
+      const float xn =
+          kq_x16_float(kq_x16_bits(kq_x16_float(y[i]) * local_inv_mean[0]));
+      y[i] = kq_x16_bits(float(nw[i]) * xn);
+    }
+  }
+}

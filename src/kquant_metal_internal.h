@@ -139,6 +139,12 @@ bool kq_q8_0_rows_rms(
     Device& d,
     const mx::Stream& s);
 
+// Whether quantized_matmul on M rows (2 to 8) of a row-contiguous float16
+// or bfloat16 x of type xt and a q8_0 weight [N, K bytes], with no output
+// scale or LoRA, takes the split-K mat-vec over rows
+// (kq_q8_0_qmv_splitk_rows) under the levers set now.
+bool kq_rows_q8_0_splitk(int M, int N, int K, mx::Dtype xt);
+
 // quantized.cpp:63-65 (kquant branch). KQuant blocks are 32 or 256 weights.
 inline int qmv_fast_k_align() {
   return 256;

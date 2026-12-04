@@ -1735,6 +1735,50 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "quantized_matmul_rms_norm_pair",
+      &mlx_kquant::quantized_matmul_rms_norm_pair,
+      "x"_a,
+      "w"_a,
+      "scales"_a,
+      "kquant_type"_a,
+      "norm_weight"_a,
+      "eps"_a,
+      "w2"_a,
+      "scales2"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Two projections of one x, the first with an RMSNorm epilogue:
+        [rms_norm(x @ W^T, norm_weight, eps), x @ W2^T].
+
+        An MLA attention's query and key-value low-rank projections on
+        their shared input. For q8_0 weights, 1 to 8 rows of a float16 or
+        bfloat16 x, norm_weight in x's dtype, K a multiple of 256, both N
+        even and the first at most 4096, where each weight alone takes the
+        split-K mat-vec, one dispatch computes both, with the bits of
+        quantized_matmul_rms_norm and quantized_matmul.
+        KQ_QMV_NORM_PAIR=0 turns the kernel off; 1 takes it whatever route
+        each weight takes alone. KQ_QMV_NORM_PAIR_M, a comma list of row
+        counts 1 to 8, names the rows of x it takes (unset: 1). Every
+        other case builds those two ops.
+        mx.grad, mx.jvp and mx.vmap run on the two ops; the weights are
+        frozen, as in quantized_matmul.
+
+        Args:
+            x (array): [..., K], float16/bfloat16.
+            w (array): [N, K bytes] uint8 wire bytes, the normed projection.
+            scales (array): vestigial placeholder; ignored by the kernel.
+            kquant_type (str): the codec of w and w2.
+            norm_weight (array): [N], the norm's weight.
+            eps (float): the norm's epsilon.
+            w2 (array): [N2, K bytes] uint8 wire bytes.
+            scales2 (array): vestigial placeholder; ignored by the kernel.
+
+        Returns:
+            list[array]: [..., N] and [..., N2].
+      )");
+
+  m.def(
       "kda_conv",
       &mlx_kquant::kda_conv,
       "x"_a,
