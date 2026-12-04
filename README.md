@@ -315,8 +315,8 @@ All optional; the defaults are right for normal use.
   before `quantized_matmul` takes it (default `3`, `0` no floor). Read once per process. A/B lever.
 - `KQ_MOE_DEDUP=0` - on Metal, run the fused MoE gathers at verify widths (2 to 8 rows per
   step) as one dispatch per (row, expert) pair instead of the default dedupe kernels, which
-  dequantize an expert once per pair of rows that select it (2 to 4 rows where the grouped
-  gathers run, `KQ_MOE_GROUP`). Read per call. Outputs are bit-identical either way;
+  dequantize an expert once per pair of rows that select it (2 to 4 rows for a codec whose
+  grouped gathers run, `KQ_MOE_GROUP`). Read per call. Outputs are bit-identical either way;
   `KQ_MOE_HALF=1` keeps its own kernels at every width. A/B lever.
 - `KQ_MOE_QF=0` - on Metal, run the fused MoE gathers of q2_k, q3_k, q4_k, iq4_xs, q4_0, q4_1,
   q5_0, q5_1, iq4_nl, mxfp4, nvfp4 and q2_0 on the generic kernels instead of the kernels built
@@ -341,13 +341,14 @@ All optional; the defaults are right for normal use.
   tensor-op units; `1` runs them on any GPU and `0` keeps the dedupe and per-row kernels. Of the
   codecs on the qf kernels, iq4_xs and iq4_nl run grouped and the others keep their plain kernels,
   which are faster, all with the same bits; `KQ_MOE_GROUP_QF=1` groups every qf codec and `0` runs
-  them on the generic grouped kernels. The other codecs differ at rounding level.
+  them on the generic grouped kernels (set it before a compiled function is traced: the shared
+  expert's route is chosen when the call is built). The other codecs differ at rounding level.
   `KQ_MOE_GROUP_MIN_T` and `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the
   down. Read live once set. See
   [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
-- `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down at 8 to 16
-  rows instead of the tiled one, which sorts the pairs by expert into tiles; a tiled row's bits
-  depend on the call's width. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
+- `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down (the plain
+  one for a qf codec that is not grouped) at 8 to 16 rows instead of the tiled one, which sorts the
+  pairs by expert into tiles; a tiled row's bits depend on the call's width. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
   A/B lever. The expert store's levers (`KQ_MOE_STORE_*`) are in
   [kernels.md](docs/kernels.md#expert-store).
 - `KQ_MOE_SX_SPLIT=<n>` - on Metal, run each shared row of `gather_qmv_mix_kq` as n pieces of

@@ -13,8 +13,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the bits of a cast of the float32 row, so the cast after each mixer is no longer a launch.
 
 ### Changed
-- MoE decode at 5 to 16 rows (concurrent requests, a verify block) was slower per row than at 4 rows
-  for q2_k, q3_k, q4_k, q4_0, q4_1, q5_0, q5_1, q2_0, mxfp4 and nvfp4 experts. See `KQ_MOE_GROUP_QF`.
+- On GPUs with the tensor-op units, MoE decode at 5 to 16 rows was slower per row than at 4 rows for
+  q2_k, q3_k, q4_k, q4_0, q4_1, q5_0, q5_1, q2_0, mxfp4 and nvfp4 experts. See `KQ_MOE_GROUP_QF`.
+- From 7 rows the shared expert of those codecs stays on its dense route, so its low bits change.
 
 ### Fixed
 - `skinny_matmul` inside a `mx.compile(shapeless=True)` function called with more than 16 rows
