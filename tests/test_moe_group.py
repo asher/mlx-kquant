@@ -564,9 +564,9 @@ import numpy as np
 import mlx.core as mx
 import mlx_kquant as kq
 
-T = int(sys.argv[1])
+T, NS = int(sys.argv[1]), int(sys.argv[2])
 rng = np.random.default_rng(41)
-E, N, K, R, NS = 12, 256, 512, 5, 2
+E, N, K, R = 12, 256, 512, 5
 def wire(lead, n, k, c):
     w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
     wq, _ = kq.quantize(w, c)
@@ -583,24 +583,35 @@ print("\n".join(kq.kernel_keys()))
 """
 
 
-@pytest.mark.parametrize("T", [6, 7])
-def test_group_wide_shared_down_route(T, tmp_path):
-    """A q4_k down with a shared expert two slots wide has no qf kernel, so
-    it runs the grouped Ext down at the default levers, and from 7 rows that
-    down takes the shared slots itself, with no dense product beside it."""
-    env = {**os.environ, "KQ_MOE_GROUP": "1", "KQ_MOE_TILE": "0"}
-    for lever in ("KQ_MOE_GROUP_QF", "KQ_MOE_SHEXP_DENSE"):
-        env.pop(lever, None)
+@pytest.mark.parametrize(
+    "T,ns,levers,grouped,routed",
+    [
+        (6, 2, {}, True, True),
+        (7, 2, {}, True, False),
+        (7, 2, {"KQ_MOE_GROUP_MIX_MIN_T": "8"}, False, True),
+        (7, 1, {}, False, True),
+        (7, 1, {"KQ_MOE_GROUP_QF": "0"}, True, False),
+    ],
+)
+def test_group_shared_down_route(T, ns, levers, grouped, routed, tmp_path):
+    """The dense route of a q4_k down's shared expert follows the down's own
+    kernel: it stands down from 7 rows where the down runs grouped, and
+    stays beside a plain down. A shared expert two slots wide has no qf
+    kernel, so that down runs the grouped Ext kernel at the default levers.
+    A down that is handed the route's product has a key ending in "_os32"."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env.update(KQ_MOE_GROUP="1", KQ_MOE_TILE="0", **levers)
     r = subprocess.run(
-        [sys.executable, "-c", _WIDE_SNIPPET, str(T)],
+        [sys.executable, "-c", _WIDE_SNIPPET, str(T), str(ns)],
         capture_output=True,
         text=True,
         env=env,
     )
     assert r.returncode == 0, r.stderr
-    keys = r.stdout.split()
-    assert any(k.startswith("kq_q4_k_sx_q6_k_gather_qmv_mix_grp_") for k in keys), keys
-    assert any(k.startswith("kquant_q6_k_rows_") for k in keys) == (T < 7), keys
+    down = [k for k in r.stdout.split() if "_gather_qmv_mix_" in k]
+    assert len(down) == 1, down
+    assert ("_gather_qmv_mix_grp_" in down[0]) == grouped, down
+    assert down[0].endswith("_os32") == routed, down
 
 
 @pytest.mark.parametrize("lever", ["1", "0"])

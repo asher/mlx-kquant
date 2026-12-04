@@ -1598,8 +1598,8 @@ to 6 times the plain kernel's time there and 1.3 to 2.3 times with each row on i
 
 From 7 rows, where the grouped GLU runs, the shared expert's dense route stands down: the grouped
 kernels read the shared expert once per eight rows. A call that keeps its plain kernels keeps the
-route. A score-mixed down with a shared expert wider than one slot has no qf kernel: it runs the
-grouped Ext down for every codec and takes its shared slots there from 7 rows.
+route. A score-mixed down with a shared expert wider than one slot has no qf kernel: where the
+grouped Ext down takes it, the shared slots run there from 7 rows.
 
 From 8 rows on GPUs with the tensor-op units, `gather_qmv_mix_kq` and `gather_qmv_mix_ns_kq` sort
 their pairs by expert into tiles of up to eight (`kq_moe_tile.h`): a plan dispatch sorts the pairs
@@ -1624,7 +1624,8 @@ tied, so the tiles start at 8.
 - `KQ_MOE_GROUP_MIX_NT` - output tiles a grouped score-mixed down threadgroup takes (default `2`);
   a row's bits do not depend on it. Read per call. Tuning lever.
 - `KQ_MOE_TILE=0` keeps the grouped down, or the plain qf down of a codec that is not grouped,
-  where the tiled one would run. Read per call.
+  where the tiled one would run. Read per call, and for the shared expert's route when the call is
+  built, so set it before a compiled function is traced.
 - `KQ_MOE_TILE_MIN_T` - the fewest rows of the tiled down (default `8`, at least `2`). Read per
   call.
 - `KQ_MOE_TILE_COL_ROWS` - the most rows of a tile that keeps its sums in registers (default `2`,

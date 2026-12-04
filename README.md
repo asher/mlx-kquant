@@ -348,7 +348,8 @@ All optional; the defaults are right for normal use.
   [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
 - `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down (the plain
   one for a qf codec that is not grouped) at 8 to 16 rows instead of the tiled one, which sorts the
-  pairs by expert into tiles; a tiled row's bits depend on the call's width. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
+  pairs by expert into tiles; a tiled row's bits depend on the call's width. Set it before a
+  compiled function is traced. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
   A/B lever. The expert store's levers (`KQ_MOE_STORE_*`) are in
   [kernels.md](docs/kernels.md#expert-store).
 - `KQ_MOE_SX_SPLIT=<n>` - on Metal, run each shared row of `gather_qmv_mix_kq` as n pieces of
