@@ -1177,6 +1177,23 @@ std::vector<mx::array> moe_router_topk(
     float scale = 1.0f,
     mx::StreamOrDevice s = {});
 
+// moe_router_topk on the logits x @ weight.T, computed by the op in float32
+// with the skinny_matmul kernels: two dispatches, no logits array. x is
+// [T, D] float32/float16/bfloat16 with T <= 16 and D a multiple of 4,
+// weight is float32 [E + shared_gate, D] with the shared-gate row last.
+// The logits differ from an mlx matmul's at rounding level. Metal-only.
+std::vector<mx::array> moe_router_matmul_topk(
+    mx::array x,
+    mx::array weight,
+    int top_k,
+    bool norm_topk_prob,
+    bool shared_gate = true,
+    const std::optional<mx::array>& per_expert_scale = std::nullopt,
+    const std::optional<mx::array>& bias = std::nullopt,
+    const std::string& scoring = "softmax",
+    float scale = 1.0f,
+    mx::StreamOrDevice s = {});
+
 // Fused residual + RMSNorm glue (one dispatch each; see kq_norm_fused.h).
 // rms_norm(x, w) = w * x * rsqrt(mean(x^2) + eps) over the last axis, all
 // math in f32, matching mx::fast::rms_norm. float16/bfloat16 only; weights
@@ -3537,7 +3554,9 @@ class KQuantGatherQMVMixNSKQ : public mx::Primitive {
 };
 
 // Router scoring + top-k + score epilogue (see moe_router_topk). Two
-// outputs (indices, scores). Inference-only.
+// outputs (indices, scores). With matmul the first two inputs are x and
+// the router weight and the logits are a temporary of the eval (see
+// moe_router_matmul_topk). Inference-only.
 class KQuantMoERouterTopK : public mx::Primitive {
  public:
   explicit KQuantMoERouterTopK(
@@ -3548,7 +3567,8 @@ class KQuantMoERouterTopK : public mx::Primitive {
       bool has_pes,
       bool has_bias,
       int scoring,
-      float scale)
+      float scale,
+      bool matmul = false)
       : mx::Primitive(stream),
         top_k_(top_k),
         norm_(norm),
@@ -3556,7 +3576,8 @@ class KQuantMoERouterTopK : public mx::Primitive {
         has_pes_(has_pes),
         has_bias_(has_bias),
         scoring_(scoring),
-        scale_(scale) {}
+        scale_(scale),
+        matmul_(matmul) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -3581,6 +3602,7 @@ class KQuantMoERouterTopK : public mx::Primitive {
   bool has_bias_;
   int scoring_;
   float scale_;
+  bool matmul_;
 };
 
 // Signed block Walsh-Hadamard rotation of activation rows: the run-time

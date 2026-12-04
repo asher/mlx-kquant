@@ -1308,6 +1308,10 @@ load feeds both projections.
   DeepSeek-V4), top-k with a min-index tie-break, optional bias-ranked selection, optional
   renormalization, and an optional per-expert scale. Indices are always in range: a row whose
   remaining logits are all NaN takes the lowest expert ids not yet picked, with NaN scores.
+- **`moe_router_matmul_topk`** - the same router on `x @ weight.T`, with the logits computed inside
+  the op by the `skinny_matmul` kernels: two dispatches and no logits array for up to 16 rows of
+  float32, float16 or bfloat16 activations against a float32 router weight. Its outputs are those of
+  `moe_router_topk(skinny_matmul(x, weight))`.
 
 The GLU activation is selected per model: plain SwiGLU/GELU, the clamped `silu_limit`
 (`silu(min(g, limit)) * clip(u, -limit, limit)`) that DeepSeek-V4's `LimitedSwiGLU` needs, or

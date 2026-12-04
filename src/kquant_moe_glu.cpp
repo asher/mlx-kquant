@@ -2157,11 +2157,24 @@ void KQuantMoERouterTopK::eval_gpu(
   auto& d = mx::metal::device(s.device);
   auto& indices = outputs[0];
   auto& scores = outputs[1];
-  // The kernel reads logits as dense rows: a view with other strides is
-  // copied first.
-  const mx::array logits = kq_row_major_gpu(inputs[0], s);
   indices.set_data(mx::allocator::malloc(indices.nbytes()));
   scores.set_data(mx::allocator::malloc(scores.nbytes()));
+  // The kernel reads logits as dense rows: a view with other strides is
+  // copied first. With matmul the skinny matmul kernels write them.
+  const mx::array logits = [&] {
+    if (!matmul_) {
+      return kq_row_major_gpu(inputs[0], s);
+    }
+    const mx::array x =
+        kq_x_aligned_gpu(inputs[0], s, "moe_router_matmul_topk x");
+    const mx::array w =
+        kq_x_aligned_gpu(inputs[1], s, "moe_router_matmul_topk weight");
+    mx::array l({x.shape(0), w.shape(0)}, mx::float32, nullptr, {});
+    l.set_data(mx::allocator::malloc(l.nbytes()));
+    kq_skinny_mv_gpu(d, s, x, w, l);
+    mx::metal::get_command_encoder(s).add_temporary(l);
+    return l;
+  }();
 
   int SHARED = shared_ ? 1 : 0;
   int HAS_PES = has_pes_ ? 1 : 0;
@@ -2173,8 +2186,9 @@ void KQuantMoERouterTopK::eval_gpu(
   int R = top_k_;
   int NORM = norm_ ? 1 : 0;
   // pes/bias must be bound buffers even when unused; logits stands in.
-  const auto& pes = has_pes_ ? inputs[1] : logits;
-  const auto& bias = has_bias_ ? inputs[1 + (has_pes_ ? 1 : 0)] : logits;
+  const int first = matmul_ ? 2 : 1;
+  const auto& pes = has_pes_ ? inputs[first] : logits;
+  const auto& bias = has_bias_ ? inputs[first + (has_pes_ ? 1 : 0)] : logits;
 
   std::string kname = "kq_moe_router_topk_" + kq_type_string(logits.dtype());
   auto kernel = kq_get_kernel(d, kname);
@@ -2397,7 +2411,7 @@ bool KQuantMoERouterTopK::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantMoERouterTopK&>(other);
   return top_k_ == o.top_k_ && norm_ == o.norm_ && shared_ == o.shared_ &&
       has_pes_ == o.has_pes_ && has_bias_ == o.has_bias_ &&
-      scoring_ == o.scoring_ && scale_ == o.scale_;
+      scoring_ == o.scoring_ && scale_ == o.scale_ && matmul_ == o.matmul_;
 }
 
 std::vector<mx::Shape> KQuantMoERouterTopK::output_shapes(
@@ -3619,8 +3633,14 @@ mx::array gather_qmv_mix_ns_kq(
       std::move(op_inputs));
 }
 
-std::vector<mx::array> moe_router_topk(
-    mx::array logits,
+namespace {
+
+// moe_router_topk and moe_router_matmul_topk: a is the logits, or x when
+// weight is given.
+std::vector<mx::array> router_topk_op(
+    const char* op,
+    mx::array a,
+    const mx::array* weight,
     int top_k,
     bool norm_topk_prob,
     bool shared_gate,
@@ -3628,9 +3648,7 @@ std::vector<mx::array> moe_router_topk(
     const std::optional<mx::array>& bias,
     const std::string& scoring,
     float scale,
-    mx::StreamOrDevice s_) {
-  auto s = mx::to_stream(s_);
-  const char* op = "[mlx_kquant.moe_router_topk]";
+    mx::Stream s) {
   const int shared = shared_gate ? 1 : 0;
   int scoring_i;
   if (scoring == "softmax") {
@@ -3647,16 +3665,38 @@ std::vector<mx::array> moe_router_topk(
     throw std::invalid_argument(
         std::string(op) + " sqrtsoftplus requires norm_topk_prob.");
   }
-  if (logits.ndim() != 2) {
-    throw std::invalid_argument(
-        std::string(op) + " logits must be 2-D [T, E + shared_gate].");
+  auto dt = a.dtype();
+  const bool half_or_f32 =
+      dt == mx::float32 || dt == mx::float16 || dt == mx::bfloat16;
+  int cols;
+  if (weight != nullptr) {
+    if (a.ndim() != 2 || !half_or_f32) {
+      throw std::invalid_argument(
+          std::string(op) + " x must be 2-D [T, D] float32/float16/bfloat16.");
+    }
+    if (a.shape(0) < 1 || a.shape(0) > 16 || a.shape(1) % 4 != 0) {
+      throw std::invalid_argument(
+          std::string(op) + " x must have 1..16 rows and D a multiple of 4.");
+    }
+    if (weight->ndim() != 2 || weight->dtype() != mx::float32 ||
+        weight->shape(1) != a.shape(1)) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " weight must be float32 [E + shared_gate, D] with x's D.");
+    }
+    cols = weight->shape(0);
+  } else {
+    if (a.ndim() != 2) {
+      throw std::invalid_argument(
+          std::string(op) + " logits must be 2-D [T, E + shared_gate].");
+    }
+    if (!half_or_f32) {
+      throw std::invalid_argument(
+          std::string(op) + " logits must be float32/float16/bfloat16.");
+    }
+    cols = a.shape(1);
   }
-  auto dt = logits.dtype();
-  if (dt != mx::float32 && dt != mx::float16 && dt != mx::bfloat16) {
-    throw std::invalid_argument(
-        std::string(op) + " logits must be float32/float16/bfloat16.");
-  }
-  int E = logits.shape(1) - shared;
+  int E = cols - shared;
   if (top_k < 1 || top_k > 16 || top_k > E) {
     throw std::invalid_argument(
         std::string(op) + " top_k must be in [1, min(E, 16)].");
@@ -3665,9 +3705,12 @@ std::vector<mx::array> moe_router_topk(
     throw std::invalid_argument(std::string(op) + " requires E <= 1024.");
   }
 
-  auto l_c = moe_dense_x(logits, s);
-  int T = l_c.shape(0);
-  std::vector<mx::array> inputs = {std::move(l_c)};
+  auto a_c = moe_dense_x(a, s);
+  int T = a_c.shape(0);
+  std::vector<mx::array> inputs = {std::move(a_c)};
+  if (weight != nullptr) {
+    inputs.push_back(kq_row_major_weight(*weight, s));
+  }
   if (per_expert_scale.has_value()) {
     const auto& pes = *per_expert_scale;
     if (pes.ndim() != 1 || pes.shape(0) != E) {
@@ -3694,8 +3737,60 @@ std::vector<mx::array> moe_router_topk(
           per_expert_scale.has_value(),
           bias.has_value(),
           scoring_i,
-          scale),
+          scale,
+          weight != nullptr),
       std::move(inputs));
+}
+
+} // namespace
+
+std::vector<mx::array> moe_router_topk(
+    mx::array logits,
+    int top_k,
+    bool norm_topk_prob,
+    bool shared_gate,
+    const std::optional<mx::array>& per_expert_scale,
+    const std::optional<mx::array>& bias,
+    const std::string& scoring,
+    float scale,
+    mx::StreamOrDevice s_) {
+  return router_topk_op(
+      "[mlx_kquant.moe_router_topk]",
+      std::move(logits),
+      nullptr,
+      top_k,
+      norm_topk_prob,
+      shared_gate,
+      per_expert_scale,
+      bias,
+      scoring,
+      scale,
+      mx::to_stream(s_));
+}
+
+std::vector<mx::array> moe_router_matmul_topk(
+    mx::array x,
+    mx::array weight,
+    int top_k,
+    bool norm_topk_prob,
+    bool shared_gate,
+    const std::optional<mx::array>& per_expert_scale,
+    const std::optional<mx::array>& bias,
+    const std::string& scoring,
+    float scale,
+    mx::StreamOrDevice s_) {
+  return router_topk_op(
+      "[mlx_kquant.moe_router_matmul_topk]",
+      std::move(x),
+      &weight,
+      top_k,
+      norm_topk_prob,
+      shared_gate,
+      per_expert_scale,
+      bias,
+      scoring,
+      scale,
+      mx::to_stream(s_));
 }
 
 // ---------------------------------------------------------------------------

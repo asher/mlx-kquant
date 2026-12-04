@@ -296,6 +296,22 @@ def test_router_topk(T, scoring, dtype, lever_cache):
     _check(build, inputs_of, "KQuantMoERouterTopK")
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=str)
+@pytest.mark.parametrize("T", [1, 8])
+def test_router_matmul_topk(T, dtype, lever_cache):
+    n, k, D = 64, 8, 512
+    w = _normal(np.random.default_rng(5), (n + 1, D), mx.float32, 0.05)
+    mx.eval(w)
+
+    def build(x):
+        return list(kq.moe_router_matmul_topk(x, w, k))
+
+    def inputs_of(seed):
+        return _evaled([_normal(np.random.default_rng(seed), (T, D), dtype)])
+
+    _check(build, inputs_of, "KQuantMoERouterTopK")
+
+
 # Attention.
 
 

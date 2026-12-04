@@ -3178,6 +3178,40 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "moe_router_matmul_topk",
+      &mlx_kquant::moe_router_matmul_topk,
+      "x"_a,
+      "weight"_a,
+      "top_k"_a,
+      "norm_topk_prob"_a = true,
+      "shared_gate"_a = true,
+      "per_expert_scale"_a = nb::none(),
+      "bias"_a = nb::none(),
+      "scoring"_a = "softmax",
+      "scale"_a = 1.0f,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        moe_router_topk on the logits x @ weight.T, which the op computes
+        in float32 with the skinny_matmul kernels: two dispatches and no
+        logits array, in place of a cast, a matmul and the router. The
+        logits differ from an mlx matmul's at rounding level, so two
+        experts whose scores are that close may swap.
+
+        Args:
+            x (array): activations [T, D], float32/float16/bfloat16;
+                T <= 16, D a multiple of 4.
+            weight (array): float32 router weight [E + shared_gate, D],
+                the shared-gate row last; E <= 1024.
+            top_k, norm_topk_prob, shared_gate, per_expert_scale, bias,
+            scoring, scale: as for moe_router_topk.
+
+        Returns:
+            tuple: (indices [T, top_k] uint32,
+            scores [T, top_k + shared_gate] float32).
+      )");
+
+  m.def(
       "hadamard_rotate",
       &mlx_kquant::hadamard_rotate,
       "x"_a,

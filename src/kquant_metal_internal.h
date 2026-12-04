@@ -451,6 +451,16 @@ void kq_log_dispatch(
     const MTL::Size& grid,
     const MTL::Size& group);
 
+// The skinny matmul dispatch (kquant_skinny_mv.cpp): out [..., M, N] =
+// x [..., M, K] @ w [N, K].T with x and w bound as they are, both
+// row-major from a 16-byte boundary, and out allocated by the caller.
+void kq_skinny_mv_gpu(
+    Device& d,
+    const mx::Stream& s,
+    const array& x,
+    const array& w,
+    array& out);
+
 // Function constants 390 (kq_x16.h) and 391 (kq_moe_glu_kq.h). A kernel
 // compiled once for float16 and bfloat16 activations has "kq_x16" in place
 // of the type at the end of its name, and kq_x_bf16 picks the type. A GLU

@@ -27,16 +27,12 @@ namespace mlx_kquant {
 
 #ifdef _METAL_
 
-void KQuantSkinnyMV::eval_gpu(
-    const std::vector<mx::array>& inputs,
-    std::vector<mx::array>& outputs) {
-  auto& s = stream();
-  auto& d = mx::metal::device(s.device);
-  auto& out = outputs[0];
-  out.set_data(mx::allocator::malloc(out.nbytes()));
-
-  const mx::array x = kq_x_aligned_gpu(inputs[0], s, "skinny_matmul x");
-  const mx::array w = kq_x_aligned_gpu(inputs[1], s, "skinny_matmul w");
+void kq_skinny_mv_gpu(
+    Device& d,
+    const mx::Stream& s,
+    const mx::array& x,
+    const mx::array& w,
+    mx::array& out) {
   int K = x.shape(-1);
   int M = x.shape(-2);
   int N = w.shape(0);
@@ -66,6 +62,18 @@ void KQuantSkinnyMV::eval_gpu(
   MTL::Size grid_dims((N + 7) / 8, T, 1);
   kq_log_dispatch(kname, x, out, grid_dims, group_dims);
   ce.dispatch_threadgroups(grid_dims, group_dims);
+}
+
+void KQuantSkinnyMV::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+
+  const mx::array x = kq_x_aligned_gpu(inputs[0], s, "skinny_matmul x");
+  const mx::array w = kq_x_aligned_gpu(inputs[1], s, "skinny_matmul w");
+  kq_skinny_mv_gpu(mx::metal::device(s.device), s, x, w, out);
 }
 
 #else // !_METAL_
