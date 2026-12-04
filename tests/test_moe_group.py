@@ -17,7 +17,8 @@ Every codec of the fused gathers runs both arms with each shared-expert
 codec it pairs with, with no shared expert, with a split shared expert and
 with a shared expert several slots wide, in float16 and bfloat16. A codec
 on the qf kernels keeps its bits under grouping. The others match within
-one output step.
+one output step. With absent=True the score-mixed down stays grouped and
+the kept rows keep the bits of the call without marks.
 """
 
 import json
@@ -559,3 +560,172 @@ def test_group_mix_four_rows_default_keeps_the_route_bits(tmp_path):
         else:
             rel = np.abs(a - b).max() / np.abs(a).max()
             assert rel <= STEP[dname], (key, rel)
+
+
+_ABSENT_SNIPPET = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+from kqref import GT, is_synth, quants, synth_wire
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+codec, out_path = sys.argv[2], sys.argv[3]
+E, R, D, F = (int(v) for v in sys.argv[4:8])
+ABSENT = 0x80000000
+rng = np.random.default_rng(47)
+
+def wire(lead, n, k):
+    bpb, wpb = CODEC_GEOMETRY[codec][2:]
+    if is_synth(codec):
+        blocks = int(np.prod(lead, dtype=np.int64)) * n * (k // wpb)
+        w = synth_wire(rng, codec, bpb, blocks, d_range=(0.004, 0.01),
+                       nvfp4_scales=(0x08, 0x19))
+        return mx.array(w.reshape(*lead, n, (k // wpb) * bpb))
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, codec)
+    mx.eval(wq)
+    return wq
+
+def dense(wq):
+    a = np.array(wq)
+    return np.stack([quants.dequantize(np.ascontiguousarray(a[e]), GT.Q8_0)
+                     for e in range(a.shape[0])]).astype(np.float32)
+
+def scale(shape):
+    return mx.array(rng.uniform(0.5, 2.0, shape).astype(np.float32))
+
+gw, uw, dw = wire((E,), F, D), wire((E,), F, D), wire((E,), D, F)
+gkw, mkw = {}, {}
+if codec == "nvfp4":
+    gkw = dict(gate_scale=scale((E, F)), up_scale=scale((E, F)))
+    mkw = dict(out_scale=scale((E, D)))
+ref_w = (dense(gw), dense(uw), dense(dw)) if codec == "q8_0" else None
+cases, res = [], {}
+for T in (4, 2, 3, 5, 8, 16):
+    inds = np.stack([rng.permutation(E)[:R] for _ in range(T)]).astype(np.uint32)
+    for dname in ("float16", "bfloat16"):
+        dt = getattr(mx, dname)
+        x = mx.array((rng.standard_normal((T, D)) * 0.5).astype(np.float32))
+        h = mx.array((rng.standard_normal((T, R, F)) * 0.05).astype(np.float32))
+        x, h = x.astype(dt), h.astype(dt)
+        sc = rng.uniform(0.05, 0.9, (T, R)).astype(np.float32)
+        for keep in sorted({0, T // 2, T - 1}):
+            # The rows past keep name no expert, and one pair of row 0.
+            gone = np.zeros((T, R), bool)
+            gone[keep + 1:] = True
+            gone[0, R - 1] = True
+            tag = f"{T}/{dname}/{keep}"
+            res[f"{tag}/gone"] = mx.array(gone)
+            cases.append((T, tag, x, h, inds, sc, gone))
+            if ref_w is None:
+                continue
+            g, u, d = ref_w
+            xf, hf = np.array(x.astype(mx.float32)), np.array(h.astype(mx.float32))
+            glu = np.zeros((T, R, F), np.float32)
+            y = np.zeros((T, D), np.float32)
+            for t in range(T):
+                for s in range(R):
+                    if gone[t, s]:
+                        continue
+                    e = inds[t, s]
+                    a = xf[t] @ g[e].T
+                    glu[t, s] = a / (1.0 + np.exp(-a)) * (xf[t] @ u[e].T)
+                    y[t] += sc[t, s] * (hf[t, s] @ d[e].T)
+            res[f"{tag}/glu/dense"] = mx.array(glu)
+            res[f"{tag}/mix/dense"] = mx.array(y)
+
+# The kernel log names a kernel once, at its first dispatch: the marked
+# calls run first, 4 rows ahead of the others, each count closed by a line.
+last = None
+for T, tag, x, h, inds, sc, gone in cases:
+    if last is not None and T != last:
+        print(f"[absent] cut {last}", file=sys.stderr, flush=True)
+    last = T
+    cut = mx.array(np.where(gone, np.uint32(ABSENT), inds))
+    res[f"{tag}/glu/cut"] = kq.moe_glu_gather_kq(
+        x, gw, uw, codec, cut, act="silu", absent=True, **gkw)
+    res[f"{tag}/mix/cut"] = kq.gather_qmv_mix_ns_kq(
+        h, dw, codec, cut, mx.array(sc), absent=True, **mkw)
+    mx.eval(res[f"{tag}/glu/cut"], res[f"{tag}/mix/cut"])
+print(f"[absent] cut {last}", file=sys.stderr, flush=True)
+for T, tag, x, h, inds, sc, gone in cases:
+    res[f"{tag}/glu/ref"] = kq.moe_glu_gather_kq(
+        x, gw, uw, codec, mx.array(inds), act="silu", **gkw)
+    res[f"{tag}/mix/ref"] = kq.gather_qmv_mix_ns_kq(
+        h, dw, codec, mx.array(inds), mx.array(np.where(gone, 0, sc)), **mkw)
+mx.eval(res)
+np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
+"""
+# (name, E, R, D, F): Inkling-2-Mini's experts (model width 2304, expert
+# width 1152, top 8) on 16 experts, and the gmlx tiny Inkling-2 test model.
+ABSENT_SHAPES = {"inkling2-mini": (16, 8, 2304, 1152), "tiny": (8, 2, 64, 32)}
+ABSENT_REL = {"float16": 2e-3, "bfloat16": 3e-3}
+
+
+@pytest.mark.parametrize("arm", ["1", None])
+@pytest.mark.parametrize(
+    "codec,shape",
+    [
+        ("q8_0", "inkling2-mini"),
+        ("q8_0", "tiny"),
+        ("pq2_0", "inkling2-mini"),
+        ("ptq1_0", "inkling2-mini"),
+        ("q4_0", "tiny"),
+        ("nvfp4", "inkling2-mini"),
+    ],
+)
+def test_group_absent_rows_keep_the_route_bits(codec, shape, arm, tmp_path):
+    """absent=True on the score-mixed down takes the route of the call
+    without the marks: a marked pair adds nothing and the kept rows keep
+    their bits at 2 to 16 rows, the 4-row grouped down (an Inkling-2 verify
+    block) included. The GLU skips its grouped form, so its pairs keep
+    their bits to 4 rows. Generic q8_0 is also checked against the f32
+    dense product, nvfp4 runs with output scales. KQ_MOE_TILE=0: the
+    marked call skips the tiled down."""
+    out = tmp_path / "absent.npz"
+    cenv = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env = {**cenv, "KQ_MOE_TILE": "0", "KQ_MOE_NX_LOG": "1"}
+    if arm is not None:
+        env["KQ_MOE_GROUP"] = arm
+    dims = [str(v) for v in ABSENT_SHAPES[shape]]
+    r = subprocess.run(
+        [sys.executable, "-c", _ABSENT_SNIPPET, HERE, codec, str(out), *dims],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    lines = r.stderr.splitlines()
+    assert "[absent] cut 4" in lines, r.stderr[-4000:]
+    four = {
+        ln.split()[1]
+        for ln in lines[: lines.index("[absent] cut 4")]
+        if ln[:9] == "[kq_moe] "
+    }
+    res = np.load(out)
+    bad = []
+    for key in res.files:
+        if not key.endswith("/gone"):
+            continue
+        tag = key[: -len("/gone")]
+        T, dname, keep = tag.split("/")
+        T, keep = int(T), int(keep)
+        gone = res[key].astype(bool)
+        live = np.arange(T) <= keep
+        g, w = res[f"{tag}/glu/cut"], res[f"{tag}/glu/ref"]
+        if g[gone].any() or (T <= 4 and not np.array_equal(g[~gone], w[~gone])):
+            bad.append((tag, "glu", int((g[~gone] != w[~gone]).sum())))
+        y, v = res[f"{tag}/mix/cut"], res[f"{tag}/mix/ref"]
+        if y[~live].any() or not np.array_equal(y[live], v[live]):
+            bad.append((tag, "mix", int((y[live] != v[live]).sum())))
+        if f"{tag}/glu/dense" in res.files:
+            for op, got in (("glu", g[~gone]), ("mix", y[live])):
+                ref = res[f"{tag}/{op}/dense"][~gone if op == "glu" else live]
+                rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-6)
+                if not rel < ABSENT_REL[dname]:
+                    bad.append((tag, f"{op} dense", float(rel)))
+    assert not bad, bad
+    grouped = arm == "1" or (arm is None and NAX)
+    assert bool([n for n in four if "_gather_qmv_mix_grp" in n]) == grouped, four

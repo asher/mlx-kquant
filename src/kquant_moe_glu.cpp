@@ -2288,9 +2288,10 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
                                K,
                                kq_moe_mix_ns_wide(kquant_type_, dd ? 2 : T, K)),
                            form != KQ_MIX_SP);
-  // Ids that name no expert (absent_) skip the tile and grouped kernels.
-  const int gform =
-      !absent_ && !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)
+  // Ids that name no expert (absent_) skip the tile kernels. The grouped
+  // kernels skip such a pair, so a marked call takes the route of the call
+  // without the marks and its other rows keep their bits.
+  const int gform = !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)
       ? kq_moe_group_form(kquant_type_, "", N, K)
       : KQ_GRP_NONE;
   if (!absent_ &&

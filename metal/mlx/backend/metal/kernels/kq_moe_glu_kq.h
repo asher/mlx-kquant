@@ -3287,6 +3287,11 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
     }
     cnt = min(KQ_GRP_MAX, T_ - int(tid.z));
   } else {
+    // An id that names no expert leaves its part rows unwritten
+    // (kq_moe_mix_grp_sum skips its slot) and joins no run.
+    if (indices[int(tid.z) * n_route + int(tid.y)] & KQ_MOE_ABSENT_ID) {
+      return;
+    }
     cnt = kq_grp_run(
         indices,
         T_ * n_route,
@@ -3352,7 +3357,8 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
 // out[t, n] = sum over slots of score * part[t, slot, n], the shared slots
 // under their score or an implicit 1 (SC == S - NS), or from shexp_pre
 // [T, N] with kq_shexp_pre. With output scales a slot's weight carries the
-// scale of its expert's row. Grid (N, 1, T) threads.
+// scale of its expert's row. A routed slot whose id names no expert
+// (KQ_MOE_ABSENT_ID) adds nothing. Grid (N, 1, T) threads.
 template <typename T>
 [[kernel]] void KQ_MOE_KERNEL(kq_moe_mix_grp_sum)(
     const device float* part [[buffer(0)]],
@@ -3365,16 +3371,18 @@ template <typename T>
     const device uint32_t* indices [[buffer(7)]],
     KQ_SHEXP_PRE_ARG,
     uint3 gid [[thread_position_in_grid]] KQ_MOE_ARGS_MIX) {
-  (void)indices; // read only by the output scale forms
   const int n = int(gid.x);
   const int t = int(gid.z);
   const int n_route = S - NS;
   const device float* p = part + (int64_t)t * S * N + n;
   float result = 0.0f;
   for (int s = 0; s < n_route; ++s) {
-    result += KQ_MOE_MUL(
-                  scores[t * SC + s],
-                  kq_moe_row_scale(out_scale, indices[t * n_route + s], N, n)) *
+    const uint e = indices[t * n_route + s];
+    if (e & KQ_MOE_ABSENT_ID) {
+      continue;
+    }
+    result +=
+        KQ_MOE_MUL(scores[t * SC + s], kq_moe_row_scale(out_scale, e, N, n)) *
         p[(int64_t)s * N];
   }
   if (kq_shexp_pre) {

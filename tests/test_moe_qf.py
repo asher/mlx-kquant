@@ -435,8 +435,9 @@ def test_absent_ids_read_no_expert(codec):
     """With absent=True an id with bit 31 set names no expert: the GLU gives
     zeros for its pair and the mix adds nothing for its slot, and every
     other output keeps the bits of the call without the marks, at widths 1
-    to 12 and in each mix form. The marked call skips the grouped and tile
-    forms, so the reference does too."""
+    to 12 and in each mix form. The marked call skips the grouped GLU and
+    the tiled down, so the reference turns the grouped and tile forms off
+    (test_moe_group runs the grouped down with marks)."""
     env = {
         "KQ_MOE_TILE": "0",
         "KQ_MOE_GROUP": "0",

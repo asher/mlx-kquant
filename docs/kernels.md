@@ -1566,9 +1566,12 @@ h = kq.moe_glu_gather_kq(x, gw, uw, codec, cut, act="silu", absent=True)
 y = kq.gather_qmv_mix_ns_kq(h, dw, codec, cut, scores, absent=True)
 ```
 
-A marked `[t, r]` pair gives zeros from the GLU and adds nothing to the mix. The other rows keep
-their bits. `absent=True` works on every codec with fused kernels and takes no biases or LoRA. A
-marked call skips the grouped forms that M5 runs at 5 to 16 rows.
+A marked `[t, r]` pair gives zeros from the GLU and adds nothing to the mix. `absent=True` works on
+every codec with fused kernels and takes no biases or LoRA. The other rows keep the bits of the
+call without marks wherever the two take one route. The score-mixed down skips a marked pair in
+its grouped form, so it runs grouped at the rows the plain call does (from 4 rows on M5). A marked
+call skips the grouped GLU, which M5 runs at 5 to 16 rows, and the tiled down from 8 rows, so at
+those rows its kept rows can differ from the plain call's by rounding.
 
 ### Gate and up in different codecs
 
