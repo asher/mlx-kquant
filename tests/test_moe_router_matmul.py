@@ -54,8 +54,27 @@ def test_router_matmul_topk_is_the_two_ops(T, dtype):
     assert _same(inds, want_i) and _same(sc, want_s)
 
 
+@pytest.mark.parametrize("T", [1, 5])
+def test_router_matmul_topk_column_kernel(T):
+    """A D that is a multiple of 4 and not of 8 runs the column kernel."""
+    _, x, w = _mk(7, T, 1028, 64, 1, mx.bfloat16)
+    inds, sc = kq.moe_router_matmul_topk(x, w, 4, True)
+    want_i, want_s = kq.moe_router_topk(kq.skinny_matmul(x, w), 4, True)
+    assert _same(inds, want_i) and _same(sc, want_s)
+
+
+def test_router_matmul_topk_widest():
+    """1024 experts, top 16, 16 rows: the caps of the op."""
+    _, x, w = _mk(9, 16, 512, 1024, 1, mx.bfloat16)
+    inds, sc = kq.moe_router_matmul_topk(x, w, 16, True)
+    want_i, want_s = kq.moe_router_topk(kq.skinny_matmul(x, w), 16, True)
+    assert inds.shape == (16, 16) and sc.shape == (16, 17)
+    assert _same(inds, want_i) and _same(sc, want_s)
+
+
 ARMS = {
     "softmax, no norm": dict(norm_topk_prob=False),
+    "shared gate, per expert scale, bias": dict(pes=True, bias=True),
     "per expert scale": dict(shared_gate=False, pes=True),
     "sqrtsoftplus, bias, scale": dict(
         shared_gate=False, bias=True, scoring="sqrtsoftplus", scale=1.5
@@ -89,8 +108,7 @@ def test_router_matmul_topk_vs_float32_matmul(T, dtype):
     E, D, R = 256, 2048, 8
     _, x, w = _mk(100 + T, T, D, E, 1, dtype)
     inds, sc = kq.moe_router_matmul_topk(x, w, R, True)
-    # The reference logits come from the CPU: the GPU float32 GEMM may run
-    # at reduced precision.
+    # The CPU float32 matmul is the fixed reference.
     with mx.stream(mx.cpu):
         logits = x.astype(mx.float32) @ w.T
         mx.eval(logits)
@@ -164,7 +182,9 @@ def test_router_matmul_topk_bad_operands():
     with pytest.raises(ValueError):
         kq.moe_router_matmul_topk(x[:, :254], w[:, :254], 4, True)  # D % 4
     with pytest.raises(ValueError):
-        kq.moe_router_matmul_topk(x, w, 33, True)  # top_k > 16
+        kq.moe_router_matmul_topk(x, w, 17, True)  # top_k > 16
+    with pytest.raises(ValueError):  # E > 1024
+        kq.moe_router_matmul_topk(x, mx.zeros((1026, 256), mx.float32), 4, True)
     with pytest.raises(ValueError):
         kq.moe_router_matmul_topk(x.astype(mx.int32), w, 4, True)
 
