@@ -2264,14 +2264,71 @@ DIRECT_EXCLUDED = {
 _SRC = Path(__file__).resolve().parent.parent / "src"
 
 
-def _primitive_names():
-    """Every name a primitive's name() returns in src/."""
-    body = re.compile(r"name\(\) const[^{;]*\{(.*?)\n\s*\}", re.S)
-    names = set()
-    for f in sorted(_SRC.glob("*.h")) + sorted(_SRC.glob("*.cpp")):
-        for m in body.finditer(f.read_text()):
-            names |= set(re.findall(r'"(KQ\w+)"', m.group(1)))
-    return names
+_PRIMITIVE_CLASS = re.compile(
+    r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?:[^{;]*?\bpublic\s+"
+    r"(?:mlx::core::|mx::)?(?:Unary)?Primitive\b"
+)
+_SOURCE_SUFFIXES = {".h", ".hpp", ".cpp", ".cc", ".mm"}
+
+
+def _code_only(s):
+    """s with comments, string and char literals blanked, offsets kept."""
+    out = list(s)
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+        elif s.startswith("/*", i):
+            j = s.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+        elif c in "\"'":
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if s[j] == "\\" else 1
+            j += 1
+        else:
+            i += 1
+            continue
+        for k in range(i, min(j, n)):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def _block(code, start):
+    """Span of the brace block that opens at the first { from start."""
+    i = code.index("{", start)
+    depth = 0
+    for j in range(i, len(code)):
+        if code[j] == "{":
+            depth += 1
+        elif code[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return i, j + 1
+    raise AssertionError(f"unbalanced braces from offset {start}")
+
+
+def _primitive_classes():
+    """{file:class: names its name() can return} for each primitive in src/**."""
+    found = {}
+    for f in sorted(_SRC.rglob("*")):
+        if f.suffix not in _SOURCE_SUFFIXES or not f.is_file():
+            continue
+        text = f.read_text()
+        code = _code_only(text)
+        for m in _PRIMITIVE_CLASS.finditer(code):
+            lo, hi = _block(code, m.end())
+            body = re.search(r"\bname\s*\(\s*\)\s*const\b[^{;]*\{", code[lo:hi])
+            names = set()
+            if body:
+                a, b = _block(code, lo + body.start())
+                names = set(re.findall(r'"([^"\\]*)"', text[a:b]))
+            found[f"{f.relative_to(_SRC)}:{m[1]}"] = names
+    return found
 
 
 def _direct_listed():
@@ -2280,10 +2337,16 @@ def _direct_listed():
 
 
 def test_every_primitive_is_listed_or_excluded_with_a_reason():
-    names = _primitive_names()
-    listed = {n for n in _direct_listed() if n.startswith("KQ")}
-    assert len(names) > 80, len(names)
-    assert listed <= names, listed - names
+    classes = _primitive_classes()
+    # 86 primitive classes when this guard was written. A class whose
+    # name() returns no string literal would leave its names unchecked.
+    assert len(classes) >= 86, sorted(classes)
+    blind = sorted(c for c, n in classes.items() if not n)
+    assert not blind, ("name() returns no string literal", blind)
+    names = set().union(*classes.values())
+    listed = _direct_listed() & names
+    kq_listed = {n for n in _direct_listed() if n.startswith("KQ")}
+    assert kq_listed <= names, kq_listed - names
     assert not listed & DIRECT_EXCLUDED.keys(), listed & DIRECT_EXCLUDED.keys()
     assert all(DIRECT_EXCLUDED.values())
     undecided = names - listed - DIRECT_EXCLUDED.keys()
