@@ -638,7 +638,7 @@ def _bits16(a):
 
 @pytest.mark.parametrize("arm", list(MIXED_ARMS))
 @pytest.mark.parametrize("half_dtype", [mx.bfloat16, mx.float16], ids=str)
-@pytest.mark.parametrize("R", [1, 2, 5, 8, 9, 16])
+@pytest.mark.parametrize("R", [1, 2, 5, 8, 9, 16, 24])
 def test_hc_lowrank_mix_mixed_dtype_is_the_cast(R, half_dtype, arm, monkeypatch):
     """Float32 streams with the mixed row written in the half dtype: the
     bits of a cast of the float32 row, and the same inject."""
@@ -697,6 +697,36 @@ def test_hc_lowrank_mix_mixed_dtype_adds_no_dispatch(R):
     n = _dispatches(plain)
     assert _dispatches(half) == n
     assert _dispatches(cast) == n + 1
+
+
+def test_hc_lowrank_mix_mixed_dtype_leading_dims():
+    h, gamma, wd, _, wu, _, wi = _mk(73, 6, 256, 64, mx.float32, mx.bfloat16)
+    want, want_inj = kq.hc_lowrank_mix(
+        h, gamma, wd, wi, wu, EPS, mixed_dtype=mx.bfloat16
+    )
+    mixed, inj = kq.hc_lowrank_mix(
+        h.reshape(2, 3, HC, 256), gamma, wd, wi, wu, EPS, mixed_dtype=mx.bfloat16
+    )
+    assert mixed.dtype == mx.bfloat16 and mixed.shape == (2, 3, 256)
+    assert mx.array_equal(_bits16(mixed.reshape(6, 256)), _bits16(want))
+    assert mx.array_equal(inj.reshape(want_inj.shape), want_inj)
+
+
+def test_hc_lowrank_mix_mixed_dtype_beside_the_plain_call_compiled():
+    """One compiled graph with the plain and the mixed_dtype call on one
+    input, each feeding a later op: compile keeps the two calls apart."""
+    h, gamma, wd, _, wu, _, wi = _mk(75, 2, 256, 64, mx.float32, mx.bfloat16)
+
+    def both(h, gamma, wd, wi, wu):
+        plain = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS)
+        half = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, mixed_dtype=mx.bfloat16)
+        return plain[0] + 1.0, half[0] + 1.0
+
+    want_plain, want_half = both(h, gamma, wd, wi, wu)
+    plain, half = mx.compile(both)(h, gamma, wd, wi, wu)
+    assert plain.dtype == mx.float32 and half.dtype == mx.bfloat16
+    assert mx.array_equal(plain, want_plain)
+    assert mx.array_equal(_bits16(half), _bits16(want_half))
 
 
 def test_hc_lowrank_mix_mixed_dtype_of_the_streams():
