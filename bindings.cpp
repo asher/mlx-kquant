@@ -10,6 +10,7 @@
 #include "kquant_codec.h"
 #include "kquant_cpu_neon.h"
 #include "kquant_gguf.h"
+#include "kquant_internal.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -3946,8 +3947,26 @@ NB_MODULE(_ext, m) {
       "Test helper: encode the bindings in order into one command buffer on "
       "a new thread without the GIL, commit and wait. Call mx.synchronize() "
       "first. Returns one bool a binding (False: a slot was out of range). "
-      "A failed buffer marks every binding of it failed and raises, and a "
-      "commit of a binding so marked raises: release it and bind again.");
+      "A failed buffer marks every binding encoded into it failed and "
+      "raises, and a commit of a binding so marked raises: release it and "
+      "bind again.");
+  m.def(
+      "_binding_encode",
+      [](int binding) {
+        auto& bt = kq_binding_table();
+        if (binding < 0 || binding >= int(bt.size()) || !bt[binding]) {
+          throw std::invalid_argument(
+              "[mlx_kquant._binding_encode] bad binding.");
+        }
+        auto b = bt[binding];
+        nb::gil_scoped_release release;
+        return mlx_kquant::fused_encode_alone(
+            *b, mx::default_stream(mx::Device::gpu));
+      },
+      "binding"_a,
+      "Test hook: fused_encode of the binding into a command buffer of its "
+      "own, committed and waited for. Call mx.synchronize() first. Returns "
+      "what fused_encode returns, and raises what it raises.");
   m.def(
       "_binding_fail",
       [](int binding, const std::string& what) {

@@ -4654,10 +4654,12 @@ std::vector<bool> fused_used_inputs(
 // (quantized_matmul_rms_norm and quantized_matmul_rms_norm_pair), zeroed
 // when bound and returned to zero by the kernels on every call. A command
 // buffer that fails partway can leave a partial count, which every later
-// call of the binding would carry as wrong bits with no error: after a
-// command buffer a binding was encoded into fails, release the binding and
-// bind again. fused_commit_detached marks the bindings of a failed buffer,
-// and fused_encode then sends nothing for them.
+// call of the binding would carry as wrong bits with no error. Only
+// fused_commit_detached sees the status of the buffer it commits: it marks
+// the bindings it encoded into a failed buffer, and fused_encode then
+// throws for them. A caller that commits its own command buffers reads
+// their status itself, and after one a binding was encoded into fails it
+// releases the binding and binds again; nothing marks the binding for it.
 //
 // fused_patch writes one slot of the binding's parameter block (the buffer
 // of the block passed to fused_bind) and returns false, writing nothing,
@@ -4668,10 +4670,11 @@ std::vector<bool> fused_used_inputs(
 // fused_encode sends the record's Metal calls to `compute_encoder` (an
 // MTLComputeCommandEncoder of a command buffer of fused_command_queue's
 // queue, concurrent dispatch type as mlx's). It takes no lock, allocates
-// nothing and touches no mlx state: any thread may call it. It returns
-// false and sends nothing when a slot is outside its range or the binding
-// is marked failed. Rules for the
-// caller: one binding is encoded by one thread at a time; the block is not
+// nothing unless it throws and touches no mlx state: any thread may call
+// it. It returns
+// false and sends nothing when a slot is outside its range, and throws,
+// sending nothing, for a binding marked failed. Rules for the caller: one
+// binding is encoded by one thread at a time; the block is not
 // written between fused_encode and the completion of that command buffer
 // (kernels may read it on the GPU), so each stage in flight has its own
 // binding and block; the binding outlives every command buffer it was
@@ -4687,7 +4690,7 @@ std::shared_ptr<FusedBinding> fused_bind(
     std::vector<mx::array>& outputs);
 bool fused_patch(FusedBinding& binding, int slot, int32_t value) noexcept;
 int32_t* fused_params(FusedBinding& binding) noexcept;
-bool fused_encode(FusedBinding& binding, void* compute_encoder) noexcept;
+bool fused_encode(FusedBinding& binding, void* compute_encoder);
 void* fused_command_queue(mx::Stream s);
 struct FusedBindingInfo {
   size_t output_bytes{0}; // buffers allocated for the outputs
@@ -4701,15 +4704,12 @@ FusedBindingInfo fused_binding_info(const FusedBinding& binding);
 // Test helper: encodes the bindings in order into one command buffer of
 // its own on a new thread, commits and waits. The caller has no mlx work
 // in flight on the stream (mx::synchronize first). When the buffer fails
-// it marks every binding of it failed and throws mlx's words for the
-// failure; it throws, encoding nothing, when a binding is marked failed.
+// it marks every binding it encoded into it failed and throws mlx's words
+// for the failure; it throws, encoding nothing, when a binding is marked
+// failed.
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
     mx::Stream s);
-// Test hook (bindings: _binding_fail): the next fused_commit_detached of
-// the binding takes its buffer, once completed, as failed with Metal's
-// description `what`.
-void fused_fail(FusedBinding& binding, const std::string& what);
 
 // Bound session: direct records replayed one after another onto command
 // buffers the session owns, with no mlx graph and no mlx eval, for a caller

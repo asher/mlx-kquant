@@ -59,6 +59,17 @@ void kq_param_site(
 // allocation of the recording takes its buffer.
 void kq_direct_counter(const mx::array& a);
 
+// Test hooks of bound replay (kquant.h, bindings: _binding_fail and
+// _binding_encode). fused_fail: the next fused_commit_detached of the
+// binding takes its buffer, once completed, as failed with Metal's
+// description `what`. fused_encode_alone: fused_encode into a command
+// buffer of its own on the calling thread, committed and waited for, as a
+// caller that owns its buffers would; it throws when that buffer fails,
+// marking nothing.
+struct FusedBinding;
+void fused_fail(FusedBinding& binding, const std::string& what);
+bool fused_encode_alone(FusedBinding& binding, mx::Stream s);
+
 // Integer value of the environment lever `name`. Absent or empty reads as
 // `unset`; 0, false, off and no read as 0; 1, true, on and yes read as 1;
 // any other integer reads as itself. Any other value reads as `unset`, with

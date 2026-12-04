@@ -2265,8 +2265,9 @@ their threadgroups in a counter that the last one returns to zero, so a replay k
 from call to call and `fused_bind` takes a record that holds them. A command buffer that fails
 partway can leave a partial count, which every later call on that counter would carry as wrong
 bits: after a command buffer a binding was encoded into fails, release the binding and bind again.
-`fused_commit_detached` marks the bindings of a failed buffer and raises when one is committed
-again, and a bound session raises on every call after a failed buffer. Debug levers:
+`fused_commit_detached` marks the bindings it encoded into a failed buffer and raises when one is
+committed again, and a bound session raises on every call after a failed buffer. A caller that
+commits its own buffers after `fused_encode` reads their status itself. Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.

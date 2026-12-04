@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
@@ -2642,7 +2643,9 @@ struct FusedBinding {
   // counters may hold a partial count, so it is not encoded again.
   std::atomic<bool> failed{false};
   // Test hook (fused_fail): the next detached commit of the binding takes
-  // its buffer as failed with this description.
+  // its buffer as failed with this description. Under fail_mtx, as the
+  // hook may be set from another thread than the commit's.
+  std::mutex fail_mtx;
   std::string fail_next;
   std::shared_ptr<const FusedTape> tape;
   std::shared_ptr<const DirectProgram> prog;
@@ -2795,11 +2798,23 @@ int32_t* fused_params(FusedBinding& b) noexcept {
 #endif
 }
 
-bool fused_encode(FusedBinding& b, void* compute_encoder) noexcept {
 #ifdef _METAL_
+namespace {
+void binding_check(const FusedBinding& b, const char* op) {
   if (b.failed.load(std::memory_order_acquire)) {
-    return false;
+    throw std::runtime_error(
+        std::string(op) +
+        " a command buffer the binding was encoded into failed, so its "
+        "counters may hold a partial count: release the binding and bind "
+        "again.");
   }
+}
+} // namespace
+#endif
+
+bool fused_encode(FusedBinding& b, void* compute_encoder) {
+#ifdef _METAL_
+  binding_check(b, "[mlx_kquant.fused_encode]");
   const DirectProgram& d = *b.prog;
   if (b.params != nullptr) {
     if (param_outside(*b.tape, b.params) >= 0) {
@@ -2855,15 +2870,11 @@ std::vector<bool> fused_commit_detached(
   std::vector<bool> ok(bindings.size(), false);
 #ifdef _METAL_
   for (auto& b : bindings) {
-    if (b->failed.load(std::memory_order_acquire)) {
-      throw std::runtime_error(
-          "[mlx_kquant.fused_commit_detached] a command buffer a binding was "
-          "encoded into failed, so its counters may hold a partial count: "
-          "release the binding and bind again.");
-    }
+    binding_check(*b, "[mlx_kquant.fused_commit_detached]");
   }
   std::string fail;
   for (auto& b : bindings) {
+    std::lock_guard lk(b->fail_mtx);
     if (fail.empty()) {
       fail = b->fail_next;
     }
@@ -2871,13 +2882,21 @@ std::vector<bool> fused_commit_detached(
   }
   auto* queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
   std::string what;
+  std::exception_ptr err;
   std::thread worker([&] {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     MTL::CommandBuffer* cb = queue->commandBufferWithUnretainedReferences();
     MTL::ComputeCommandEncoder* enc =
         cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
-    for (size_t i = 0; i < bindings.size(); ++i) {
-      ok[i] = fused_encode(*bindings[i], enc);
+    try {
+      for (size_t i = 0; i < bindings.size(); ++i) {
+        ok[i] = fused_encode(*bindings[i], enc);
+      }
+    } catch (...) {
+      // A binding marked since the check above: nothing is committed.
+      err = std::current_exception();
+      enc->endEncoding();
+      return;
     }
     enc->endEncoding();
     cb->commit();
@@ -2885,11 +2904,16 @@ std::vector<bool> fused_commit_detached(
     what = bound_failure(cb, fail);
   });
   worker.join();
+  if (err) {
+    std::rethrow_exception(err);
+  }
   if (!what.empty()) {
-    // The buffer may have stopped partway: no binding of it is encoded
-    // again.
-    for (auto& b : bindings) {
-      b->failed.store(true, std::memory_order_release);
+    // The buffer may have stopped partway: no binding encoded into it is
+    // encoded again. One refused for a slot out of range sent nothing.
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (ok[i]) {
+        bindings[i]->failed.store(true, std::memory_order_release);
+      }
     }
     throw std::runtime_error(what);
   }
@@ -2902,10 +2926,40 @@ std::vector<bool> fused_commit_detached(
 
 void fused_fail(FusedBinding& b, const std::string& what) {
 #ifdef _METAL_
+  std::lock_guard lk(b.fail_mtx);
   b.fail_next = what;
 #else
   (void)b;
   (void)what;
+#endif
+}
+
+bool fused_encode_alone(FusedBinding& b, mx::Stream s) {
+#ifdef _METAL_
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  auto* queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
+  MTL::CommandBuffer* cb = queue->commandBufferWithUnretainedReferences();
+  MTL::ComputeCommandEncoder* enc =
+      cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+  bool ok = false;
+  try {
+    ok = fused_encode(b, enc);
+  } catch (...) {
+    enc->endEncoding();
+    throw;
+  }
+  enc->endEncoding();
+  cb->commit();
+  cb->waitUntilCompleted();
+  const std::string what = bound_failure(cb, {});
+  if (!what.empty()) {
+    throw std::runtime_error(what);
+  }
+  return ok;
+#else
+  (void)b;
+  (void)s;
+  return false;
 #endif
 }
 

@@ -832,7 +832,7 @@ def test_a_failed_commit_refuses_its_bindings(lever_cache):
     # A buffer that fails may leave a held counter at a partial count, so
     # its bindings are refused until bound again. The failure is the test
     # hook's: the buffer ran, and is taken as failed once it completed.
-    from mlx_kquant._ext import _binding_fail
+    from mlx_kquant._ext import _binding_encode, _binding_fail
 
     build, inputs_of, _, _ = _norm_case("single", 1)
     ins = inputs_of(0)
@@ -852,6 +852,10 @@ def test_a_failed_commit_refuses_its_bindings(lever_cache):
             kq.fused_commit_detached([binds[1][0], binds[0][0]])
         with pytest.raises(RuntimeError, match="bind again"):
             kq.fused_commit_detached([binds[0][0]])
+        # fused_encode itself, as a caller that owns its buffers calls it.
+        with pytest.raises(RuntimeError, match=r"fused_encode\] .*bind again"):
+            _binding_encode(binds[0][0])
+        assert _binding_encode(binds[1][0]) is True
         assert kq.fused_commit_detached([binds[1][0]]) == [True]
         kq.fused_unbind(binds[0][0])
         binds[0] = kq.fused_bind(handle, xs[0])
