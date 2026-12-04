@@ -32,10 +32,12 @@ METAL_FUNC float kq_hclr_sigmoid(float x) {
   return 1.0f / (1.0f + metal::precise::exp(-x));
 }
 
-// Function constant 392, which the host sets for every epilogue pipeline:
-// an epilogue of float32 streams writes the mixed row in the half dtype H,
-// the bits of a cast of the float32 row.
-constant bool kq_hc_mixed_half [[function_constant(392)]];
+// Function constant 392: an epilogue of float32 streams writes the mixed
+// row in the half dtype H, the bits of a cast of the float32 row. A
+// pipeline built without a value writes the float32 row.
+constant bool kq_hc_mixed_half_fc [[function_constant(392)]];
+constant bool kq_hc_mixed_half =
+    is_function_constant_defined(kq_hc_mixed_half_fc) && kq_hc_mixed_half_fc;
 
 template <typename T, typename H>
 METAL_FUNC void kq_hclr_store_mixed(device T* mixed, int64_t i, float v) {

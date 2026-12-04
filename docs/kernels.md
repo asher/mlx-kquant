@@ -1493,7 +1493,9 @@ for bit the same. The form is a function constant with no default, which only th
 inline this decode declare. The host reads that from each library function once and specializes
 those kernels alone, so the lever changes no other pipeline. Code that vendors the kernel headers
 and builds its own pipelines must give function constant 370 a value for every function that
-declares it: true for the word form, false for the per-byte loop.
+declares it: true for the word form, false for the per-byte loop. The hc epilogue kernels declare
+function constant 392 with a default: such code builds their pipelines with constant values, which
+may leave 392 out for the float32 mixed row.
 
 On M5 Max at 0.87-1.27 GHz, back to back over 24 rounds, the word form took less time than the
 per-byte loop on every path, by these medians:

@@ -222,23 +222,19 @@ void hclr_front_gpu(
       MTL::Size(LR / 8 + 1, (rows + rb - 1) / rb, 1), MTL::Size(64, 1, 1));
 }
 
-// An epilogue pipeline. Every epilogue kernel declares function constant
-// 392 (kq_hc_lowrank.h): with mixed_half a kernel of float32 streams writes
-// the mixed row in the half dtype.
-constexpr int kq_fc_hc_mixed_half = 392;
-
+// An epilogue pipeline. With mixed_half a kernel of float32 streams writes
+// the mixed row in the half dtype (function constant 392, kq_hc_lowrank.h).
 MTL::ComputePipelineState* hclr_epilogue_kernel(
     mx::metal::Device& d,
     const std::string& kname,
     bool mixed_half) {
-  static const bool values[2] = {false, true};
-  return kq_get_kernel(
-      d,
-      kname,
-      mixed_half ? kname + "_mh" : kname,
-      {{&values[mixed_half ? 1 : 0],
-        MTL::DataType::DataTypeBool,
-        kq_fc_hc_mixed_half}});
+  if (!mixed_half) {
+    return kq_get_kernel(d, kname);
+  }
+  static const bool on = true;
+  static const mx::metal::MTLFCList half = {
+      {&on, MTL::DataType::DataTypeBool, kq_fc_hc_mixed_half}};
+  return kq_get_kernel(d, kname, kname + "_mh", half);
 }
 
 // Epilogue forms. KQ_HC_EPI_LPR=4, 8 or 16 sets the lanes the simdgroup
