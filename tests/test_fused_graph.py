@@ -2189,7 +2189,8 @@ DIRECT_EXCLUDED = {
     "KQuantFileRows": "reads file rows on the host",
     "KQuantFusedGraph": "a record itself",
     "KQuantHcFrontExpandCollapse": (
-        "a host-zeroed arrival counter, not reviewed with kq_direct_zeroed"
+        "a host-zeroed arrival counter its kernel does not return to zero; "
+        "listing it needs kq_direct_counter and a kernel that does"
     ),
     **{
         n: _NOT_REVIEWED
@@ -2264,11 +2265,11 @@ DIRECT_EXCLUDED = {
 _SRC = Path(__file__).resolve().parent.parent / "src"
 
 
-_PRIMITIVE_CLASS = re.compile(
-    r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?:[^{;]*?\bpublic\s+"
-    r"(?:mlx::core::|mx::)?(?:Unary)?Primitive\b"
-)
+# A class or struct definition: its name and its base list, if any.
+_CLASS_HEAD = re.compile(r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?(?::([^{;]*))?\{")
+_PRIMITIVE_BASES = {"Primitive", "UnaryPrimitive"}
 _SOURCE_SUFFIXES = {".h", ".hpp", ".cpp", ".cc", ".mm"}
+_TOKEN_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.")
 
 
 def _code_only(s):
@@ -2284,10 +2285,25 @@ def _code_only(s):
             j = s.find("*/", i + 2)
             j = n if j < 0 else j + 2
         elif c in "\"'":
-            j = i + 1
-            while j < n and s[j] != c:
-                j += 2 if s[j] == "\\" else 1
-            j += 1
+            k = i
+            while k > 0 and s[k - 1] in _TOKEN_CHARS:
+                k -= 1
+            token = s[k:i]
+            if c == "'" and token[:1].isdigit():
+                # A digit separator (1'000), not a char literal.
+                i += 1
+                continue
+            if c == '"' and token in ("R", "u8R", "uR", "UR", "LR"):
+                # A raw string: R"delim( ... )delim".
+                p = s.find("(", i)
+                close = ")" + s[i + 1 : p] + '"'
+                end = s.find(close, p) if p >= 0 else -1
+                j = n if end < 0 else end + len(close)
+            else:
+                j = i + 1
+                while j < n and s[j] != c:
+                    j += 2 if s[j] == "\\" else 1
+                j += 1
         else:
             i += 1
             continue
@@ -2296,6 +2312,27 @@ def _code_only(s):
                 out[k] = " "
         i = j
     return "".join(out)
+
+
+def _base_names(bases):
+    """The class names of a base list, with access, virtual and namespaces
+    dropped (public ::mlx::core::Primitive is Primitive)."""
+    names, depth, cur = [], 0, ""
+    for ch in (bases or "") + ",":
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            words = re.sub(r"\b(?:public|private|protected|virtual)\b", " ", cur)
+            words = words.split()
+            if words:
+                names.append(words[-1].split("::")[-1])
+            cur = ""
+            continue
+        if depth == 0 and ch not in "<>":
+            cur += ch
+    return names
 
 
 def _block(code, start):
@@ -2312,22 +2349,53 @@ def _block(code, start):
     raise AssertionError(f"unbalanced braces from offset {start}")
 
 
-def _primitive_classes():
-    """{file:class: names its name() can return} for each primitive in src/**."""
-    found = {}
+def _class_defs():
+    """Each class or struct defined in src/**, as (file:class, class, base
+    names, body code, body text), and the classes with an eval_gpu defined
+    out of the class."""
+    defs, outside = [], set()
     for f in sorted(_SRC.rglob("*")):
         if f.suffix not in _SOURCE_SUFFIXES or not f.is_file():
             continue
         text = f.read_text()
         code = _code_only(text)
-        for m in _PRIMITIVE_CLASS.finditer(code):
-            lo, hi = _block(code, m.end())
-            body = re.search(r"\bname\s*\(\s*\)\s*const\b[^{;]*\{", code[lo:hi])
-            names = set()
-            if body:
-                a, b = _block(code, lo + body.start())
-                names = set(re.findall(r'"([^"\\]*)"', text[a:b]))
-            found[f"{f.relative_to(_SRC)}:{m[1]}"] = names
+        for m in _CLASS_HEAD.finditer(code):
+            lo, hi = _block(code, m.end() - 1)
+            key = f"{f.relative_to(_SRC)}:{m[1]}"
+            defs.append((key, m[1], _base_names(m[2]), code[lo:hi], text[lo:hi]))
+        outside |= set(re.findall(r"\b(\w+)\s*::\s*eval_gpu\s*\(", code))
+    return defs, outside
+
+
+def _primitive_set(defs):
+    """Classes that derive from Primitive or UnaryPrimitive, directly or
+    through another class of src."""
+    prims, grew = set(), True
+    while grew:
+        grew = False
+        for _, cls, bases, _, _ in defs:
+            if cls not in prims and any(
+                b in _PRIMITIVE_BASES or b in prims for b in bases
+            ):
+                prims.add(cls)
+                grew = True
+    return prims
+
+
+def _primitive_classes():
+    """{file:class: names its name() can return} for each primitive in src/**."""
+    defs, _ = _class_defs()
+    prims = _primitive_set(defs)
+    found = {}
+    for key, cls, _, code, text in defs:
+        if cls not in prims:
+            continue
+        body = re.search(r"\bname\s*\(\s*\)\s*const\b[^{;]*\{", code)
+        names = set()
+        if body:
+            a, b = _block(code, body.start())
+            names = set(re.findall(r'"([^"\\]*)"', text[a:b]))
+        found[key] = names
     return found
 
 
@@ -2343,6 +2411,12 @@ def test_every_primitive_is_listed_or_excluded_with_a_reason():
     assert len(classes) >= 86, sorted(classes)
     blind = sorted(c for c, n in classes.items() if not n)
     assert not blind, ("name() returns no string literal", blind)
+    # Every class that evaluates on the GPU is one the parse took for a
+    # primitive, so a base list it cannot read fails here.
+    defs, outside = _class_defs()
+    prims = _primitive_set(defs)
+    evals = {cls for _, cls, _, code, _ in defs if re.search(r"\beval_gpu\s*\(", code)}
+    assert evals | outside <= prims, sorted((evals | outside) - prims)
     names = set().union(*classes.values())
     listed = _direct_listed() & names
     kq_listed = {n for n in _direct_listed() if n.startswith("KQ")}
