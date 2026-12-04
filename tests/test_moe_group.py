@@ -558,6 +558,51 @@ def test_group_qf_default_form(codec, T, arm, tmp_path):
         assert np.array_equal(got["mix_ns"], got["mix_ns/rows"])
 
 
+_WIDE_SNIPPET = r"""
+import sys
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+T = int(sys.argv[1])
+rng = np.random.default_rng(41)
+E, N, K, R, NS = 12, 256, 512, 5, 2
+def wire(lead, n, k, c):
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, c)
+    mx.eval(wq)
+    return wq
+dw, sdw = wire((E,), K, N, "q4_k"), wire((), K, NS * N, "q6_k")
+inds = np.stack([rng.permutation(E)[:R] for _ in range(T)])
+h = mx.array((rng.standard_normal((T, R + NS, N)) * 0.02).astype(np.float16))
+sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R)).astype(np.float32))
+mx.eval(kq.gather_qmv_mix_kq(
+    h, dw, sdw, "q4_k", mx.array(inds.astype(np.uint32)), sc,
+    shexp_kquant_type="q6_k"))
+print("\n".join(kq.kernel_keys()))
+"""
+
+
+@pytest.mark.parametrize("T", [6, 7])
+def test_group_wide_shared_down_route(T, tmp_path):
+    """A q4_k down with a shared expert two slots wide has no qf kernel, so
+    it runs the grouped Ext down at the default levers, and from 7 rows that
+    down takes the shared slots itself, with no dense product beside it."""
+    env = {**os.environ, "KQ_MOE_GROUP": "1", "KQ_MOE_TILE": "0"}
+    for lever in ("KQ_MOE_GROUP_QF", "KQ_MOE_SHEXP_DENSE"):
+        env.pop(lever, None)
+    r = subprocess.run(
+        [sys.executable, "-c", _WIDE_SNIPPET, str(T)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    keys = r.stdout.split()
+    assert any(k.startswith("kq_q4_k_sx_q6_k_gather_qmv_mix_grp_") for k in keys), keys
+    assert any(k.startswith("kquant_q6_k_rows_") for k in keys) == (T < 7), keys
+
+
 @pytest.mark.parametrize("lever", ["1", "0"])
 def test_group_qf_lever(lever, tmp_path):
     """KQ_MOE_GROUP_QF=1 puts q4_k on the grouped qf GLUs, with the bits of

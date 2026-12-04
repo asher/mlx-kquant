@@ -881,17 +881,19 @@ inline bool kq_moe_shexp_dense_forced() {
 // kernels read the shared expert once per eight rows (once per row on the
 // qf loops), and from 7 rows the route's three dispatches cost more than
 // they save beside them (Qwen3.8-Flash-Next verify forward on M5 Max), so
-// the route stands down there unless KQ_MOE_SHEXP_DENSE is set.
+// the route stands down there unless KQ_MOE_SHEXP_DENSE is set. qf_shape
+// is that of the call's own grouped form (kq_moe_group_form).
 inline bool kq_moe_shexp_dense(
     int T,
     const std::string& t,
     const std::string& st,
     int N,
-    int K) {
+    int K,
+    bool qf_shape = true) {
   const char* e = kq_getenv("KQ_MOE_SHEXP_DENSE");
   if ((e == nullptr || e[0] == '\0') && T >= KQ_GRP_DENSE_OFF_MIN_T &&
       !kq_moe_c64_grp_off(t) && kq_moe_group_glu(T) &&
-      kq_moe_group_form(t, st, N, K) != KQ_GRP_NONE) {
+      kq_moe_group_form(t, st, N, K, qf_shape) != KQ_GRP_NONE) {
     return false;
   }
   return kq_moe_shexp_dense(T);
@@ -3539,8 +3541,10 @@ mx::array gather_qmv_mix_kq(
       "out_scale");
   // The tiled down runs the shared slots as tiles of its own, unless
   // KQ_MOE_SHEXP_DENSE asks for the route.
-  const bool dense = (ns == 1 || scores.shape(1) == S - ns) &&
-      kq_moe_shexp_dense(T, kquant_type, shexp_type, w.shape(1), x.shape(-1)) &&
+  const bool dense =
+      (ns == 1 || scores.shape(1) == S - ns) &&
+      kq_moe_shexp_dense(
+          T, kquant_type, shexp_type, w.shape(1), x.shape(-1), ns == 1) &&
       (kq_moe_shexp_dense_forced() ||
        !kq_moe_tile_mix(
            T,

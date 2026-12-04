@@ -217,7 +217,7 @@ def test_gather_qmv_mix(codec, T, dtype, lever_cache):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
 @pytest.mark.parametrize("T", [1, 3, 6, 8, 16])
-@pytest.mark.parametrize("codec", ["q4_0", "q4_k"])
+@pytest.mark.parametrize("codec", ["q4_0", "q4_k", "iq4_xs"])
 def test_gather_qmv_mix_ns(codec, T, dtype, lever_cache):
     w = _wire((E, MIX_OUT, MIX_IN), codec, 13)
 
