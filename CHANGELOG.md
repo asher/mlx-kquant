@@ -12,6 +12,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `hc_lowrank_mix` takes `mixed_dtype`: on float32 streams it writes the mixed row in the gamma dtype,
   the bits of a cast of the float32 row, so the cast after each mixer is no longer a launch.
 
+### Changed
+- Decode at 5 to 16 rows (concurrent requests, a speculative verify block) is faster on MoE models
+  with q2_k, q3_k, q4_k, q4_0, q4_1, q5_0, q5_1, q2_0, mxfp4 or nvfp4 expert stacks: their fused
+  gathers keep the kernels of 1 to 4 rows there. `KQ_MOE_GROUP_QF=1` restores the grouped ones.
+
 ### Fixed
 - `skinny_matmul` inside a `mx.compile(shapeless=True)` function called with more than 16 rows
   returned wrong values. It now raises, as the call itself does.

@@ -1582,11 +1582,23 @@ goes ahead of it. Every codec and shared-expert codec of the fused gathers has t
 GPU. By default they run on GPUs with the tensor-op units (M5 and later), the GPUs they were timed
 on; `KQ_MOE_GROUP=1` runs them on others. The grouped GLU and the grouped score-mixed down run from
 5 rows: on M5 Max they lost at 3 rows, tied at 4 and won from 5 (the verify forward of a 512-expert
-model). Codecs that run the qf row loops keep the qf loop over four rows a pass, so a row has the
-bits of the one-row qf kernels at every width; the other codecs run the grouped Ext loops, whose
-rows differ from a one-row call by rounding. The half-dot kernels (`KQ_MOE_HALF`) have no grouped
-form. From 7 rows, where the grouped GLU runs, the shared expert's dense route stands down: the
-grouped kernels read the shared expert once per eight rows.
+model). Codecs off the qf row loops run the grouped Ext loops, whose rows differ from a one-row call
+by rounding. The half-dot kernels (`KQ_MOE_HALF`) have no grouped form.
+
+Of the codecs that run the qf row loops, `iq4_xs` and `iq4_nl` take the grouped qf loops, which run
+the qf loop over four rows a pass, so a row has the bits of the one-row qf kernels at every width.
+The other qf codecs (`q2_k`, `q3_k`, `q4_k`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q2_0`, `mxfp4` and
+`nvfp4`) keep the qf kernels they run below 5 rows, with the same bits, in both GLU gathers and,
+below the tiled down's rows, in both score-mixed downs. On M5 Max at 2048 and 2560 columns the
+grouped GLU of `iq4_xs` took 0.63 to 0.78 of the plain kernel's time and that of `iq4_nl` 0.86 to
+0.98 when rows share experts (a verify block). The grouped GLU of `q2_k`, `q3_k` and `q4_k` took 3
+to 6 times the plain kernel's time there and 1.3 to 2.3 times with each row on its own experts
+(concurrent requests); that of `q4_0`, `q4_1`, `q5_0` and `q5_1` took 1.2 to 2.6 times and 1.0 to
+1.3.
+
+From 7 rows, where the grouped GLU runs, the shared expert's dense route stands down: the grouped
+kernels read the shared expert once per eight rows. A codec that keeps its plain kernels keeps the
+route.
 
 From 8 rows on GPUs with the tensor-op units, `gather_qmv_mix_kq` and `gather_qmv_mix_ns_kq` sort
 their pairs by expert into tiles of up to eight (`kq_moe_tile.h`): a plan dispatch sorts the pairs
@@ -1604,7 +1616,9 @@ tied, so the tiles start at 8.
   with the tensor-op units. Read live once set.
 - `KQ_MOE_GROUP_MIN_T`, `KQ_MOE_GROUP_MIX_MIN_T` - the fewest rows of the grouped GLU and of the
   grouped score-mixed down (default `5` each, at least `2`). Read per call.
-- `KQ_MOE_GROUP_QF=0` puts the qf codecs on the grouped Ext loops. Read per call. A/B lever.
+- `KQ_MOE_GROUP_QF` - the grouped form of the qf codecs. Unset, `iq4_xs` and `iq4_nl` run the
+  grouped qf loops and the other qf codecs keep their plain kernels. `1` puts every qf codec on the
+  grouped qf loops and `0` on the grouped Ext loops. Read per call. A/B lever.
 - `KQ_MOE_GROUP_MIX_NT` - output tiles a grouped score-mixed down threadgroup takes (default `2`);
   a row's bits do not depend on it. Read per call. Tuning lever.
 - `KQ_MOE_TILE=0` keeps the grouped down where the tiled one would run. Read per call.
