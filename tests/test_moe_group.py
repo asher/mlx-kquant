@@ -446,3 +446,105 @@ def test_group_mix_tiles_keep_bits(codec, scodec, T, tmp_path):
         outs.append(got["mix"])
     for o in outs[1:]:
         assert np.array_equal(outs[0], o)
+
+
+_FOUR_SNIPPET = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+from kqref import is_synth, synth_wire
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+out_path = sys.argv[2]
+rng = np.random.default_rng(41)
+E, N, K, R, T = 12, 256, 512, 5, 4
+
+def wire(lead, n, k, c):
+    bpb, wpb = CODEC_GEOMETRY[c][2:]
+    if is_synth(c):
+        blocks = int(np.prod(lead, dtype=np.int64)) * n * (k // wpb)
+        w = synth_wire(rng, c, bpb, blocks, d_range=(0.004, 0.01),
+                       nvfp4_scales=(0x08, 0x19))
+        return mx.array(w.reshape(*lead, n, (k // wpb) * bpb))
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, c)
+    mx.eval(wq)
+    return wq
+
+def scale(shape):
+    return mx.array(rng.uniform(0.5, 2.0, shape).astype(np.float32))
+
+inds = np.stack([rng.permutation(E)[:R] for _ in range(T)])
+inds = mx.array(inds.astype(np.uint32))
+res = {}
+for codec, shared, scaled in CASES:
+    dw = wire((E,), K, N, codec)
+    sdws = {st: wire((), K, N, st) for st in shared}
+    kw = {"out_scale": scale((E, K))} if scaled else {}
+    for dname in ("float16", "bfloat16"):
+        dt = getattr(mx, dname)
+        h = (rng.standard_normal((T, R + 1, N)) * 0.02).astype(np.float32)
+        h = mx.array(h).astype(dt)
+        sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R + 1)).astype(np.float32))
+        tag = f"{codec}/{dname}"
+        res[f"{tag}/mix_ns"] = kq.gather_qmv_mix_ns_kq(
+            h[:, :R], dw, codec, inds, sc[:, :R], **kw)
+        for st, sdw in sdws.items():
+            skw = dict(kw)
+            if scaled and st == "nvfp4":
+                skw["shexp_scale"] = scale((1,))
+            res[f"{tag}/mix_{st}"] = kq.gather_qmv_mix_kq(
+                h, dw, sdw, codec, inds, sc, shexp_kquant_type=st, **skw)
+mx.eval(res)
+np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
+"""
+# (expert codec, shared-expert codecs of its mix, output scales): a qf
+# codec, the output-scale codec with a scale on the experts and on its
+# nvfp4 shared expert, and an Ext codec with an upcast shared expert.
+FOUR_CASES = [
+    ("q4_k", ("q4_k", "q6_k"), False),
+    ("nvfp4", ("nvfp4", "q8_0"), True),
+    ("iq3_xxs", ("q6_k",), False),
+]
+
+
+def _four(tmp_path, env):
+    out = tmp_path / f"four{len(env)}.npz"
+    code = _FOUR_SNIPPET.replace("CASES", repr(FOUR_CASES))
+    cenv = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    r = subprocess.run(
+        [sys.executable, "-c", code, HERE, str(out)],
+        capture_output=True,
+        text=True,
+        env={**cenv, "KQ_MOE_NX_LOG": "1", **env},
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    names = {ln.split()[1] for ln in r.stderr.splitlines() if ln[:9] == "[kq_moe] "}
+    return np.load(out), names
+
+
+@pytest.mark.skipif(not NAX, reason="the 4-row grouped down is a NAX GPU default")
+def test_group_mix_four_rows_default_keeps_the_route_bits(tmp_path):
+    """The default 4-row grouped score-mixed down against the route 4 rows
+    took before it (KQ_MOE_GROUP_MIX_M=none), with no shared expert and
+    with each shared codec: a codec on the qf kernels keeps its bits, an
+    output-scale codec with scales on the experts and the shared expert
+    too, and an Ext codec matches within one output step."""
+    got, names = _four(tmp_path, {})
+    ref, ref_names = _four(tmp_path, {"KQ_MOE_GROUP_MIX_M": "none"})
+    assert not [n for n in ref_names if "_gather_qmv_mix_grp" in n], ref_names
+    for codec, shared, _ in FOUR_CASES:
+        for sx in shared:
+            want = f"{_stem(codec, sx)}_gather_qmv_mix_grp"
+            assert [n for n in names if n.startswith(want)], (want, sorted(names))
+    for key in ref.files:
+        a, b = ref[key], got[key]
+        codec, dname = key.split("/")[:2]
+        assert np.isfinite(b).all() and np.abs(a).max() > 0, key
+        if codec in QF:
+            assert np.array_equal(a, b), (key, np.abs(a - b).max())
+        else:
+            rel = np.abs(a - b).max() / np.abs(a).max()
+            assert rel <= STEP[dname], (key, rel)
