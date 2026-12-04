@@ -761,7 +761,9 @@ Class direct_proxy_class() {
 //     and KQuantMoeStoreDown (the same; the slot table is read on the GPU),
 //     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
 //     KQuantKVAppend (shape, layout, levers, their own state, and values of a
-//     parameter block they declare with kq_param_site).
+//     parameter block they declare with kq_param_site), KQuantMatrixDense
+//     (as Contiguous: the input's layout decides between a view and a copy,
+//     the copy's arguments its shape and strides).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -814,7 +816,8 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQDsaTopKIndices",
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
-      "KQuantSDPAGQA"};
+      "KQuantSDPAGQA",
+      "KQuantMatrixDense"};
   // mlx names a View with its dtype ("View int32").
   return listed.count(name) != 0 || name.rfind("Compiled", 0) == 0 ||
       name.rfind("View ", 0) == 0;

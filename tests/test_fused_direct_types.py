@@ -330,6 +330,34 @@ def test_gather_qmm_per_head(M, lever_cache):
     _check(build, inputs_of, "KQuantGatherQMM")
 
 
+@pytest.mark.parametrize("M", [1, 4])
+def test_gather_qmm_per_head_view(M, lever_cache):
+    """The q_nope of an absorbed MLA query: a per-head view of the query,
+    built in the record, whose x gather_qmm lays out through a
+    KQuantMatrixDense node (read in place at one row, copied at four)."""
+    w = _wire((HEADS, HEAD_N, HEAD_K), "q8_0", 21)
+    heads = mx.arange(HEADS, dtype=mx.uint32)
+    mx.eval(heads)
+
+    def build(q):
+        return [
+            kq.gather_qmm(
+                q[..., :HEAD_K],
+                w,
+                mx.zeros((1,), mx.uint8),
+                "q8_0",
+                lhs_indices=heads,
+                rhs_indices=heads,
+            )
+        ]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (HEADS, M, HEAD_K + 64), mx.bfloat16)])
+
+    _check(build, inputs_of, "KQuantMatrixDense")
+
+
 @pytest.mark.parametrize(
     "M,B,sort",
     [(2, R, False), (32, R, False), (1, 64, True)],
