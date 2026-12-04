@@ -12,6 +12,9 @@ scores, slot tables, key ends); weights, stores and tables are held.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -668,3 +671,218 @@ def test_row_keep_cut_rows(name, lever_cache):
         return [mx.take(inds, src, axis=-2)]
 
     _check(build, _row_keep_inputs(L, k), name)
+
+
+# The q8_0 matmuls with an RMSNorm after them, at the shapes an absorbed
+# MLA serves: the one-row pair (q_a and kv_a) and the four-row epilogue on
+# q_a (N 1024, K 3072). Each call counts its threadgroups in a new zeroed
+# counter, so replays queued together and replays in a bound session each
+# need their own.
+
+NORM_K = 3072
+NORM_NO_SCALES = mx.zeros((1,), mx.uint8)
+
+
+def _psos(fn):
+    """The pipeline names one plain call of fn launches."""
+    mx.eval(fn())
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    y = fn()
+    mx.async_eval(y)
+    lines = kq.encoder_trace_end()
+    mx.eval(y)
+    return [line[4:] for line in lines if line.startswith("pso ")]
+
+
+def _norm_case(M):
+    wa = _wire((1024, NORM_K), "q8_0", 70)
+    wb = _wire((576, NORM_K), "q8_0", 71)
+    rng = np.random.default_rng(72)
+    nw = mx.array(rng.uniform(0.5, 1.5, (1024,)).astype(np.float32))
+    nw = nw.astype(mx.bfloat16)
+    mx.eval(nw)
+    if M == 1:
+
+        def build(x):
+            return kq.quantized_matmul_rms_norm_pair(
+                x, wa, NORM_NO_SCALES, "q8_0", nw, 1e-6, wb, NORM_NO_SCALES
+            )
+
+        def took(names):
+            return any("qmv_splitk_norm_pair" in p for p in names)
+
+        name = "KQuantQmvNormPair"
+    else:
+
+        def build(x):
+            return [
+                kq.quantized_matmul_rms_norm(x, wa, NORM_NO_SCALES, "q8_0", nw, 1e-6)
+            ]
+
+        def took(names):
+            return len(names) == 1 and names[0].endswith("_rms")
+
+        name = "KQuantQmvNorm"
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (M, NORM_K), mx.bfloat16)])
+
+    return build, inputs_of, name, took
+
+
+@pytest.mark.parametrize("M", [1, 4])
+def test_quantized_matmul_rms_norm(M, lever_cache):
+    if M > 1 and not NAX:
+        pytest.skip("the row-class epilogue is a NAX GPU route")
+    build, inputs_of, name, took = _norm_case(M)
+    ins = inputs_of(0)
+    names = _psos(lambda: build(*ins))
+    assert took(names), names
+    _check(build, inputs_of, name, calls=6)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    ses = kq.bound_session()
+    try:
+        for seed in (1, 2):
+            mx.eval(kq.fused_call(handle, inputs_of(seed)))
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        # The counter binds as a new zeroed buffer of each call.
+        calls = kq.fused_direct_calls(handle)
+        assert any(c.endswith(" zeroed") for c in calls), calls
+        # Replays queued in one command buffer, then in a bound session.
+        seeds = range(10, 16)
+        got = [kq.fused_call(handle, inputs_of(s)) for s in seeds]
+        mx.eval(got)
+        for s, outs in zip(seeds, got, strict=True):
+            for a, b in zip(outs, build(*inputs_of(s)), strict=True):
+                assert _same(a, b), s
+        seeds = range(20, 24)
+        got = [kq.bound_call(ses, handle, inputs_of(s)) for s in seeds]
+        assert all(isinstance(g, list) for g in got), got
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        for s, outs in zip(seeds, got, strict=True):
+            for a, b in zip(outs, build(*inputs_of(s)), strict=True):
+                assert _same(a, b), s
+        # A binding encodes the same buffers every time.
+        with pytest.raises(RuntimeError, match="zeroes per"):
+            kq.fused_bind(handle, ins)
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+# Every mlx_kquant primitive type is on the direct list or named here with
+# the reason it is not, so a new primitive fails this test until someone
+# decides. A record that holds an unlisted type runs the per-primitive loop.
+
+_NOT_REVIEWED = "not reviewed for direct replay"
+DIRECT_EXCLUDED = {
+    "KQuantCbCommitMark": "a commit boundary of the command buffer",
+    "KQuantEventSignal": "ends the encoder and encodes an event signal",
+    "KQuantEventWait": "ends the encoder and encodes an event wait",
+    "KQuantFileRows": "reads file rows on the host",
+    "KQuantFusedGraph": "a record itself",
+    "KQuantHcFrontExpandCollapse": (
+        "a host-zeroed arrival counter, not reviewed with kq_direct_zeroed"
+    ),
+    **{
+        n: _NOT_REVIEWED
+        for n in (
+            "KQDsaIndexerQat",
+            "KQDsaIndexerQatPack",
+            "KQDsaIndexerQatQuant",
+            "KQDsaIndexerScores",
+            "KQDsaIndexerScoresQ",
+            "KQDsaKvQat",
+            "KQDsaSparseAttention",
+            "KQKvarnDequant",
+            "KQKvarnQuantize",
+            "KQLatentFp4Pack",
+            "KQLatentFp4Unpack",
+            "KQSdpaSparseDecode",
+            "KQSdpaSparsePrefill",
+            "KQuantAddRMSNorm",
+            "KQuantAddRMSNormNorm",
+            "KQuantConv3x3",
+            "KQuantDequantRoute",
+            "KQuantDequantize",
+            "KQuantExpertTileMap",
+            "KQuantGatherMix",
+            "KQuantGatherQMMSeg",
+            "KQuantGatherQMVBias",
+            "KQuantGatherQMVKQ",
+            "KQuantGatherQMVMixBias",
+            "KQuantGluHadamard",
+            "KQuantHadamard",
+            "KQuantHcExpand",
+            "KQuantHcFrontExpandReduce",
+            "KQuantHcFrontReduce",
+            "KQuantHcLowrankEpilogue",
+            "KQuantHcLowrankFront",
+            "KQuantHcLowrankNorm",
+            "KQuantHcSinkhornCollapse",
+            "KQuantInt8Matmul",
+            "KQuantInt8QuantizeRows",
+            "KQuantKdaChunk",
+            "KQuantKdaConv",
+            "KQuantLoraBandedInput",
+            "KQuantMatmulFused",
+            "KQuantMatmulLora",
+            "KQuantMatmulResid",
+            "KQuantMoEGLU",
+            "KQuantMoeStorePack",
+            "KQuantMoeStoreSeg",
+            "KQuantQkNormRope",
+            "KQuantQmvBias",
+            "KQuantQuantize",
+            "KQuantRMSNorm2Add",
+            "KQuantRMSNormGate",
+            "KQuantRMSNormMulti3",
+            "KQuantRouteShed",
+            "KQuantSDPA",
+            "KQuantSDPABSPrefill",
+            "KQuantSDPACascade",
+            "KQuantSDPAFAIndexed",
+            "KQuantSDPAFAVerify",
+            "KQuantSDPAQK8",
+            "KQuantSDPAQK8Inputs",
+            "KQuantSDPAWindow",
+            "KQuantVSABlockSparse",
+            "KQuantVSAFixedShapes",
+            "KQuantVSAGatherSource",
+            "KQuantVSATileSums",
+        )
+    },
+}
+
+_SRC = Path(__file__).resolve().parent.parent / "src"
+
+
+def _primitive_names():
+    """Every name a primitive's name() returns in src/."""
+    body = re.compile(r"name\(\) const[^{;]*\{(.*?)\n\s*\}", re.S)
+    names = set()
+    for f in sorted(_SRC.glob("*.h")) + sorted(_SRC.glob("*.cpp")):
+        for m in body.finditer(f.read_text()):
+            names |= set(re.findall(r'"(KQ\w+)"', m.group(1)))
+    return names
+
+
+def _direct_listed():
+    s = (_SRC / "kquant_fused_graph.cpp").read_text()
+    return set(re.findall(r'"(\w+)"', re.search(r"listed = \{(.*?)\};", s, re.S)[1]))
+
+
+def test_every_primitive_is_listed_or_excluded_with_a_reason():
+    names = _primitive_names()
+    listed = {n for n in _direct_listed() if n.startswith("KQ")}
+    assert len(names) > 80, len(names)
+    assert listed <= names, listed - names
+    assert not listed & DIRECT_EXCLUDED.keys(), listed & DIRECT_EXCLUDED.keys()
+    assert all(DIRECT_EXCLUDED.values())
+    undecided = names - listed - DIRECT_EXCLUDED.keys()
+    assert not undecided, ("neither listed nor in DIRECT_EXCLUDED", undecided)
+    gone = DIRECT_EXCLUDED.keys() - names
+    assert not gone, ("excluded but not a primitive", gone)

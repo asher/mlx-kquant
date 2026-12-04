@@ -300,9 +300,11 @@ void run_tape(
 // pool buffers its first barrier group binds among the buffers it checks,
 // and one pool buffer entered in mlx's fence sets orders replays across
 // encoders. A buffer a primitive fills on the host is kept by the program
-// with the content of the recording. The program, the tape and the pool
-// are held by a completion handler of every command buffer a replay
-// encodes into.
+// with the content of the recording. A buffer a primitive zeroes on the
+// host for its kernel to count in (kq_direct_zeroed) is new and zeroed on
+// every call, as the eval makes it; fused_bind refuses such a record. The
+// program, the tape and the pool are held by a completion handler of every
+// command buffer a replay encodes into.
 //
 // mlx bookkeeping. A replay enters its inputs and outputs in the encoder's
 // fence sets (an input or held constant a dispatch writes counts as an
@@ -321,7 +323,7 @@ void run_tape(
 // ---------------------------------------------------------------------------
 
 enum : uint8_t { D_PSO, D_BUF, D_BYTES, D_TGMEM, D_BARRIER, D_DTG, D_DT };
-enum : uint8_t { R_INPUT, R_CONST, R_SCRATCH, R_OUTPUT, R_KEPT };
+enum : uint8_t { R_INPUT, R_CONST, R_SCRATCH, R_OUTPUT, R_KEPT, R_ZERO };
 
 constexpr int kDirectMaxRefs = 512;
 constexpr int kDirectMaxOutputs = 64;
@@ -365,7 +367,7 @@ struct DirectSite {
 
 struct DirectRef {
   uint8_t cls;
-  int index; // input, constant, per call output or kept buffer index
+  int index; // input, constant, per call output, kept or zeroed buffer index
   size_t len;
   int node; // first node that bound it
   // An input or held constant buffer a dispatch of the record writes.
@@ -399,6 +401,7 @@ struct DirectTrace {
   std::vector<DirectInput> ins;
   std::vector<size_t> fresh; // bytes of each per call output buffer
   std::vector<std::vector<uint8_t>> kept; // content of each host-written buffer
+  std::vector<size_t> zeroed; // bytes of each per call zeroed buffer
   std::vector<DirectSite> sites;
   int n_dispatch{0};
   int n_barrier{0};
@@ -422,6 +425,9 @@ struct DirectProgram {
   // Inputs a dispatch of the record writes (an in-place append).
   std::vector<int> in_written;
   std::vector<std::pair<int, size_t>> fresh; // (ref, bytes)
+  // Buffers a primitive zeroes on the host and binds for its kernel to
+  // count in (kq_direct_zeroed): a new zeroed one on every call.
+  std::vector<std::pair<int, size_t>> zeroed; // (ref, bytes)
   std::vector<mx::allocator::Buffer> kept;
   std::vector<DirectSite> sites;
   std::vector<const void*> const_ptrs;
@@ -543,6 +549,15 @@ std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
   return p;
 }
 
+// A new zeroed buffer of n bytes for a zeroed ref, as the eval of the
+// primitive that declared it makes one (kq_direct_zeroed).
+mx::array direct_zeroed_buffer(size_t n) {
+  mx::array z({static_cast<int>(n)}, mx::uint8, nullptr, {});
+  z.set_data(mx::allocator::malloc(n));
+  std::memset(z.data<uint8_t>(), 0, n);
+  return z;
+}
+
 // The buffer of every ref of `prog` that is the same on every call: held
 // constants are filled in by the caller, kept buffers and pool buffers here.
 // A program assigned in a shared pool (shared set) leaves it when it goes.
@@ -616,6 +631,8 @@ struct DirectRecorder {
   // parameter values from (kq_param_value), with the array's offset.
   std::vector<DirectSite> sites;
   std::vector<std::pair<const void*, int64_t>> param_bufs;
+  // Declared by the primitives (kq_direct_zeroed).
+  std::unordered_set<const void*> zeroed;
 };
 
 thread_local DirectRecorder* g_recorder = nullptr;
@@ -763,7 +780,10 @@ Class direct_proxy_class() {
 //     KQuantKVAppend (shape, layout, levers, their own state, and values of a
 //     parameter block they declare with kq_param_site), KQuantMatrixDense
 //     (as Contiguous: the input's layout decides between a view and a copy,
-//     the copy's arguments its shape and strides).
+//     the copy's arguments its shape and strides), KQuantQmvNorm and
+//     KQuantQmvNormPair (route by shape, levers and the alignment of x and
+//     w as KQuantMatmul; the arrival counter is a zeroed buffer, new on
+//     every call, kq_direct_zeroed).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -817,7 +837,9 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
       "KQuantSDPAGQA",
-      "KQuantMatrixDense"};
+      "KQuantMatrixDense",
+      "KQuantQmvNorm",
+      "KQuantQmvNormPair"};
   // mlx names a View with its dtype ("View int32").
   return listed.count(name) != 0 || name.rfind("Compiled", 0) == 0 ||
       name.rfind("View ", 0) == 0;
@@ -1003,6 +1025,10 @@ std::unique_ptr<DirectTrace> direct_record(
       tr->refs.push_back({R_INPUT, it->second, 0, node, written.count(p) != 0});
     } else if (auto ic = const_of.find(p); ic != const_of.end()) {
       tr->refs.push_back({R_CONST, ic->second, 0, node, written.count(p) != 0});
+    } else if (rec.zeroed.count(p)) {
+      const size_t len = static_cast<const MTL::Buffer*>(p)->length();
+      tr->refs.push_back({R_ZERO, int(tr->zeroed.size()), len, node});
+      tr->zeroed.push_back(len);
     } else {
       const size_t len = static_cast<const MTL::Buffer*>(p)->length();
       tr->refs.push_back({R_SCRATCH, -1, len, node});
@@ -1268,7 +1294,7 @@ int direct_diff(
     auto& x = a.refs[i];
     auto& y = b.refs[i];
     same = x.cls == y.cls && x.index == y.index && x.written == y.written &&
-        (x.cls != R_KEPT || x.len == y.len);
+        ((x.cls != R_KEPT && x.cls != R_ZERO) || x.len == y.len);
     if (same && x.cls == R_KEPT && a.kept[x.index] != b.kept[y.index]) {
       same = false;
       nodes.push_back(x.node);
@@ -1310,6 +1336,8 @@ std::shared_ptr<const DirectProgram> direct_compile(
       }
     } else if (rf.cls == R_OUTPUT) {
       p->fresh.emplace_back(int(r), rf.len);
+    } else if (rf.cls == R_ZERO) {
+      p->zeroed.emplace_back(int(r), rf.len);
     } else if (rf.cls == R_SCRATCH) {
       p->scratch_bytes += rf.len;
     } else if (rf.cls == R_CONST) {
@@ -1353,7 +1381,8 @@ std::shared_ptr<const DirectProgram> direct_compile(
     // dispatch wrote) counts as written by every group that binds it.
     auto may_write = [&](int r) {
       auto& rf = tr.refs[r];
-      return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.written;
+      return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.cls == R_ZERO ||
+          rf.written;
     };
     std::unordered_map<int, int> table;
     std::vector<int> since;
@@ -1622,6 +1651,13 @@ void direct_replay(
     fresh[j] = mx::allocator::malloc(d.fresh[j].second).ptr();
     cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j]);
     ce.all_outputs_.insert(fresh[j]);
+  }
+  // Held until the command buffer completes, as the eval holds its own.
+  for (auto& [r, n] : d.zeroed) {
+    mx::array z = direct_zeroed_buffer(n);
+    cur[r] = static_cast<const MTL::Buffer*>(z.buffer().ptr());
+    ce.all_outputs_.insert(z.buffer().ptr());
+    ce.add_temporary(std::move(z));
   }
   for (size_t i = 0; i < outputs.size(); ++i) {
     auto& o = d.outs[i];
@@ -2300,7 +2336,8 @@ std::vector<std::string> fused_direct_calls(
     return out;
   }
   const DirectTrace& tr = *prog->trace;
-  static const char* cls[] = {"input", "const", "between", "output", "kept"};
+  static const char* cls[] = {
+      "input", "const", "between", "output", "kept", "zeroed"};
   auto hex = [](const uint8_t* p, size_t n) {
     static const char* d = "0123456789abcdef";
     std::string h;
@@ -2486,6 +2523,16 @@ int fused_constants(const std::shared_ptr<const FusedTape>& t) {
 // Parameter blocks and bound replay.
 // ---------------------------------------------------------------------------
 
+void kq_direct_zeroed(const mx::array& a) {
+#ifdef _METAL_
+  if (g_recorder != nullptr) {
+    g_recorder->zeroed.insert(a.buffer().ptr());
+  }
+#else
+  (void)a;
+#endif
+}
+
 int kq_param_value(const mx::array& p, int slot) {
   if (p.dtype() != mx::int32 || slot < 0 || slot >= int(p.size()) ||
       !p.flags().row_contiguous) {
@@ -2605,6 +2652,14 @@ std::shared_ptr<FusedBinding> fused_bind(
         "recorded one.");
   }
   const DirectProgram& d = *prog;
+  if (!d.zeroed.empty()) {
+    // A binding encodes the same buffers every time, and a counter has to
+    // be zero on entry to every call.
+    throw std::runtime_error(
+        std::string(op) +
+        " a primitive of the record counts in a buffer it zeroes per "
+        "call, which a binding cannot give.");
+  }
   auto b = std::make_shared<FusedBinding>();
   b->tape = tape;
   b->prog = prog;
@@ -3150,6 +3205,12 @@ int bound_call(
     fresh[j] = mx::allocator::malloc(d.fresh[j].second).ptr();
     cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j]);
     b.outs.push_back(fresh[j]);
+  }
+  for (auto& [r, n] : d.zeroed) {
+    mx::array z = direct_zeroed_buffer(n);
+    cur[r] = static_cast<const MTL::Buffer*>(z.buffer().ptr());
+    b.outs.push_back(z.buffer().ptr());
+    h.data.push_back(z.data_shared_ptr());
   }
   outputs.clear();
   outputs.reserve(d.outs.size());

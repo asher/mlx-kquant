@@ -51,6 +51,13 @@ void kq_param_site(
     int64_t lo = INT32_MIN,
     int64_t hi = INT32_MAX);
 
+// A buffer the eval of a primitive makes, zeroes on the host and binds
+// for its kernel to count in (an arrival counter), held as a temporary
+// until the command buffer completes. A direct replay gives a new zeroed
+// one on every call, as the eval does. Declared after the array is held,
+// so no later allocation of the recording takes its buffer.
+void kq_direct_zeroed(const mx::array& a);
+
 // Integer value of the environment lever `name`. Absent or empty reads as
 // `unset`; 0, false, off and no read as 0; 1, true, on and yes read as 1;
 // any other integer reads as itself. Any other value reads as `unset`, with

@@ -169,6 +169,7 @@ void KQuantQmvNorm::eval_gpu(
     if (kq_q8_0_rows_rms(
             x, w, inputs[2], out, nw, arrive, eps_, M, N, K, d, s)) {
       ce.add_temporary(arrive);
+      kq_direct_zeroed(arrive);
       return;
     }
   }
@@ -201,6 +202,7 @@ void KQuantQmvNorm::eval_gpu(
   out.set_data(mx::allocator::malloc(out.nbytes()));
   mx::array arrive = counter();
   ce.add_temporary(arrive);
+  kq_direct_zeroed(arrive);
 
   const MTL::Size grid_dims(1, N / kq_q8_0_splitk_rps, 1);
   const MTL::Size group_dims(32, kq_qmv_splitk_sgs(false, K), 1);
@@ -269,6 +271,7 @@ void KQuantQmvNormPair::eval_gpu(
   std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
   auto& ce = mx::metal::get_command_encoder(s);
   ce.add_temporary(arrive);
+  kq_direct_zeroed(arrive);
 
   const MTL::Size grid_dims(
       1, na / kq_q8_0_splitk_rps + nb / kq_q8_0_splitk_rps, 1);
