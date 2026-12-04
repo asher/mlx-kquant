@@ -24,6 +24,15 @@ two leave on the table (single-row decode, expert-sorted prefill, fused bias/mix
 
 - **`quantized_matmul_qmv_bias`** - `x @ dequant(w) + bias` with the bias add fused into the matvec.
   Decode-only (single row); `q8_0` for now, other codecs fall through to matmul-then-add.
+- **`quantized_matmul_rms_norm`** - `rms_norm(x @ dequant(w)^T, norm_weight, eps)` for a `q8_0`
+  weight and 1 to 8 rows of float16 or bfloat16 x, with the bits of `quantized_matmul` then
+  `mx.fast.rms_norm`. One dispatch where `quantized_matmul` takes the split-K mat-vec (one row)
+  or the `verify_nax` form of the row-class kernel with no K split (the rows `KQ_QMV_NORM_M`
+  names); the two ops elsewhere.
+- **`quantized_matmul_rms_norm_pair`** - two `q8_0` projections of one x, the first normed as in
+  `quantized_matmul_rms_norm` (the q_a and kv_a projections of an MLA attention), in one dispatch
+  where each weight alone takes a split-K route at the rows `KQ_QMV_NORM_PAIR_M` names, with the
+  bits of the two ops; the two ops elsewhere.
 - **`gather_qmv_kq`** - gathered matvec for an expert stack, one activation row per expert slot: the
   MoE down projection at decode. Takes an optional per-expert bias for the fp4 wire codecs
   (`mxfp4`/`nvfp4`, gpt-oss experts).
@@ -542,6 +551,16 @@ Tuning levers (defaults are right for normal use):
 - `KQ_VERIFY_NAX_NVFP4_SB` - probe lever: `1` runs `nvfp4` on the four-block `verify_nax` kernel and
   `0` on the two-block kernel at every K that is a multiple of 256, in place of the choice by shape.
   Read live per call.
+- `KQ_QMV_NORM` - the one-dispatch `quantized_matmul_rms_norm`. `0` runs `quantized_matmul` then
+  `mx.fast.rms_norm`, with the same bits. Read live per call.
+- `KQ_QMV_NORM_M` - the rows of x, a comma list of 2 to 8 or `none`, at which
+  `quantized_matmul_rms_norm` runs the norm in the row-class kernel's dispatch. Unset takes 4.
+  Read live per call.
+- `KQ_QMV_NORM_PAIR` - the pair kernel of `quantized_matmul_rms_norm_pair`. `0` runs its two ops,
+  with their bits. `1` takes the kernel whatever route each weight takes alone, with the bits of
+  the split-K routes. Read live per call.
+- `KQ_QMV_NORM_PAIR_M` - the rows of x, a comma list of 1 to 8 or `none`, the pair kernel
+  takes. Unset takes 1. Read live per call.
 - `KQ_VNAX_X16` - probe lever: `0` keeps the `verify_nax` kernels that load their activations per
   NAX op on one 8-byte load per op where the activations start on a 16-byte boundary, in place of
   one 16-byte load per two ops. The output is the same. In `KQ_QMM_LOG` the kernel name
@@ -558,7 +577,11 @@ Tuning levers (defaults are right for normal use):
 - `KQ_DENSE_ROWS_NSG` - probe lever: the simdgroups per threadgroup of the dense row-class kernel,
   1 to 32, in place of the rule by N. Unset (off) by default. Read live per call.
 - `KQ_DENSE_ROWS_SPLIT` - the K shares of the dense row-class kernel (below), at most its unit
-  count. `1` keeps one share, and unset takes the rule by core count. Read live per call.
+  count. `1` keeps one share. Unset takes 2 on a GPU of more than 40 cores (c cores, `KQ_GPU_CORES`
+  sets the count) for K 8192 or more and 48 or more threadgroups (N / 32) in these bands, and 1
+  elsewhere: `q4_k` and `q6_k` to c threadgroups, and to 1.2 c where K has 64 units or more;
+  `q8_0` to 0.8 c, and from 1.1 c to 1.2 c; `q5_k` to c; `q4_0` from 0.8 c to c; `iq4_nl` from c
+  to 1.2 c. Every other codec keeps 1. Read live per call.
 - `KQ_DENSE_ROWS_MULTI` - `1` runs the weights of a `quantized_matmul_multi` call that the dense
   row-class kernel serves in one dispatch per four weights. Unset (off) by default: one dispatch
   a weight ran faster. Read live per call.
@@ -2237,7 +2260,9 @@ with the same bits. With `direct=True` and `env_cache(True)` a record whose prim
 the direct list replays its Metal calls from the second eval on; `fused_direct_info` reports its
 state. A record runs its kernels in barrier groups (`level=2`, the default), and a replay takes a
 memory barrier ahead of its kernels only where mlx would put one ahead of a kernel that reads or
-writes the same buffers. Debug levers:
+writes the same buffers. `quantized_matmul_rms_norm` and `quantized_matmul_rms_norm_pair` count in
+a zeroed buffer, which a replay makes new on every call, so `fused_bind` refuses a record that holds
+them. Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.

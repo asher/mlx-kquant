@@ -387,8 +387,18 @@ All optional; the defaults are right for normal use.
   [kernels.md](docs/kernels.md). A/B lever.
 - `KQ_DENSE_ROWS_SPLIT=<n>` - split K of the row-class kernel into n shares whose float32 partials
   a second dispatch adds. Unset takes 2 on a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
-  count) for a weight of K 8192 or more under two threadgroups a core, and 1 elsewhere; `1` keeps
-  one share. Outputs differ at rounding level between counts. Read per call. A/B lever.
+  count) for a weight of K 8192 or more on `q4_k`, `q6_k`, `q8_0`, `q5_k`, `q4_0` and `iq4_nl`, at
+  per-codec counts of threadgroups between 48 and 1.2 a core
+  ([kernels.md](docs/kernels.md) lists them), and 1 elsewhere; `1` keeps one share. Outputs differ
+  at rounding level between counts. Read per call. A/B lever.
+- `KQ_QMV_NORM=0` - run `quantized_matmul_rms_norm` as `quantized_matmul` then
+  `mx.fast.rms_norm`, with the same bits, in place of one dispatch. `KQ_QMV_NORM_M=<list>` names
+  the rows of x, 2 to 8 or `none`, at which the row-class kernel runs the norm (unset: 4). Read
+  per call. A/B lever.
+- `KQ_QMV_NORM_PAIR=0` - run `quantized_matmul_rms_norm_pair` as its two ops; `1` takes its kernel
+  whatever route each weight takes alone, with the bits of the split-K routes.
+  `KQ_QMV_NORM_PAIR_M=<list>` names the rows of x, 1 to 8 or `none`, the kernel takes (unset:
+  1). Read per call. A/B lever.
 - `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8. Unset,
   it runs on GPUs with the tensor-op units; `1` runs it on any GPU, `0` keeps the column kernel.
   The two differ at rounding level; in either form a row's bits do not depend on the row count.
