@@ -2265,8 +2265,16 @@ DIRECT_EXCLUDED = {
 _SRC = Path(__file__).resolve().parent.parent / "src"
 
 
-# A class or struct definition: its name and its base list, if any.
-_CLASS_HEAD = re.compile(r"\b(?:class|struct)\s+(\w+)\s*(?:final\s*)?(?::([^{;]*))?\{")
+# A class or struct definition: its name and its base list, if any. An
+# attribute, alignas or an upper-case macro may stand ahead of the name.
+_CLASS_HEAD = re.compile(
+    r"\b(?:class|struct)\s+"
+    r"(?:(?:\[\[[^\]]*\]\]\s*|alignas\s*\([^)]*\)\s*|[A-Z][A-Z0-9_]*\s+))*"
+    r"(\w+)\s*(?:final\s*)?(?::([^{;]*))?\{"
+)
+# A declaration or out-of-class definition of eval_gpu, not a call.
+_EVAL_DECL = re.compile(r"\bvoid\s+eval_gpu\s*\(")
+_EVAL_OUTSIDE = re.compile(r"\bvoid\s+(?:\w+\s*::\s*)*?(\w+)\s*::\s*eval_gpu\s*\(")
 _PRIMITIVE_BASES = {"Primitive", "UnaryPrimitive"}
 _SOURCE_SUFFIXES = {".h", ".hpp", ".cpp", ".cc", ".mm"}
 _TOKEN_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.")
@@ -2349,21 +2357,44 @@ def _block(code, start):
     raise AssertionError(f"unbalanced braces from offset {start}")
 
 
+def _sources():
+    """The C++ sources of the extension: src/** and bindings.cpp."""
+    files = [
+        f
+        for f in sorted(_SRC.rglob("*"))
+        if f.suffix in _SOURCE_SUFFIXES and f.is_file()
+    ]
+    root = _SRC.parent / "bindings.cpp"
+    return files + ([root] if root.is_file() else [])
+
+
+def _own_level(code):
+    """A class body with every nested brace block blanked: what is left is
+    the class's own declarations, not its method bodies or nested types."""
+    out, depth = list(code), 0
+    for i, ch in enumerate(code):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth > 1 and ch != "\n":
+            out[i] = " "
+    return "".join(out)
+
+
 def _class_defs():
-    """Each class or struct defined in src/**, as (file:class, class, base
-    names, body code, body text), and the classes with an eval_gpu defined
-    out of the class."""
+    """Each class or struct defined in the sources, as (file:class, class,
+    base names, body code, body text), and the classes with an eval_gpu
+    defined out of the class."""
     defs, outside = [], set()
-    for f in sorted(_SRC.rglob("*")):
-        if f.suffix not in _SOURCE_SUFFIXES or not f.is_file():
-            continue
+    for f in _sources():
         text = f.read_text()
         code = _code_only(text)
         for m in _CLASS_HEAD.finditer(code):
             lo, hi = _block(code, m.end() - 1)
-            key = f"{f.relative_to(_SRC)}:{m[1]}"
+            key = f"{f.relative_to(_SRC.parent)}:{m[1]}"
             defs.append((key, m[1], _base_names(m[2]), code[lo:hi], text[lo:hi]))
-        outside |= set(re.findall(r"\b(\w+)\s*::\s*eval_gpu\s*\(", code))
+        outside |= set(_EVAL_OUTSIDE.findall(code))
     return defs, outside
 
 
@@ -2411,11 +2442,11 @@ def test_every_primitive_is_listed_or_excluded_with_a_reason():
     assert len(classes) >= 86, sorted(classes)
     blind = sorted(c for c, n in classes.items() if not n)
     assert not blind, ("name() returns no string literal", blind)
-    # Every class that evaluates on the GPU is one the parse took for a
+    # Every class that declares eval_gpu is one the parse took for a
     # primitive, so a base list it cannot read fails here.
     defs, outside = _class_defs()
     prims = _primitive_set(defs)
-    evals = {cls for _, cls, _, code, _ in defs if re.search(r"\beval_gpu\s*\(", code)}
+    evals = {cls for _, cls, _, code, _ in defs if _EVAL_DECL.search(_own_level(code))}
     assert evals | outside <= prims, sorted((evals | outside) - prims)
     names = set().union(*classes.values())
     listed = _direct_listed() & names
