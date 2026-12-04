@@ -167,3 +167,19 @@ def test_router_matmul_topk_bad_operands():
         kq.moe_router_matmul_topk(x, w, 33, True)  # top_k > 16
     with pytest.raises(ValueError):
         kq.moe_router_matmul_topk(x.astype(mx.int32), w, 4, True)
+
+
+def test_router_matmul_topk_shapeless_compile_keeps_the_row_cap():
+    """A shapeless compiled graph called with more than 16 rows raises as
+    the call itself does."""
+    _, x, w = _mk(51, 20, 256, 32, 1, mx.bfloat16)
+
+    def route(x, w):
+        return kq.moe_router_matmul_topk(x, w, 4, True)
+
+    f = mx.compile(route, shapeless=True)
+    got, want = f(x[:4], w), route(x[:4], w)
+    mx.eval(got, want)
+    assert _same(got[0], want[0]) and _same(got[1], want[1])
+    with pytest.raises(ValueError):
+        mx.eval(f(x, w))

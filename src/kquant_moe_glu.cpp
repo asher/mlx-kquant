@@ -2267,7 +2267,11 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
 void KQuantMoERouterTopK::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
-  throw std::runtime_error("[mlx_kquant.moe_router_topk] requires Metal.");
+  throw std::runtime_error(
+      std::string(
+          matmul_ ? "[mlx_kquant.moe_router_matmul_topk]"
+                  : "[mlx_kquant.moe_router_topk]") +
+      " requires Metal.");
 }
 
 #endif
@@ -2404,7 +2408,10 @@ void KQuantMoERouterTopK::eval_cpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
   throw std::runtime_error(
-      "[mlx_kquant.moe_router_topk] has no CPU implementation.");
+      std::string(
+          matmul_ ? "[mlx_kquant.moe_router_matmul_topk]"
+                  : "[mlx_kquant.moe_router_topk]") +
+      " has no CPU implementation.");
 }
 
 bool KQuantMoERouterTopK::is_equivalent(const mx::Primitive& other) const {
@@ -2417,6 +2424,11 @@ bool KQuantMoERouterTopK::is_equivalent(const mx::Primitive& other) const {
 std::vector<mx::Shape> KQuantMoERouterTopK::output_shapes(
     const std::vector<mx::array>& inputs) {
   int T = inputs[0].shape(0);
+  // A shapeless compiled graph comes here without the op's checks.
+  if (matmul_ && (T < 1 || T > 16)) {
+    throw std::invalid_argument(
+        "[mlx_kquant.moe_router_matmul_topk] x must have 1..16 rows.");
+  }
   return {{T, top_k_}, {T, top_k_ + (shared_ ? 1 : 0)}};
 }
 
