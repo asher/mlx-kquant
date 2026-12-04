@@ -478,7 +478,7 @@ def scale(shape):
 
 inds = np.stack([rng.permutation(E)[:R] for _ in range(T)])
 inds = mx.array(inds.astype(np.uint32))
-res = {}
+res, res_ns = {}, {}
 for codec, shared, scaled in CASES:
     dw = wire((E,), K, N, codec)
     sdws = {st: wire((), K, N, st) for st in shared}
@@ -489,7 +489,7 @@ for codec, shared, scaled in CASES:
         h = mx.array(h).astype(dt)
         sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R + 1)).astype(np.float32))
         tag = f"{codec}/{dname}"
-        res[f"{tag}/mix_ns"] = kq.gather_qmv_mix_ns_kq(
+        res_ns[f"{tag}/mix_ns"] = kq.gather_qmv_mix_ns_kq(
             h[:, :R], dw, codec, inds, sc[:, :R], **kw)
         for st, sdw in sdws.items():
             skw = dict(kw)
@@ -497,7 +497,12 @@ for codec, shared, scaled in CASES:
                 skw["shexp_scale"] = scale((1,))
             res[f"{tag}/mix_{st}"] = kq.gather_qmv_mix_kq(
                 h, dw, sdw, codec, inds, sc, shexp_kquant_type=st, **skw)
+# The ns down shares its kernel with the mix whose shared codec is the
+# expert codec, and the log names a kernel once: the ns ops run first.
+mx.eval(res_ns)
+print("[four] ns done", file=sys.stderr, flush=True)
 mx.eval(res)
+res.update(res_ns)
 np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
 """
 # (expert codec, shared-expert codecs of its mix, output scales): a qf
@@ -521,8 +526,12 @@ def _four(tmp_path, env):
         env={**cenv, "KQ_MOE_NX_LOG": "1", **env},
     )
     assert r.returncode == 0, r.stderr[-4000:]
-    names = {ln.split()[1] for ln in r.stderr.splitlines() if ln[:9] == "[kq_moe] "}
-    return np.load(out), names
+    lines = r.stderr.splitlines()
+    assert "[four] ns done" in lines, r.stderr[-4000:]
+    cut = lines.index("[four] ns done")
+    names = {ln.split()[1] for ln in lines if ln[:9] == "[kq_moe] "}
+    ns_names = {ln.split()[1] for ln in lines[:cut] if ln[:9] == "[kq_moe] "}
+    return np.load(out), names, ns_names
 
 
 @pytest.mark.skipif(not NAX, reason="the 4-row grouped down is a NAX GPU default")
@@ -532,10 +541,12 @@ def test_group_mix_four_rows_default_keeps_the_route_bits(tmp_path):
     with each shared codec: a codec on the qf kernels keeps its bits, an
     output-scale codec with scales on the experts and the shared expert
     too, and an Ext codec matches within one output step."""
-    got, names = _four(tmp_path, {})
-    ref, ref_names = _four(tmp_path, {"KQ_MOE_GROUP_MIX_M": "none"})
+    got, names, ns_names = _four(tmp_path, {})
+    ref, ref_names, _ = _four(tmp_path, {"KQ_MOE_GROUP_MIX_M": "none"})
     assert not [n for n in ref_names if "_gather_qmv_mix_grp" in n], ref_names
     for codec, shared, _ in FOUR_CASES:
+        want = f"{_stem(codec, codec)}_gather_qmv_mix_grp"
+        assert [n for n in ns_names if n.startswith(want)], (want, sorted(ns_names))
         for sx in shared:
             want = f"{_stem(codec, sx)}_gather_qmv_mix_grp"
             assert [n for n in names if n.startswith(want)], (want, sorted(names))
