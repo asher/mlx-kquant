@@ -13,7 +13,9 @@
 // simd_sum, its simdgroups taking the runs in turn. The row goes between
 // threadgroups through a coherent(device) pointer and fences at device
 // scope, the pattern of kq_hc_front_expand_collapse (kq_hc_glue.h). The
-// counter is zero on entry (the host clears a fresh one per dispatch).
+// counter is zero on entry and the last threadgroup to arrive returns it
+// to zero, so a held counter serves the next dispatch that binds it after
+// a barrier.
 // With norm_only set, threadgroup tid.y norms row tid.y of y, in place
 // (the host ran quantized_matmul's own route into y).
 // Needs N % rps == 0, K % 256 == 0 and N <= 4096.
@@ -111,6 +113,9 @@ METAL_FUNC bool kq_q8_0_qmv_splitk_arrive(
     if (last != 0u) {
       atomic_thread_fence(
           mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      // Every threadgroup has arrived and none reads the counter again:
+      // it goes back to zero for the next dispatch that binds it.
+      atomic_store_explicit(arrive, 0u, memory_order_relaxed);
     }
     last_flag[0] = last;
   }
@@ -367,6 +372,7 @@ kq_q8_0_qmv_splitk_norm_pair(
     if (last != 0u) {
       atomic_thread_fence(
           mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      atomic_store_explicit(arrive, 0u, memory_order_relaxed);
     }
     last_flag[0] = last;
   }

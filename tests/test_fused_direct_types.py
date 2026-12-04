@@ -672,9 +672,10 @@ def test_row_keep_cut_rows(name, lever_cache):
 
 # The q8_0 matmuls with an RMSNorm after them, at the shapes an absorbed
 # MLA serves: the one-row pair (q_a and kv_a) and the four-row epilogue on
-# q_a (N 1024, K 3072). Each call counts its threadgroups in a new zeroed
-# counter, so replays queued together and replays in a bound session each
-# need their own.
+# q_a (N 1024, K 3072). Each call counts its threadgroups in a counter that
+# its last threadgroup returns to zero, so a replay holds one counter and
+# replays queued together, in a bound session or in one binding committed
+# again must each find it at zero.
 
 NORM_K = 3072
 NORM_NO_SCALES = mx.zeros((1,), mx.uint8)
@@ -741,30 +742,70 @@ def test_quantized_matmul_rms_norm(M, lever_cache):
     handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
     ses = kq.bound_session()
     try:
-        for seed in (1, 2):
-            mx.eval(kq.fused_call(handle, inputs_of(seed)))
-        assert kq.fused_direct_info(handle)["state"] == "replay"
-        # The counter binds as a new zeroed buffer of each call.
+        _learn_norm(handle, inputs_of)
+        # The counter binds as a counter of the pool, held for good.
         calls = kq.fused_direct_calls(handle)
-        assert any(c.endswith(" zeroed") for c in calls), calls
-        # Replays queued in one command buffer, then in a bound session.
+        assert any(c.endswith(" counter") for c in calls), calls
+        # Replays queued in one command buffer, and over two in flight.
         seeds = range(10, 16)
         got = [kq.fused_call(handle, inputs_of(s)) for s in seeds]
+        mx.async_eval(got[:3])
         mx.eval(got)
-        for s, outs in zip(seeds, got, strict=True):
-            for a, b in zip(outs, build(*inputs_of(s)), strict=True):
-                assert _same(a, b), s
-        seeds = range(20, 24)
-        got = [kq.bound_call(ses, handle, inputs_of(s)) for s in seeds]
+        _same_as_plain(build, inputs_of, seeds, got)
+        # Bound calls in one session, over two command buffers.
+        seeds = range(20, 26)
+        got = []
+        for s in seeds:
+            got.append(kq.bound_call(ses, handle, inputs_of(s)))
+            if s == 22:
+                assert kq.bound_commit(ses)
         assert all(isinstance(g, list) for g in got), got
         assert kq.bound_commit(ses)
         kq.bound_wait(ses)
-        for s, outs in zip(seeds, got, strict=True):
-            for a, b in zip(outs, build(*inputs_of(s)), strict=True):
-                assert _same(a, b), s
-        # A binding encodes the same buffers every time.
-        with pytest.raises(RuntimeError, match="zeroes per"):
-            kq.fused_bind(handle, ins)
+        _same_as_plain(build, inputs_of, seeds, got)
     finally:
         kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+def _learn_norm(handle, inputs_of):
+    for seed in (1, 2):
+        mx.eval(kq.fused_call(handle, inputs_of(seed)))
+    assert kq.fused_direct_info(handle)["state"] == "replay"
+
+
+def _same_as_plain(build, inputs_of, seeds, got):
+    for s, outs in zip(seeds, got, strict=True):
+        for a, b in zip(outs, build(*inputs_of(s)), strict=True):
+            assert _same(a, b), s
+
+
+@pytest.mark.parametrize("M", [1, 4])
+def test_quantized_matmul_rms_norm_binds(M, lever_cache):
+    # Two bindings of one record, each with its own counter, committed
+    # again and again, one of them twice in a command buffer.
+    if M > 1 and not NAX:
+        pytest.skip("the row-class epilogue is a NAX GPU route")
+    build, inputs_of, _, _ = _norm_case(M)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    binds = []
+    try:
+        _learn_norm(handle, inputs_of)
+        seeds = (30, 31)
+        xs = [inputs_of(s) for s in seeds]
+        mx.synchronize()
+        for x in xs:
+            binds.append(kq.fused_bind(handle, x))
+        for order in ([0, 1], [1, 0, 1], [0, 0, 1], [1]):
+            mx.synchronize()
+            assert kq.fused_commit_detached([binds[i][0] for i in order]) == [
+                True
+            ] * len(order)
+            for (_, outs), x in zip(binds, xs, strict=True):
+                for a, b in zip(outs, build(*x), strict=True):
+                    assert _same(a, b), order
+    finally:
+        for b, _ in binds:
+            kq.fused_unbind(b)
         kq.fuse_release(handle)

@@ -11,8 +11,8 @@
 // place, each as mlx's rms_single_row norms a row. The rows go between
 // threadgroups as in kq_qmv_norm.h: coherent 16-bit cells (raw bits, see
 // kq_hc_glue.h on coherent bfloat vectors), seq_cst fences at device
-// scope, and a counter that is zero on entry (the host clears a fresh one
-// per dispatch).
+// scope, and a counter that is zero on entry, which the last threadgroup
+// to arrive returns to zero.
 #pragma once
 
 #include <metal_atomic>
@@ -61,6 +61,9 @@ METAL_FUNC bool kq_rms_arrive(
     if (last != 0u) {
       atomic_thread_fence(
           mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      // Every threadgroup has arrived and none reads the counter again:
+      // it goes back to zero for the next dispatch that binds it.
+      atomic_store_explicit(arrive, 0u, memory_order_relaxed);
     }
     flag[0] = last;
   }
