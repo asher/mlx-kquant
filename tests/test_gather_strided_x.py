@@ -122,8 +122,9 @@ def test_several_rows_a_head_are_copied():
 
 
 def test_misaligned_view_is_copied():
-    # Heads 2 elements apart in bfloat16 are 4 bytes apart: under the
-    # 16-byte binding, so the gather reads an aligned copy, same output.
+    # A view that starts 2 bfloat16 elements (4 bytes) into its buffer, with
+    # heads 32 elements apart: its start is under the 16-byte binding, so
+    # the gather reads an aligned copy, same output.
     b, h, k = 1, 4, 32
     w = _experts(h, 16, k, "q8_0")
     rng = np.random.default_rng(5)
@@ -131,6 +132,65 @@ def test_misaligned_view_is_copied():
     q = q.astype(mx.bfloat16)
     mx.eval(q)
     x = q[..., 2:].reshape(b, 1, h, k).transpose(0, 2, 1, 3)
-    got = _gather(x, w, h, b, "q8_0")
-    ref = _gather(mx.contiguous(x), w, h, b, "q8_0")
+    idx = _indices(h, b)
+    got = _gather(x, w, h, b, "q8_0", idx)
+    ref = _gather(mx.contiguous(x), w, h, b, "q8_0", idx)
+    assert mx.array_equal(got, ref).item()
+    if GPU:
+        names = _launches(lambda: _gather(x, w, h, b, "q8_0", idx))
+        # The densify copy of x, then the gather.
+        assert len(names) == 2 and "densify" in names[0], names
+        assert "gather" in names[1], names
+
+
+@pytest.mark.skipif(not GPU, reason="Metal kernel trace")
+@pytest.mark.parametrize("kind,nope", [("q8_0", 2048), ("q6_k", 1024)])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_split_k_view_equals_its_copy(kind, nope, dtype):
+    # From K 2048 on q8_0 and 1024 on q6_k, one row a head takes the split-K
+    # gather, which reads the per-head view in place.
+    b, h = 1, 8
+    w = _experts(h, 512, nope, kind)
+    x = _q_nope(b, h, 1, dtype, seed=7, head=nope + 64, nope=nope)
+    idx = _indices(h, b)
+    names = _launches(lambda: _gather(x, w, h, b, kind, idx))
+    assert len(names) == 1 and "gather_qmv_splitk" in names[0], names
+    got = _gather(x, w, h, b, kind, idx)
+    ref = _gather(mx.contiguous(x), w, h, b, kind, idx)
+    mx.eval(got, ref)
+    assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.skipif(not GPU, reason="Metal kernel trace")
+@pytest.mark.parametrize("leaf,kind,K", [("tiled", "q8_0", 224), ("nax", "q4_k", 256)])
+def test_dense_rows_with_a_batch_stride_equal_their_copy(leaf, kind, K):
+    # x = big[:, :40, :]: dense rows, a batch stride of 48 rows. Past the
+    # mat-vec row limit an expert gather takes the tiled gather_qmm (a K
+    # off the NAX kernel's step of 64) or the NAX gather_qmm, each reading
+    # the view in place.
+    if leaf == "nax" and not kq.nax_available():
+        pytest.skip("NAX GPU route")
+    B, E, M, N, dtype = 3, 4, 40, 64, mx.bfloat16
+    w = _experts(E, N, K, kind)
+    rng = np.random.default_rng(11)
+    big = mx.array((rng.standard_normal((B, 48, K)) * 0.5).astype(np.float32))
+    big = big.astype(dtype)
+    mx.eval(big)
+    x = big[:, :M, :]
+    lhs = mx.arange(B, dtype=mx.uint32)
+    rhs = mx.array([2, 0, 3], dtype=mx.uint32)
+    scales = mx.zeros((1,), dtype=mx.uint8)
+    mx.eval(lhs, rhs, scales)
+
+    def run(xx):
+        return kq.gather_qmm(
+            xx, w, scales, kind, lhs_indices=lhs, rhs_indices=rhs, transpose=True
+        )
+
+    names = _launches(lambda: run(x))
+    assert len(names) == 1 and "gather_qmm" in names[0], names
+    assert ("nax" in names[0]) == (leaf == "nax"), names
+    got, ref = run(x), run(mx.contiguous(x))
+    mx.eval(got, ref)
+    assert got.shape == (B, M, N)
     assert mx.array_equal(got, ref).item()
