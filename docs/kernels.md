@@ -1596,9 +1596,9 @@ to 6 times the plain kernel's time there and 1.3 to 2.3 times with each row on i
 (concurrent requests); that of `q4_0`, `q4_1`, `q5_0` and `q5_1` took 1.2 to 2.6 times and 1.0 to
 1.3.
 
-From 7 rows, where the grouped GLU runs, the shared expert's dense route stands down: the grouped
-kernels read the shared expert once per eight rows. A call that keeps its plain kernels keeps the
-route. A score-mixed down with a shared expert wider than one slot has no qf kernel: where the
+From 7 rows, where a gather's grouped kernel runs, the shared expert's dense route stands down for
+that gather: the grouped kernels read the shared expert once per eight rows. A call that keeps its
+plain kernels keeps the route. A score-mixed down with a shared expert wider than one slot has no qf kernel: where the
 grouped Ext down takes it, the shared slots run there from 7 rows.
 
 From 8 rows on GPUs with the tensor-op units, `gather_qmv_mix_kq` and `gather_qmv_mix_ns_kq` sort
@@ -1616,7 +1616,8 @@ tied, so the tiles start at 8.
   at every width (and the dense route of the shared expert from 4 rows). Unset, they run on GPUs
   with the tensor-op units. Read live once set.
 - `KQ_MOE_GROUP_MIN_T`, `KQ_MOE_GROUP_MIX_MIN_T` - the fewest rows of the grouped GLU and of the
-  grouped score-mixed down (default `5` each, at least `2`). Read per call.
+  grouped score-mixed down (default `5` each, at least `2`). Read per call, and for the shared
+  expert's route when the call is built.
 - `KQ_MOE_GROUP_QF` - the grouped form of the qf codecs. Unset, `iq4_xs` and `iq4_nl` run the
   grouped qf loops and the other qf codecs keep their plain kernels. `1` puts every qf codec on the
   grouped qf loops and `0` on the grouped Ext loops. Read per call, and for the shared expert's
