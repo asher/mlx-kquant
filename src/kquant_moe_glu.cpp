@@ -169,10 +169,12 @@ constexpr int KQ_DD_MAX_T = 8;
 // expert once per eight (row, slot) pairs that route to it, where the pair
 // kernels read it once per two. Each kernel finds its pairs' runs from the
 // indices, so no table goes ahead of it. Every codec and shared-expert codec of
-// the fused gathers has them (kq_moe_group_form). KQ_MOE_GROUP_MIN_T and
-// KQ_MOE_GROUP_MIX_MIN_T set the fewest rows of the grouped GLU and of the
-// grouped score-mixed down (read per call); the down also takes the rows
-// KQ_MOE_GROUP_MIX_M names (kq_moe_group_mix_row). On M5 Max the grouped forms
+// the fused gathers has them; a qf codec whose grouped loops lose to its
+// plain kernels keeps the plain ones (kq_moe_group_form).
+// KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T set the fewest rows of the
+// grouped GLU and of the grouped score-mixed down (read per call); the down
+// also takes the rows KQ_MOE_GROUP_MIX_M names (kq_moe_group_mix_row). On M5
+// Max the grouped forms
 // lose at 3 rows, tie at 4 and win from 5 (Qwen3.8-Flash-Next verify
 // forward). They are on by default on GPUs with the tensor-op units, the
 // GPUs they were timed on; KQ_MOE_GROUP=1 turns them on elsewhere and 0 off
@@ -1038,16 +1040,32 @@ inline bool kq_qf_shexp_ok(const std::string& t, const std::string& st, int K) {
 // st ("" for a call with no shared expert). qf_shape says the plain call
 // could take the qf kernels (a score-mixed down with other than one shared
 // slot cannot).
-//   KQ_GRP_QF: the plain call takes the qf kernels. The grouped qf kernels
-//     run the same loop over four rows a pass, so a row keeps the bits of the
-//     plain qf kernels at every call width.
-//   KQ_GRP_NONE: the half-dot kernels (KQ_MOE_HALF) have no grouped form.
+//   KQ_GRP_QF: the plain call takes the qf kernels and the codec's grouped
+//     qf loops pay (kq_qf_grp). They run the same loop over four rows a
+//     pass, so a row keeps the bits of the plain qf kernels at every call
+//     width.
+//   KQ_GRP_NONE: no grouped form. The half-dot kernels (KQ_MOE_HALF) have
+//     none, and the other qf codecs keep their plain qf kernels, with the
+//     same bits.
 //   KQ_GRP_EXT: every other call, on the grouped Ext loops.
 // KQ_MOE_GROUP_QF=0 puts every qf codec on the grouped Ext loops, whose
-// rows differ from a one-row call by rounding (read per call).
+// rows differ from a one-row call by rounding, and 1 puts every qf codec on
+// the grouped qf loops (read per call).
 constexpr int KQ_GRP_NONE = 0;
 constexpr int KQ_GRP_EXT = 1;
 constexpr int KQ_GRP_QF = 2;
+
+// qf codecs whose grouped qf loops beat their plain qf kernels at 5 to 16
+// rows. On M5 Max the grouped GLU of iq4_xs took 0.63 to 0.78 of the plain
+// kernel's time and that of iq4_nl 0.86 to 0.98 when rows share experts (a
+// verify block), at 2048 and 2560 columns. The k-quants took 3 to 6 times
+// the plain kernel's time there and 1.3 to 2.3 times with rows on their
+// own experts (concurrent decode); q4_0, q4_1, q5_0 and q5_1 took 1.2 to
+// 2.6 times and 1.0 to 1.3.
+inline bool kq_qf_grp(const std::string& t) {
+  return t == "iq4_xs" || t == "iq4_nl";
+}
+
 inline int kq_moe_group_form(
     const std::string& t,
     const std::string& st,
@@ -1059,8 +1077,15 @@ inline int kq_moe_group_form(
   }
   const bool qf = qf_shape && kq_moe_qf(t, N, K) &&
       (st.empty() || kq_qf_shexp_ok(t, st, K));
-  if (!qf || kq_env_lever_from("KQ_MOE_GROUP_QF", 1, 0) == 0) {
+  if (!qf) {
     return KQ_GRP_EXT;
+  }
+  const int lever = kq_env_lever_from("KQ_MOE_GROUP_QF", -1, 0);
+  if (lever == 0) {
+    return KQ_GRP_EXT;
+  }
+  if (lever < 0 && !kq_qf_grp(t)) {
+    return KQ_GRP_NONE;
   }
   return KQ_GRP_QF;
 }
@@ -1090,17 +1115,22 @@ inline bool kq_moe_shexp_dense_forced() {
 // kernels read the shared expert once per eight rows (once per row on the
 // qf loops), and from 7 rows the route's three dispatches cost more than
 // they save beside them (Qwen3.8-Flash-Next verify forward on M5 Max), so
-// the route stands down there unless KQ_MOE_SHEXP_DENSE is set.
+// the route stands down there unless KQ_MOE_SHEXP_DENSE is set. A
+// score-mixed down (mix) asks about its own grouped kernel: its floor and
+// form levers, and the qf_shape of its call (kq_moe_group_form).
 inline bool kq_moe_shexp_dense(
     int T,
     const std::string& t,
     const std::string& st,
     int N,
-    int K) {
+    int K,
+    bool mix = false,
+    bool qf_shape = true) {
   const char* e = kq_getenv("KQ_MOE_SHEXP_DENSE");
   if ((e == nullptr || e[0] == '\0') && T >= KQ_GRP_DENSE_OFF_MIN_T &&
-      !kq_moe_c64_grp_off(t) && kq_moe_group_glu(T) &&
-      kq_moe_group_form(t, st, N, K) != KQ_GRP_NONE) {
+      !kq_moe_c64_grp_off(t) &&
+      (mix ? kq_moe_group_mix(T) : kq_moe_group_glu(T)) &&
+      kq_moe_group_form(t, st, N, K, qf_shape) != KQ_GRP_NONE) {
     return false;
   }
   return kq_moe_shexp_dense(T);
@@ -2425,11 +2455,24 @@ void KQuantMoERouterTopK::eval_gpu(
   auto& d = mx::metal::device(s.device);
   auto& indices = outputs[0];
   auto& scores = outputs[1];
-  // The kernel reads logits as dense rows: a view with other strides is
-  // copied first.
-  const mx::array logits = kq_row_major_gpu(inputs[0], s);
   indices.set_data(mx::allocator::malloc(indices.nbytes()));
   scores.set_data(mx::allocator::malloc(scores.nbytes()));
+  // The kernel reads logits as dense rows: a view with other strides is
+  // copied first. With matmul the skinny matmul kernels write them.
+  const mx::array logits = [&] {
+    if (!matmul_) {
+      return kq_row_major_gpu(inputs[0], s);
+    }
+    const mx::array x =
+        kq_x_aligned_gpu(inputs[0], s, "moe_router_matmul_topk x");
+    const mx::array w =
+        kq_x_aligned_gpu(inputs[1], s, "moe_router_matmul_topk weight");
+    mx::array l({x.shape(0), w.shape(0)}, mx::float32, nullptr, {});
+    l.set_data(mx::allocator::malloc(l.nbytes()));
+    kq_skinny_mv_gpu(d, s, x, w, l);
+    mx::metal::get_command_encoder(s).add_temporary(l);
+    return l;
+  }();
 
   int SHARED = shared_ ? 1 : 0;
   int HAS_PES = has_pes_ ? 1 : 0;
@@ -2441,8 +2484,9 @@ void KQuantMoERouterTopK::eval_gpu(
   int R = top_k_;
   int NORM = norm_ ? 1 : 0;
   // pes/bias must be bound buffers even when unused; logits stands in.
-  const auto& pes = has_pes_ ? inputs[1] : logits;
-  const auto& bias = has_bias_ ? inputs[1 + (has_pes_ ? 1 : 0)] : logits;
+  const int first = matmul_ ? 2 : 1;
+  const auto& pes = has_pes_ ? inputs[first] : logits;
+  const auto& bias = has_bias_ ? inputs[first + (has_pes_ ? 1 : 0)] : logits;
 
   std::string kname = "kq_moe_router_topk_" + kq_type_string(logits.dtype());
   auto kernel = kq_get_kernel(d, kname);
@@ -2521,7 +2565,11 @@ void KQuantGatherQMVMixNSKQ::eval_gpu(
 void KQuantMoERouterTopK::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
-  throw std::runtime_error("[mlx_kquant.moe_router_topk] requires Metal.");
+  throw std::runtime_error(
+      std::string(
+          matmul_ ? "[mlx_kquant.moe_router_matmul_topk]"
+                  : "[mlx_kquant.moe_router_topk]") +
+      " requires Metal.");
 }
 
 #endif
@@ -2658,19 +2706,27 @@ void KQuantMoERouterTopK::eval_cpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
   throw std::runtime_error(
-      "[mlx_kquant.moe_router_topk] has no CPU implementation.");
+      std::string(
+          matmul_ ? "[mlx_kquant.moe_router_matmul_topk]"
+                  : "[mlx_kquant.moe_router_topk]") +
+      " has no CPU implementation.");
 }
 
 bool KQuantMoERouterTopK::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantMoERouterTopK&>(other);
   return top_k_ == o.top_k_ && norm_ == o.norm_ && shared_ == o.shared_ &&
       has_pes_ == o.has_pes_ && has_bias_ == o.has_bias_ &&
-      scoring_ == o.scoring_ && scale_ == o.scale_;
+      scoring_ == o.scoring_ && scale_ == o.scale_ && matmul_ == o.matmul_;
 }
 
 std::vector<mx::Shape> KQuantMoERouterTopK::output_shapes(
     const std::vector<mx::array>& inputs) {
   int T = inputs[0].shape(0);
+  // A shapeless compiled graph comes here without the op's checks.
+  if (matmul_ && (T < 1 || T > 16)) {
+    throw std::invalid_argument(
+        "[mlx_kquant.moe_router_matmul_topk] x must have 1..16 rows.");
+  }
   return {{T, top_k_}, {T, top_k_ + (shared_ ? 1 : 0)}};
 }
 
@@ -3756,8 +3812,10 @@ mx::array gather_qmv_mix_kq(
       "out_scale");
   // The tiled down runs the shared slots as tiles of its own, unless
   // KQ_MOE_SHEXP_DENSE asks for the route.
-  const bool dense = (ns == 1 || scores.shape(1) == S - ns) &&
-      kq_moe_shexp_dense(T, kquant_type, shexp_type, w.shape(1), x.shape(-1)) &&
+  const bool dense =
+      (ns == 1 || scores.shape(1) == S - ns) &&
+      kq_moe_shexp_dense(
+          T, kquant_type, shexp_type, w.shape(1), x.shape(-1), true, ns == 1) &&
       (kq_moe_shexp_dense_forced() ||
        !kq_moe_tile_mix(
            T,
@@ -3887,8 +3945,14 @@ mx::array gather_qmv_mix_ns_kq(
       std::move(op_inputs));
 }
 
-std::vector<mx::array> moe_router_topk(
-    mx::array logits,
+namespace {
+
+// moe_router_topk and moe_router_matmul_topk: a is the logits, or x when
+// weight is given.
+std::vector<mx::array> router_topk_op(
+    const char* op,
+    mx::array a,
+    const mx::array* weight,
     int top_k,
     bool norm_topk_prob,
     bool shared_gate,
@@ -3896,9 +3960,7 @@ std::vector<mx::array> moe_router_topk(
     const std::optional<mx::array>& bias,
     const std::string& scoring,
     float scale,
-    mx::StreamOrDevice s_) {
-  auto s = mx::to_stream(s_);
-  const char* op = "[mlx_kquant.moe_router_topk]";
+    mx::Stream s) {
   const int shared = shared_gate ? 1 : 0;
   int scoring_i;
   if (scoring == "softmax") {
@@ -3915,16 +3977,38 @@ std::vector<mx::array> moe_router_topk(
     throw std::invalid_argument(
         std::string(op) + " sqrtsoftplus requires norm_topk_prob.");
   }
-  if (logits.ndim() != 2) {
-    throw std::invalid_argument(
-        std::string(op) + " logits must be 2-D [T, E + shared_gate].");
+  auto dt = a.dtype();
+  const bool half_or_f32 =
+      dt == mx::float32 || dt == mx::float16 || dt == mx::bfloat16;
+  int cols;
+  if (weight != nullptr) {
+    if (a.ndim() != 2 || !half_or_f32) {
+      throw std::invalid_argument(
+          std::string(op) + " x must be 2-D [T, D] float32/float16/bfloat16.");
+    }
+    if (a.shape(0) < 1 || a.shape(0) > 16 || a.shape(1) % 4 != 0) {
+      throw std::invalid_argument(
+          std::string(op) + " x must have 1..16 rows and D a multiple of 4.");
+    }
+    if (weight->ndim() != 2 || weight->dtype() != mx::float32 ||
+        weight->shape(1) != a.shape(1)) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " weight must be float32 [E + shared_gate, D] with x's D.");
+    }
+    cols = weight->shape(0);
+  } else {
+    if (a.ndim() != 2) {
+      throw std::invalid_argument(
+          std::string(op) + " logits must be 2-D [T, E + shared_gate].");
+    }
+    if (!half_or_f32) {
+      throw std::invalid_argument(
+          std::string(op) + " logits must be float32/float16/bfloat16.");
+    }
+    cols = a.shape(1);
   }
-  auto dt = logits.dtype();
-  if (dt != mx::float32 && dt != mx::float16 && dt != mx::bfloat16) {
-    throw std::invalid_argument(
-        std::string(op) + " logits must be float32/float16/bfloat16.");
-  }
-  int E = logits.shape(1) - shared;
+  int E = cols - shared;
   if (top_k < 1 || top_k > 16 || top_k > E) {
     throw std::invalid_argument(
         std::string(op) + " top_k must be in [1, min(E, 16)].");
@@ -3933,9 +4017,12 @@ std::vector<mx::array> moe_router_topk(
     throw std::invalid_argument(std::string(op) + " requires E <= 1024.");
   }
 
-  auto l_c = moe_dense_x(logits, s);
-  int T = l_c.shape(0);
-  std::vector<mx::array> inputs = {std::move(l_c)};
+  auto a_c = moe_dense_x(a, s);
+  int T = a_c.shape(0);
+  std::vector<mx::array> inputs = {std::move(a_c)};
+  if (weight != nullptr) {
+    inputs.push_back(kq_row_major_weight(*weight, s));
+  }
   if (per_expert_scale.has_value()) {
     const auto& pes = *per_expert_scale;
     if (pes.ndim() != 1 || pes.shape(0) != E) {
@@ -3962,8 +4049,60 @@ std::vector<mx::array> moe_router_topk(
           per_expert_scale.has_value(),
           bias.has_value(),
           scoring_i,
-          scale),
+          scale,
+          weight != nullptr),
       std::move(inputs));
+}
+
+} // namespace
+
+std::vector<mx::array> moe_router_topk(
+    mx::array logits,
+    int top_k,
+    bool norm_topk_prob,
+    bool shared_gate,
+    const std::optional<mx::array>& per_expert_scale,
+    const std::optional<mx::array>& bias,
+    const std::string& scoring,
+    float scale,
+    mx::StreamOrDevice s_) {
+  return router_topk_op(
+      "[mlx_kquant.moe_router_topk]",
+      std::move(logits),
+      nullptr,
+      top_k,
+      norm_topk_prob,
+      shared_gate,
+      per_expert_scale,
+      bias,
+      scoring,
+      scale,
+      mx::to_stream(s_));
+}
+
+std::vector<mx::array> moe_router_matmul_topk(
+    mx::array x,
+    mx::array weight,
+    int top_k,
+    bool norm_topk_prob,
+    bool shared_gate,
+    const std::optional<mx::array>& per_expert_scale,
+    const std::optional<mx::array>& bias,
+    const std::string& scoring,
+    float scale,
+    mx::StreamOrDevice s_) {
+  return router_topk_op(
+      "[mlx_kquant.moe_router_matmul_topk]",
+      std::move(x),
+      &weight,
+      top_k,
+      norm_topk_prob,
+      shared_gate,
+      per_expert_scale,
+      bias,
+      scoring,
+      scale,
+      mx::to_stream(s_));
 }
 
 // ---------------------------------------------------------------------------

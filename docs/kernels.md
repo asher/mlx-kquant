@@ -1474,6 +1474,10 @@ load feeds both projections.
   the bound fill the remaining slots by expert id, so ties and all-NaN rows cost no more. A list
   longer than 128, as when one simdgroup's experts all score far under the rest, is bounded again
   the same way over its own entries before the ranking.
+- **`moe_router_matmul_topk`** - the same router on `x @ weight.T`, with the logits computed inside
+  the op by the `skinny_matmul` kernels: two dispatches and no logits array for up to 16 rows of
+  float32, float16 or bfloat16 activations against a float32 router weight. Its outputs are those of
+  `moe_router_topk(skinny_matmul(x, weight))`.
 
 The GLU activation is selected per model: plain SwiGLU/GELU, the clamped `silu_limit`
 (`silu(min(g, limit)) * clip(u, -limit, limit)`) that DeepSeek-V4's `LimitedSwiGLU` needs, or
@@ -1658,7 +1662,9 @@ for bit the same. The form is a function constant with no default, which only th
 inline this decode declare. The host reads that from each library function once and specializes
 those kernels alone, so the lever changes no other pipeline. Code that vendors the kernel headers
 and builds its own pipelines must give function constant 370 a value for every function that
-declares it: true for the word form, false for the per-byte loop.
+declares it: true for the word form, false for the per-byte loop. The hc epilogue kernels declare
+function constant 392 with a default: such code builds their pipelines with constant values, which
+may leave 392 out for the float32 mixed row.
 
 On M5 Max at 0.87-1.27 GHz, back to back over 24 rounds, the word form took less time than the
 per-byte loop on every path, by these medians:
@@ -1774,11 +1780,24 @@ goes ahead of it. Every codec and shared-expert codec of the fused gathers has t
 GPU. By default they run on GPUs with the tensor-op units (M5 and later), the GPUs they were timed
 on; `KQ_MOE_GROUP=1` runs them on others. The grouped GLU and the grouped score-mixed down run from
 5 rows: on M5 Max they lost at 3 rows, tied at 4 and won from 5 (the verify forward of a 512-expert
-model). Codecs that run the qf row loops keep the qf loop over four rows a pass, so a row has the
-bits of the one-row qf kernels at every width; the other codecs run the grouped Ext loops, whose
-rows differ from a one-row call by rounding. The half-dot kernels (`KQ_MOE_HALF`) have no grouped
-form. From 7 rows, where the grouped GLU runs, the shared expert's dense route stands down: the
-grouped kernels read the shared expert once per eight rows.
+model). Codecs off the qf row loops run the grouped Ext loops, whose rows differ from a one-row call
+by rounding. The half-dot kernels (`KQ_MOE_HALF`) have no grouped form.
+
+Of the codecs that run the qf row loops, `iq4_xs` and `iq4_nl` take the grouped qf loops, which run
+the qf loop over four rows a pass, so a row has the bits of the one-row qf kernels at every width.
+The other qf codecs (`q2_k`, `q3_k`, `q4_k`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q2_0`, `mxfp4` and
+`nvfp4`) keep the qf kernels they run below 5 rows, with the same bits, in both GLU gathers and,
+below the tiled down's rows, in both score-mixed downs. On M5 Max at 2048 and 2560 columns the
+grouped GLU of `iq4_xs` took 0.63 to 0.78 of the plain kernel's time and that of `iq4_nl` 0.86 to
+0.98 when rows share experts (a verify block). The grouped GLU of `q2_k`, `q3_k` and `q4_k` took 3
+to 6 times the plain kernel's time there and 1.3 to 2.3 times with each row on its own experts
+(concurrent requests); that of `q4_0`, `q4_1`, `q5_0` and `q5_1` took 1.2 to 2.6 times and 1.0 to
+1.3.
+
+From 7 rows, where a gather's grouped kernel runs, the shared expert's dense route stands down for
+that gather: the grouped kernels read the shared expert once per eight rows. A call that keeps its
+plain kernels keeps the route. A score-mixed down with a shared expert wider than one slot has no qf kernel: where the
+grouped Ext down takes it, the shared slots run there from 7 rows.
 
 From 8 rows on GPUs with the tensor-op units, `gather_qmv_mix_kq` and `gather_qmv_mix_ns_kq` sort
 their pairs by expert into tiles of up to eight (`kq_moe_tile.h`): a plan dispatch sorts the pairs
@@ -1795,13 +1814,19 @@ tied, so the tiles start at 8.
   at every width (and the dense route of the shared expert from 4 rows). Unset, they run on GPUs
   with the tensor-op units. Read live once set.
 - `KQ_MOE_GROUP_MIN_T`, `KQ_MOE_GROUP_MIX_MIN_T` - the fewest rows of the grouped GLU and of the
-  grouped score-mixed down (default `5` each, at least `2`). Read per call.
+  grouped score-mixed down (default `5` each, at least `2`). Read per call, and for the shared
+  expert's route when the call is built.
 - `KQ_MOE_GROUP_MIX_M` - row counts under `KQ_MOE_GROUP_MIX_MIN_T` that also take the grouped
   score-mixed down: a comma list of 2 to 16, or `none` (default `4`). Read per call.
-- `KQ_MOE_GROUP_QF=0` puts the qf codecs on the grouped Ext loops. Read per call. A/B lever.
+- `KQ_MOE_GROUP_QF` - the grouped form of the qf codecs. Unset, `iq4_xs` and `iq4_nl` run the
+  grouped qf loops and the other qf codecs keep their plain kernels. `1` puts every qf codec on the
+  grouped qf loops and `0` on the grouped Ext loops. Read per call, and for the shared expert's
+  route when the call is built, so set it before a compiled function is traced. A/B lever.
 - `KQ_MOE_GROUP_MIX_NT` - output tiles a grouped score-mixed down threadgroup takes (default `2`);
   a row's bits do not depend on it. Read per call. Tuning lever.
-- `KQ_MOE_TILE=0` keeps the grouped down where the tiled one would run. Read per call.
+- `KQ_MOE_TILE=0` keeps the grouped down, or the plain qf down of a codec that is not grouped,
+  where the tiled one would run. Read per call, and for the shared expert's route when the call is
+  built, so set it before a compiled function is traced.
 - `KQ_MOE_TILE_MIN_T` - the fewest rows of the tiled down (default `8`, at least `2`). Read per
   call.
 - `KQ_MOE_TILE_COL_ROWS` - the most rows of a tile that keeps its sums in registers (default `2`,
@@ -1904,9 +1929,11 @@ into a packed layout first.
   never read, so a tail buffer may hold spare rows and the result has the bits of one buffer.
   Pages are 32 rows at head dim
   64/128, 16 at 256 (or 4 with `page_rows=4`), 8 at 512; float16 and bfloat16 K/V only.
-  `tail_page=True` attends each query's partial last page, the one holding key `ends - 1`, after
-  its listed pages. `window=n` lets each window of `n` queries walk the union of their pages once,
-  staging a K/V tile once for all of them, with a per-query mask on the scores; past 2 queries the
+  `tail_page=True` attends page `ends // page_rows` of each query after its listed pages: its
+  partial last page. At an `ends` on a page boundary that page holds no key below `ends`, and the
+  full page before it counts only when the list holds it. `window=n` lets each window of `n`
+  queries walk the union of their pages once, staging a K/V tile once for all of them, with a
+  per-query mask on the scores; past 2 queries the
   default picks windows of up to 4. Head dim 512 always walks per query. On M5 and later GPUs the
   windows run on the tensor-op units, from 2 queries up, with up to 128 query rows a window.
   `KQ_PAGED_ROWS_NAX=0` keeps the simdgroup-matrix kernel. `KQ_PAGED_ROWS_WINDOW` replaces the

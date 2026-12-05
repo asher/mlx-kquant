@@ -497,6 +497,16 @@ void kq_log_dispatch(
     const MTL::Size& grid,
     const MTL::Size& group);
 
+// The skinny matmul dispatch (kquant_skinny_mv.cpp): out [..., M, N] =
+// x [..., M, K] @ w [N, K].T with x and w bound as they are, both
+// row-major from a 16-byte boundary, and out allocated by the caller.
+void kq_skinny_mv_gpu(
+    Device& d,
+    const mx::Stream& s,
+    const array& x,
+    const array& w,
+    array& out);
+
 // Function constants 390 (kq_x16.h) and 391 (kq_moe_glu_kq.h). A kernel
 // compiled once for float16 and bfloat16 activations has "kq_x16" in place
 // of the type at the end of its name, and kq_x_bf16 picks the type. A GLU
@@ -606,6 +616,11 @@ bool kq_kquant_word_on();
 // the caller passes none.
 constexpr int kq_fc_out_scale = 380;
 constexpr int kq_out_scale_slot = 30;
+// Function constant 392 (kq_hc_lowrank.h): an hc epilogue of float32
+// streams writes its mixed row in the half dtype. kq_get_kernel gives
+// false to a function that declares the constant when the caller passes
+// none.
+constexpr int kq_fc_hc_mixed_half = 392;
 // The fused MoE ops (kq_moe_glu_kq.h) also bind a GLU's up scale and a
 // shared expert's scales.
 constexpr int kq_up_scale_slot = 29;
@@ -622,12 +637,13 @@ constexpr int kq_shexp_pre_slot = 25;
 bool kq_nax_has_bk128(const std::string& t);
 
 // The library function that serves kname (kq_find_function), and whether
-// it declares the decode constant and the output scale constant. Reads the
-// unspecialized function once.
+// it declares the decode constant, the output scale constant and the hc
+// mixed row constant. Reads the unspecialized function once.
 struct KqFunctionInfo {
   bool exists = false;
   bool word = false;
   bool out_scale = false;
+  bool hc_mixed_half = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -652,6 +668,7 @@ inline KqFunctionInfo kq_function_info(
   };
   info.word = declares("kq_kquant_word");
   info.out_scale = declares("kq_out_scale_fc");
+  info.hc_mixed_half = declares("kq_hc_mixed_half_fc");
   return info;
 }
 
@@ -661,6 +678,7 @@ inline KqFunctionInfo kq_function_info(
 struct KqPipelines {
   bool word = false;
   bool out_scale = false;
+  bool hc_mixed_half = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -723,6 +741,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
   if (ps == nullptr) {
     bool word = false;
     bool out_scale = false;
+    bool hc_mixed_half = false;
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
@@ -744,6 +763,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                      KqPipelines{
                          info.word,
                          info.out_scale,
+                         info.hc_mixed_half,
                          info.fn,
                          info.x_bf16,
                          info.glu_act,
@@ -752,6 +772,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       }
       word = it->second.word;
       out_scale = it->second.out_scale;
+      hc_mixed_half = it->second.hc_mixed_half;
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
@@ -769,6 +790,13 @@ inline MTL::ComputePipelineState* kq_get_kernel(
           })) {
         static const int off = 0;
         fc.emplace_back(&off, MTL::DataType::DataTypeInt, kq_fc_out_scale);
+      }
+      if (hc_mixed_half &&
+          std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_mixed_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_mixed_half);
       }
       static const bool bf16[2] = {false, true};
       static const int acts[3] = {0, 1, 2};

@@ -50,6 +50,9 @@ QF_CODECS = (
     "q2_0",
 )
 PAIR_CODECS = ("q5_0", "q5_1", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4", "q2_0")
+# The qf codecs on the grouped qf loops by default; KQ_MOE_GROUP_QF=1 puts
+# the others on them.
+GRP_CODECS = ("iq4_xs", "iq4_nl")
 UPCASTS = ("q5_k", "q6_k", "q8_0")
 # bf16 output rounding alone puts the f32-reference error near 2e-3, the
 # f16 bound of test_moe_glu, for the Ext and qf kernels alike.
@@ -193,11 +196,17 @@ def test_qf_rows_match_at_every_width(codec, dtype):
     grouped score-mixed downs give the same bits. KQ_MOE_TILE=0 keeps
     the tiled down off: from 8 rows it is the default, and its bits depend
     on the call width (test_moe_tile.py). KQ_MOE_SP=1 runs the slot-parallel
-    mix_ns, which q4_0, q4_1 and nvfp4 skip by default at this K."""
+    mix_ns, which q4_0, q4_1 and nvfp4 skip by default at this K.
+
+    iq4_xs and iq4_nl run the grouped kernels by default, in both arms.
+    The other codecs keep their plain kernels at 5 and 12 rows by default,
+    the loop arm here, and run the grouped ones under KQ_MOE_GROUP_QF=1,
+    the slot-parallel arm."""
     sx = "q5_k" if codec in ("q2_k", "q3_k", "q4_k", "iq4_xs", "q2_0") else "q8_0"
     grp = {"KQ_MOE_GROUP": "1"}
+    forced = {} if codec in GRP_CODECS else {"KQ_MOE_GROUP_QF": "1"}
     sp, names_sp = _rows(
-        codec, sx, dtype, {"KQ_MOE_TILE": "0", "KQ_MOE_SP": "1", **grp}
+        codec, sx, dtype, {"KQ_MOE_TILE": "0", "KQ_MOE_SP": "1", **grp, **forced}
     )
     loop, names_loop = _rows(codec, sx, dtype, {"KQ_MOE_MIX_FORM": "loop", **grp})
     for k in sp:
@@ -210,8 +219,9 @@ def test_qf_rows_match_at_every_width(codec, dtype):
     assert f"{qf}sx_{sx}_gather_qmv_mix_{t}" in names_loop, sorted(names_loop)
     mine = {n for n in names_sp | names_loop if n.startswith(f"kq_{codec}_")}
     assert all("_qf_" in n for n in mine), sorted(mine)
-    # the 5 and 12 row calls run the grouped kernels
-    for names in (names_sp, names_loop):
+    # the 5 and 12 row calls run the grouped kernels, by default on the
+    # codecs that have them as their default
+    for names in (names_sp, names_loop) if codec in GRP_CODECS else (names_sp,):
         assert f"{qf}sx_{codec}_moe_glu_gather_shexp_grp_silu_{t}" in names, sorted(
             names
         )
@@ -219,6 +229,8 @@ def test_qf_rows_match_at_every_width(codec, dtype):
     assert f"{qf}sx_{codec}_gather_qmv_mix_grp_{t}" in names_sp, sorted(names_sp)
     assert f"{qf}sx_{sx}_gather_qmv_mix_grp_{t}" in names_sp, sorted(names_sp)
     assert not [n for n in names_loop if "_mix_grp" in n], sorted(names_loop)
+    if codec not in GRP_CODECS:
+        assert not [n for n in names_loop if "_grp" in n], sorted(names_loop)
 
 
 _STAND_SNIPPET = r"""
@@ -543,21 +555,39 @@ _GROUPED = "sx_q5_0_moe_glu_gather_shexp_grp_silu"
         (1, {}, _PLAIN),
         (2, {}, _PAIR),
         (4, {}, _PAIR),
-        (5, {"KQ_MOE_GROUP": "1"}, _GROUPED),
-        (16, {"KQ_MOE_GROUP": "1"}, _GROUPED),
+        (5, {"KQ_MOE_GROUP": "1"}, _PAIR),
+        (8, {"KQ_MOE_GROUP": "1"}, _PAIR),
+        (9, {"KQ_MOE_GROUP": "1"}, _PLAIN),
+        (16, {"KQ_MOE_GROUP": "1"}, _PLAIN),
+        (5, {"KQ_MOE_GROUP": "1", "KQ_MOE_GROUP_QF": "1"}, _GROUPED),
+        (16, {"KQ_MOE_GROUP": "1", "KQ_MOE_GROUP_QF": "1"}, _GROUPED),
         (17, {}, _PLAIN),
         (8, {"KQ_MOE_GROUP": "0"}, _PAIR),
         (9, {"KQ_MOE_GROUP": "0"}, _PLAIN),
         (4, {"KQ_MOE_DEDUP": "0"}, _PLAIN),
     ],
-    ids=["t1", "t2", "t4", "t5", "t16", "t17", "group_off", "t9", "dedup_off"],
+    ids=[
+        "t1",
+        "t2",
+        "t4",
+        "t5",
+        "t8",
+        "t9",
+        "t16",
+        "t5_grouped",
+        "t16_grouped",
+        "t17",
+        "group_off",
+        "group_off_t9",
+        "dedup_off",
+    ],
 )
 def test_qf_pair_widths(T, env, want):
-    """The pair GLU serves 2 to 4 rows and the grouped GLU 5 to 16 (by
-    default on GPUs with the tensor-op units; KQ_MOE_GROUP=1 here).
-    KQ_MOE_GROUP=0 gives 5 to 8 rows back to the pair GLU and KQ_MOE_DEDUP=0
-    turns that off. Codecs with neither keep the plain qf GLU at every
-    width."""
+    """The pair GLU of q5_0 serves 2 to 8 rows and the plain GLU every
+    other width, with the grouped gathers on (KQ_MOE_GROUP=1) or off:
+    q5_0 keeps its plain kernels where the grouped ones would run.
+    KQ_MOE_GROUP_QF=1 gives 5 to 16 rows to the grouped GLU and
+    KQ_MOE_DEDUP=0 turns the pair GLU off."""
     _, names = _child(_WIDTH_SNIPPET, [str(T)], env)
     glu = {n for n in names if n.startswith("kq_q5_0_qf_")}
     assert glu == {f"kq_q5_0_qf_{want}_float16_t"}, (T, env, glu)

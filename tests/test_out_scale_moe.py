@@ -358,7 +358,9 @@ def _run(T, env):
 # the shared-expert epilogue of the dense route (parts starting kq_moe_).
 # The arms run the Ext kernels unless they set KQ_MOE_QF=1. The grp arms
 # run the grouped kernels of 5 and 8 rows and their sum (KQ_MOE_GROUP=1:
-# by default they run on GPUs with the tensor-op units only).
+# by default they run on GPUs with the tensor-op units only). On the qf
+# kernels nvfp4 keeps its plain forms there by default, the qf8 arm, and
+# runs the grouped qf loops by KQ_MOE_GROUP_QF=1, the qf_grp arms.
 ARMS = {
     "t1": (
         1,
@@ -460,9 +462,20 @@ ARMS = {
             "kq_moe_mix_grp_sum_os_",
         ),
     ),
+    "qf8": (
+        8,
+        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP": "1"},
+        (
+            "_qf_moe_glu_gather_dd_silu",
+            "_qf_sx_nvfp4_moe_glu_gather_shexp_silu",
+            "_qf_sx_q8_0_moe_glu_gather_shexp_",
+            "_qf_sx_q8_0_gather_qmv_mix_",
+            "kq_moe_shexp_glu_pre_silu_",
+        ),
+    ),
     "qf_grp5": (
         5,
-        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP": "1"},
+        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP": "1", "KQ_MOE_GROUP_QF": "1"},
         (
             "_qf_sx_nvfp4_moe_glu_gather_shexp_grp_silu",
             "_qf_sx_q8_0_moe_glu_gather_shexp_grp_silu",
@@ -473,7 +486,7 @@ ARMS = {
     ),
     "qf_grp8": (
         8,
-        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP": "1"},
+        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP": "1", "KQ_MOE_GROUP_QF": "1"},
         (
             "_qf_sx_nvfp4_moe_glu_gather_shexp_grp_silu",
             "_qf_sx_q8_0_moe_glu_gather_shexp_grp_silu",
@@ -508,6 +521,8 @@ def test_scaled_forms(arm):
     # the dense shared-expert route runs from 4 rows by default
     if env.get("KQ_MOE_SHEXP_DENSE") == "0" or T < 4:
         assert not any("shexp_glu_pre" in k for k in res["kernels"]), res["kernels"]
+    if arm == "qf8":
+        assert not any("_grp" in k for k in res["kernels"]), res["kernels"]
 
 
 def test_rejects():
