@@ -313,6 +313,9 @@ All optional; the defaults are right for normal use.
   instead of one grid. Read once per process. A/B lever.
 - `KQ_NAX_BM128_MIN_TPC` - the fewest threadgroups a GPU core the 128-row NAX tile's grid needs
   before `quantized_matmul` takes it (default `3`, `0` no floor). Read once per process. A/B lever.
+- `KQ_NAX_BM32_FILL` - the widest 64-row NAX tile grid, in threadgroups, that `quantized_matmul`
+  runs on 32-row tiles from 129 rows (`0` never). Unset: q8_0 on GPUs past 40 cores, up to half a
+  threadgroup a core. Outputs are bit-identical either way. Read once per process. A/B lever.
 - `KQ_MOE_DEDUP=0` - on Metal, run the fused MoE gathers at verify widths (2 to 8 rows per
   step) as one dispatch per (row, expert) pair instead of the default dedupe kernels, which
   dequantize an expert once per pair of rows that select it (2 to 4 rows for a codec whose

@@ -17,6 +17,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the same bits.
 - The MoE router top-k and the q8_0 expert gathers are faster in a decode step, with the same bits.
   `KQ_SHAPE_FC=0` restores the old kernels.
+- On GPUs past 40 cores, q8_0 `quantized_matmul` with a narrow output at 129 to a few hundred rows
+  runs 10 to 25% faster, with the same bits. `KQ_NAX_BM32_FILL=0` restores the old tile.
 
 ## [0.5.18]
 
