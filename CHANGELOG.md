@@ -7,8 +7,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- `KQ_HC_MIX_FN=2` folds the norm into the `hc_lowrank_mix` front for an up of any codec, one
-  launch fewer a call. Its low bits differ from the three-kernel form, so it is off by default.
+- `KQ_HC_MIX_FN=2` gives `hc_lowrank_mix` with an up of any codec the q8_0 up's faster folded
+  front. Its low bits differ from the default, so it is off by default.
+
+### Changed
+- `hc_lowrank_mix` on float32 streams with a q8_0 down, a float32 inject and an up other than q8_0
+  runs one launch fewer, with the same bits.
 
 ## [0.5.18]
 

@@ -187,6 +187,8 @@ void hclr_norm_gpu(
 // reads save until the grid is wide. A row's bits do not depend on it.
 constexpr int HC_FRONT_RB2_ROWS = 12;
 
+// With gamma and inv, xn holds the streams h: the kernel folds the norm in
+// with the norm kernel's bits and writes inv (function constant 394).
 void hclr_front_gpu(
     mx::metal::Device& d,
     const mx::Stream& s,
@@ -194,7 +196,10 @@ void hclr_front_gpu(
     const mx::array& w_down,
     const mx::array& w_inject,
     mx::array& lo,
-    mx::array& inj) {
+    mx::array& inj,
+    const mx::array* gamma = nullptr,
+    float eps = 0.0f,
+    mx::array* inv = nullptr) {
   int D = xn.shape(-1);
   int rows = int(xn.size() / (int64_t(HC) * D));
   int LR = lo.shape(-1);
@@ -204,10 +209,17 @@ void hclr_front_gpu(
   while (rb > 1 && rb / 2 >= rows) {
     rb /= 2;
   }
-  auto kernel = kq_get_kernel(
-      d,
-      "kq_hc_lowrank_front_r" + std::to_string(rb) + "_" +
-          kq_type_string(xn.dtype()) + "_" + kq_type_string(lo.dtype()));
+  const std::string base = "kq_hc_lowrank_front_r" + std::to_string(rb) + "_" +
+      kq_type_string(xn.dtype()) + "_" + kq_type_string(lo.dtype());
+  MTL::ComputePipelineState* kernel;
+  if (inv == nullptr) {
+    kernel = kq_get_kernel(d, base);
+  } else {
+    static const bool on = true;
+    const mx::metal::MTLFCList fc = {
+        {&on, MTL::DataType::DataTypeBool, kq_fc_hc_front_norm}};
+    kernel = kq_get_kernel(d, base, base + "_nrm", fc);
+  }
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(xn, 0);
@@ -218,6 +230,11 @@ void hclr_front_gpu(
   ce.set_bytes(D, 5);
   ce.set_bytes(LR, 6);
   ce.set_bytes(rows, 7);
+  if (inv != nullptr) {
+    ce.set_input_array(*gamma, 8);
+    ce.set_bytes(eps, 9);
+    ce.set_output_array(*inv, 10);
+  }
   ce.dispatch_threadgroups(
       MTL::Size(LR / 8 + 1, (rows + rb - 1) / rb, 1), MTL::Size(64, 1, 1));
 }
@@ -574,8 +591,8 @@ void KQuantHcLowrankMix::eval_gpu(
   const int rows = int(h.size() / (int64_t(HC) * D));
   // Float32 streams with q8_0 down and a float32 inject fold the norm into
   // the front: two dispatches, no xn. KQ_HC_MIX_FN=0 keeps the three kernels
-  // (the bits of the three ops); 2 folds an up of another codec too, on the
-  // codec epilogue's folded form (other bits).
+  // (the bits of the three ops); 2 folds an up of another codec into this
+  // front too (other bits) in place of the exact fold below.
   const bool up_q8 = up_type_ == "q8_0";
   const int mix_fn = kq_env_lever_from("KQ_HC_MIX_FN", 1, 0);
   if (h.dtype() == mx::float32 && down_type_ == "q8_0" &&
@@ -622,10 +639,25 @@ void KQuantHcLowrankMix::eval_gpu(
     ce.add_temporary(inv);
     return;
   }
-  mx::array xn(h.shape(), h.dtype(), nullptr, {});
-  xn.set_data(mx::allocator::malloc(xn.nbytes()));
   mx::array lo({rows, int(wd.shape(0))}, gamma.dtype(), nullptr, {});
   lo.set_data(mx::allocator::malloc(lo.nbytes()));
+  // An up of another codec on float32 streams: the front folds the norm in
+  // with the norm kernel's bits and the codec epilogue rebuilds xn from inv,
+  // the bits of the three kernels in two dispatches.
+  if (h.dtype() == mx::float32 && down_type_ == "q8_0" &&
+      inject_type_ == "f32" && !up_q8 && mix_fn >= 1 && D % 8 == 0) {
+    mx::array inv({rows, HC}, mx::float32, nullptr, {});
+    inv.set_data(mx::allocator::malloc(inv.nbytes()));
+    hclr_front_gpu(d, s, h, wd, wi, lo, outputs[1], &gamma, eps_, &inv);
+    hclr_epilogue_ext_gpu(
+        d, s, lo, wu, up_type_, h, outputs[0], &inv, &gamma, mixed_half_);
+    auto& ce = mx::metal::get_command_encoder(s);
+    ce.add_temporary(lo);
+    ce.add_temporary(inv);
+    return;
+  }
+  mx::array xn(h.shape(), h.dtype(), nullptr, {});
+  xn.set_data(mx::allocator::malloc(xn.nbytes()));
   hclr_norm_gpu(d, s, h, gamma, xn, eps_);
   if (down_type_ == "q8_0" && inject_type_ == "f32") {
     hclr_front_gpu(d, s, xn, wd, wi, lo, outputs[1]);

@@ -622,13 +622,14 @@ def test_hc_lowrank_mix_codec_refusals():
 
 @pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
 @pytest.mark.parametrize("up", ["bf16", "f16", "q5_0", "q4_0"])
-@pytest.mark.parametrize("R", [1, 2, 8, 16])
+@pytest.mark.parametrize("R", [1, 2, 3, 8, 13, 16])
 def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
     """q8_0 down and a float32 inject with an up of another codec: unset,
-    the three kernels with their bits; KQ_HC_MIX_FN=2 folds the norm into
-    the front (two dispatches, not three) within the bound
-    test_hc_lowrank_mix_folded_norm holds the q8_0 fold to, and a row
-    keeps its bits from 2 rows up."""
+    the front folds the norm in with the three kernels' bits (two
+    dispatches, not three) at every row count, the rows a front
+    threadgroup takes included; KQ_HC_MIX_FN=2 takes the q8_0 up's folded
+    front instead, within the bound test_hc_lowrank_mix_folded_norm holds
+    that fold to, and a row keeps its bits from 2 rows up."""
     h, gamma, ws, _ = _mk_codecs(
         83, R, 2560, 320, mx.float32, mx.bfloat16, "q8_0", "f32", up
     )
@@ -639,10 +640,16 @@ def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
 
     plain = mix()
     mx.eval(plain)
+    assert _dispatches(mix) == 2
+    for r in (0, R - 1):
+        m1, i1 = mix(h[r : r + 1])
+        assert mx.array_equal(m1[0], plain[0][r]), r
+        assert mx.array_equal(i1[0], plain[1][r]), r
     monkeypatch.setenv("KQ_HC_MIX_FN", "0")
     three = mix()
-    assert all(mx.array_equal(a, b) for a, b in zip(plain, three, strict=True))
     assert _dispatches(mix) == 3
+    for a, b in zip(plain, three, strict=True):
+        assert mx.array_equal(a, b)
     monkeypatch.setenv("KQ_HC_MIX_FN", "2")
     folded = mix()
     mx.eval(folded)
@@ -660,6 +667,20 @@ def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
         m1, i1 = mix(h[r : r + n])
         assert mx.array_equal(m1, folded[0][r : r + n]), r
         assert mx.array_equal(i1, folded[1][r : r + n]), r
+
+
+@pytest.mark.parametrize("rb", ["1", "2", "4"])
+def test_hc_lowrank_mix_exact_fold_front_rows(rb, monkeypatch):
+    """The exact folded front at each count of rows a threadgroup takes,
+    against the three kernels, with the last threadgroup's rows partial."""
+    h, gamma, ws, _ = _mk_codecs(
+        89, 7, 2048, 256, mx.float32, mx.bfloat16, "q8_0", "f32", "bf16"
+    )
+    monkeypatch.setenv("KQ_HC_FRONT_RB", rb)
+    got = kq.hc_lowrank_mix(h, gamma, *ws, EPS)
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    want = kq.hc_lowrank_mix(h, gamma, *ws, EPS)
+    assert mx.array_equal(got[0], want[0]) and mx.array_equal(got[1], want[1])
 
 
 # The mixed row in the half dtype (mixed_dtype): every epilogue form.

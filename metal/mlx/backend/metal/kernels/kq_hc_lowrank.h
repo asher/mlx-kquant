@@ -96,6 +96,17 @@ template <typename T, typename H>
   }
 }
 
+// Function constant 394: the front reads the float32 streams h in place of
+// xn. Each threadgroup computes every row's stream factors inv in
+// kq_hc_lowrank_norm's order (thread t of a stream's 256 sums k = t,
+// t + 256, ...; a simd_sum per 32 threads; the 8 partials in order) and
+// rebuilds xn's values as kq_hc_lowrank_norm writes them, so lo and inj
+// keep the bits of the norm and front pair. The (0, y) threadgroup writes
+// inv for the codec epilogue's folded form (function constant 393).
+constant bool kq_hc_front_norm_fc [[function_constant(394)]];
+constant bool kq_hc_front_norm =
+    is_function_constant_defined(kq_hc_front_norm_fc) && kq_hc_front_norm_fc;
+
 // Front: grid (LR / 8 + 1, ceil(R / RB)). Threadgroups x < LR / 8 produce
 // 8 down rows each (2 simdgroups x 4 rows, values_per_thread 8 -- the
 // qmv_fast mapping) for RB rows of xn, decoding each weight once for them;
@@ -111,6 +122,10 @@ template <typename T, typename H, int RB>
     const constant int& D [[buffer(5)]],
     const constant int& LR [[buffer(6)]],
     const constant int& R [[buffer(7)]],
+    const device H* gamma [[buffer(8), function_constant(kq_hc_front_norm)]],
+    const constant float& eps
+    [[buffer(9), function_constant(kq_hc_front_norm)]],
+    device float* inv_out [[buffer(10), function_constant(kq_hc_front_norm)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]) {
   const uint tid = tid3.x;
@@ -123,6 +138,62 @@ template <typename T, typename H, int RB>
 #pragma unroll
   for (int v = 0; v < RB; v++) {
     xr[v] = xn + int64_t(min(r0 + v, R - 1)) * K;
+  }
+  threadgroup float part[RB][KQ_HCLR][8];
+  threadgroup float inv[RB][KQ_HCLR];
+  if (kq_hc_front_norm) {
+    // 64 threads stand in for the norm's 256: thread (sg, lane) runs the
+    // sums of its threads lane + 32 * (sg + 2 * m), m = 0 .. 3, and the
+    // simd_sum of each is over the same 32 lanes.
+    // Loads of 8 steps of the 4 sums go out together; each sum keeps its
+    // step order.
+    for (int v = 0; v < RB; v++) {
+      for (int s = 0; s < KQ_HCLR; s++) {
+        const device T* hs = xr[v] + s * D + int(lane) + 32 * int(sg);
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k0 = 0; k0 < D; k0 += 2048) {
+          float x[4][8];
+#pragma unroll
+          for (int m = 0; m < 4; m++) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+              const int k = k0 + 64 * m + 256 * j;
+              x[m][j] = k + int(lane) + 32 * int(sg) < D ? float(hs[k]) : 0.0f;
+            }
+          }
+#pragma unroll
+          for (int m = 0; m < 4; m++) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+              if (k0 + 64 * m + 256 * j + int(lane) + 32 * int(sg) < D) {
+                acc[m] = metal::fma(x[m][j], x[m][j], acc[m]);
+              }
+            }
+          }
+        }
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+          const float t = simd_sum(acc[m]);
+          if (lane == 0) {
+            part[v][s][int(sg) + 2 * m] = t;
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(RB * KQ_HCLR)) {
+      const int v = int(tid) / KQ_HCLR;
+      const int s = int(tid) % KQ_HCLR;
+      float ssq = 0.0f;
+      for (int i = 0; i < 8; ++i) {
+        ssq += part[v][s][i];
+      }
+      inv[v][s] = metal::precise::rsqrt(ssq / float(D) + eps);
+      if (tg.x == 0 && v < cnt) {
+        inv_out[(r0 + v) * KQ_HCLR + s] = inv[v][s];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   const uint ndown = uint(LR) / 8;
@@ -137,11 +208,16 @@ template <typename T, typename H, int RB>
     float x_thread[RB][8];
     for (int k = 0; k < K; k += 256) {
       const int kg = k + int(lane) * 8;
+      const int xs = kg / D;
 #pragma unroll
       for (int v = 0; v < RB; v++) {
 #pragma unroll
         for (int i = 0; i < 8; i++) {
           x_thread[v][i] = float(xr[v][kg + i]);
+          if (kq_hc_front_norm) {
+            x_thread[v][i] =
+                float(T(x_thread[v][i] * inv[v][xs] * float(gamma[kg + i])));
+          }
         }
       }
       const int block_id = kg / KQ_Q8_0_GROUP;
@@ -191,11 +267,16 @@ template <typename T, typename H, int RB>
     for (int k = 0; k < K; k += 256) {
       const int kg = k + int(lane) * 8;
       float x_thread[RB][8];
+      const int xs = kg / D;
 #pragma unroll
       for (int v = 0; v < RB; v++) {
 #pragma unroll
         for (int i = 0; i < 8; i++) {
           x_thread[v][i] = float(xr[v][kg + i]);
+          if (kq_hc_front_norm) {
+            x_thread[v][i] =
+                float(T(x_thread[v][i] * inv[v][xs] * float(gamma[kg + i])));
+          }
         }
       }
       for (int r = 0; r < 2; r++) {

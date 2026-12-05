@@ -578,6 +578,9 @@ constexpr int kq_fc_hc_mixed_half = 392;
 // Function constant 393 (kq_hc_ext.h): the codec epilogue rebuilds xn from
 // the streams, inv and gamma (the folded-norm front's partner).
 constexpr int kq_fc_hc_epi_fn = 393;
+// Function constant 394 (kq_hc_lowrank.h): the front reads the streams and
+// folds the norm in with the norm kernel's bits.
+constexpr int kq_fc_hc_front_norm = 394;
 // The fused MoE ops (kq_moe_glu_kq.h) also bind a GLU's up scale and a
 // shared expert's scales.
 constexpr int kq_up_scale_slot = 29;
@@ -602,6 +605,7 @@ struct KqFunctionInfo {
   bool out_scale = false;
   bool hc_mixed_half = false;
   bool hc_epi_fn = false;
+  bool hc_front_norm = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -628,6 +632,7 @@ inline KqFunctionInfo kq_function_info(
   info.out_scale = declares("kq_out_scale_fc");
   info.hc_mixed_half = declares("kq_hc_mixed_half_fc");
   info.hc_epi_fn = declares("kq_hc_epi_fn_fc");
+  info.hc_front_norm = declares("kq_hc_front_norm_fc");
   return info;
 }
 
@@ -639,6 +644,7 @@ struct KqPipelines {
   bool out_scale = false;
   bool hc_mixed_half = false;
   bool hc_epi_fn = false;
+  bool hc_front_norm = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -703,6 +709,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     bool out_scale = false;
     bool hc_mixed_half = false;
     bool hc_epi_fn = false;
+    bool hc_front_norm = false;
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
@@ -726,6 +733,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                          info.out_scale,
                          info.hc_mixed_half,
                          info.hc_epi_fn,
+                         info.hc_front_norm,
                          info.fn,
                          info.x_bf16,
                          info.glu_act,
@@ -736,6 +744,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       out_scale = it->second.out_scale;
       hc_mixed_half = it->second.hc_mixed_half;
       hc_epi_fn = it->second.hc_epi_fn;
+      hc_front_norm = it->second.hc_front_norm;
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
@@ -766,6 +775,13 @@ inline MTL::ComputePipelineState* kq_get_kernel(
           })) {
         static const bool off = false;
         fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_epi_fn);
+      }
+      if (hc_front_norm &&
+          std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_front_norm;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_front_norm);
       }
       static const bool bf16[2] = {false, true};
       static const int acts[3] = {0, 1, 2};
