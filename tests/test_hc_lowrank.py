@@ -620,6 +620,48 @@ def test_hc_lowrank_mix_codec_refusals():
         kq.hc_lowrank_mix(h, gamma, wd, wi, wu_k, EPS, up_type="q4_k")  # 1024 != LR
 
 
+@pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
+@pytest.mark.parametrize("up", ["bf16", "f16", "q5_0", "q4_0"])
+@pytest.mark.parametrize("R", [1, 2, 8, 16])
+def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
+    """q8_0 down and a float32 inject with an up of another codec: unset,
+    the three kernels with their bits; KQ_HC_MIX_FN=2 folds the norm into
+    the front (two dispatches, not three) within the bound
+    test_hc_lowrank_mix_folded_norm holds the q8_0 fold to, and a row
+    keeps its bits from 2 rows up."""
+    h, gamma, ws, _ = _mk_codecs(
+        83, R, 2560, 320, mx.float32, mx.bfloat16, "q8_0", "f32", up
+    )
+    kw = dict(_types("q8_0", "f32", up), mixed_dtype=mixed_dtype)
+
+    def mix(hh=h):
+        return list(kq.hc_lowrank_mix(hh, gamma, *ws, EPS, **kw))
+
+    plain = mix()
+    mx.eval(plain)
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    three = mix()
+    assert all(mx.array_equal(a, b) for a, b in zip(plain, three, strict=True))
+    assert _dispatches(mix) == 3
+    monkeypatch.setenv("KQ_HC_MIX_FN", "2")
+    folded = mix()
+    mx.eval(folded)
+    assert _dispatches(mix) == 2
+    np.testing.assert_allclose(
+        np.array(folded[1]), np.array(three[1]), rtol=1e-5, atol=1e-6
+    )
+    want = np.array(three[0].astype(mx.float32))
+    d = np.abs(np.array(folded[0].astype(mx.float32)) - want)
+    scale = max(float(np.abs(want).mean()), 1.0)
+    assert float(d.max()) < 1e-2 * scale and float(d.mean()) < 1e-4 * scale
+    # From 2 rows: one row takes another front split, with other bits.
+    n = min(R, 2)
+    for r in (0, R - n):
+        m1, i1 = mix(h[r : r + n])
+        assert mx.array_equal(m1, folded[0][r : r + n]), r
+        assert mx.array_equal(i1, folded[1][r : r + n]), r
+
+
 # The mixed row in the half dtype (mixed_dtype): every epilogue form.
 MIXED_ARMS = {
     "default": {},

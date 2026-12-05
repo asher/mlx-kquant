@@ -6,6 +6,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `KQ_HC_MIX_FN=2` folds the norm into the `hc_lowrank_mix` front for an up of any codec, one
+  launch fewer a call. Its low bits differ from the three-kernel form, so it is off by default.
+
 ## [0.5.18]
 
 ### Added
