@@ -410,6 +410,11 @@ Tuning levers (defaults are right for normal use):
   tiles into grid.x, so consecutive threadgroups share one weight column band, capped at the
   row-tile count. `0` is off. Unset, the codec's large-M row sets the fold on that row's tile and
   nothing else folds. Read once per process unless `KQ_TUNE_LIVE=1`.
+- `KQ_SHAPE_FC` - the MoE router top-k and the `q8_0` expert gathers (`moe_glu_gather_kq`,
+  `gather_qmv_kq`) get their shapes as Metal function constants when the pipeline is built, one
+  pipeline a shape, so the loops run with constant bounds. Same bits, no extra metallib
+  instantiation. `0` reads the shapes at run time. On by default. Read once per process unless
+  `KQ_TUNE_LIVE=1`.
 - `KQ_MV_EXT_NR` - `2` selects the two-rows-per-thread `mv_ext` variant (q6_k, M 5-12), which
   halves activation cache traffic but measured no faster than the shipped kernels. Kept as a probe
   for future silicon. Default `1` (shipped behavior).

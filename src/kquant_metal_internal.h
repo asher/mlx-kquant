@@ -581,6 +581,14 @@ constexpr int kq_fc_hc_epi_fn = 393;
 // Function constant 394 (kq_hc_lowrank.h): the front reads the streams and
 // folds the norm in with the norm kernel's bits.
 constexpr int kq_fc_hc_front_norm = 394;
+// Function constants 400 to 407 (kq_shape.h): shapes the host gives at
+// pipeline build (kq_get_kernel_shaped). kq_get_kernel gives slot 0 the
+// value -1, read at dispatch, to a function that declares it when the
+// caller passes none. KQ_SHAPE_FC=0 keeps every shape at dispatch (read
+// once per process unless KQ_TUNE_LIVE=1).
+constexpr int kq_fc_shape0 = 400;
+constexpr int kq_shape_slots = 8;
+bool kq_shape_fc_on();
 // The fused MoE ops (kq_moe_glu_kq.h) also bind a GLU's up scale and a
 // shared expert's scales.
 constexpr int kq_up_scale_slot = 29;
@@ -609,6 +617,7 @@ struct KqFunctionInfo {
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
+  bool shape = false;
 };
 inline KqFunctionInfo kq_function_info(
     MTL::Library* lib,
@@ -633,6 +642,7 @@ inline KqFunctionInfo kq_function_info(
   info.hc_mixed_half = declares("kq_hc_mixed_half_fc");
   info.hc_epi_fn = declares("kq_hc_epi_fn_fc");
   info.hc_front_norm = declares("kq_hc_front_norm_fc");
+  info.shape = declares("kq_shape0_fc");
   return info;
 }
 
@@ -649,6 +659,7 @@ struct KqPipelines {
   int x_bf16 = -1;
   int glu_act = -1;
   MTL::ComputePipelineState* ps[2] = {nullptr, nullptr};
+  bool shape = false;
 };
 
 // The keys of the pipelines kq_get_kernel has built in this process, in
@@ -713,6 +724,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
+    bool shape = false;
     {
       std::unique_lock<std::shared_mutex> lock(mu);
       auto it = cache.find(key);
@@ -739,6 +751,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                          info.glu_act,
                          {nullptr, nullptr}})
                  .first;
+        it->second.shape = info.shape;
       }
       word = it->second.word;
       out_scale = it->second.out_scale;
@@ -748,6 +761,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
+      shape = it->second.shape;
       ps = it->second.ps[word ? on : 1];
     }
     const int i = word ? on : 1;
@@ -782,6 +796,12 @@ inline MTL::ComputePipelineState* kq_get_kernel(
           })) {
         static const bool off = false;
         fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_front_norm);
+      }
+      if (shape && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_shape0;
+          })) {
+        static const int at_dispatch = -1;
+        fc.emplace_back(&at_dispatch, MTL::DataType::DataTypeInt, kq_fc_shape0);
       }
       static const bool bf16[2] = {false, true};
       static const int acts[3] = {0, 1, 2};
@@ -824,6 +844,33 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     Device& d,
     const std::string& kname) {
   return kq_get_kernel(d, kname, kname, {});
+}
+
+// kname's pipeline with shapes folded in (kq_shape.h): shapes[i] is slot i,
+// a negative value leaves that slot to dispatch. The key gains "_s" and the
+// values. The kernel still binds every shape at dispatch, so the same call
+// serves KQ_SHAPE_FC=0. Give only shapes that are fixed for a model: each
+// distinct list builds a pipeline that lives for the process.
+inline MTL::ComputePipelineState* kq_get_kernel_shaped(
+    Device& d,
+    const std::string& kname,
+    const std::vector<int>& shapes,
+    const std::string& hash_name = std::string(),
+    mx::metal::MTLFCList fc = {}) {
+  const std::string& base = hash_name.empty() ? kname : hash_name;
+  if (!kq_shape_fc_on() || shapes.empty()) {
+    return kq_get_kernel(d, kname, base, fc);
+  }
+  if (static_cast<int>(shapes.size()) > kq_shape_slots) {
+    throw std::invalid_argument("[mlx_kquant] too many kernel shapes");
+  }
+  std::string key = base + "_s";
+  for (size_t i = 0; i < shapes.size(); i++) {
+    key += "_" + std::to_string(shapes[i]);
+    fc.emplace_back(
+        &shapes[i], MTL::DataType::DataTypeInt, kq_fc_shape0 + int(i));
+  }
+  return kq_get_kernel(d, kname, key, fc);
 }
 
 // The same, for a kernel a lever setting selects: a name the metallib does
@@ -885,6 +932,34 @@ inline MTL::ComputePipelineState* kq_get_kernel_os(
   fc.emplace_back(&bits, MTL::DataType::DataTypeInt, kq_fc_out_scale);
   return kq_get_kernel(
       d, kname, kname + "_os" + std::to_string(bits), fc, setting);
+}
+
+// The same with shapes folded in (kq_get_kernel_shaped).
+inline MTL::ComputePipelineState* kq_get_kernel_os(
+    Device& d,
+    const std::string& kname,
+    int bits,
+    const char* setting,
+    const std::vector<int>& shapes) {
+  if (!kq_shape_fc_on() || shapes.empty()) {
+    return kq_get_kernel_os(d, kname, bits, setting);
+  }
+  if (static_cast<int>(shapes.size()) > kq_shape_slots) {
+    throw std::invalid_argument("[mlx_kquant] too many kernel shapes");
+  }
+  mx::metal::MTLFCList fc;
+  std::string key = kname;
+  if (bits != 0) {
+    fc.emplace_back(&bits, MTL::DataType::DataTypeInt, kq_fc_out_scale);
+    key += "_os" + std::to_string(bits);
+  }
+  key += "_s";
+  for (size_t i = 0; i < shapes.size(); i++) {
+    key += "_" + std::to_string(shapes[i]);
+    fc.emplace_back(
+        &shapes[i], MTL::DataType::DataTypeInt, kq_fc_shape0 + int(i));
+  }
+  return kq_get_kernel(d, kname, key, fc, setting);
 }
 
 } // namespace mlx_kquant

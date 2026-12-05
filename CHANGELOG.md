@@ -15,6 +15,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   runs one launch fewer, with the same bits.
 - The q8_0 front of `hc_lowrank_front` and `hc_lowrank_mix` is faster at small row counts, with
   the same bits.
+- The MoE router top-k and the q8_0 expert gathers are faster in a decode step, with the same bits.
+  `KQ_SHAPE_FC=0` restores the old kernels.
 
 ## [0.5.18]
 
