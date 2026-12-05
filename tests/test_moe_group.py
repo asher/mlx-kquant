@@ -3,8 +3,9 @@
 The grouped kernels read each routed expert once for up to eight rows that
 route to it and dot its weights with four of them a pass. By default, on GPUs
 with the tensor-op units, the GLU and the score-mixed down run grouped from 5
-rows, up to 16 rows, the down at 4 rows too; KQ_MOE_GROUP=1 turns them on on
-any GPU, the grouped arm here.
+rows, up to 16 rows, the down at 4 rows too, except on the qf codecs that keep
+their plain kernels; KQ_MOE_GROUP=1 turns them on on any GPU, the grouped arm
+here.
 KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T move the two floors,
 KQ_MOE_GROUP_MIX_M names the down's rows under its floor, and
 KQ_MOE_GROUP=0 keeps the per-row, pair and qf kernels, the base arm here.
@@ -18,8 +19,9 @@ Every codec of the fused gathers runs both arms with each shared-expert
 codec it pairs with, with no shared expert, with a split shared expert and
 with a shared expert several slots wide, in float16 and bfloat16. A codec
 on the qf kernels keeps its bits under grouping. The others match within
-one output step. With absent=True the score-mixed down stays grouped and
-the kept rows keep the bits of the call without marks.
+one output step. With absent=True the score-mixed down stays grouped where
+the plain call's is, and the kept rows keep the bits of the call without
+marks.
 
 Of the qf codecs only iq4_xs and iq4_nl take the grouped qf loops by
 default. The others keep their plain qf kernels, which are faster, and run
@@ -523,10 +525,12 @@ res.update(res_ns)
 np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
 """
 # (expert codec, shared-expert codecs of its mix, output scales): a qf
-# codec, the output-scale codec with a scale on the experts and on its
-# nvfp4 shared expert, and an Ext codec with an upcast shared expert.
+# codec kept on its plain kernels, a qf codec on the grouped qf loops, the
+# output-scale codec with a scale on the experts and on its nvfp4 shared
+# expert, and an Ext codec with an upcast shared expert.
 FOUR_CASES = [
     ("q4_k", ("q4_k", "q6_k"), False),
+    ("iq4_xs", ("iq4_xs", "q6_k"), False),
     ("nvfp4", ("nvfp4", "q8_0"), True),
     ("iq3_xxs", ("q6_k",), False),
 ]

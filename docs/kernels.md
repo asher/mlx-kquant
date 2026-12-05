@@ -1573,9 +1573,10 @@ y = kq.gather_qmv_mix_ns_kq(h, dw, codec, cut, scores, absent=True)
 A marked `[t, r]` pair gives zeros from the GLU and adds nothing to the mix. `absent=True` works on
 every codec with fused kernels and takes no biases or LoRA. The other rows keep the bits of the
 call without marks wherever the two take one route. The score-mixed down skips a marked pair in
-its grouped form, so it runs grouped at the rows the plain call does (from 4 rows on M5). A marked
-call skips the grouped GLU, which M5 runs at 5 to 16 rows, and the tiled down from 8 rows, so at
-those rows its kept rows can differ from the plain call's by rounding.
+its grouped form, so it runs grouped at the rows the plain call does (from 4 rows on M5, except on
+the qf codecs that keep their plain kernels). A marked call skips the grouped GLU, which M5 runs
+at 5 to 16 rows, and the tiled down from 8 rows, so at those rows its kept rows can differ from the
+plain call's by rounding.
 
 ### Gate and up in different codecs
 
@@ -1817,7 +1818,8 @@ tied, so the tiles start at 8.
   grouped score-mixed down (default `5` each, at least `2`). Read per call, and for the shared
   expert's route when the call is built.
 - `KQ_MOE_GROUP_MIX_M` - row counts under `KQ_MOE_GROUP_MIX_MIN_T` that also take the grouped
-  score-mixed down: a comma list of 2 to 16, or `none` (default `4`). Read per call.
+  score-mixed down: a comma list of 2 to 16, or `none` (default `4`). Read per call, and for the
+  shared expert's route when the call is built.
 - `KQ_MOE_GROUP_QF` - the grouped form of the qf codecs. Unset, `iq4_xs` and `iq4_nl` run the
   grouped qf loops and the other qf codecs keep their plain kernels. `1` puts every qf codec on the
   grouped qf loops and `0` on the grouped Ext loops. Read per call, and for the shared expert's
