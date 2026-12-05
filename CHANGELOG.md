@@ -13,6 +13,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - `hc_lowrank_mix` on float32 streams with a q8_0 down, a float32 inject and an up other than q8_0
   runs one launch fewer, with the same bits.
+- The q8_0 front of `hc_lowrank_front` and `hc_lowrank_mix` is faster at small row counts, with
+  the same bits.
 
 ## [0.5.18]
 

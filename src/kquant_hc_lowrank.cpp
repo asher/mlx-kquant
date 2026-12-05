@@ -236,7 +236,7 @@ void hclr_front_gpu(
     ce.set_output_array(*inv, 10);
   }
   ce.dispatch_threadgroups(
-      MTL::Size(LR / 8 + 1, (rows + rb - 1) / rb, 1), MTL::Size(64, 1, 1));
+      MTL::Size(LR / 8 + 1, (rows + rb - 1) / rb, 1), MTL::Size(256, 1, 1));
 }
 
 // An epilogue pipeline. With mixed_half a kernel of float32 streams writes
