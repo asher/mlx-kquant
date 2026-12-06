@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.19]
+
 ### Added
 - `KQ_HC_MIX_FN=2` gives `hc_lowrank_mix` with an up of any codec the q8_0 up's faster folded
   front. Its low bits differ from the default, so it is off by default.
