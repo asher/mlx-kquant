@@ -410,7 +410,7 @@ Tuning levers (defaults are right for normal use):
   tiles into grid.x, so consecutive threadgroups share one weight column band, capped at the
   row-tile count. `0` is off. Unset, the codec's large-M row sets the fold on that row's tile and
   nothing else folds. Read once per process unless `KQ_TUNE_LIVE=1`.
-- `KQ_SHAPE_FC` - the MoE router top-k and the `q8_0` expert gathers (`moe_glu_gather_kq`,
+- `KQ_SHAPE_FC` - the MoE router top-k and the expert gathers of every codec (`moe_glu_gather_kq`,
   `gather_qmv_kq`) get their shapes as Metal function constants when the pipeline is built, one
   pipeline a shape, so the loops run with constant bounds. Same bits, no extra metallib
   instantiation. `0` reads the shapes at run time. On by default. Read once per process unless
