@@ -790,6 +790,31 @@ def test_hc_lowrank_mix_exact_fold_front_rows(rb, monkeypatch):
     assert mx.array_equal(got[0], want[0]) and mx.array_equal(got[1], want[1])
 
 
+@pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
+@pytest.mark.parametrize("up", ["bf16", "q5_0"])
+@pytest.mark.parametrize("R", [1, 5, 17])
+@pytest.mark.parametrize("D", [64, 320, 8192])
+def test_hc_lowrank_mix_exact_fold_widths(D, R, up, mixed_dtype, monkeypatch):
+    """The exact folded front at the smallest stream width, one that is not
+    a multiple of the front's 256 threads, and the largest: two dispatches,
+    the three kernels' bits."""
+    h, gamma, ws, _ = _mk_codecs(
+        97, R, D, 64, mx.float32, mx.bfloat16, "q8_0", "f32", up
+    )
+    kw = dict(_types("q8_0", "f32", up), mixed_dtype=mixed_dtype)
+
+    def mix():
+        return list(kq.hc_lowrank_mix(h, gamma, *ws, EPS, **kw))
+
+    got = mix()
+    mx.eval(got)
+    assert _dispatches(mix) == 2
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    want = mix()
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a, b)
+
+
 # The mixed row in the half dtype (mixed_dtype): every epilogue form.
 MIXED_ARMS = {
     "default": {},
