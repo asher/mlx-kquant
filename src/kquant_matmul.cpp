@@ -744,7 +744,8 @@ static int kq_nax_bm128_odd_m() {
 }
 
 // KQ_NAX_BM32_FILL: the widest BM=64 grid, in threadgroups, that the BM=32
-// tile takes over from M 129 on any codec with that tile; 0 = never. Unset:
+// tile takes over from M 129 on any codec with that tile; 0 = never, as is
+// KQ_NAX_SMALL_BM=0. Unset:
 // q8_0 past the tuned core count, up to half a threadgroup a GPU core.
 // There each threadgroup walks K alone while most of the GPU idles, and
 // the BM=32 tile does half the matrix work a K step. Same bits.
@@ -763,7 +764,7 @@ static int kq_nax_bm32_fill_env() {
 }
 
 static bool kq_nax_bm32_fill(int M, int N, const std::string& t) {
-  if (M <= 128) {
+  if (M <= 128 || kq_nax_small_bm_mode() == 0) {
     return false;
   }
   const int64_t grid = static_cast<int64_t>((M + 63) / 64) * ((N + 63) / 64);

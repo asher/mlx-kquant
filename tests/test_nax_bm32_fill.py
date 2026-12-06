@@ -146,3 +146,61 @@ def test_bm32_has_the_bits_of_bm64(dtype):
         assert on["rel"] < R1[dtype], (calls[i], on["rel"])
     # the outputs differ between the shapes: a digest is not a constant
     assert len({r["digest"] for r in res}) == len(shapes)
+
+
+def test_small_bm_off_turns_the_rule_off():
+    """KQ_NAX_SMALL_BM=0 keeps BM=64, as it does at small M."""
+    if not _nax_gpu():
+        pytest.skip("NAX tile policy")
+    call = {"codec": "q8_0", "shape": [500, K], "n": 256}
+    calls = [
+        dict(call, env={"KQ_NAX_SMALL_BM": "0"}),
+        dict(call, env={"KQ_NAX_SMALL_BM": None}),
+    ]
+    res = run_probe(calls, env=LIVE)
+    assert [_tile(r)[0] for r in res] == [64, 32]
+
+
+CODECS = [
+    "q4_k",
+    "q5_k",
+    "q6_k",
+    "q3_k",
+    "q2_k",
+    "q4_0",
+    "q4_1",
+    "q5_0",
+    "q5_1",
+    "iq4_xs",
+    "iq4_nl",
+    "iq3_s",
+    "iq2_xxs",
+    "mxfp4",
+    "nvfp4",
+    "q8_0",
+]
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_every_codec_with_the_tile_keeps_its_bits(dtype):
+    """Under the lever, the BM=32 tile writes the BM=64 tile's bits on
+    every codec it serves."""
+    if not _nax_gpu():
+        pytest.skip("NAX tile policy")
+    calls = []
+    for seed, codec in enumerate(CODECS):
+        for shape, n in (([300, 2048], 256), ([200, 4096], 100)):
+            call = {
+                "codec": codec,
+                "shape": shape,
+                "n": n,
+                "dtype": dtype,
+                "seed": seed,
+            }
+            calls.append(dict(call, env={"KQ_NAX_BM32_FILL": "1000"}))
+            calls.append(dict(call, env={"KQ_NAX_BM32_FILL": "0"}))
+    res = run_probe(calls, env=LIVE)
+    for i in range(0, len(calls), 2):
+        on, off = res[i], res[i + 1]
+        assert _tile(on)[0] == 32 and _tile(off)[0] == 64, calls[i]
+        assert on["digest"] == off["digest"], calls[i]
