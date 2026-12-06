@@ -1695,7 +1695,7 @@ two 2-byte loads, and in that form the gate/up gather took 4.1% longer, in all 2
 ### Two chunks ahead
 
 A lane of the Ext gathers can issue the loads of two 16-weight chunks before their products
-(function constant 400), which keeps more weight reads in flight. Each sum still adds its chunks
+(function constant 395), which keeps more weight reads in flight. Each sum still adds its chunks
 in order, so the output is the same bit for bit. Only `q6_k`, `q5_k`, `q8_0`, `iq3_xxs` and
 `iq2_xxs` compile the step in their down sums, and only `q8_0` in its GLU sums; the qf kernels, the
 tuned 8-lane `q8_0` GLU and the c32 and c64 steps have none. The host takes it on every GPU, only
