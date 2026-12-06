@@ -339,7 +339,10 @@ PINS = {
     },
     "glu_iq2_xxs_t4": {
         "40": [
-            ["kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t", "groups 256x8x4 by 32x2x1"]
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_6144_2048",
+                "groups 256x8x4 by 32x2x1",
+            ]
         ],
     },
     "glu_iq2_xxs_t8": {

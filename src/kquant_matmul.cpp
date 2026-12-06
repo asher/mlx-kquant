@@ -743,6 +743,39 @@ static int kq_nax_bm128_odd_m() {
   return kq_tune_live() ? kq_env_int("KQ_NAX_BM128_ODD_M", -1) : cached;
 }
 
+// KQ_NAX_BM32_FILL: the widest BM=64 grid, in threadgroups, that the BM=32
+// tile takes over from M 129 on any codec with that tile; 0 = never, as is
+// KQ_NAX_SMALL_BM=0. Unset:
+// q8_0 past the tuned core count, up to half a threadgroup a GPU core.
+// There each threadgroup walks K alone while most of the GPU idles, and
+// the BM=32 tile does half the matrix work a K step. Same bits.
+//
+// On an 80-core M5 Ultra, q8_0 on bfloat16, BM=32 over BM=64 time of one
+// call an eval: 0.74-0.94 on grids of 3 to 192 threadgroups (N 64 to 4096,
+// K 2048 to 8192, M 129 to 8192) and 1.30-1.56 from 256. With sibling
+// calls in one eval the crossing follows the sum of their grids: 4 calls
+// 0.87-0.97 through 48 a call and 1.25-1.34 at 64, 8 calls 0.87-0.96
+// through 16 and 1.14-1.22 at 32. q4_k, q5_k, q3_k and q6_k ran 0.92-1.13
+// on the same grids (their BM=64 tile walks K 128 a step), q4_0, q5_1 and
+// iq4_xs 0.84-0.99.
+static int kq_nax_bm32_fill_env() {
+  static const int cached = kq_env_int("KQ_NAX_BM32_FILL", -1);
+  return kq_tune_live() ? kq_env_int("KQ_NAX_BM32_FILL", -1) : cached;
+}
+
+static bool kq_nax_bm32_fill(int M, int N, const std::string& t) {
+  if (M <= 128 || kq_nax_small_bm_mode() == 0) {
+    return false;
+  }
+  const int64_t grid = static_cast<int64_t>((M + 63) / 64) * ((N + 63) / 64);
+  const int lever = kq_nax_bm32_fill_env();
+  if (lever >= 0) {
+    return grid <= lever && kq_smallbm_policy(t).bm32;
+  }
+  const int cores = gpu_core_count();
+  return t == "q8_0" && cores > kq_tuned_cores && 2 * grid <= cores;
+}
+
 // KQ_NAX_<codec>_BK128 (KQ_NAX_Q6K_BK128, KQ_NAX_Q4_0_BK128,
 // KQ_NAX_IQ3_S_BK128, ...): K tile of the codec on the BM=64 and BM=128
 // tiles, 1 = 128, 0 = 64, unset = the codec's default. Codecs not listed
@@ -1041,6 +1074,12 @@ void qmm_nax(
     bn = large.bn;
     wm = large.wm;
     wn = large.wn;
+  }
+  // A BM=64 grid of a few threadgroups from M 129: the BM=32 tile
+  // (kq_nax_bm32_fill).
+  if (transpose && bm == 64 && bn == 64 && wm == 2 && wn == 2 &&
+      kq_nax_bm32_fill(M, N, kquant_type)) {
+    bm = 32;
   }
   // KQ_NAX_TILE replaces the tile the policy above picked.
   const std::optional<KqTile> tile =
@@ -3381,6 +3420,11 @@ bool kq_qmm_log_on() {
 bool kq_kquant_word_on() {
   static const bool cached = kq_env_flag("KQ_KQUANT_WORD", 1) != 0;
   return kq_tune_live() ? kq_env_flag("KQ_KQUANT_WORD", 1) != 0 : cached;
+}
+
+bool kq_shape_fc_on() {
+  static const bool cached = kq_env_flag("KQ_SHAPE_FC", 1) != 0;
+  return kq_tune_live() ? kq_env_flag("KQ_SHAPE_FC", 1) != 0 : cached;
 }
 
 int kq_qmv_splitk_sgs(bool q6, int K) {

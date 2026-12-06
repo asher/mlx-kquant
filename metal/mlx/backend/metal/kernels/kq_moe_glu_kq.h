@@ -28,6 +28,7 @@
 // Alignment: q6_k requires K % 256 == 0 (superblock); q8_0 uses the fast-path
 // mapping and requires K % 256 == 0 as well (validated host-side).
 
+#include "mlx/backend/metal/kernels/kq_shape.h"
 #include "mlx/backend/metal/kernels/kq_x16.h"
 
 // An expert id with this bit set names no expert (absent=True on the
@@ -566,14 +567,16 @@ template <typename T, int ACT>
     const device T* x [[buffer(2)]],
     const device uint32_t* indices [[buffer(3)]],
     device T* out [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
+    const constant int& K_rt [[buffer(5)]],
+    const constant int& N_rt [[buffer(6)]],
     const constant float& limit [[buffer(7)]],
     KQ_GLU_ALPHA_ARG,
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int K = KQ_SHAPE(0, K_rt);
+  const int N = KQ_SHAPE(1, N_rt);
   constexpr int results_per_simdgroup = 4;
   constexpr int values_per_thread = 8;
   constexpr int block_size = values_per_thread * 32;
@@ -646,12 +649,14 @@ template <typename T, int results_per_simdgroup = 4>
     const device T* x [[buffer(1)]],
     const device uint32_t* indices [[buffer(2)]],
     device T* out [[buffer(3)]],
-    const constant int& K [[buffer(4)]],
-    const constant int& N [[buffer(5)]],
+    const constant int& K_rt [[buffer(4)]],
+    const constant int& N_rt [[buffer(5)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int K = KQ_SHAPE(0, K_rt);
+  const int N = KQ_SHAPE(1, N_rt);
   constexpr int values_per_thread = 8;
   constexpr int block_size = values_per_thread * 32;
   typedef float U;
@@ -1436,8 +1441,8 @@ template <
     const device T* x [[buffer(2)]],
     const device uint32_t* indices [[buffer(3)]],
     device T* out [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
+    const constant int& K_rt [[buffer(5)]],
+    const constant int& N_rt [[buffer(6)]],
     const constant float& limit [[buffer(7)]],
     KQ_GLU_ALPHA_ARG,
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1446,6 +1451,8 @@ template <
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_GLU) {
   constexpr int RPS = 32 / NX; // rows per simdgroup (tptg.y simdgroups per tg)
+  const int K = KQ_SHAPE(0, K_rt);
+  const int N = KQ_SHAPE(1, N_rt);
   const short tx = short(simd_lid % NX);
   const short ty = short(simd_lid / NX);
   const int R = tpg.y;
@@ -1577,14 +1584,16 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
     const device T* x [[buffer(1)]],
     const device uint32_t* indices [[buffer(2)]],
     device T* out [[buffer(3)]],
-    const constant int& K [[buffer(4)]],
-    const constant int& N [[buffer(5)]],
+    const constant int& K_rt [[buffer(4)]],
+    const constant int& N_rt [[buffer(5)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_ROUTED) {
   constexpr int RPS = 32 / NX;
+  const int K = KQ_SHAPE(0, K_rt);
+  const int N = KQ_SHAPE(1, N_rt);
   const short tx = short(simd_lid % NX);
   const short ty = short(simd_lid / NX);
   const int R = tpg.y;
@@ -3252,15 +3261,15 @@ template <typename T>
     const device T* logits [[buffer(0)]],
     device uint32_t* indices [[buffer(1)]],
     device float* scores [[buffer(2)]],
-    const constant int& E [[buffer(3)]],
-    const constant int& R [[buffer(4)]],
-    const constant int& NORM [[buffer(5)]],
-    const constant int& SHARED [[buffer(6)]],
+    const constant int& E_rt [[buffer(3)]],
+    const constant int& R_rt [[buffer(4)]],
+    const constant int& NORM_rt [[buffer(5)]],
+    const constant int& SHARED_rt [[buffer(6)]],
     const device float* pes [[buffer(7)]],
-    const constant int& HAS_PES [[buffer(8)]],
+    const constant int& HAS_PES_rt [[buffer(8)]],
     const device float* bias [[buffer(9)]],
-    const constant int& HAS_BIAS [[buffer(10)]],
-    const constant int& SCORING [[buffer(11)]],
+    const constant int& HAS_BIAS_rt [[buffer(10)]],
+    const constant int& SCORING_rt [[buffer(11)]],
     const constant float& SCALE [[buffer(12)]],
     uint tid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
@@ -3269,6 +3278,14 @@ template <typename T>
   constexpr int NT = 256;
   constexpr int NSG = NT / 32;
   constexpr int OWN = KQ_ROUTER_MAX_E / NT;
+  // The router's shape is the model's: the host gives it at pipeline build.
+  const int E = KQ_SHAPE(0, E_rt);
+  const int R = KQ_SHAPE(1, R_rt);
+  const int NORM = KQ_SHAPE(2, NORM_rt);
+  const int SHARED = KQ_SHAPE(3, SHARED_rt);
+  const int HAS_PES = KQ_SHAPE(4, HAS_PES_rt);
+  const int HAS_BIAS = KQ_SHAPE(5, HAS_BIAS_rt);
+  const int SCORING = KQ_SHAPE(6, SCORING_rt);
   constexpr uint NEG_INF = 0xff800000u;
   constexpr uint NONE = 0xffffffffu;
   threadgroup float red_m[NSG];

@@ -6,6 +6,24 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `KQ_HC_MIX_FN=2` gives `hc_lowrank_mix` with an up of any codec the q8_0 up's faster folded
+  front. Its low bits differ from the default, so it is off by default.
+
+### Changed
+- `hc_lowrank_mix` on float32 streams with a q8_0 down, a float32 inject and an up other than q8_0
+  runs one launch fewer, with the same bits.
+- The q8_0 front of `hc_lowrank_front` and `hc_lowrank_mix` is faster at small row counts, with
+  the same bits.
+- The MoE router top-k and the expert gathers are faster in a decode step, with the same bits.
+  `KQ_SHAPE_FC=0` restores the old kernels.
+- On GPUs past 40 cores, q8_0 `quantized_matmul` with a narrow output at 129 to a few hundred rows
+  runs 10 to 25% faster, with the same bits. `KQ_NAX_BM32_FILL=0` restores the old tile.
+
+### Fixed
+- A direct-replay recording holding an mlx matmul of more than one row, or a convolution, no longer
+  refuses at random ("two recordings differ in their Metal calls").
+
 ## [0.5.18]
 
 ### Added

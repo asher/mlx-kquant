@@ -96,11 +96,30 @@ template <typename T, typename H>
   }
 }
 
-// Front: grid (LR / 8 + 1, ceil(R / RB)). Threadgroups x < LR / 8 produce
-// 8 down rows each (2 simdgroups x 4 rows, values_per_thread 8 -- the
-// qmv_fast mapping) for RB rows of xn, decoding each weight once for them;
-// the last threadgroup does the 4 float32 inject dots. Each row's sums run
-// in the one-row order, so a row's bits do not depend on RB or R.
+// Function constant 394: the front reads the float32 streams h in place of
+// xn. Each threadgroup computes every row's stream factors inv in
+// kq_hc_lowrank_norm's order (thread t of a stream's 256 sums k = t,
+// t + 256, ...; a simd_sum per 32 threads; the 8 partials in order) and
+// rebuilds xn's values as kq_hc_lowrank_norm writes them, so lo and inj
+// keep the bits of the norm and front pair. The (0, y) threadgroup writes
+// inv for the codec epilogue's folded form (function constant 393).
+constant bool kq_hc_front_norm_fc [[function_constant(394)]];
+constant bool kq_hc_front_norm =
+    is_function_constant_defined(kq_hc_front_norm_fc) && kq_hc_front_norm_fc;
+
+// Front: grid (LR / 8 + 1, ceil(R / RB)), threadgroups of 256. Each
+// threadgroup x < LR / 8 takes 8 down rows, one a simdgroup, for RB rows
+// of xn, decoding each weight once for them; the last threadgroup does the
+// 4 float32 inject dots, one a simdgroup. A row's sums keep the qmv_fast
+// order (lane l takes inputs 256 i + 8 l to + 7, an fma chain of 8, then
+// fma(d, partial, acc) in step order, simd_sum), so a row's bits do not
+// depend on RB or R. The kernel is latency bound: one row a simdgroup and
+// KQ_HCLR_FRONT_U steps of loads issued ahead keep more reads in flight.
+template <int RB>
+struct KqHclrFrontSteps {
+  MLX_MTL_CONST int u = RB >= 4 ? 1 : 4 / RB;
+};
+
 template <typename T, typename H, int RB>
 [[kernel]] void kq_hc_lowrank_front(
     const device T* xn [[buffer(0)]],
@@ -111,8 +130,13 @@ template <typename T, typename H, int RB>
     const constant int& D [[buffer(5)]],
     const constant int& LR [[buffer(6)]],
     const constant int& R [[buffer(7)]],
+    const device H* gamma [[buffer(8), function_constant(kq_hc_front_norm)]],
+    const constant float& eps
+    [[buffer(9), function_constant(kq_hc_front_norm)]],
+    device float* inv_out [[buffer(10), function_constant(kq_hc_front_norm)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]) {
+  constexpr int U = KqHclrFrontSteps<RB>::u;
   const uint tid = tid3.x;
   const uint lane = tid % 32;
   const uint sg = tid / 32;
@@ -124,106 +148,178 @@ template <typename T, typename H, int RB>
   for (int v = 0; v < RB; v++) {
     xr[v] = xn + int64_t(min(r0 + v, R - 1)) * K;
   }
+  threadgroup float part[RB][KQ_HCLR][8];
+  threadgroup float inv[RB][KQ_HCLR];
+  if (kq_hc_front_norm) {
+    // Thread t runs kq_hc_lowrank_norm's sums of its thread t (k = t,
+    // t + 256, ... in order), the loads of the four streams first.
+    for (int v = 0; v < RB; v++) {
+      float acc[KQ_HCLR] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int k0 = 0; k0 < D; k0 += 2048) {
+        float x[KQ_HCLR][8];
+#pragma unroll
+        for (int s = 0; s < KQ_HCLR; s++) {
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            const int k = k0 + 256 * j + int(tid);
+            x[s][j] = k < D ? float(xr[v][s * D + k]) : 0.0f;
+          }
+        }
+#pragma unroll
+        for (int s = 0; s < KQ_HCLR; s++) {
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            if (k0 + 256 * j + int(tid) < D) {
+              acc[s] = metal::fma(x[s][j], x[s][j], acc[s]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int s = 0; s < KQ_HCLR; s++) {
+        const float t = simd_sum(acc[s]);
+        if (lane == 0) {
+          part[v][s][sg] = t;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(RB * KQ_HCLR)) {
+      const int v = int(tid) / KQ_HCLR;
+      const int s = int(tid) % KQ_HCLR;
+      float ssq = 0.0f;
+      for (int i = 0; i < 8; ++i) {
+        ssq += part[v][s][i];
+      }
+      inv[v][s] = metal::precise::rsqrt(ssq / float(D) + eps);
+      if (tg.x == 0 && v < cnt) {
+        inv_out[(r0 + v) * KQ_HCLR + s] = inv[v][s];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
   const uint ndown = uint(LR) / 8;
   if (tg.x < ndown) {
     const int row_bytes = K / KQ_Q8_0_GROUP * KQ_Q8_0_BLOCK_BYTES;
-    const int out0 = int(tg.x) * 8 + int(sg) * 4;
-    float result[RB][4];
+    const int out = int(tg.x) * 8 + int(sg);
+    const device uint8_t* wrow = w_down + int64_t(out) * row_bytes;
+    float result[RB];
 #pragma unroll
     for (int v = 0; v < RB; v++) {
-      result[v][0] = result[v][1] = result[v][2] = result[v][3] = 0.0f;
+      result[v] = 0.0f;
     }
-    float x_thread[RB][8];
-    for (int k = 0; k < K; k += 256) {
-      const int kg = k + int(lane) * 8;
+    for (int k0 = 0; k0 < K; k0 += 256 * U) {
+      float x_thread[U][RB][8];
+      float d[U];
+      float q[U][8];
 #pragma unroll
-      for (int v = 0; v < RB; v++) {
+      for (int u = 0; u < U; u++) {
+        const int kg = k0 + 256 * u + int(lane) * 8;
+        if (kg < K) {
+          const int xs = kg / D;
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          x_thread[v][i] = float(xr[v][kg + i]);
-        }
-      }
-      const int block_id = kg / KQ_Q8_0_GROUP;
-      const int within = kg - block_id * KQ_Q8_0_GROUP;
-      for (int r = 0; r < 4; r++) {
-        const device uint8_t* block_addr = w_down +
-            int64_t(out0 + r) * row_bytes + block_id * KQ_Q8_0_BLOCK_BYTES;
-        const float d = kq_q8_0_d(block_addr);
-        const device int8_t* q_ptr = kq_q8_0_q_ptr(block_addr) + within;
-        float q[8];
+          for (int v = 0; v < RB; v++) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          q[i] = float(q_ptr[i]);
-        }
-#pragma unroll
-        for (int v = 0; v < RB; v++) {
-          float partial = 0.0f;
+            for (int i = 0; i < 8; i++) {
+              x_thread[u][v][i] = float(xr[v][kg + i]);
+              if (kq_hc_front_norm) {
+                x_thread[u][v][i] = float(
+                    T(x_thread[u][v][i] * inv[v][xs] * float(gamma[kg + i])));
+              }
+            }
+          }
+          const int block_id = kg / KQ_Q8_0_GROUP;
+          const int within = kg - block_id * KQ_Q8_0_GROUP;
+          const device uint8_t* block_addr =
+              wrow + block_id * KQ_Q8_0_BLOCK_BYTES;
+          d[u] = kq_q8_0_d(block_addr);
+          const device int8_t* q_ptr = kq_q8_0_q_ptr(block_addr) + within;
 #pragma unroll
           for (int i = 0; i < 8; i++) {
-            partial = metal::fma(x_thread[v][i], q[i], partial);
+            q[u][i] = float(q_ptr[i]);
           }
-          result[v][r] = metal::fma(d, partial, result[v][r]);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        if (k0 + 256 * u < K) {
+#pragma unroll
+          for (int v = 0; v < RB; v++) {
+            float partial = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+              partial = metal::fma(x_thread[u][v][i], q[u][i], partial);
+            }
+            result[v] = metal::fma(d[u], partial, result[v]);
+          }
         }
       }
     }
 #pragma unroll
     for (int v = 0; v < RB; v++) {
-      for (int r = 0; r < 4; r++) {
-        result[v][r] = simd_sum(result[v][r]);
-        if (lane == 0 && v < cnt) {
-          // Eager: down out rounds to H (kq qmv promotion), * 1/4 (exact),
-          // sigmoid rounds to H, product rounds to H.
-          const float t = float(H(result[v][r])) * 0.25f;
-          const float sig = float(H(kq_hclr_sigmoid(t)));
-          lo[int64_t(r0 + v) * LR + out0 + r] = H(t * sig);
-        }
+      const float sum = simd_sum(result[v]);
+      if (lane == 0 && v < cnt) {
+        // Eager: down out rounds to H (kq qmv promotion), * 1/4 (exact),
+        // sigmoid rounds to H, product rounds to H.
+        const float t = float(H(sum)) * 0.25f;
+        const float sig = float(H(kq_hclr_sigmoid(t)));
+        lo[int64_t(r0 + v) * LR + out] = H(t * sig);
       }
     }
-  } else {
-    // Inject: 4 float32 rows, 2 per simdgroup, 8 values per lane per
-    // chunk (the down-row sweep, float4-pair loads).
-    float result[RB][2];
+  } else if (sg < uint(KQ_HCLR)) {
+    // Inject: float32 row sg, 8 values per lane per 256-value step.
+    const device float* wr = w_inject + int64_t(sg) * K;
+    float result[RB];
 #pragma unroll
     for (int v = 0; v < RB; v++) {
-      result[v][0] = result[v][1] = 0.0f;
+      result[v] = 0.0f;
     }
-    for (int k = 0; k < K; k += 256) {
-      const int kg = k + int(lane) * 8;
-      float x_thread[RB][8];
+    for (int k0 = 0; k0 < K; k0 += 256 * U) {
+      float x_thread[U][RB][8];
+      float wv[U][8];
 #pragma unroll
-      for (int v = 0; v < RB; v++) {
+      for (int u = 0; u < U; u++) {
+        const int kg = k0 + 256 * u + int(lane) * 8;
+        if (kg < K) {
+          const int xs = kg / D;
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          x_thread[v][i] = float(xr[v][kg + i]);
-        }
-      }
-      for (int r = 0; r < 2; r++) {
-        const device float* wr = w_inject + int64_t(int(sg) * 2 + r) * K + kg;
-        float wv[8];
+          for (int v = 0; v < RB; v++) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          wv[i] = wr[i];
-        }
-#pragma unroll
-        for (int v = 0; v < RB; v++) {
-          float partial = 0.0f;
+            for (int i = 0; i < 8; i++) {
+              x_thread[u][v][i] = float(xr[v][kg + i]);
+              if (kq_hc_front_norm) {
+                x_thread[u][v][i] = float(
+                    T(x_thread[u][v][i] * inv[v][xs] * float(gamma[kg + i])));
+              }
+            }
+          }
 #pragma unroll
           for (int i = 0; i < 8; i++) {
-            partial = metal::fma(x_thread[v][i], wv[i], partial);
+            wv[u][i] = wr[kg + i];
           }
-          result[v][r] += partial;
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        if (k0 + 256 * u < K) {
+#pragma unroll
+          for (int v = 0; v < RB; v++) {
+            float partial = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+              partial = metal::fma(x_thread[u][v][i], wv[u][i], partial);
+            }
+            result[v] += partial;
+          }
         }
       }
     }
 #pragma unroll
     for (int v = 0; v < RB; v++) {
-      for (int r = 0; r < 2; r++) {
-        result[v][r] = simd_sum(result[v][r]);
-        if (lane == 0 && v < cnt) {
-          inj[(r0 + v) * KQ_HCLR + int(sg) * 2 + r] =
-              2.0f * kq_hclr_sigmoid(result[v][r] * 0.25f);
-        }
+      const float sum = simd_sum(result[v]);
+      if (lane == 0 && v < cnt) {
+        inj[(r0 + v) * KQ_HCLR + int(sg)] = 2.0f * kq_hclr_sigmoid(sum * 0.25f);
       }
     }
   }

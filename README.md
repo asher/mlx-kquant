@@ -313,6 +313,10 @@ All optional; the defaults are right for normal use.
   instead of one grid. Read once per process. A/B lever.
 - `KQ_NAX_BM128_MIN_TPC` - the fewest threadgroups a GPU core the 128-row NAX tile's grid needs
   before `quantized_matmul` takes it (default `3`, `0` no floor). Read once per process. A/B lever.
+- `KQ_NAX_BM32_FILL` - the widest 64-row NAX tile grid, in threadgroups, that `quantized_matmul`
+  runs on 32-row tiles from 129 rows (`0` never, as with `KQ_NAX_SMALL_BM=0`). Unset: q8_0 on
+  GPUs past 40 cores, up to half a threadgroup a core. Outputs are bit-identical either way. Read
+  once per process. A/B lever.
 - `KQ_MOE_DEDUP=0` - on Metal, run the fused MoE gathers at verify widths (2 to 8 rows per
   step) as one dispatch per (row, expert) pair instead of the default dedupe kernels, which
   dequantize an expert once per pair of rows that select it (2 to 4 rows for a codec whose
@@ -395,9 +399,11 @@ All optional; the defaults are right for normal use.
   one-lane kernel). Unset, `8` on GPUs with the tensor-op units and `0` elsewhere; the two kernels
   differ at rounding level. `hc_lowrank_mix` folds the norm into its front only when the lanes are
   not `0`. Read per call. A/B lever.
-- `KQ_HC_MIX_FN=0` - run `hc_lowrank_mix` on float32 streams as its three kernels (norm, front,
-  epilogue), with the bits of the three ops, in place of the front that folds the norm in. Read per
-  call. A/B lever.
+- `KQ_HC_MIX_FN=0|1|2` - `0` runs `hc_lowrank_mix` on float32 streams as its three kernels (norm,
+  front, epilogue), with the bits of the three ops, in place of a front that folds the norm in.
+  Unset or `1` folds it where the down is q8_0 and the inject float32: for a q8_0 up with other
+  bits, for an up of another codec with the bits of the three kernels. `2` gives an up of any
+  codec the q8_0 up's fold (other bits). Read per call. A/B lever.
 - `KQ_HC_EPI_MMA=<rows>` - the fewest rows (default `2`, up to 16) at which the folded
   `hc_lowrank_mix` runs its epilogue on the simdgroup-matrix kernel; `0` keeps the lane kernel. The
   two differ at rounding level. Read per call. A/B lever.

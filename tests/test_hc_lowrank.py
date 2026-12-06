@@ -455,6 +455,113 @@ def test_hc_lowrank_front_rows_a_group_keep_bits(R, monkeypatch):
     assert mx.array_equal(inj1[0], outs[0][1][R - 1])
 
 
+# The front's sums as the 64-thread form had them (two simdgroups of four
+# down rows, two inject rows a simdgroup, the qmv_fast mapping), one row of
+# xn a threadgroup: the kernel's rows keep these bits.
+_FRONT_REF_SRC = r"""
+    const uint lane = thread_position_in_threadgroup.x % 32;
+    const uint sg = thread_position_in_threadgroup.x / 32;
+    const int K = 4 * DD;
+    const int row = int(threadgroup_position_in_grid.y);
+    const device XT* xr = xn + int64_t(row) * K;
+    const uint ndown = uint(LRR) / 8;
+    const uint tgx = threadgroup_position_in_grid.x;
+    if (tgx < ndown) {
+        const int row_bytes = K / 32 * 34;
+        const int out0 = int(tgx) * 8 + int(sg) * 4;
+        float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < K; k += 256) {
+            const int kg = k + int(lane) * 8;
+            float x[8];
+            for (int i = 0; i < 8; i++) x[i] = float(xr[kg + i]);
+            const int blk = kg / 32;
+            const int within = kg - blk * 32;
+            for (int r = 0; r < 4; r++) {
+                const device uint8_t* b =
+                    w + int64_t(out0 + r) * row_bytes + blk * 34;
+                const float d = float(*(const device half*)b);
+                const device char* qp = (const device char*)(b + 2 + within);
+                float partial = 0.0f;
+                for (int i = 0; i < 8; i++)
+                    partial = metal::fma(x[i], float(qp[i]), partial);
+                result[r] = metal::fma(d, partial, result[r]);
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            const float v = simd_sum(result[r]);
+            if (lane == 0) {
+                const float t = float(HT(v)) * 0.25f;
+                const float sig = float(HT(1.0f / (1.0f + metal::precise::exp(-t))));
+                lo[int64_t(row) * LRR + out0 + r] = HT(t * sig);
+            }
+        }
+    } else {
+        float result[2] = {0.0f, 0.0f};
+        for (int k = 0; k < K; k += 256) {
+            const int kg = k + int(lane) * 8;
+            float x[8];
+            for (int i = 0; i < 8; i++) x[i] = float(xr[kg + i]);
+            for (int r = 0; r < 2; r++) {
+                const device float* wr = wi + int64_t(int(sg) * 2 + r) * K + kg;
+                float partial = 0.0f;
+                for (int i = 0; i < 8; i++) partial = metal::fma(x[i], wr[i], partial);
+                result[r] += partial;
+            }
+        }
+        for (int r = 0; r < 2; r++) {
+            const float v = simd_sum(result[r]);
+            if (lane == 0)
+                inj[row * 4 + int(sg) * 2 + r] =
+                    2.0f * (1.0f / (1.0f + metal::precise::exp(-(v * 0.25f))));
+        }
+    }
+"""
+
+
+def _front_ref(xn, wd, wi, half_dtype):
+    R, _, D = xn.shape
+    LR = wd.shape[0]
+    k = mx.fast.metal_kernel(
+        name="hc_front_ref",
+        input_names=["xn", "w", "wi"],
+        output_names=["lo", "inj"],
+        source=_FRONT_REF_SRC,
+    )
+    return k(
+        inputs=[xn, wd, wi],
+        template=[("XT", xn.dtype), ("HT", half_dtype), ("DD", D), ("LRR", LR)],
+        grid=(64 * (LR // 8 + 1), R, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(R, LR), (R, HC)],
+        output_dtypes=[half_dtype, mx.float32],
+    )
+
+
+@pytest.mark.parametrize("rb", ["1", "2", "4"])
+@pytest.mark.parametrize(
+    "R,D,LR,h_dtype,half_dtype",
+    CASES
+    + [
+        (1, 2048, 256, mx.float32, mx.bfloat16),  # Qwen4-35B-A3B
+        (3, 2048, 256, mx.float32, mx.bfloat16),
+        (5, 512, 96, mx.float32, mx.float16),
+    ],
+)
+def test_hc_lowrank_front_keeps_the_qmv_fast_bits(
+    R, D, LR, h_dtype, half_dtype, rb, monkeypatch
+):
+    """Every row of every rows-a-threadgroup form, with the streams'
+    dtypes and LR past a whole number of loads ahead, has the bits of the
+    two-simdgroup qmv_fast sums."""
+    h, gamma, wd, _, _, _, wi = _mk(61, R, D, LR, h_dtype, half_dtype)
+    xn = kq.hc_lowrank_norm(h, gamma, EPS)
+    monkeypatch.setenv("KQ_HC_FRONT_RB", rb)
+    lo, inj = kq.hc_lowrank_front(xn, wd, wi, half_dtype)
+    want_lo, want_inj = _front_ref(xn, wd, wi, half_dtype)
+    assert mx.array_equal(lo, want_lo), (R, D, LR, rb)
+    assert mx.array_equal(inj, want_inj), (R, D, LR, rb)
+
+
 # Mixer weights of every codec hc_lowrank_mix reads. A test puts one weight
 # in the codec and keeps q8_0 down and up and a float32 inject for the
 # other two, the shipped mix.
@@ -618,6 +725,94 @@ def test_hc_lowrank_mix_codec_refusals():
     wu_k, _ = _codec_weight(5, "q4_k", HC * 256, 64 * 4, 0.2)
     with pytest.raises(ValueError):
         kq.hc_lowrank_mix(h, gamma, wd, wi, wu_k, EPS, up_type="q4_k")  # 1024 != LR
+
+
+@pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
+@pytest.mark.parametrize("up", ["bf16", "f16", "q5_0", "q4_0"])
+@pytest.mark.parametrize("R", [1, 2, 3, 8, 13, 16])
+def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
+    """q8_0 down and a float32 inject with an up of another codec: unset,
+    the front folds the norm in with the three kernels' bits (two
+    dispatches, not three) at every row count, the rows a front
+    threadgroup takes included; KQ_HC_MIX_FN=2 takes the q8_0 up's folded
+    front instead, within the bound test_hc_lowrank_mix_folded_norm holds
+    that fold to, and a row keeps its bits from 2 rows up."""
+    h, gamma, ws, _ = _mk_codecs(
+        83, R, 2560, 320, mx.float32, mx.bfloat16, "q8_0", "f32", up
+    )
+    kw = dict(_types("q8_0", "f32", up), mixed_dtype=mixed_dtype)
+
+    def mix(hh=h):
+        return list(kq.hc_lowrank_mix(hh, gamma, *ws, EPS, **kw))
+
+    plain = mix()
+    mx.eval(plain)
+    assert _dispatches(mix) == 2
+    for r in (0, R - 1):
+        m1, i1 = mix(h[r : r + 1])
+        assert mx.array_equal(m1[0], plain[0][r]), r
+        assert mx.array_equal(i1[0], plain[1][r]), r
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    three = mix()
+    assert _dispatches(mix) == 3
+    for a, b in zip(plain, three, strict=True):
+        assert mx.array_equal(a, b)
+    monkeypatch.setenv("KQ_HC_MIX_FN", "2")
+    folded = mix()
+    mx.eval(folded)
+    assert _dispatches(mix) == 2
+    np.testing.assert_allclose(
+        np.array(folded[1]), np.array(three[1]), rtol=1e-5, atol=1e-6
+    )
+    want = np.array(three[0].astype(mx.float32))
+    d = np.abs(np.array(folded[0].astype(mx.float32)) - want)
+    scale = max(float(np.abs(want).mean()), 1.0)
+    assert float(d.max()) < 1e-2 * scale and float(d.mean()) < 1e-4 * scale
+    # From 2 rows: one row takes another front split, with other bits.
+    n = min(R, 2)
+    for r in (0, R - n):
+        m1, i1 = mix(h[r : r + n])
+        assert mx.array_equal(m1, folded[0][r : r + n]), r
+        assert mx.array_equal(i1, folded[1][r : r + n]), r
+
+
+@pytest.mark.parametrize("rb", ["1", "2", "4"])
+def test_hc_lowrank_mix_exact_fold_front_rows(rb, monkeypatch):
+    """The exact folded front at each count of rows a threadgroup takes,
+    against the three kernels, with the last threadgroup's rows partial."""
+    h, gamma, ws, _ = _mk_codecs(
+        89, 7, 2048, 256, mx.float32, mx.bfloat16, "q8_0", "f32", "bf16"
+    )
+    monkeypatch.setenv("KQ_HC_FRONT_RB", rb)
+    got = kq.hc_lowrank_mix(h, gamma, *ws, EPS)
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    want = kq.hc_lowrank_mix(h, gamma, *ws, EPS)
+    assert mx.array_equal(got[0], want[0]) and mx.array_equal(got[1], want[1])
+
+
+@pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
+@pytest.mark.parametrize("up", ["bf16", "q5_0"])
+@pytest.mark.parametrize("R", [1, 5, 17])
+@pytest.mark.parametrize("D", [64, 320, 8192])
+def test_hc_lowrank_mix_exact_fold_widths(D, R, up, mixed_dtype, monkeypatch):
+    """The exact folded front at the smallest stream width, one that is not
+    a multiple of the front's 256 threads, and the largest: two dispatches,
+    the three kernels' bits."""
+    h, gamma, ws, _ = _mk_codecs(
+        97, R, D, 64, mx.float32, mx.bfloat16, "q8_0", "f32", up
+    )
+    kw = dict(_types("q8_0", "f32", up), mixed_dtype=mixed_dtype)
+
+    def mix():
+        return list(kq.hc_lowrank_mix(h, gamma, *ws, EPS, **kw))
+
+    got = mix()
+    mx.eval(got)
+    assert _dispatches(mix) == 2
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    want = mix()
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a, b)
 
 
 # The mixed row in the half dtype (mixed_dtype): every epilogue form.

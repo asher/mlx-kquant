@@ -91,6 +91,13 @@ template <typename T, typename I, typename Codec>
   }
 }
 
+// Function constant 393: xn holds the streams h, and the epilogue rebuilds
+// the normalized values from inv and gamma as kq_hc_lowrank_epilogue_mr's
+// FN form does (the folded-norm front's partner).
+constant bool kq_hc_epi_fn_fc [[function_constant(393)]];
+constant bool kq_hc_epi_fn =
+    is_function_constant_defined(kq_hc_epi_fn_fc) && kq_hc_epi_fn_fc;
+
 // Up rows of a codec whose blocks divide LR: lane (d, q) takes chunks q,
 // q + L, ... of the four stream rows of d for up to four rows of R, and the
 // gate and mean are kq_hc_lowrank_epilogue_mr's. Grid (D / (32 / L) / 4,
@@ -104,6 +111,8 @@ template <typename T, typename H, typename Codec, int L>
     const constant int& D [[buffer(4)]],
     const constant int& LR [[buffer(5)]],
     const constant int& R [[buffer(6)]],
+    const device float* inv [[buffer(7), function_constant(kq_hc_epi_fn)]],
+    const device H* gamma [[buffer(8), function_constant(kq_hc_epi_fn)]],
     threadgroup vec<H, 4>* los [[threadgroup(0)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tptg [[threads_per_threadgroup]],
@@ -179,7 +188,11 @@ template <typename T, typename H, typename Codec, int L>
 #pragma unroll
         for (int s = 0; s < KQ_HCLR; s++) {
           const float g = float(H(kq_hclr_sigmoid(float(H(acc[v][s])))));
-          m = metal::fma(g, float(xn[int64_t(r) * K + s * D + d]), m);
+          float x = float(xn[int64_t(r) * K + s * D + d]);
+          if (kq_hc_epi_fn) {
+            x = float(T(x * inv[r * KQ_HCLR + s] * float(gamma[s * D + d])));
+          }
+          m = metal::fma(g, x, m);
         }
         kq_hclr_store_mixed<T, H>(mixed, int64_t(r) * D + d, m * 0.25f);
       }
