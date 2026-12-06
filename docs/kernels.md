@@ -2276,7 +2276,8 @@ Tuning levers (defaults are right for normal use):
   top 8, N 704 to 2048), so a K that 512 does not divide keeps the pick. The `q5_k` GLU at 1 token
   takes 32 lanes from N 1536 only (0.977-1.000 at E 128 top 8, N 1536 and 2048 K 2816); under it 32
   lanes took 1.034-1.035 at N 704 and 1.005-1.016 at E 256 top 8, N 1024 K 2048. A K past the
-  timed range keeps the pick. `KQ_MOE_NX` overrides them.
+  timed range keeps the pick. A width other than the pick's adds a row's K-lanes in another
+  order, so these gathers' low bits differ from a 40-core GPU's. `KQ_MOE_NX` overrides them.
   On every GPU the dedupe GLU with no shared expert runs 8 K-lanes at 2 and 3 tokens on `q6_k` at
   K 1536 to 4096 and on `iq2_xxs` and `iq1_m` at K 1536 to 2560. With the 40-core launches on the
   M5 Ultra (every route distinct, E 128 to 512) they took 0.95-1.01 (`q6_k`), 0.86-1.00 (`iq2_xxs`)

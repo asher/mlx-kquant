@@ -39,6 +39,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   faster on bfloat16 activations at N 8161-15872 and K 768-7680 (M5 Ultra).
 - On GPUs with more than 40 cores, MoE layers with q6_k, q8_0, q5_k or iq2_xxs experts and no
   shared expert run their gathers up to 5% faster at 1 to 3 rows, iq2_xxs up to 18% (M5 Ultra).
+  Their low bits change: the wider K-lanes add in another order.
 - MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2
   rows (M5 Ultra, also `KQ_GPU_CORES=40`).
 - On M5 GPUs, `quantized_matmul` at verify widths runs up to 3.5x faster where few K steps meet a

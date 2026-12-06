@@ -662,7 +662,7 @@ inline void kq_moe_bind_scales(
 }
 
 // Chunks a lane of a gather decodes ahead of its sums (function constant
-// 400 of the Ext row helpers): 1, or 2, which issues two chunks' loads
+// 395 of the Ext row helpers): 1, or 2, which issues two chunks' loads
 // before their products. The bits do not depend on it. Only the kernels
 // that compile the step take 2 (KqExtStep in kq_moe_glu_kq.h): the
 // slot-parallel, loop and grouped Ext downs with no shared expert on q6_k,
