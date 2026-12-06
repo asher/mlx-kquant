@@ -552,7 +552,7 @@ PINS = {
     "glu_iq1_m_n768_k3072_t2": {
         "40": [
             [
-                "kq_iq1_m_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "kq_iq1_m_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_3072_768",
                 "groups 192x8x2 by 32x2x1",
             ]
         ]
@@ -560,36 +560,45 @@ PINS = {
     "glu_iq2_xxs_n768_k3072_t2": {
         "40": [
             [
-                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_3072_768",
                 "groups 192x8x2 by 32x2x1",
             ]
         ]
     },
     "glu_q5_k_n1024_k2048_t1": {
         "40": [
-            ["kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t", "groups 256x8x1 by 32x2x1"]
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t_s_2048_1024",
+                "groups 256x8x1 by 32x2x1",
+            ]
         ]
     },
     "glu_q5_k_n1024_k2816_t2": {
         "40": [
             [
-                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_2816_1024",
                 "groups 256x8x2 by 32x2x1",
             ]
         ]
     },
     "glu_q5_k_n1536_k2048_t1": {
         "40": [
-            ["kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t", "groups 384x8x1 by 32x2x1"]
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t_s_2048_1536",
+                "groups 384x8x1 by 32x2x1",
+            ]
         ],
         "80": [
-            ["kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t", "groups 768x8x1 by 32x2x1"]
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t_s_2048_1536",
+                "groups 768x8x1 by 32x2x1",
+            ]
         ],
     },
     "glu_q6_k_n768_k4608_t2": {
         "40": [
             [
-                "kq_q6_k_ext_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_4608_768",
                 "groups 192x8x2 by 32x2x1",
             ]
         ]
@@ -597,13 +606,13 @@ PINS = {
     "glu_q6_k_t1": {
         "40": [
             [
-                "kq_q6_k_ext_moe_glu_gather_silu_nx16_bfloat16_t",
+                "kq_q6_k_ext_moe_glu_gather_silu_nx16_bfloat16_t_s_6144_2048",
                 "groups 512x8x1 by 32x2x1",
             ]
         ],
         "80": [
             [
-                "kq_q6_k_ext_moe_glu_gather_silu_nx32_bfloat16_t",
+                "kq_q6_k_ext_moe_glu_gather_silu_nx32_bfloat16_t_s_6144_2048",
                 "groups 1024x8x1 by 32x2x1",
             ]
         ],
@@ -611,7 +620,7 @@ PINS = {
     "glu_q6_k_n768_k2048_t2": {
         "40": [
             [
-                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t_s_2048_768",
                 "groups 96x8x2 by 32x2x1",
             ]
         ],
@@ -619,7 +628,7 @@ PINS = {
     "glu_q6_k_n768_k4096_t3": {
         "40": [
             [
-                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t_s_4096_768",
                 "groups 96x8x3 by 32x2x1",
             ]
         ],
@@ -627,7 +636,7 @@ PINS = {
     "glu_iq1_m_n768_k2560_t2": {
         "40": [
             [
-                "kq_iq1_m_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_iq1_m_moe_glu_gather_dd_silu_bfloat16_t_s_2560_768",
                 "groups 96x8x2 by 32x2x1",
             ]
         ],
@@ -635,13 +644,13 @@ PINS = {
     "glu_q8_0_t1": {
         "40": [
             [
-                "kq_q8_0_ext_moe_glu_gather_silu_nx16_bfloat16_t_st2",
+                "kq_q8_0_ext_moe_glu_gather_silu_nx16_bfloat16_t_st2_s_6144_2048",
                 "groups 512x8x1 by 32x2x1",
             ]
         ],
         "80": [
             [
-                "kq_q8_0_ext_moe_glu_gather_silu_nx32_bfloat16_t_st2",
+                "kq_q8_0_ext_moe_glu_gather_silu_nx32_bfloat16_t_st2_s_6144_2048",
                 "groups 1024x8x1 by 32x2x1",
             ]
         ],
@@ -649,13 +658,13 @@ PINS = {
     "glu_q5_k_t1": {
         "40": [
             [
-                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t",
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t_s_6144_2048",
                 "groups 512x8x1 by 32x2x1",
             ]
         ],
         "80": [
             [
-                "kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t",
+                "kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t_s_6144_2048",
                 "groups 1024x8x1 by 32x2x1",
             ]
         ],
@@ -663,13 +672,13 @@ PINS = {
     "glu_q5_k_t2": {
         "40": [
             [
-                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t",
+                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_6144_2048",
                 "groups 512x8x2 by 32x2x1",
             ]
         ],
         "80": [
             [
-                "kq_q5_k_moe_glu_gather_dd_silu_nx32_bfloat16_t",
+                "kq_q5_k_moe_glu_gather_dd_silu_nx32_bfloat16_t_s_6144_2048",
                 "groups 1024x8x2 by 32x2x1",
             ]
         ],
@@ -677,7 +686,7 @@ PINS = {
     "glu_iq2_xxs_n768_k2048_t2": {
         "40": [
             [
-                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_2048_768",
                 "groups 96x8x2 by 32x2x1",
             ]
         ],
@@ -685,7 +694,7 @@ PINS = {
     "glu_iq2_xxs_n768_k2048_t3": {
         "40": [
             [
-                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_2048_768",
                 "groups 96x8x3 by 32x2x1",
             ]
         ],
@@ -693,7 +702,7 @@ PINS = {
     "glu_iq1_m_n4096_t2": {
         "40": [
             [
-                "kq_iq1_m_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_iq1_m_moe_glu_gather_dd_silu_bfloat16_t_s_6144_4096",
                 "groups 512x8x2 by 32x2x1",
             ]
         ],
@@ -701,14 +710,17 @@ PINS = {
     "glu_iq2_xxs_n4096_t2": {
         "40": [
             [
-                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t",
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_6144_4096",
                 "groups 512x8x2 by 32x2x1",
             ]
         ],
     },
     "glu_iq2_xxs_t4": {
         "40": [
-            ["kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t", "groups 256x8x4 by 32x2x1"]
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_6144_2048",
+                "groups 256x8x4 by 32x2x1",
+            ]
         ],
     },
     "glu_iq2_xxs_t8": {

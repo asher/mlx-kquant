@@ -730,22 +730,34 @@ inline int kq_moe_glu_step(const std::string& stem, int T) {
 }
 
 // kname's pipeline at decode-ahead step `step` under the output scale bits
-// of a fused MoE op.
+// of a fused MoE op, with shapes folded in as kq_get_kernel_shaped does.
 inline MTL::ComputePipelineState* kq_get_kernel_step(
     mx::metal::Device& d,
     const std::string& kname,
     int os_bits,
     int step,
-    const char* setting) {
+    const char* setting,
+    const std::vector<int>& shapes = {}) {
   if (step == 1) {
-    return kq_get_kernel_os(d, kname, os_bits, setting);
+    return kq_get_kernel_os(d, kname, os_bits, setting, shapes);
   }
   mx::metal::MTLFCList fc;
-  fc.emplace_back(&step, MTL::DataType::DataTypeInt, 400);
+  fc.emplace_back(&step, MTL::DataType::DataTypeInt, kq_fc_moe_step);
   std::string hash = kname + "_st" + std::to_string(step);
   if (os_bits != 0) {
     fc.emplace_back(&os_bits, MTL::DataType::DataTypeInt, kq_fc_out_scale);
     hash += "_os" + std::to_string(os_bits);
+  }
+  if (kq_shape_fc_on() && !shapes.empty()) {
+    if (static_cast<int>(shapes.size()) > kq_shape_slots) {
+      throw std::invalid_argument("[mlx_kquant] too many kernel shapes");
+    }
+    hash += "_s";
+    for (size_t i = 0; i < shapes.size(); i++) {
+      hash += "_" + std::to_string(shapes[i]);
+      fc.emplace_back(
+          &shapes[i], MTL::DataType::DataTypeInt, kq_fc_shape0 + int(i));
+    }
   }
   return kq_get_kernel(d, kname, hash, fc, setting);
 }
@@ -1676,13 +1688,18 @@ void KQuantMoEGLUKQ::eval_gpu(
       kq_nx_suffix(nx) + "_" + kq_type_string(x.dtype());
   auto kernel = qf || use_half || c32 || biased
       ? kq_get_kernel_os(
-            d, kname, out_scale_bits_, qf ? nullptr : kq_moe_nx_setting())
+            d,
+            kname,
+            out_scale_bits_,
+            qf ? nullptr : kq_moe_nx_setting(),
+            {K, N})
       : kq_get_kernel_step(
             d,
             kname,
             out_scale_bits_,
             kq_moe_glu_step(stem, T),
-            kq_moe_nx_setting());
+            kq_moe_nx_setting(),
+            {K, N});
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -1776,7 +1793,11 @@ void KQuantGatherQMVKQ::eval_gpu(
       (use_half ? "_h" : "") + (c32 ? "_c32" : "") +
       (fine ? "_fine" : kq_nx_suffix(nx)) + "_" + kq_type_string(x.dtype());
   auto kernel = kq_get_kernel_os(
-      d, kname, out_scale_bits_, fine || qf ? nullptr : kq_moe_nx_setting());
+      d,
+      kname,
+      out_scale_bits_,
+      fine || qf ? nullptr : kq_moe_nx_setting(),
+      {K, N});
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -2489,7 +2510,8 @@ void KQuantMoERouterTopK::eval_gpu(
   const auto& bias = has_bias_ ? inputs[first + (has_pes_ ? 1 : 0)] : logits;
 
   std::string kname = "kq_moe_router_topk_" + kq_type_string(logits.dtype());
-  auto kernel = kq_get_kernel(d, kname);
+  auto kernel = kq_get_kernel_shaped(
+      d, kname, {E, R, NORM, SHARED, HAS_PES, HAS_BIAS, SCORING});
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
