@@ -93,6 +93,7 @@ LEVERS = (
     "KQ_DENSE_ROWS_MIN_M",
     "KQ_DENSE_ROWS_FORM",
     "KQ_DENSE_ROWS_MULTI",
+    "KQ_DENSE_ROWS_SPLIT",
 )
 
 
@@ -311,3 +312,131 @@ def test_rows_multi_dispatch():
             assert len(names) == 1 and f"_multi{count}" in names[0], names
         else:
             assert len(names) == count and "_multi" not in "".join(names), names
+
+
+@pytest.mark.parametrize("codec", ["q6_k", "q8_0"])
+def test_rows_multi_ksplit(codec, levers, monkeypatch):
+    """Past 40 cores q6_k and q8_0 split K from K 8192 (kq_rows_split): N
+    1536, 2048 and 3072 here at 80 cores (48, 64 and 96 threadgroups).
+    quantized_matmul_multi under KQ_DENSE_ROWS_MULTI=1 runs such weights as
+    their single calls, split-K kernels and folds in place of one unsplit
+    multi dispatch, with the same bits."""
+    k = 8192
+    probe_env = {
+        "KQ_QMM_LOG": "1",
+        "KQ_DENSE_ROWS_MIN_M": "2",
+        "KQ_GPU_CORES": "80",
+        "KQ_QMV_SPLITK_ROWS": "0",
+    }
+    call = {"codec": codec, "n": 1536, "shape": [8, k], "multi": [2048, 3072]}
+    calls = [{**call, "env": {"KQ_DENSE_ROWS_MULTI": "1"}}]
+    res = run_probe(calls, env=probe_env, check=False)
+    names = [name for name, _ in res[0]["kernels"]]
+    assert res[0]["error"] is None, res[0]["error"]
+    assert sum("_ks2" in n for n in names) == 3, names
+    assert not any("_multi" in n for n in names), names
+    monkeypatch.setenv("KQ_GPU_CORES", "80")
+    levers(KQ_DENSE_ROWS_MIN_M=2)
+    ws = [_weight(codec, n, k)[0] for n in (1536, 2048, 3072)]
+    x = mx.random.normal((8, k), key=mx.random.key(15)).astype(mx.bfloat16)
+    single = [_mm(x, w, codec) for w in ws]
+    mx.eval(single)
+    levers(KQ_DENSE_ROWS_MULTI=1)
+    for count in (2, 3):
+        ys = kq.quantized_matmul_multi(x, ws[:count], codec)
+        for y, want in zip(ys, single, strict=False):
+            assert mx.array_equal(y, want).item(), (codec, count)
+
+
+@pytest.mark.parametrize("split", [2, 3, 8])
+@pytest.mark.parametrize("form", ["nax", "chunk"])
+@pytest.mark.parametrize("codec", ["q8_0", "q6_k", "q4_k", "iq3_xxs"])
+def test_rows_ksplit(codec, form, split, levers):
+    """KQ_DENSE_ROWS_SPLIT: K split over threadgroup rows, the shares added
+    by the split-K fold. Against the float64 reference and the unsplit
+    kernel at 16 rows, with shares of unequal unit counts (3 of 8 units),
+    and every row's bits across the splits of 16 rows at one K split."""
+    if form == "nax" and codec not in NAX_FORM:
+        pytest.skip("no kq_verify_nax.h decode form")
+    form, _ = FORMS[form]
+    k = 1024
+    w, wd = _weight(codec, N, k)
+    x = mx.random.normal((16, k), key=mx.random.key(12)).astype(mx.bfloat16)
+    levers(KQ_DENSE_ROWS_MIN_M=1, KQ_DENSE_ROWS_FORM=form)
+    plain = _mm(x, w, codec)
+    levers(KQ_DENSE_ROWS_SPLIT=split)
+    full = _mm(x, w, codec)
+    mx.eval(plain, full)
+    ref = np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T
+    for y in (plain, full):
+        got = np.array(y.astype(mx.float32)).astype(np.float64)
+        assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]
+    diff = mx.abs(full.astype(mx.float32) - plain.astype(mx.float32)).max().item()
+    assert diff <= 2e-2 * mx.abs(plain.astype(mx.float32)).max().item(), diff
+    for m in (1, 3, 8, 9):
+        part = _mm(x[:m], w, codec)
+        assert mx.array_equal(part, full[:m]).item(), (codec, form, split, m)
+
+
+@pytest.mark.parametrize(
+    "n, k, cores, kname",
+    [
+        (2112, 2816, None, "_nsg6"),
+        (2560, 12800, "80", "_nsg7_ks2"),
+    ],
+    ids=["11_units_over_6", "25_units_a_share_over_7"],
+)
+def test_rows_simdgroups_that_do_not_divide_the_units(
+    n, k, cores, kname, levers, monkeypatch
+):
+    """The starved-grid count need not divide the units (kq_rows_nsg): q4_k's
+    11 units over 6 simdgroups, and at 80 cores a K split into shares of 25
+    units over 7. Against the float64 reference, and every row's bits at 2
+    and 3 of 4 rows."""
+    env = {"KQ_QMM_LOG": "1"}
+    if cores:
+        env["KQ_GPU_CORES"] = cores
+        monkeypatch.setenv("KQ_GPU_CORES", cores)
+    res = run_probe([{"codec": "q4_k", "n": n, "shape": [4, k]}], env=env, check=False)
+    names = [name for name, _ in res[0]["kernels"]]
+    assert res[0]["error"] is None, res[0]["error"]
+    assert any("_rows_" in nm and nm.endswith(kname) for nm in names), names
+    w, wd = _weight("q4_k", n, k)
+    x = mx.random.normal((4, k), key=mx.random.key(16)).astype(mx.bfloat16)
+    full = _mm(x, w, "q4_k")
+    mx.eval(full)
+    ref = np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T
+    got = np.array(full.astype(mx.float32)).astype(np.float64)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]
+    levers(KQ_DENSE_ROWS_MIN_M=2)
+    for lo, m in ((0, 2), (1, 3), (2, 2)):
+        part = _mm(x[lo : lo + m], w, "q4_k")
+        assert mx.array_equal(part, full[lo : lo + m]).item(), (lo, m)
+    _W.pop(("q4_k", n, k), None)
+
+
+def test_rows_ksplit_dispatch_and_out_scale(levers):
+    """A K split runs the row kernel on a (tiles, split) grid, and nvfp4's
+    output scale lands once, in the split-K fold."""
+    calls = [
+        {
+            "codec": "q8_0",
+            "n": N,
+            "shape": [6, 1024],
+            "env": {"KQ_DENSE_ROWS_SPLIT": "4", "KQ_QMV_SPLITK_ROWS": "0"},
+        }
+    ]
+    res = run_probe(calls, env={"KQ_QMM_LOG": "1"}, check=False)
+    names = [name for name, _ in res[0]["kernels"]]
+    assert res[0]["error"] is None, res[0]["error"]
+    assert len(names) == 1 and "_rows_" in names[0] and "_ks4" in names[0], names
+    assert res[0]["kernels"][0][1] == (7, 4, 1), res[0]["kernels"]
+    k = 1024
+    w, wd = _weight("nvfp4", N, k)
+    s = mx.random.uniform(0.5, 2.0, (N,), key=mx.random.key(13)).astype(mx.float32)
+    x = mx.random.normal((8, k), key=mx.random.key(14)).astype(mx.bfloat16)
+    levers(KQ_DENSE_ROWS_SPLIT=4)
+    y = _mm(x, w, "nvfp4", out_scale=s)
+    ref = (np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T) * np.array(s)
+    got = np.array(y.astype(mx.float32)).astype(np.float64)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]

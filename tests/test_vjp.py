@@ -173,11 +173,46 @@ def test_moe_gather_frozen_experts_trains_upstream_param():
     assert np.array_equal(np.array(w), wire_before), "frozen experts wire bytes changed"
 
 
+def test_gather_vjp_through_a_per_head_view_matches_oracle():
+    """gather_qmm without sorted indices reads a per-head view of x in place
+    (an absorbed MLA's q_nope: heads a full head width apart, one row a
+    head). The gradient reaches the array the view is cut from: cotan @
+    dequant(w) of the head's expert in the view's columns, zero elsewhere."""
+    H, N, K, HEAD = 4, 16, 256, 320
+    w, deq = _q8_experts(H, N, K, seed=5)
+    sc = _scales()
+    rng = np.random.default_rng(4)
+    q = mx.array((rng.standard_normal((1, 1, H * HEAD)) * 0.1).astype(np.float16))
+    cot = mx.array((rng.standard_normal((1, H, 1, N)) * 0.1).astype(np.float16))
+    rhs = mx.arange(H, dtype=mx.uint32).reshape(1, H)
+    lhs = mx.arange(H, dtype=mx.uint32).reshape(1, H)
+    mx.eval(q, cot, rhs, lhs)
+
+    def f(qq):
+        # The view is built here, unevaluated, as a model builds it.
+        view = (qq * 1.0).reshape(1, 1, H, HEAD).transpose(0, 2, 1, 3)[..., :K]
+        return kq.gather_qmm(
+            view, w, sc, "q8_0", lhs_indices=lhs, rhs_indices=rhs, transpose=True
+        )
+
+    _, vjps = mx.vjp(f, (q,), (cot,))
+    mx.eval(vjps)
+    grad = np.array(vjps[0]).astype(np.float32).reshape(H, HEAD)
+    c = np.array(cot).astype(np.float32).reshape(H, N)
+    oracle = np.zeros((H, HEAD), dtype=np.float32)
+    for h in range(H):
+        oracle[h, :K] = c[h] @ deq[h]
+    assert np.all(grad[:, K:] == 0), "gather vjp wrote past the view's columns"
+    rel = float(np.linalg.norm(grad - oracle) / (np.linalg.norm(oracle) + 1e-6))
+    assert rel < 2e-2, f"gather vjp through a view diverges from oracle: rel={rel:.3e}"
+
+
 def _main() -> int:
     fns = [
         test_matmul_vjp_matches_oracle,
         test_dense_frozen_layer_trains_upstream_param,
         test_moe_gather_frozen_experts_trains_upstream_param,
+        test_gather_vjp_through_a_per_head_view_matches_oracle,
     ]
     fails = 0
     for fn in fns:

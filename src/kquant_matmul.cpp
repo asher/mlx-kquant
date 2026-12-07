@@ -1926,23 +1926,100 @@ static bool kq_dense_rows_yields(const std::string& t, int M) {
 // Most rows of x kq_q8_0_qmv_splitk_rows takes (KQ_Q8_0_SPLITK_ROWS_MAX_M).
 constexpr int kq_q8_0_splitk_rows_max_m = 8;
 
+// The bands, past the tuned core count, where q8_0 at 3 to 6 rows and N
+// 1024 or under takes the row-class kernel in place of the split-K rows
+// kernel: rows, N from and to, K from and to (inclusive). Each band holds
+// only aligned N and K that lie on, or between, cells where the row-class
+// kernel ran faster at both 80 and 40-core launches on an 80-core M5 Ultra,
+// in a chain of one weight, and whose steps of K a simdgroup (the units of
+// K over the simdgroups of kq_rows_nsg) are at most twice the most of the
+// cells around them. An untimed value between a faster and a slower cell
+// keeps the split-K rows kernel, as 0.5.17 did. On N 1024 past K 8192 the
+// timed K 8192, 10752 and 16384 take 2 to 4 steps, and K 9472, 10496, 11008
+// and more 37 to 61 (2 simdgroups, where the units of K are twice a prime
+// above 32), so every untimed K there keeps split-K too (K 8960 and 12544
+// among them, 5 and 7 steps on 14 simdgroups). The cells inside
+// the bands timed only across counts (the 40-core row-class launch against
+// the 80-core split-K one) ran 0.68-0.98. Row-class kernel time over split-K
+// rows time, inside each band (outside, the nearest timed cells):
+// - 3 rows, N 992 to 1024 at K 2048 to 2560: 0.90-0.96; N 1024 at K 1536
+//   to 3328: 0.90-0.98 (K 1024 0.999-1.011, K 3584 and 3840 0.98-1.01,
+//   K 4096 to 16384 and K 256 1.01-1.05; N 960 and under 1.12-1.64); N 992
+//   at K 2816 to 3840: 0.93-0.99 (K 4096 and 6144 1.01-1.02; N 994 to 1022
+//   there keep split-K: N 1008 ran 0.93-0.96 at K 2048 and 2560 and
+//   1.01-1.03 at 4096).
+// - 4 rows, N 992 to 1024 at K 2048 to 6144: 0.82-0.92; N 1024 at K 256 to
+//   8192, 10752 and 16384: 0.82-0.97 (N 960 and under 1.02-1.47); N 384 and
+//   576 at K 2304: 0.97-0.99 and 0.993-0.996 (N 640 and 704 at K 2048 and
+//   2304 1.13-1.47).
+// - 5 rows, N 512 to 576 at K 2048 to 2560 and N 576 at K 1536: 0.91-0.98
+//   (K 4096 to 8192 1.01-1.09); N 832 to 1024 at K 2048 to 2304: 0.74-0.996
+//   (K 2560 and up at N 832 to 960 1.02-1.24; N 768 and 800 1.04-1.31); N
+//   992 to 1024 at K 2048 to 6144 and N 1024 at K 256 to 8192, 10752 and
+//   16384: 0.72-0.88.
+// - 6 rows, N 512 to 576 at K 1536 to 6144 and N 576 to K 7168: 0.80-0.98
+//   (K 8192 0.98-1.01); N 704 to 1024 at K 2048 to 2304: 0.67-0.99 (N 640
+//   1.15-1.30; N 768 and 800 at K 2560 and up 1.03-1.19); N 832 to 1024 at
+//   K 2048 to 2816: 0.66-0.996 (K 3072 and up at N 832 to 960 1.00-1.10); N
+//   992 to 1024 at K 2048 to 6144 and N 1024 at K 256 to 8192, 10752 and
+//   16384: 0.66-0.81; under N 512, N 128 at K 2560 to 3072, N 256 at K 768
+//   to 1024 and 2304 to 3072, N 384 at K 2304 and N 768 at K 768: 0.79-0.98
+//   (N 128 at K 4096 and 6144 1.10-1.16 and K 7168 0.999-1.002, N 256 at K
+//   1536 0.99-1.03, K 2048 1.08-1.09 and K 5120 1.00-1.01).
+// Elsewhere under N 512 the split-K rows kernel ran as fast or faster at 4
+// and 6 rows (N 128 K 6144 below), and 3 and 5 rows were not timed there.
+struct KqRowsBand {
+  int m;
+  int n_lo;
+  int n_hi;
+  int k_lo;
+  int k_hi;
+};
+constexpr KqRowsBand kq_q8_0_rows_bands[] = {
+    {3, 992, 1024, 2048, 2560},    {3, 992, 992, 2816, 3840},
+    {3, 1024, 1024, 1536, 3328},   {4, 384, 384, 2304, 2304},
+    {4, 576, 576, 2304, 2304},     {4, 992, 1024, 2048, 6144},
+    {4, 1024, 1024, 256, 8192},    {4, 1024, 1024, 10752, 10752},
+    {4, 1024, 1024, 16384, 16384}, {5, 512, 576, 2048, 2560},
+    {5, 576, 576, 1536, 2560},     {5, 832, 1024, 2048, 2304},
+    {5, 992, 1024, 2048, 6144},    {5, 1024, 1024, 256, 8192},
+    {5, 1024, 1024, 10752, 10752}, {5, 1024, 1024, 16384, 16384},
+    {6, 128, 128, 2560, 3072},     {6, 256, 256, 768, 1024},
+    {6, 256, 256, 2304, 3072},     {6, 384, 384, 2304, 2304},
+    {6, 512, 576, 1536, 6144},     {6, 576, 576, 1536, 7168},
+    {6, 704, 1024, 2048, 2304},    {6, 768, 768, 768, 768},
+    {6, 832, 1024, 2048, 2816},    {6, 992, 1024, 2048, 6144},
+    {6, 1024, 1024, 256, 8192},    {6, 1024, 1024, 10752, 10752},
+    {6, 1024, 1024, 16384, 16384},
+};
+
 // Whether the split-K q8_0 mat-vec over rows (kq_q8_0_qmv_splitk_rows) takes
 // a non-batched transpose call (the caller checks) of M rows: q8_0, bf16 or
 // f16 x, M from 2 to 8, N % 2 == 0, K % 256 == 0, and no lever forcing
 // another route (kq_dense_rows_yields). KQ_QMV_SPLITK_ROWS, read live: 0
 // keeps the other routes, 1 takes it on any GPU at M 2 to 8, unset takes it
 // in place of the row-class kernel (a NAX GPU, KQ_DENSE_ROWS not 0) past the
-// tuned core count at N 1024 and under through M 6, and at M 2 where K is
-// at least 4096.
+// tuned core count: at M 2 where N is 1024 or under or K is at least 3072,
+// and at exactly 80 cores (kq_timed_cores) also on bfloat16 x where N is
+// 1056 to 2048 and K is 1024 to 2560; and at M 3 to 6 where N is 1024 or
+// under, outside the bands of kq_q8_0_rows_bands.
 //
 // On an 80-core M5 Ultra against the row-class kernel, per forward of the 78
 // layers of a model: N 576 K 6144 0.72, 0.77, 0.82 and 0.97 at 2, 3, 4 and
 // 6 rows, 1.10 at 8; N 128 K 6144 0.59, 0.66, 0.76 and 0.91 at 2, 3, 4 and
 // 6 rows, 1.07 at 8. In a chain of one weight at 2 rows, N 3072 to 24576
-// and K 4096 to 28672: 0.78-0.97 over 24 shapes. Past N 1024 it ran
-// 0.88-1.11 at 2 rows where K is 2048 or 2560, 0.87-2.12 at 3 rows,
-// 1.05-1.60 at 4 and 1.30-3.09 at 8: past 2 rows the per-lane sums of
-// every row cost more than the row-class kernel's matrix units.
+// and K 4096 to 28672: 0.78-0.97 over 24 shapes; N 2048 to 24576 at K 3072
+// and 3584: 0.76-0.98 over 14 shapes, and faster than the row kernel at
+// nsg 4 on each; lm heads at N 128256 K 3072, N 152064 K 3584 and N 262144
+// K 3840: 0.91-0.97. Past N 1024 at 3 rows or more the row-class kernel
+// stays. At 2 rows on bfloat16 x, N 1056,
+// 1280, 1536 and 2048 (33 to 64 row-class threadgroups, under one a core at
+// 80 cores) and K 1024 to 2560 it ran 0.77-0.94 (9 rounds, ranges apart but
+// at N 2048 K 1024, 0.94 here and 0.95 apart in a second run); N 1026 to
+// 1054, untimed, keep the row-class kernel. Past N 2048 at 2 rows it ran
+// 0.92-1.08 at N 2560 to 3584 and K 1024 to 2560 and 1.02-1.15 at N 4096 to
+// 8192 and K 1024 and 1536, and stays off. Under K 1024, on float16 x and on
+// other core counts past 40, untimed, the row-class kernel stays.
 static bool kq_qmv_splitk_rows_takes(
     const std::string& t,
     int M,
@@ -1958,9 +2035,24 @@ static bool kq_qmv_splitk_rows_takes(
   if (lever != -1) {
     return lever == 1;
   }
-  return kq_is_nax_available() && kq_dense_rows_on() &&
-      gpu_core_count() > kq_tuned_cores &&
-      ((N <= 1024 && M <= 6) || (M == 2 && K >= 4096));
+  if (!kq_is_nax_available() || !kq_dense_rows_on() ||
+      gpu_core_count() <= kq_tuned_cores) {
+    return false;
+  }
+  if (M == 2) {
+    return N <= 1024 || K >= 3072 ||
+        (gpu_core_count() == kq_timed_cores && xt == mx::bfloat16 &&
+         N >= 1056 && N <= 2048 && K >= 1024 && K <= 2560);
+  }
+  if (M > 6 || N > 1024) {
+    return false;
+  }
+  for (const KqRowsBand& b : kq_q8_0_rows_bands) {
+    if (b.m == M && N >= b.n_lo && N <= b.n_hi && K >= b.k_lo && K <= b.k_hi) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Whether the row-class kernel serves a call: a NAX GPU, bf16 or f16 x,
@@ -1984,6 +2076,69 @@ static bool kq_dense_rows_serves(
   return !kq_rows_kernel(w, t, N, K).name.empty();
 }
 
+// K split of a row-class call (function constant 45): threadgroup row j
+// of the grid takes the j-th share of the units of K, and the split-K fold
+// adds the shares' float32 partials. Past kq_tuned_cores cores, a call with
+// K of 8192 or more and at least 48 threadgroups (ceil(N / 32)) takes 2
+// shares on the timed codecs, over these counts of threadgroups (c cores):
+// - q4_k and q6_k: to c, and to 1.2 c where K has 64 units or more.
+// - q8_0: to 0.8 c, and from 1.1 c to 1.2 c.
+// - q5_k: to c. q4_0: from 0.8 c to c. iq4_nl: from c to 1.2 c.
+// Every other codec keeps 1. On an 80-core M5 Ultra at 2 to 8 rows, the
+// split against the unsplit call, and in brackets with KQ_GPU_CORES=40
+// where timed (whose launches keep the rule's simdgroups where 80 cores
+// take 4 on a split grid from 176, kq_rows_nsg):
+// - 48 threadgroups (N 1536): q4_k 0.78-0.87 at K 8192 to 16384, q8_0
+//   0.83-0.88, q6_k 0.79-0.80 [0.80], q5_k 0.79-0.80 [0.81].
+// - 64: q4_k 0.69-0.80, q8_0 0.80-0.81 [0.80-0.81], q6_k 0.77 [0.76-0.77],
+//   q5_k 0.75-0.76 [0.73-0.76], q4_0 0.76-0.78 [0.77-0.79].
+// - 72: q8_0 0.99-1.01 [1.00-1.01], whole.
+// - 80: q4_k 0.88-0.97, q6_k 0.93-0.94 [0.93-0.94], q5_k 0.92-0.93
+//   [0.92-0.93], q4_0 0.92-0.94 [0.92-0.93], iq4_nl 0.87-0.93; q8_0
+//   1.01-1.04 at K 8192, 12288 and 12800, whole.
+// - 88: q8_0 0.94-0.95 [0.98-1.01] at K 8192, on 4 simdgroups at 80
+//   cores; q4_k 0.93 at 64 units and 1.00-1.03 at 32 and 48, whole.
+// - 96: q4_k 0.94 at 64 units and 1.05-1.12 at 32 and 48, whole; q8_0
+//   0.92-0.96, q6_k 0.97-0.98 [0.96-0.98], iq4_nl 0.975-0.997; q5_k
+//   1.00-1.03 [1.03-1.06], whole.
+// - 112 and 128: 0.99-1.23 (q4_k, q8_0, iq4_nl). 32 and under (N 1024
+//   and 320, where nsg runs to 32): 1.04-1.26 (q4_k, q8_0).
+// Untimed counts between a split end and a whole end keep 1: 33 to 47,
+// and on q8_0 65 to 71 and 81 to 87, on q5_k 81 to 95. Timed on 80 cores
+// only; on another count past kq_tuned_cores the bounds scale with it,
+// untimed there.
+// K under 8192 ran 1.01-1.15 (q8_0 at N 1536, 3072 and 16384). Chips of
+// kq_tuned_cores or fewer keep 1. KQ_DENSE_ROWS_SPLIT=<n> pins it, at most
+// the unit count, 1 for none (probe lever, read live).
+static int kq_rows_split(const std::string& t, int N, int K, int units) {
+  const int pinned = kq_env_int("KQ_DENSE_ROWS_SPLIT", 0);
+  if (pinned > 0) {
+    return std::min(pinned, units);
+  }
+  const int c = gpu_core_count();
+  const int tgs = (N + 31) / 32;
+  if (c <= kq_tuned_cores || K < 8192 || units < 2 || tgs < 48) {
+    return 1;
+  }
+  // Fifths and tenths of the core count, in integers: 5 tgs <= 4 c is at
+  // most 0.8 c, and 5 tgs <= 6 c at most 1.2 c.
+  const bool to_c = tgs <= c;
+  const bool to_6c5 = 5 * tgs <= 6 * c;
+  bool two = false;
+  if (t == "q4_k" || t == "q6_k") {
+    two = to_c || (to_6c5 && units >= 64);
+  } else if (t == "q8_0") {
+    two = 5 * tgs <= 4 * c || (10 * tgs >= 11 * c && to_6c5);
+  } else if (t == "q5_k") {
+    two = to_c;
+  } else if (t == "q4_0") {
+    two = 5 * tgs >= 4 * c && to_c;
+  } else if (t == "iq4_nl") {
+    two = tgs >= c && to_6c5;
+  }
+  return two ? 2 : 1;
+}
+
 // Simdgroups per threadgroup: a divisor of the units of K, so every
 // simdgroup walks as many, nearest by ratio to the count that puts about
 // 1280 simdgroups over the grid of ceil(N / 32) threadgroups (the smaller
@@ -1995,26 +2150,149 @@ static bool kq_dense_rows_serves(
 // at N 2560, 10 against 4 at N 10240). KQ_DENSE_ROWS_NSG pins it (probe
 // lever, read live).
 //
-// Past the tuned core count, a weight of at least 176 threadgroups (N from
-// 5601) and at least 32 units that 4 divides takes 4, except where the rule
-// above takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2
-// to 8 rows, time against the rule above (its nsg in parentheses), for
-// q5_k, q8_0, q6_k and q4_k: N 16384 K 6144 (3) 0.79-0.81, 0.89-0.91,
-// 0.88 and 0.87-0.89; N 6144 K 16384 (8) 0.93-0.95, 0.89-0.91, 0.93-0.95
-// and 0.91-0.92. For q5_k and q8_0: N 6144 K 6144 and 12288 (6)
-// 0.81-0.86 and 0.80-0.90; N 8192 K 6144 (6) 0.86-0.90 and 0.89-0.94; N
-// 6656 to 8192 K 12288 (6) 0.77-0.84 and 0.80-0.96; N 5632 K 12288 (8)
-// 0.95-0.99 and 0.85-0.88; N 14336 to 24576 K 6144 (3 or 2) 0.76-0.84 and
-// 0.83-0.93; N 17408 K 5120 (2) 0.96-0.97 and 0.97-0.98. q6_k at N 6144 K
-// 12288 (6) 0.95-0.97, at N 6144 K 6144 (6) 0.995 at 4 rows and 1.11 at 8.
-// N 12288 K 6144 keeps 3, where 4 ran 1.05-1.19x; N 5120 and under keep 8,
-// where 4 ran 1.18-1.61x on q5_k and q6_k.
-static int kq_rows_nsg(int N, int units) {
+// Past the tuned core count, a weight of units that 4 divides takes 4 from 32
+// units at 176 threadgroups and more (N from 5601), and from 12 units at 256
+// and more, except where the rule above takes 3 over at most 384 threadgroups
+// (under 512 below 32 units), or, under 32 units, 2 over at most 512 (under
+// 768 on units of 256 weights). At 80 cores the table of timed picks comes
+// first (below). On an 80-core M5 Ultra at 2 to 8 rows, time against the
+// rule above (its nsg in parentheses), for q5_k, q8_0, q6_k and q4_k: N
+// 16384 K 6144 (3) 0.79-0.81, 0.89-0.91, 0.88 and 0.87-0.89; N
+// 6144 K 16384 (8) 0.93-0.95, 0.89-0.91, 0.93-0.95 and 0.91-0.92. For q5_k and
+// q8_0: N 6144 K 6144 and 12288 (6) 0.81-0.86 and 0.80-0.90; N 8192 K 6144 (6)
+// 0.86-0.90 and 0.89-0.94; N 6656 to 8192 K 12288 (6) 0.77-0.84 and 0.80-0.96;
+// N 5632 K 12288 (8) 0.95-0.99 and 0.85-0.88; N 14336 to 24576 K 6144 (3 or 2)
+// 0.76-0.84 and 0.83-0.93; N 17408 K 5120 (2) 0.96-0.97 and 0.97-0.98. q6_k at
+// N 6144 K 12288 (6) 0.95-0.97, at N 6144 K 6144 (6) 0.995 at 4 rows and 1.11
+// at 8. N 12288 K 6144 keeps 3, where 4 ran 1.05-1.19x; N 5120 and under keep
+// 8, where 4 ran 1.18-1.61x on q5_k and q6_k.
+//
+// A call that splits K (split > 1, N and units of the split grid) keeps the
+// 32-unit floor: under it, only unsplit calls were timed.
+//
+// Under 32 units (12 to 28; q8_0, q4_k, q5_k, q6_k and iq4_nl; 2 to 12
+// rows): 0.88-1.01 against 5 and 6 at 256 threadgroups, 0.89-0.97 against
+// 3 at 512, 0.90-0.96 against 2 at 768, and 0.78-1.01 against 1 on lm heads
+// (N 151936). It keeps the rule above where 4 lost, and up to the next
+// win where untimed: 1.02-1.11x against 5 and 8 at 176 to 224
+// threadgroups (q5_k, q6_k and iq4_nl; q8_0 and q4_k tied) and 1.02-1.03x
+// against 6 at 192 on 12 units, so under 256; 1.00-1.03x against 3 at 384
+// (q8_0 at K 1536 and 3072), so a pick of 3 under 512; 1.02-1.03x against 2
+// at 512 on 20 units (iq4_nl and q4_k, where the other cells ran
+// 0.89-1.03); and on units of 256 weights (step) 1.02-1.03x at 544 and 576
+// on 20 and 24 units (q4_0 and q4_k at 4 and 8 rows, N 17408 and 18432), so
+// a pick of 2 there under 768 (0.90-0.95 at 768 and 800 on q4_k and
+// q4_0). On units of 128 at 513 to 576 (K 2560 and 3072), 2 ran
+// 1.10-1.13x against 4 on q3_k and 0.98-1.02x on q5_k, q6_k and q8_0.
+// Under 256 threadgroups two shapes won and keep the rule too: q4_k at 28
+// units and 176 threadgroups (0.89-0.91 against 7) and q8_0 at 24 units
+// and 192 (0.93 against 6).
+//
+// The timed picks of an 80-core GPU (kq_rows_picks_80, below): on an unsplit
+// call at exactly 80 cores in the timed form (kq_rows_timed_form: the
+// verify_nax row kernel at the codec's own K step, on bfloat16 x with the
+// 16-byte x loads on), a weight whose codec, unit count and threadgroup count
+// the table lists takes the listed nsg before any rule here. The _gen and _gen1
+// row kernels (q8_0 takes _gen1, a step of 32, where K is not whole 128-weight
+// steps), float16 x and the 8-byte loads were not timed and keep the rule. This
+// route binds x from a 16-byte boundary (it copies an x that starts off one),
+// so the loads are x16 wherever KQ_VNAX_X16 enables them, and the pick, and
+// with it a row's bits, never depends on where x starts. An entry spans only
+// threadgroup counts on or between cells where its nsg ran faster than the
+// rule's pick on an 80-core M5 Ultra at 4 and 8 rows (and 2 where timed), with
+// ranges apart at one row count at least, and at 12 and 16 rows at its first
+// and last count. Codecs, unit counts and threadgroup counts the table does not
+// list keep the rule, as does every other core count past the tuned one, where
+// none of it was timed. The nsg serves every row count of the weight and its
+// multi dispatch, so a row's bits do not change with the row count.
+//
+// Starved grids, on every GPU: above N 1024 and at most 256 threadgroups, where
+// the pick puts fewer than 960 simdgroups over the grid, the simdgroups go to
+// lim = min(8, units, 2048 / threadgroups) and the units to the fewest steps
+// that lim allows, spread evenly: ceil(units / lim) steps of ceil(units /
+// steps) simdgroups, where that is more than the pick. On an 80-core M5 Ultra
+// at 4 and 8 rows, against the pick (in parentheses), and within 0.03 of it
+// with the 40-core launches on the same grids: q4_k at K 2816, 11 units, N 2048
+// to 8192 (1) 0.29-0.58 at 6, and at K 9728 split, 19 units a share (1)
+// 0.36-0.37 at 7; q6_k and q8_0 at K 2816, 22 units (2) 0.43-0.67 at 8 and
+// 0.96-0.99 at 256 threadgroups, q4_k at 26 units (2) 0.49-0.50 at 7; 9 units
+// of q4_0, q4_k and q5_0 (3) 0.80-0.88 at 5, q4_k at 27 units (3) 0.52-0.53 at
+// 7; 20 to 100 units at K 2112 to 25600 over 36 to 160 threadgroups (4 to 6)
+// 0.82-0.98 at 7 and 8, and 0.98-1.01 on q8_0 with K split; with one K share at
+// 40 cores, q4_k, q6_k and q8_0 at K 12800 ran 0.77-0.85 at 8. At 218 to
+// 256 threadgroups (q4_0 at K 2304, q4_k, q6_k and q8_0 at K 2816)
+// 0.50-0.99 at both core counts. At K 2304 (9 units), 4 to 8 rows and
+// both core counts, q4_0 and q4_k ran 0.87-0.89 at 5 against 3 at 232
+// threadgroups and 1.03-1.08 at 256, and q4_k 1.07-1.08 at 288, so 9 units
+// take 5 at most at 232 threadgroups.
+struct KqRowsPick {
+  const char* codec;
+  int units;
+  int tg_lo;
+  int tg_hi;
+  int nsg;
+};
+// Codec, units of K, threadgroups from and to (inclusive), nsg; after each,
+// the rule's pick and the time against it over the entry's cells and row
+// counts.
+constexpr KqRowsPick kq_rows_picks_80[] = {
+    {"q3_k", 12, 400, 480, 4}, // 3: 0.89-0.96
+    {"q3_k", 24, 400, 480, 4}, // 3: 0.92-0.99
+    {"q3_k", 30, 416, 496, 4}, // 3: 0.92-0.98
+    {"q4_k", 6, 416, 496, 2}, // 3: 0.92-0.97
+    {"q4_k", 10, 256, 320, 4}, // 5: 0.92-0.94
+    {"q4_k", 12, 416, 496, 2}, // 3: 0.86-0.95
+    {"q4_k", 18, 416, 496, 2}, // 3: 0.83-0.92
+    {"q4_k", 24, 416, 496, 2}, // 3: 0.83-0.92
+    {"q4_k", 30, 416, 496, 2}, // 3: 0.81-0.91
+    {"q5_k", 12, 416, 480, 4}, // 3: 0.87-0.96
+    {"q5_k", 24, 416, 480, 4}, // 3: 0.83-0.87
+    {"q5_k", 30, 416, 496, 2}, // 3: 0.83-0.91
+    {"q6_k", 12, 384, 496, 4}, // 3: 0.92-0.97
+    {"q6_k", 24, 416, 496, 2}, // 3: 0.85-0.92
+    {"q6_k", 30, 416, 496, 2}, // 3: 0.83-0.91
+    {"q6_k", 36, 400, 400, 8}, // 4: 0.96-0.98
+    {"q6_k", 48, 352, 352, 8}, // 4: 0.96-0.99
+    {"q6_k", 48, 400, 464, 8}, // 4: 0.94-0.98
+    {"q8_0", 6, 496, 496, 2}, // 3: 0.97-0.99
+    {"q8_0", 12, 416, 496, 4}, // 3: 0.90-0.96
+    {"q8_0", 18, 416, 496, 2}, // 3: 0.88-0.96
+    {"q8_0", 24, 416, 496, 4}, // 3: 0.87-0.95
+    {"q8_0", 30, 416, 496, 2}, // 3: 0.84-0.95
+};
+
+// Whether a row-class call runs the form the 80-core table was timed on
+// (above).
+static bool kq_rows_timed_form(
+    const KqRowsKernel& rk,
+    const std::string& t,
+    const array& x) {
+  return x.dtype() == mx::bfloat16 && kq_vnax_x16_enabled() &&
+      rk.unit == codec_verify_nax_kstep(t) &&
+      rk.name == kq_verify_nax_prefix(t, rk.unit) + "rows_";
+}
+
+static int kq_rows_nsg(
+    const std::string& t,
+    int N,
+    int units,
+    int step,
+    bool timed,
+    int split = 1) {
   const int pinned = kq_env_int("KQ_DENSE_ROWS_NSG", 0);
   if (pinned > 0) {
     return std::max(1, std::min({pinned, units, 32}));
   }
   const int tgs = (N + 31) / 32;
+  // The timed picks of an 80-core GPU (above).
+  if (timed && split == 1 && gpu_core_count() == kq_timed_cores) {
+    for (const KqRowsPick& p : kq_rows_picks_80) {
+      if (t == p.codec && units == p.units && tgs >= p.tg_lo &&
+          tgs <= p.tg_hi) {
+        return p.nsg;
+      }
+    }
+  }
   const double want = 1280.0 / tgs;
   const int cap = tgs <= 32 ? 32 : 8;
   int best = 1;
@@ -2029,9 +2307,21 @@ static int kq_rows_nsg(int N, int units) {
       best_d = dist;
     }
   }
-  if (gpu_core_count() > kq_tuned_cores && tgs >= 176 && units >= 32 &&
-      units % 4 == 0 && !(best == 3 && tgs <= 384)) {
+  const bool past = gpu_core_count() > kq_tuned_cores;
+  const bool takes = units >= 32 ? tgs >= 176
+                                 : split == 1 && units >= 12 && tgs >= 256 &&
+          !(best == 2 && (tgs <= 512 || (tgs < 768 && step == 256))) &&
+          !(best == 3 && tgs < 512);
+  if (past && takes && units % 4 == 0 && !(best == 3 && tgs <= 384)) {
     return 4;
+  }
+  // Starved grids (above), on every GPU.
+  if (cap == 8 && tgs <= (units == 9 ? 232 : 256) && best * tgs < 960) {
+    const int lim = std::min({cap, units, std::max(1, 2048 / tgs)});
+    if (lim > best) {
+      const int steps = (units + lim - 1) / lim;
+      return (units + steps - 1) / steps;
+    }
   }
   return best;
 }
@@ -2045,10 +2335,15 @@ struct KqRowsPipes {
   bool x16;
   KqOutScale os;
 
-  std::pair<MTL::ComputePipelineState*, std::string>
-  get(bool rows16, int nsg, int multi = 1) const {
+  std::pair<MTL::ComputePipelineState*, std::string> get(
+      bool rows16,
+      int nsg,
+      int multi = 1,
+      int split = 1,
+      bool rms = false) const {
     bool r = rows16;
     bool x = x16;
+    bool e = rms;
     mx::metal::MTLFCList fc = {
         {&x, MTL::DataType::DataTypeBool, 40},
         {&r, MTL::DataType::DataTypeBool, 41},
@@ -2059,22 +2354,31 @@ struct KqRowsPipes {
     if (multi > 1) {
       name += "_multi" + std::to_string(multi);
     }
+    if (split > 1) {
+      fc.emplace_back(&split, MTL::DataType::DataTypeInt, 45);
+      name += "_ks" + std::to_string(split);
+    }
     if (os) {
       fc.emplace_back(&os.mode, MTL::DataType::DataTypeInt, kq_fc_out_scale);
       name += "_os" + std::to_string(os.mode);
+    }
+    if (rms) {
+      fc.emplace_back(&e, MTL::DataType::DataTypeBool, kq_fc_rms_epi);
+      name += "_rms";
     }
     return std::make_pair(kq_get_kernel(d, kname, name, fc), name);
   }
 
   // The device's thread limit bounds nsg. Both row classes take the nsg
-  // that fits both of their pipelines, so the sum order, and with it a
-  // row's bits, stays the same on either side of 8 rows. Cached per kernel
-  // and requested nsg.
-  int fit(int nsg) const {
+  // that fits both of their pipelines at the call's K split, so the sum
+  // order, and with it a row's bits, stays the same on either side of 8
+  // rows. Cached per kernel, requested nsg and split.
+  int fit(int nsg, int split = 1) const {
     static std::mutex fit_mu;
     static std::unordered_map<std::string, int> fits;
     const std::string key = kname + (x16 ? "_x16_" : "_x8_") +
-        std::to_string(nsg) + "_" + std::to_string(os ? os.mode : -1);
+        std::to_string(nsg) + "_" + std::to_string(os ? os.mode : -1) + "_ks" +
+        std::to_string(split);
     std::lock_guard<std::mutex> lk(fit_mu);
     auto it = fits.find(key);
     if (it != fits.end()) {
@@ -2083,9 +2387,9 @@ struct KqRowsPipes {
     while (nsg > 1) {
       const int lim = std::min(
           static_cast<int>(
-              get(false, nsg).first->maxTotalThreadsPerThreadgroup()),
+              get(false, nsg, 1, split).first->maxTotalThreadsPerThreadgroup()),
           static_cast<int>(
-              get(true, nsg).first->maxTotalThreadsPerThreadgroup()));
+              get(true, nsg, 1, split).first->maxTotalThreadsPerThreadgroup()));
       if (lim >= 32 * nsg) {
         break;
       }
@@ -2109,6 +2413,96 @@ static KqRowsPipes kq_rows_pipes(
       os};
 }
 
+// The RMSNorm epilogue of a q8_0 call over 2 to 8 rows (kq_rms_rows.h):
+// the norm weight, eps and a zeroed arrival counter.
+struct KqRmsEpi {
+  const array& nw;
+  array& arrive;
+  float eps;
+};
+
+// The row-class call, or with epi its RMSNorm epilogue in the same
+// dispatch. With epi, returns false and dispatches nothing where the call
+// takes a kernel other than the verify_nax rows kernel (only that form
+// carries the epilogue; the _gen forms would store the product un-normed),
+// a K split, more than 8 rows, or a pipeline that does not fit its nsg.
+static bool dense_rows_run(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const Stream& s,
+    const std::string& kquant_type,
+    const KqOutScale& os,
+    const KqRmsEpi* epi) {
+  const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
+  if (epi != nullptr &&
+      (rk.unit <= 0 ||
+       rk.name != kq_verify_nax_prefix(kquant_type, rk.unit) + "rows_")) {
+    return false;
+  }
+  const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
+  const int units = K / rk.unit;
+  const int split = kq_rows_split(kquant_type, N, K, units);
+  if (epi != nullptr && (split > 1 || M > 8)) {
+    return false;
+  }
+  const int nsg = pipes.fit(
+      kq_rows_nsg(
+          kquant_type,
+          N * split,
+          units / split,
+          rk.unit,
+          kq_rows_timed_form(rk, kquant_type, x),
+          split),
+      split);
+  auto [kernel, vname] = pipes.get(M > 8, nsg, 1, split, epi != nullptr);
+  if (epi != nullptr &&
+      int(kernel->maxTotalThreadsPerThreadgroup()) < 32 * nsg) {
+    return false;
+  }
+  auto& ce = mx::metal::get_command_encoder(s);
+  ce.set_compute_pipeline_state(kernel);
+  // Under a K split the kernel stores float32 partials [split, M, N] in
+  // place of out, and the split-K fold adds them.
+  const KqSplitkPartials pp = kq_splitk_partials(x.dtype(), true);
+  array part({split, M, N}, pp.dtype, nullptr, {});
+  if (split > 1) {
+    part.set_data(mx::allocator::malloc(part.nbytes()));
+  }
+  int c = 0;
+  ce.set_input_array(w, c++);
+  ce.set_input_array(scales, c++);
+  ce.set_input_array(x, c++);
+  ce.set_output_array(split > 1 ? part : out, c++);
+  ce.set_bytes(K, c++);
+  ce.set_bytes(N, c++);
+  ce.set_bytes(M, c++);
+  kq_bind_out_scale(ce, os);
+  if (epi != nullptr) {
+    ce.set_output_array(out, 16);
+    ce.set_input_array(epi->nw, 17);
+    ce.set_output_array(epi->arrive, 18);
+    ce.set_bytes(epi->eps, 19);
+  }
+  ce.set_threadgroup_memory_length(
+      static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
+  MTL::Size group_dims(32 * nsg, 1, 1);
+  MTL::Size grid_dims((N + 31) / 32, split, 1);
+  kq_log_qmm(vname, M, N, K, grid_dims, group_dims, x);
+  ce.dispatch_threadgroups(grid_dims, group_dims);
+  if (split > 1) {
+    kq_splitk_fold(
+        ce, d, part, out, kq_type_string(out.dtype()), pp, split, M, N, os);
+    ce.add_temporary(part);
+  }
+  return true;
+}
+
 void dense_rows(
     const array& x,
     const array& w,
@@ -2121,27 +2515,7 @@ void dense_rows(
     const Stream& s,
     const std::string& kquant_type,
     const KqOutScale& os = {}) {
-  const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
-  const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os);
-  const int nsg = pipes.fit(kq_rows_nsg(N, K / rk.unit));
-  auto [kernel, vname] = pipes.get(M > 8, nsg);
-  auto& ce = mx::metal::get_command_encoder(s);
-  ce.set_compute_pipeline_state(kernel);
-  int c = 0;
-  ce.set_input_array(w, c++);
-  ce.set_input_array(scales, c++);
-  ce.set_input_array(x, c++);
-  ce.set_output_array(out, c++);
-  ce.set_bytes(K, c++);
-  ce.set_bytes(N, c++);
-  ce.set_bytes(M, c++);
-  kq_bind_out_scale(ce, os);
-  ce.set_threadgroup_memory_length(
-      static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
-  MTL::Size group_dims(32 * nsg, 1, 1);
-  MTL::Size grid_dims((N + 31) / 32, 1, 1);
-  kq_log_qmm(vname, M, N, K, grid_dims, group_dims, x);
-  ce.dispatch_threadgroups(grid_dims, group_dims);
+  dense_rows_run(x, w, scales, out, M, N, K, d, s, kquant_type, os, nullptr);
 }
 
 // KQ_DENSE_ROWS_MULTI, read live: 1 runs the weights of a
@@ -2161,8 +2535,9 @@ static bool kq_dense_rows_multi_on() {
 // weights before it, with its own N and the nsg of its single call, so
 // each output holds the bits of quantized_matmul on that weight. A
 // threadgroup launches the largest nsg of the dispatch. Returns false,
-// dispatching nothing, where the weights take different kernels or the
-// pipeline does not hold the threadgroup.
+// dispatching nothing, where the weights take different kernels, a
+// weight's single call splits K (kq_rows_split), or the pipeline does not
+// hold the threadgroup.
 bool dense_rows_multi(
     const array& x,
     const array& scales,
@@ -2188,11 +2563,17 @@ bool dense_rows_multi(
   for (int i = 0; i < 4; ++i) {
     if (i < n) {
       const int N = ws[i].shape(0);
-      if (kq_rows_kernel(ws[i], kquant_type, N, K).name != rk.name) {
+      if (kq_rows_kernel(ws[i], kquant_type, N, K).name != rk.name ||
+          kq_rows_split(kquant_type, N, K, K / rk.unit) > 1) {
         return false;
       }
       n_rows[i] = N;
-      nsgs[i] = pipes.fit(kq_rows_nsg(N, K / rk.unit));
+      nsgs[i] = pipes.fit(kq_rows_nsg(
+          kquant_type,
+          N,
+          K / rk.unit,
+          rk.unit,
+          kq_rows_timed_form(rk, kquant_type, x)));
       nsg_max = std::max(nsg_max, nsgs[i]);
       same = same && nsgs[i] == nsgs[0];
       tgs += (N + 31) / 32;
@@ -3942,6 +4323,134 @@ void KQuantMatmulMulti::eval_gpu(
   if (!gw.empty()) {
     run();
   }
+}
+
+// Whether quantized_matmul on one row of a float16 or bfloat16 x, a q8_0
+// weight w [N, K bytes] and no output scale or LoRA, takes the split-K
+// mat-vec (kq_q8_0_qmv_splitk). The branches eval_gpu_base walks before
+// qmv, in its order, at M 1; a branch that could take another route
+// answers false.
+bool kq_one_row_q8_0_splitk(
+    const array& w,
+    int N,
+    int K,
+    mx::Dtype xt,
+    Device& d) {
+  const std::string t = "q8_0";
+  if (xt == mx::float32 || w.ndim() != 2 || N % kq_q8_0_splitk_rps != 0 ||
+      K % qmv_fast_k_align() != 0 || kq_force_qmm_min_m() == 1 ||
+      kq_qmm_route_forced() || kq_dense_rows_serves(w, t, 1, N, K, xt)) {
+    return false;
+  }
+  const KqSmallMRoute route =
+      kq_nax_small_m_route(t, 1, N, K, xt == mx::float16);
+  if (route == KqSmallMRoute::verify_nax) {
+    return false;
+  }
+  if (route == KqSmallMRoute::other) {
+    const bool nax = kq_is_nax_available();
+    const int vmma_env = kq_env_int("KQ_VERIFY_MMA", -1);
+    const int vmma_min_m = vmma_env >= 2 ? vmma_env
+        : vmma_env == -1                 ? (nax ? kq_verify_mma_min_m_nax(t)
+                                                : kq_verify_mma_min_m(t, xt == mx::float16))
+                                         : 0;
+    const bool vmma_route = codec_verify_mma_rows(t) > 0 && vmma_min_m == 1;
+    const int sk_nax_env = kq_env_int("KQ_QMM_SPLITK_NAX", -1);
+    const int sk_nax_min_m = kq_splitk_nax_min_m(t, N);
+    const int ext_env = kq_verify_ext_env();
+    const bool sk_nax_yields =
+        vmma_route || kq_qmm_splitk_env() > 1 || ext_env == 0 || ext_env == 1;
+    const bool sk_nax_route = sk_nax_env >= 1 ||
+        (sk_nax_env == -1 && sk_nax_min_m == 1 && !sk_nax_yields);
+    const int qmm_splitk_env = kq_qmm_splitk_env();
+    const int splitk_min_m = kq_splitk_min_m(t);
+    const bool nax_path = nax && codec_has_nax(t);
+    const bool splitk_route = qmm_splitk_env > 1 ||
+        (qmm_splitk_env == -1 && splitk_min_m == 1 && !nax_path);
+    const int smallm_min = kq_smallm_route_min(t, N, K);
+    if (vmma_route || (sk_nax_route && codec_has_nax(t) && nax) ||
+        (splitk_route && kq_splitk_codec(t)) ||
+        (kq_nax_small_bm_mode() != 0 && smallm_min == 1 && nax) ||
+        get_qmv_batch_limit(K, N, d) <= 1) {
+      return false;
+    }
+  }
+  return kq_env_int("KQ_QMV_SPLITK", 1) != 0 &&
+      kq_env_int("KQ_QMV_FINE", -1) == -1;
+}
+
+// The rows of x (bit m for m rows) the row-class rms epilogue takes unless
+// KQ_QMV_NORM_M, read live, lists others: a comma list of row counts 2 to
+// 8, or "none". On an 80-core M5 Ultra, an MLA query projection (q8_0, N
+// 1024, K 3072, bfloat16) in a whole verify of 4 rows ran 0.040 ms a
+// verify faster with it (11 of 12 paired blocks; two reads before gave
+// +0.044 and -0.003). Other counts are untimed on this route.
+constexpr unsigned kq_rows_rms_widths = 1u << 4;
+
+static bool kq_rows_rms_width(int M) {
+  unsigned mask = kq_rows_rms_widths;
+  const char* e = kq_getenv("KQ_QMV_NORM_M");
+  if (e != nullptr && e[0] != '\0') {
+    mask = 0;
+    for (const char* p = e; *p != '\0';) {
+      char* end = nullptr;
+      const long v = std::strtol(p, &end, 10);
+      if (end == p) {
+        ++p;
+        continue;
+      }
+      if (v >= 2 && v <= 8) {
+        mask |= 1u << v;
+      }
+      p = end;
+    }
+  }
+  return M >= 2 && M <= 8 && ((mask >> M) & 1u) != 0;
+}
+
+bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt) {
+  const std::string t = "q8_0";
+  // eval_gpu_base's branches before the row-class kernel, at M 2 to 8, then
+  // its own terms but the weight's kernel and dense_rows_run's K split, read
+  // here on a unit of 128 weights. On the split-K rows kernel the epilogue
+  // ran slower than the two ops on an 80-core M5 Ultra, so that route keeps
+  // them.
+  const int force_qmm_min_m = kq_force_qmm_min_m();
+  return kq_rows_rms_width(M) && (xt == mx::float16 || xt == mx::bfloat16) &&
+      !(force_qmm_min_m > 0 && M >= force_qmm_min_m) &&
+      !kq_qmm_route_forced() && !kq_qmv_splitk_rows_takes(t, M, N, K, xt) &&
+      kq_is_nax_available() && kq_dense_rows_on() &&
+      kq_dense_rows_m_served(t, M) && !kq_dense_rows_yields(t, M) &&
+      kq_rows_split(t, N, K, K / 128) == 1;
+}
+
+bool kq_q8_0_rows_rms(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    const array& nw,
+    array& arrive,
+    float eps,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const Stream& s) {
+  const std::string t = "q8_0";
+  const mx::Dtype xt = x.dtype();
+  if (w.ndim() != 2 || !kq_q8_0_rows_rms_route(M, N, K, xt) ||
+      !kq_dense_rows_serves(w, t, M, N, K, xt)) {
+    return false;
+  }
+  const KqRmsEpi epi{nw, arrive, eps};
+  return dense_rows_run(x, w, scales, out, M, N, K, d, s, t, {}, &epi);
+}
+
+bool kq_rows_q8_0_splitk(int M, int N, int K, mx::Dtype xt) {
+  const int force_min_m = kq_force_qmm_min_m();
+  return !kq_qmm_route_forced() && !(force_min_m > 0 && M >= force_min_m) &&
+      kq_qmv_splitk_rows_takes("q8_0", M, N, K, xt);
 }
 
 void KQuantMatmul::eval_gpu(

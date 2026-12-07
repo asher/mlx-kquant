@@ -889,6 +889,11 @@ template <typename T, typename C, typename SCd>
   int cnt = 1;
   int mem[KQ_GRP_MAX];
   if (!shared_slot) {
+    // An id that names no expert leaves its part rows unwritten
+    // (kq_moe_mix_grp_sum skips its slot) and joins no run.
+    if (indices[p] & KQ_MOE_ABSENT_ID) {
+      return;
+    }
     cnt = kq_grp_run(indices, int(tpg.z) * n_route, p, simd_lid, mem);
     if (cnt == 0) {
       return;

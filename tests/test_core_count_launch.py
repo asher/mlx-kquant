@@ -67,6 +67,23 @@ def _sparse(L, total, W):
     )
 
 
+def _sparse_window(L, H=64, n=None, idt=mx.int32):
+    # A window layer's step: H heads over an n row window (511 + L, the
+    # window at 512), no picks (one listed slot of -1).
+    n = n or 511 + L
+    win = _act(1, 1, n, 576)
+    pool = win[:, 0, :1]
+    idx = mx.full((1, L, 1), -1 if idt == mx.int32 else 0xFFFFFFFF, dtype=idt)
+    q_pos = np.arange(L)[:, None] + n - L
+    k_pos = np.arange(n)[None, :]
+    wm = mx.array((k_pos <= q_pos) & (k_pos > q_pos - 512)) if L > 1 else None
+    sinks = mx.zeros((H,), dtype=mx.float32)
+    q = _act(1, H, L, 576)
+    return lambda: kq.sdpa_sparse_decode(
+        q, win, pool, idx, 0.06, sinks=sinks, win_mask=wm, score_tail=64
+    )
+
+
 def _score(H, L, d, wf):
     keys = _act(1, d + L, 128)
     w = _act(1, L, H, dtype=mx.float32 if wf else mx.bfloat16)
@@ -87,10 +104,10 @@ def _glu(codec, t):
     return lambda: kq.moe_glu_gather_kq(x, gw, uw, codec, i, act="silu")
 
 
-def _glu_n(codec, t, n, e):
-    gw = _wire(codec, e, n, 6144, seed=4)
-    uw = _wire(codec, e, n, 6144, seed=5)
-    x = _act(t, 6144)
+def _glu_n(codec, t, n, e, k=6144):
+    gw = _wire(codec, e, n, k, seed=4)
+    uw = _wire(codec, e, n, k, seed=5)
+    x = _act(t, k)
     i = _ids(t, e=e)
     return lambda: kq.moe_glu_gather_kq(x, gw, uw, codec, i, act="silu")
 
@@ -112,9 +129,22 @@ def _sglu(codec, t, sup=None):
     )
 
 
-def _down(codec, t):
-    w = _wire(codec, 64, 6144, 2048, seed=6)
-    x = _act(t, 8, 2048)
+def _sglu_n(codec, t, n, e, k=6144):
+    """A GLU gather of E experts of width n with a q6_k shared expert."""
+    gw = _wire(codec, e, n, k, seed=4)
+    uw = _wire(codec, e, n, k, seed=5)
+    sg = _wire("q6_k", n, k, seed=12)
+    su = _wire("q6_k", n, k, seed=13)
+    x = _act(t, k)
+    i = _ids(t, e=e)
+    return lambda: kq.moe_glu_gather_shexp_kq(
+        x, gw, uw, sg, su, codec, i, act="silu", shexp_kquant_type="q6_k"
+    )
+
+
+def _down(codec, t, n=6144, k=2048):
+    w = _wire(codec, 64, n, k, seed=6)
+    x = _act(t, 8, k)
     i = _ids(t)
     sc = mx.full((t, 8), 0.125, dtype=mx.float32)
     return lambda: kq.gather_qmv_mix_ns_kq(x, w, codec, i, sc)
@@ -148,9 +178,9 @@ def _faidx(Q):
     return lambda: kq.sdpa_fa_indexed(q, kv, idx, 0.0417)
 
 
-def _qmm(codec, m, n, k):
+def _qmm(codec, m, n, k, dtype=mx.bfloat16):
     w = _wire(codec, n, k, seed=11)
-    x = _act(m, k)
+    x = _act(m, k, dtype=dtype)
     return lambda: kq.quantized_matmul(x, w, Z1, codec)
 
 
@@ -164,6 +194,12 @@ OPS = {
         for L in (1, 2, 4, 8)
         for total, W in ((2048, 0), (512, 128))
     },
+    **{
+        f"sparse_window_l{L}": (lambda L=L: _sparse_window(L), False) for L in (1, 2, 3)
+    },
+    "sparse_window_l2_h48": (lambda: _sparse_window(2, H=48), False),
+    "sparse_window_l2_n1025": (lambda: _sparse_window(2, n=1025), False),
+    "sparse_window_l2_u32": (lambda: _sparse_window(2, idt=mx.uint32), False),
     "score_h32_l1_p16384": (lambda: _score(32, 1, 16384, True), False),
     "score_h32_l4_p65536": (lambda: _score(32, 4, 65536, True), False),
     "score_h64_l1_p2048": (lambda: _score(64, 1, 2048, False), False),
@@ -174,11 +210,56 @@ OPS = {
     "glu_iq2_xxs_t6": (lambda: _glu("iq2_xxs", 6), False),
     "glu_iq2_xxs_t8": (lambda: _glu("iq2_xxs", 8), False),
     "glu_iq2_xxs_n4096_t8": (lambda: _glu_n("iq2_xxs", 8, 4096, 16), False),
+    # 8 lanes at 2 tokens past 40 cores as well: the 40-core fill target
+    # (8192 threadgroups of 8 rows, which this grid reaches).
+    "glu_iq2_xxs_n4096_t2": (lambda: _glu_n("iq2_xxs", 2, 4096, 16), False),
+    "glu_iq1_m_n4096_t2": (lambda: _glu_n("iq1_m", 2, 4096, 16), False),
     "sglu_iq2_xxs_q6_k_t8": (lambda: _sglu("iq2_xxs", 8), False),
+    # With a shared expert the 2-token gather keeps the pick past 40 cores.
+    "sglu_iq2_xxs_q6_k_n4096_t2": (lambda: _sglu_n("iq2_xxs", 2, 4096, 16), False),
     "sglu_iq2_xxs_sx2_q6_k_iq4_xs_t8": (lambda: _sglu("iq2_xxs", 8, "iq4_xs"), False),
+    # The iq3_xxs down at 2 rows takes the slot-parallel kernel at K 2048 to
+    # 5120 at every core count, where the 16-lane dedupe form ran before.
+    "down_iq3_xxs_t2": (lambda: _down("iq3_xxs", 2), False),
     "down_iq3_xxs_t3": (lambda: _down("iq3_xxs", 3), False),
     "down_iq3_xxs_t4": (lambda: _down("iq3_xxs", 4), False),
+    # Just past the slot-parallel range: K 5632 keeps the pick.
+    "down_iq3_xxs_n6144_k5632_t2": (lambda: _down("iq3_xxs", 2, 6144, 5632), False),
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
+    # K-lanes past 40 cores: 32 on the q6_k and q5_k GLU and the q6_k down at
+    # 1 row and 32 on the q5_k dedupe GLU at 2 rows; at every count 8 on the
+    # q6_k and iq2_xxs dedupe GLU at 2 and 3 rows on K 2048.
+    "glu_q6_k_t1": (lambda: _glu("q6_k", 1), False),
+    # The q8_0 GLU at 1 row keeps the pick at every count.
+    "glu_q8_0_t1": (lambda: _glu("q8_0", 1), False),
+    "glu_q5_k_t1": (lambda: _glu("q5_k", 1), False),
+    "glu_q5_k_t2": (lambda: _glu("q5_k", 2), False),
+    # q5_k at 1 row takes 32 from N 1536 only; N 1024 keeps the pick.
+    "glu_q5_k_n1024_k2048_t1": (lambda: _glu_n("q5_k", 1, 1024, 64, 2048), False),
+    "glu_q5_k_n1536_k2048_t1": (lambda: _glu_n("q5_k", 1, 1536, 64, 2048), False),
+    # q5_k at 2 rows takes 32 where K is a multiple of 512; K 2816 keeps it.
+    "glu_q5_k_n1024_k2816_t2": (lambda: _glu_n("q5_k", 2, 1024, 64, 2816), False),
+    "glu_q6_k_n768_k2048_t2": (lambda: _glu_n("q6_k", 2, 768, 128, 2048), False),
+    # The top of the every-count range: q6_k to K 4096, iq1_m to K 2560.
+    "glu_q6_k_n768_k4096_t3": (lambda: _glu_n("q6_k", 3, 768, 128, 4096), False),
+    "glu_iq1_m_n768_k2560_t2": (lambda: _glu_n("iq1_m", 2, 768, 128, 2560), False),
+    # Just past the every-count range: q6_k at K 4608, iq2_xxs and iq1_m at
+    # K 3072 keep the pick.
+    "glu_q6_k_n768_k4608_t2": (lambda: _glu_n("q6_k", 2, 768, 128, 4608), False),
+    "glu_iq2_xxs_n768_k3072_t2": (
+        lambda: _glu_n("iq2_xxs", 2, 768, 128, 3072),
+        False,
+    ),
+    "glu_iq1_m_n768_k3072_t2": (lambda: _glu_n("iq1_m", 2, 768, 128, 3072), False),
+    "glu_iq2_xxs_n768_k2048_t2": (
+        lambda: _glu_n("iq2_xxs", 2, 768, 128, 2048),
+        False,
+    ),
+    "glu_iq2_xxs_n768_k2048_t3": (
+        lambda: _glu_n("iq2_xxs", 3, 768, 128, 2048),
+        False,
+    ),
+    "down_q6_k_t1": (lambda: _down("q6_k", 1), False),
     "per_head_q8_0_h16_n1024_k4096": (lambda: _per_head("q8_0", 16, 1024, 4096), False),
     "per_head_q8_0_h8_n4096_k2048": (lambda: _per_head("q8_0", 8, 4096, 2048), False),
     "per_head_q8_0_h64_n512_k192_m4": (
@@ -202,7 +283,100 @@ OPS = {
     "rows_q8_0_m2_n12288_k6144": (lambda: _qmm("q8_0", 2, 12288, 6144), False),
     "rows_q5_k_m8_n5120_k17408": (lambda: _qmm("q5_k", 8, 5120, 17408), False),
     "rows_q8_0_m4_n576_k6144": (lambda: _qmm("q8_0", 4, 576, 6144), False),
+    "rows_q8_0_m4_n3072_k16384": (lambda: _qmm("q8_0", 4, 3072, 16384), False),
+    # 32 threadgroups of 32 rows keep one K share at every core count.
+    "rows_q6_k_m4_n1024_k8192": (lambda: _qmm("q6_k", 4, 1024, 8192), False),
     "rows_q8_0_m8_n576_k6144": (lambda: _qmm("q8_0", 8, 576, 6144), False),
+    # Past 40 cores q8_0 at N 576 keeps the row kernel at 6 rows, and N 896
+    # takes the split-K rows kernel at 4 rows.
+    "rows_q8_0_m6_n576_k2048": (lambda: _qmm("q8_0", 6, 576, 2048), False),
+    "rows_q8_0_m4_n896_k2048": (lambda: _qmm("q8_0", 4, 896, 2048), False),
+    # Under 32 units: 24 units over 512 threadgroups take 4 past 40 cores,
+    # and the split-K rows kernel at 2 rows from K 3072.
+    "rows_q8_0_m2_n16384_k3072": (lambda: _qmm("q8_0", 2, 16384, 3072), False),
+    "rows_q8_0_m4_n16384_k3072": (lambda: _qmm("q8_0", 4, 16384, 3072), False),
+    # The 80-core pick table (kq_rows_picks_80). 24 units of q8_0 take 4 at
+    # 416 to 496 threadgroups, at 12 rows as at 4, and keep the rule's 3 at
+    # 400 and 504, as odd units do (15 of q4_k at 448). 18 units of q4_k
+    # take 2 at 432, 30 of q3_k take 4 at 416, 10 of q4_k 4 (not a divisor)
+    # at 256 and the rule's 5 at 336, 48 of q6_k 8 at 400 and the rule's 4
+    # at 480, and 36 of q6_k keep the rule's 4 at 416. A pick of 2 on units
+    # of 256 weights under 768 keeps 2 (20 units at 640).
+    "rows_q8_0_m4_n12800_k3072": (lambda: _qmm("q8_0", 4, 12800, 3072), False),
+    "rows_q8_0_m4_n13312_k3072": (lambda: _qmm("q8_0", 4, 13312, 3072), False),
+    "rows_q8_0_m4_n14336_k3072": (lambda: _qmm("q8_0", 4, 14336, 3072), False),
+    "rows_q8_0_m4_n15872_k3072": (lambda: _qmm("q8_0", 4, 15872, 3072), False),
+    "rows_q8_0_m4_n16128_k3072": (lambda: _qmm("q8_0", 4, 16128, 3072), False),
+    "rows_q8_0_m12_n13312_k3072": (lambda: _qmm("q8_0", 12, 13312, 3072), False),
+    # The table holds for its timed form alone: q8_0 at K 576 takes the
+    # _gen1 kernel (18 units of 32) and float16 x the same kernel at another
+    # x type, and both keep the rule's 3 at 80 cores, where the timed form
+    # takes 2 and 4 on those unit and threadgroup counts.
+    "rows_q8_0_m4_n14336_k576": (lambda: _qmm("q8_0", 4, 14336, 576), False),
+    "rows_q8_0_m4_n14336_k3072_f16": (
+        lambda: _qmm("q8_0", 4, 14336, 3072, dtype=mx.float16),
+        False,
+    ),
+    "rows_q4_k_m4_n13824_k4608": (lambda: _qmm("q4_k", 4, 13824, 4608), False),
+    "rows_q4_k_m4_n14336_k3840": (lambda: _qmm("q4_k", 4, 14336, 3840), False),
+    "rows_q3_k_m4_n13312_k3840": (lambda: _qmm("q3_k", 4, 13312, 3840), False),
+    "rows_q4_k_m4_n8192_k2560": (lambda: _qmm("q4_k", 4, 8192, 2560), False),
+    "rows_q4_k_m4_n10752_k2560": (lambda: _qmm("q4_k", 4, 10752, 2560), False),
+    "rows_q6_k_m4_n12800_k6144": (lambda: _qmm("q6_k", 4, 12800, 6144), False),
+    "rows_q6_k_m4_n15360_k6144": (lambda: _qmm("q6_k", 4, 15360, 6144), False),
+    "rows_q6_k_m4_n13312_k4608": (lambda: _qmm("q6_k", 4, 13312, 4608), False),
+    "rows_q4_k_m4_n20480_k5120": (lambda: _qmm("q4_k", 4, 20480, 5120), False),
+    # 12 units over 192 threadgroups keep the rule's 6 at every count.
+    "rows_q8_0_m4_n6144_k1536": (lambda: _qmm("q8_0", 4, 6144, 1536), False),
+    # Under 32 units 4 from 256 threadgroups. 12 units at 256 take it, as
+    # they did before the bound (the boundary pin); 16 units at 176 and 192
+    # keep the rule's pick and 20 units at 512 keep its 2, where 4 was taken
+    # before.
+    "rows_q8_0_m4_n8192_k1536": (lambda: _qmm("q8_0", 4, 8192, 1536), False),
+    "rows_q8_0_m4_n5632_k2048": (lambda: _qmm("q8_0", 4, 5632, 2048), False),
+    "rows_q8_0_m4_n6144_k2048": (lambda: _qmm("q8_0", 4, 6144, 2048), False),
+    "rows_iq4_nl_m4_n16384_k5120": (
+        lambda: _qmm("iq4_nl", 4, 16384, 5120),
+        False,
+    ),
+    # 20 units of 128 weights at 544 threadgroups take 4 past 40 cores.
+    "rows_q3_k_m4_n17408_k2560": (lambda: _qmm("q3_k", 4, 17408, 2560), False),
+    # K split bounds past 40 cores (80 here): 47 threadgroups keep one
+    # share; q4_k splits at 80, and at 96 from 64 units, not at 32; q8_0
+    # splits to 64 and from 88 to 96, not at 65, 80 or 87; q5_k not at 96;
+    # q4_0 from 64, not at 48; iq4_nl from 80, not at 64; q3_k not at all.
+    "rows_q4_k_m4_n1504_k8192": (lambda: _qmm("q4_k", 4, 1504, 8192), False),
+    "rows_q8_0_m4_n2048_k8192": (lambda: _qmm("q8_0", 4, 2048, 8192), False),
+    "rows_q8_0_m4_n2080_k8192": (lambda: _qmm("q8_0", 4, 2080, 8192), False),
+    "rows_q8_0_m4_n2784_k8192": (lambda: _qmm("q8_0", 4, 2784, 8192), False),
+    "rows_q8_0_m4_n2816_k8192": (lambda: _qmm("q8_0", 4, 2816, 8192), False),
+    "rows_q5_k_m4_n3072_k8192": (lambda: _qmm("q5_k", 4, 3072, 8192), False),
+    "rows_q4_0_m4_n1536_k8192": (lambda: _qmm("q4_0", 4, 1536, 8192), False),
+    "rows_q4_0_m4_n2048_k8192": (lambda: _qmm("q4_0", 4, 2048, 8192), False),
+    "rows_iq4_nl_m4_n2048_k8192": (lambda: _qmm("iq4_nl", 4, 2048, 8192), False),
+    "rows_q3_k_m4_n2048_k8192": (lambda: _qmm("q3_k", 4, 2048, 8192), False),
+    "rows_q4_k_m4_n2560_k8192": (lambda: _qmm("q4_k", 4, 2560, 8192), False),
+    "rows_q8_0_m4_n2560_k8192": (lambda: _qmm("q8_0", 4, 2560, 8192), False),
+    "rows_q8_0_m4_n2560_k12800": (lambda: _qmm("q8_0", 4, 2560, 12800), False),
+    "rows_q4_k_m4_n3072_k8192": (lambda: _qmm("q4_k", 4, 3072, 8192), False),
+    "rows_q8_0_m4_n3072_k8192": (lambda: _qmm("q8_0", 4, 3072, 8192), False),
+    "rows_q8_0_m4_n3584_k8192": (lambda: _qmm("q8_0", 4, 3584, 8192), False),
+    # iq4_nl at 96 threadgroups splits at 32 units.
+    "rows_iq4_nl_m4_n3072_k8192": (lambda: _qmm("iq4_nl", 4, 3072, 8192), False),
+    # Starved grids on every GPU: 11 units at 66 threadgroups take 6 (two
+    # steps), 22 units at 256 take 8 (three).
+    "rows_q4_k_m4_n2112_k2816": (lambda: _qmm("q4_k", 4, 2112, 2816), False),
+    "rows_q8_0_m4_n8192_k2816": (lambda: _qmm("q8_0", 4, 8192, 2816), False),
+    # Just past the starved range at each end: 33 threadgroups take it, 257
+    # keep the pick.
+    "rows_q4_k_m4_n1056_k2816": (lambda: _qmm("q4_k", 4, 1056, 2816), False),
+    "rows_q4_k_m4_n8224_k2816": (lambda: _qmm("q4_k", 4, 8224, 2816), False),
+    # 9 units take 5 to 232 threadgroups: 233 and 256 keep 3.
+    "rows_q4_0_m4_n7424_k2304": (lambda: _qmm("q4_0", 4, 7424, 2304), False),
+    "rows_q4_0_m4_n7456_k2304": (lambda: _qmm("q4_0", 4, 7456, 2304), False),
+    "rows_q4_k_m4_n8192_k2304": (lambda: _qmm("q4_k", 4, 8192, 2304), False),
+    # Under 32 units a pick of 2 at 576 threadgroups keeps 2.
+    "rows_q4_k_m4_n18432_k5120": (lambda: _qmm("q4_k", 4, 18432, 5120), False),
 }
 
 
@@ -227,6 +401,9 @@ def launches(fn):
 def shapes_by_setting(name, settings, monkeypatch):
     fn = OPS[name][0]()
     got = {}
+    # The pinned 4-row downs are the slot-parallel forms, not the grouped
+    # down 4 rows take by default.
+    monkeypatch.setenv("KQ_MOE_GROUP_MIX_M", "none")
     for setting in settings:
         if setting == "unset":
             monkeypatch.delenv("KQ_GPU_CORES", raising=False)
@@ -243,6 +420,22 @@ def _arch_ok(name):
 # Kernels and grids per op and KQ_GPU_CORES setting; a setting left out
 # launches what 40 does.
 PINS = {
+    "down_iq3_xxs_n6144_k5632_t2": {
+        "40": [
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_dd_nx16_bfloat16_t",
+                "groups 1536x1x1 by 32x2x1",
+            ]
+        ]
+    },
+    "down_iq3_xxs_t2": {
+        "40": [
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x2 by 32x16x1",
+            ]
+        ],
+    },
     "down_iq3_xxs_t3": {
         "40": [
             [
@@ -251,7 +444,10 @@ PINS = {
             ]
         ],
         "80": [
-            ["kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t", "groups 768x1x3 by 32x16x1"]
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x3 by 32x16x1",
+            ]
         ],
     },
     "down_iq3_xxs_t4": {
@@ -262,7 +458,10 @@ PINS = {
             ]
         ],
         "80": [
-            ["kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t", "groups 768x1x4 by 32x16x1"]
+            [
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x4 by 32x16x1",
+            ]
         ],
     },
     "down_q4_k_t2": {
@@ -271,6 +470,20 @@ PINS = {
         ],
         "80": [
             ["kq_q4_k_qf_gather_qmv_mix_ns_sp_bfloat16_t", "groups 1536x1x2 by 32x16x1"]
+        ],
+    },
+    "down_q6_k_t1": {
+        "40": [
+            [
+                "kq_q6_k_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "groups 768x1x1 by 32x16x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q6_k_gather_qmv_mix_ns_nx32_bfloat16_t_st2",
+                "groups 3072x1x1 by 32x2x1",
+            ]
         ],
     },
     "faidx_q4": {
@@ -337,6 +550,166 @@ PINS = {
             ["kq_sdpa_gqa_2pass_2_bfloat16_t_512_s64_k0", "groups 2x1x32 by 32x1x1"],
         ]
     },
+    "glu_iq1_m_n768_k3072_t2": {
+        "40": [
+            [
+                "kq_iq1_m_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_3072_768",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_iq2_xxs_n768_k3072_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_3072_768",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_q5_k_n1024_k2048_t1": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t_s_2048_1024",
+                "groups 256x8x1 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_q5_k_n1024_k2816_t2": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_2816_1024",
+                "groups 256x8x2 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_q5_k_n1536_k2048_t1": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t_s_2048_1536",
+                "groups 384x8x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t_s_2048_1536",
+                "groups 768x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q6_k_n768_k4608_t2": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_4608_768",
+                "groups 192x8x2 by 32x2x1",
+            ]
+        ]
+    },
+    "glu_q6_k_t1": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_silu_nx16_bfloat16_t_s_6144_2048",
+                "groups 512x8x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_silu_nx32_bfloat16_t_s_6144_2048",
+                "groups 1024x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q6_k_n768_k2048_t2": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t_s_2048_768",
+                "groups 96x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q6_k_n768_k4096_t3": {
+        "40": [
+            [
+                "kq_q6_k_ext_moe_glu_gather_dd_silu_bfloat16_t_s_4096_768",
+                "groups 96x8x3 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq1_m_n768_k2560_t2": {
+        "40": [
+            [
+                "kq_iq1_m_moe_glu_gather_dd_silu_bfloat16_t_s_2560_768",
+                "groups 96x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q8_0_t1": {
+        "40": [
+            [
+                "kq_q8_0_ext_moe_glu_gather_silu_nx16_bfloat16_t_st2_s_6144_2048",
+                "groups 512x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q5_k_t1": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx16_bfloat16_t_s_6144_2048",
+                "groups 512x8x1 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q5_k_moe_glu_gather_silu_nx32_bfloat16_t_s_6144_2048",
+                "groups 1024x8x1 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_q5_k_t2": {
+        "40": [
+            [
+                "kq_q5_k_moe_glu_gather_dd_silu_nx16_bfloat16_t_s_6144_2048",
+                "groups 512x8x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_q5_k_moe_glu_gather_dd_silu_nx32_bfloat16_t_s_6144_2048",
+                "groups 1024x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq2_xxs_n768_k2048_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_2048_768",
+                "groups 96x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq2_xxs_n768_k2048_t3": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_2048_768",
+                "groups 96x8x3 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq1_m_n4096_t2": {
+        "40": [
+            [
+                "kq_iq1_m_moe_glu_gather_dd_silu_bfloat16_t_s_6144_4096",
+                "groups 512x8x2 by 32x2x1",
+            ]
+        ],
+    },
+    "glu_iq2_xxs_n4096_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_moe_glu_gather_dd_silu_bfloat16_t_s_6144_4096",
+                "groups 512x8x2 by 32x2x1",
+            ]
+        ],
+    },
     "glu_iq2_xxs_t4": {
         "40": [
             [
@@ -364,6 +737,192 @@ PINS = {
             [
                 "kq_iq2_xxs_sx_iq2_xxs_moe_glu_gather_shexp_grp_silu_bfloat16_t",
                 "groups 512x8x8 by 32x2x1",
+            ]
+        ],
+    },
+    "rows_iq4_nl_m4_n2048_k8192": {
+        "40": [
+            ["kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg8", "groups 64x1x1 by 256x1x1"]
+        ]
+    },
+    "rows_iq4_nl_m4_n3072_k8192": {
+        "40": [
+            ["kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg8", "groups 96x1x1 by 256x1x1"]
+        ],
+        "80": [
+            [
+                "kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg8_ks2",
+                "groups 96x2x1 by 256x1x1",
+            ],
+            ["kquant_qmm_splitk_accum_bfloat16_t_pf32", "threads 12288x1x1 by 256x1x1"],
+        ],
+    },
+    "rows_q3_k_m4_n13312_k3840": {
+        "40": [["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg3", "groups 416x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg4", "groups 416x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q3_k_m4_n17408_k2560": {
+        "40": [["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg2", "groups 544x1x1 by 64x1x1"]],
+        "80": [
+            ["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg4", "groups 544x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q3_k_m4_n2048_k8192": {
+        "40": [["kquant_q3_k_rows_bfloat16_t_x16_r8_nsg8", "groups 64x1x1 by 256x1x1"]]
+    },
+    "rows_q4_0_m4_n1536_k8192": {
+        "40": [
+            ["kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg8", "groups 48x1x1 by 256x1x1"]
+        ]
+    },
+    "rows_q4_0_m4_n2048_k8192": {
+        "40": [
+            ["kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg8", "groups 64x1x1 by 256x1x1"]
+        ],
+        "80": [
+            [
+                "kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg8_ks2",
+                "groups 64x2x1 by 256x1x1",
+            ],
+            ["kquant_qmm_splitk_accum_bfloat16_t_pf32", "threads 8192x1x1 by 256x1x1"],
+        ],
+    },
+    "rows_q4_0_m4_n7424_k2304": {
+        "40": [
+            ["kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg5", "groups 232x1x1 by 160x1x1"]
+        ]
+    },
+    "rows_q4_0_m4_n7456_k2304": {
+        "40": [
+            ["kquant_q4_0_sb_rows_bfloat16_t_x16_r8_nsg3", "groups 233x1x1 by 96x1x1"]
+        ]
+    },
+    "rows_q4_k_m4_n1056_k2816": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg6", "groups 33x1x1 by 192x1x1"]]
+    },
+    "rows_q4_k_m4_n13824_k4608": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg3", "groups 432x1x1 by 96x1x1"]],
+        "80": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg2", "groups 432x1x1 by 64x1x1"]],
+    },
+    "rows_q4_k_m4_n14336_k3840": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg3", "groups 448x1x1 by 96x1x1"]]
+    },
+    "rows_q4_k_m4_n10752_k2560": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg5", "groups 336x1x1 by 160x1x1"]]
+    },
+    "rows_q4_k_m4_n1504_k8192": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg8", "groups 47x1x1 by 256x1x1"]]
+    },
+    "rows_q4_k_m4_n20480_k5120": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg2", "groups 640x1x1 by 64x1x1"]]
+    },
+    "rows_q4_k_m4_n8192_k2560": {
+        "40": [
+            ["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg5", "groups 256x1x1 by 160x1x1"]
+        ],
+        "80": [
+            ["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg4", "groups 256x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q4_k_m4_n8192_k2304": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg3", "groups 256x1x1 by 96x1x1"]]
+    },
+    "rows_q4_k_m4_n8224_k2816": {
+        "40": [["kquant_q4_k_rows_bfloat16_t_x16_r8_nsg1", "groups 257x1x1 by 32x1x1"]]
+    },
+    "rows_q5_k_m4_n3072_k8192": {
+        "40": [["kquant_q5_k_rows_bfloat16_t_x16_r8_nsg8", "groups 96x1x1 by 256x1x1"]]
+    },
+    "rows_q8_0_m4_n12800_k3072": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3", "groups 400x1x1 by 96x1x1"]]
+    },
+    "rows_q8_0_m4_n13312_k3072": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3", "groups 416x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4", "groups 416x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q8_0_m4_n14336_k3072": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3", "groups 448x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4", "groups 448x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q8_0_m4_n15872_k3072": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3", "groups 496x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4", "groups 496x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q8_0_m12_n13312_k3072": {
+        "40": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r16_nsg3", "groups 416x1x1 by 96x1x1"]
+        ],
+        "80": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r16_nsg4", "groups 416x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q8_0_m4_n14336_k576": {
+        "40": [
+            ["kquant_q8_0_gen1_rows_bfloat16_t_x16_r8_nsg3", "groups 448x1x1 by 96x1x1"]
+        ]
+    },
+    "rows_q8_0_m4_n14336_k3072_f16": {
+        "40": [["kquant_q8_0_rows_float16_t_x16_r8_nsg3", "groups 448x1x1 by 96x1x1"]]
+    },
+    "rows_q8_0_m4_n16128_k3072": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3", "groups 504x1x1 by 96x1x1"]]
+    },
+    "rows_q8_0_m4_n2048_k8192": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8", "groups 64x1x1 by 256x1x1"]],
+        "80": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8_ks2", "groups 64x2x1 by 256x1x1"],
+            ["kquant_qmm_splitk_accum_bfloat16_t_pf32", "threads 8192x1x1 by 256x1x1"],
+        ],
+    },
+    "rows_q8_0_m4_n2080_k8192": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8", "groups 65x1x1 by 256x1x1"]]
+    },
+    "rows_q8_0_m4_n2560_k12800": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8", "groups 80x1x1 by 256x1x1"]]
+    },
+    "rows_q8_0_m4_n2784_k8192": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8", "groups 87x1x1 by 256x1x1"]]
+    },
+    "rows_q8_0_m4_n2816_k8192": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8", "groups 88x1x1 by 256x1x1"]],
+        "80": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4_ks2", "groups 88x2x1 by 128x1x1"],
+            ["kquant_qmm_splitk_accum_bfloat16_t_pf32", "threads 11264x1x1 by 256x1x1"],
+        ],
+    },
+    "rows_q8_0_m4_n896_k2048": {
+        "40": [
+            ["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg16", "groups 28x1x1 by 512x1x1"]
+        ],
+        "80": [
+            [
+                "kquant_q8_0_qmv_splitk_rows_bfloat16_t_gs_32_b_8_batch_0",
+                "groups 1x448x1 by 32x8x1",
+            ]
+        ],
+    },
+    "rows_q8_0_m6_n576_k2048": {
+        "40": [["kquant_q8_0_rows_bfloat16_t_x16_r8_nsg16", "groups 18x1x1 by 512x1x1"]]
+    },
+    "sglu_iq2_xxs_q6_k_n4096_t2": {
+        "40": [
+            [
+                "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_dd_silu_bfloat16_t",
+                "groups 512x9x2 by 32x2x1",
+            ]
+        ],
+        "80": [
+            [
+                "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_dd_silu_nx16_bfloat16_t",
+                "groups 1024x9x2 by 32x2x1",
             ]
         ],
     },
@@ -497,12 +1056,6 @@ PINS = {
     "per_head_q8_0_h64_n512_k192_m4": {
         "40": [
             [
-                "kquant_q8_0_gather_qmv_bfloat16_t_gs_32_b_8",
-                "groups 4x64x64 by 32x2x1",
-            ],
-        ],
-        "80": [
-            [
                 "kquant_q8_0_gather_qmv_rows_bfloat16_t_gs_32_b_8",
                 "groups 1x8x64 by 32x2x1",
             ],
@@ -612,11 +1165,213 @@ PINS = {
             ],
         ],
     },
+    "rows_q8_0_m4_n3072_k16384": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 96x1x1 by 256x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4_ks2",
+                "groups 96x2x1 by 128x1x1",
+            ],
+            [
+                "kquant_qmm_splitk_accum_bfloat16_t_pf32",
+                "threads 12288x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q6_k_m4_n12800_k6144": {
+        "40": [["kquant_q6_k_rows_bfloat16_t_x16_r8_nsg3", "groups 400x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8", "groups 400x1x1 by 256x1x1"]
+        ],
+    },
+    "rows_q6_k_m4_n13312_k4608": {
+        "40": [["kquant_q6_k_rows_bfloat16_t_x16_r8_nsg3", "groups 416x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q6_k_rows_bfloat16_t_x16_r8_nsg4", "groups 416x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q6_k_m4_n15360_k6144": {
+        "40": [["kquant_q6_k_rows_bfloat16_t_x16_r8_nsg3", "groups 480x1x1 by 96x1x1"]],
+        "80": [
+            ["kquant_q6_k_rows_bfloat16_t_x16_r8_nsg4", "groups 480x1x1 by 128x1x1"]
+        ],
+    },
+    "rows_q6_k_m4_n1024_k8192": {
+        "40": [
+            [
+                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg32",
+                "groups 32x1x1 by 1024x1x1",
+            ],
+        ],
+    },
     "rows_q8_0_m8_n576_k6144": {
         "40": [
             [
                 "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg24",
                 "groups 18x1x1 by 768x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m2_n16384_k3072": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3",
+                "groups 512x1x1 by 96x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_qmv_splitk_rows_bfloat16_t_gs_32_b_8_batch_0",
+                "groups 1x8192x1 by 32x8x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n16384_k3072": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg3",
+                "groups 512x1x1 by 96x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4",
+                "groups 512x1x1 by 128x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n6144_k1536": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg6",
+                "groups 192x1x1 by 192x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n8192_k1536": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg6",
+                "groups 256x1x1 by 192x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4",
+                "groups 256x1x1 by 128x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n5632_k2048": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 176x1x1 by 256x1x1",
+            ]
+        ],
+    },
+    "rows_q8_0_m4_n6144_k2048": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 192x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_iq4_nl_m4_n16384_k5120": {
+        "40": [
+            [
+                "kquant_iq4_nl_rows_bfloat16_t_x16_r8_nsg2",
+                "groups 512x1x1 by 64x1x1",
+            ],
+        ],
+    },
+    "rows_q4_k_m4_n2560_k8192": {
+        "40": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 80x1x1 by 256x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg8_ks2",
+                "groups 80x2x1 by 256x1x1",
+            ],
+            [
+                "kquant_qmm_splitk_accum_bfloat16_t_pf32",
+                "threads 10240x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q4_k_m4_n3072_k8192": {
+        "40": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 96x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n3072_k8192": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 96x1x1 by 256x1x1",
+            ],
+        ],
+        "80": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg4_ks2",
+                "groups 96x2x1 by 128x1x1",
+            ],
+            [
+                "kquant_qmm_splitk_accum_bfloat16_t_pf32",
+                "threads 12288x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n2560_k8192": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 80x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n3584_k8192": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 112x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q4_k_m4_n2112_k2816": {
+        "40": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg6",
+                "groups 66x1x1 by 192x1x1",
+            ],
+        ],
+    },
+    "rows_q8_0_m4_n8192_k2816": {
+        "40": [
+            [
+                "kquant_q8_0_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 256x1x1 by 256x1x1",
+            ],
+        ],
+    },
+    "rows_q4_k_m4_n18432_k5120": {
+        "40": [
+            [
+                "kquant_q4_k_rows_bfloat16_t_x16_r8_nsg2",
+                "groups 576x1x1 by 64x1x1",
             ],
         ],
     },
@@ -659,81 +1414,137 @@ PINS = {
     "sparse_l1_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 26x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
     },
     "sparse_l1_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 14x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 20x2x1 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
         ],
     },
     "sparse_l2_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 26x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
     },
     "sparse_l2_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 20x2x2 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
         ],
     },
     "sparse_l4_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 5x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 15x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
     },
     "sparse_l4_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 4x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 14x2x4 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x4x1 by 128x1x1"],
+        ],
+    },
+    "sparse_window_l1": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x1 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x1x1 by 128x1x1"],
+        ],
+    },
+    # At 2 queries 80 cores keep the tuned 8 splits (9 whole-tile splits);
+    # test_window_pair_fires_at_80_cores_only holds the other counts.
+    "sparse_window_l2": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+    },
+    # The timed shape alone: 48 heads and a 1025-row window keep the 80-core
+    # aim at 2 queries.
+    "sparse_window_l2_h48": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 48x2x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 48x2x1 by 128x1x1"],
+        ],
+    },
+    "sparse_window_l2_n1025": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 22x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+    },
+    "sparse_window_l2_u32": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_u32_t64", "groups 9x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_u32_t64", "groups 17x2x2 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x2x1 by 128x1x1"],
+        ],
+    },
+    "sparse_window_l3": {
+        "40": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 6x2x3 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x3x1 by 128x1x1"],
+        ],
+        "80": [
+            ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 17x2x3 by 32x8x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x3x1 by 128x1x1"],
         ],
     },
     "sparse_l8_n2048_w0": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 3x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
     },
     "sparse_l8_n512_w128": {
         "40": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 2x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
         "80": [
             ["kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64", "groups 8x2x8 by 32x8x1"],
-            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 144x1x1"],
+            ["kq_sdpa_sparse_decode_merge_bfloat16_t_d576", "groups 64x8x1 by 128x1x1"],
         ],
     },
     "topk_l16_k16384": {
@@ -781,6 +1592,41 @@ def test_launch_shapes_by_core_count(name, monkeypatch):
     got = shapes_by_setting(name, SETTINGS, monkeypatch)
     for setting in SETTINGS:
         assert got[setting] == _pin(name, setting), (name, setting)
+
+
+# The 80-core pick table fires at 80 cores alone: at 64, 79, 81 and 96
+# cores its cells keep the rule's pick (nsg by op).
+OFF80 = {
+    "rows_q3_k_m4_n13312_k3840": 3,
+    "rows_q4_k_m4_n8192_k2560": 5,
+    "rows_q6_k_m4_n12800_k6144": 4,
+    "rows_q8_0_m12_n13312_k3072": 3,
+    "rows_q8_0_m4_n13312_k3072": 3,
+    "rows_q8_0_m4_n14336_k3072": 3,
+    "rows_q8_0_m4_n15872_k3072": 3,
+}
+
+
+@pytest.mark.parametrize("name", sorted(OFF80))
+def test_rows_picks_fire_at_80_cores_only(name, monkeypatch):
+    off = ("64", "79", "81", "96")
+    got = shapes_by_setting(name, off, monkeypatch)
+    for setting in off:
+        assert len(got[setting]) == 1, (name, setting, got[setting])
+        kname = got[setting][0][0]
+        assert kname.endswith(f"_nsg{OFF80[name]}"), (name, setting, kname)
+
+
+def test_window_pair_fires_at_80_cores_only(monkeypatch):
+    # Past the tuned count, every count but 80 aims the window call at 2
+    # queries at 1.6 threadgroups a core, as before: 17 splits.
+    off = ("64", "79", "81", "96")
+    got = shapes_by_setting("sparse_window_l2", off, monkeypatch)
+    for setting in off:
+        assert got[setting][0] == [
+            "kq_sdpa_sparse_decode_nax_bfloat16_t_i32_t64",
+            "groups 17x2x2 by 32x8x1",
+        ], (setting, got[setting])
 
 
 @pytest.mark.parametrize("name", sorted(OPS))

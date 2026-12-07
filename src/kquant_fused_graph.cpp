@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
@@ -51,6 +52,7 @@
 #include "mlx/allocator.h"
 #include "mlx/backend/metal/kernels/steel/conv/params.h"
 #include "mlx/backend/metal/kernels/steel/gemm/params.h"
+#include "mlx/version.h"
 #endif
 
 namespace mlx_kquant {
@@ -293,14 +295,20 @@ void run_tape(
 // Buffers. Call inputs and held constants are bound in place. Each call
 // output gets a new buffer per call, so an output of one call is never
 // rewritten by a later one. Buffers between nodes come from a pool shared
-// by every program of the thread and stream: inside an encoder a replay
+// by every program of the thread and stream, which gives back the buffers
+// of a program that goes (direct_pool_leave): inside an encoder a replay
 // orders itself against what ran before by mlx's barrier rule, with the
 // pool buffers its first barrier group binds among the buffers it checks,
 // and one pool buffer entered in mlx's fence sets orders replays across
 // encoders. A buffer a primitive fills on the host is kept by the program
-// with the content of the recording. The program, the tape and the pool
-// are held by a completion handler of every command buffer a replay
-// encodes into.
+// with the content of the recording. An arrival counter a primitive
+// zeroes on the host for its kernel (kq_direct_counter), which the kernel
+// returns to zero, is a buffer of the pool the program holds for good,
+// zeroed once and never another ref's: it is written by its group, so the
+// barrier and fence rules above order two uses of it as they order two
+// uses of a buffer between nodes. The program, the tape and the pool are
+// held by a completion handler of every command buffer a replay encodes
+// into.
 //
 // mlx bookkeeping. A replay enters its inputs and outputs in the encoder's
 // fence sets (an input or held constant a dispatch writes counts as an
@@ -319,7 +327,7 @@ void run_tape(
 // ---------------------------------------------------------------------------
 
 enum : uint8_t { D_PSO, D_BUF, D_BYTES, D_TGMEM, D_BARRIER, D_DTG, D_DT };
-enum : uint8_t { R_INPUT, R_CONST, R_SCRATCH, R_OUTPUT, R_KEPT };
+enum : uint8_t { R_INPUT, R_CONST, R_SCRATCH, R_OUTPUT, R_KEPT, R_COUNTER };
 
 constexpr int kDirectMaxRefs = 512;
 constexpr int kDirectMaxOutputs = 64;
@@ -363,7 +371,7 @@ struct DirectSite {
 
 struct DirectRef {
   uint8_t cls;
-  int index; // input, constant, per call output or kept buffer index
+  int index; // input, constant, per call output, kept or counter index
   size_t len;
   int node; // first node that bound it
   // An input or held constant buffer a dispatch of the record writes.
@@ -397,6 +405,7 @@ struct DirectTrace {
   std::vector<DirectInput> ins;
   std::vector<size_t> fresh; // bytes of each per call output buffer
   std::vector<std::vector<uint8_t>> kept; // content of each host-written buffer
+  std::vector<size_t> counters; // bytes of each arrival counter
   std::vector<DirectSite> sites;
   int n_dispatch{0};
   int n_barrier{0};
@@ -404,6 +413,8 @@ struct DirectTrace {
   std::string refuse;
   int refuse_node{-1};
 };
+
+struct DirectPool;
 
 struct DirectProgram {
   uint64_t id;
@@ -418,6 +429,9 @@ struct DirectProgram {
   // Inputs a dispatch of the record writes (an in-place append).
   std::vector<int> in_written;
   std::vector<std::pair<int, size_t>> fresh; // (ref, bytes)
+  // Arrival counters (kq_direct_counter), each a zeroed buffer of the
+  // pool the program holds for good (direct_assign).
+  std::vector<std::pair<int, size_t>> counters; // (ref, bytes)
   std::vector<mx::allocator::Buffer> kept;
   std::vector<DirectSite> sites;
   std::vector<const void*> const_ptrs;
@@ -443,11 +457,11 @@ struct DirectProgram {
   size_t sizes{0};
   size_t scratch_bytes{0};
   size_t kept_bytes{0};
-  ~DirectProgram() {
-    for (auto& b : kept) {
-      mx::allocator::free(b);
-    }
-  }
+  // The pools of a thread and stream the program has buffers in, which it
+  // leaves when it goes (direct_pool_leave).
+  mutable std::mutex pools_mtx;
+  mutable std::vector<std::weak_ptr<DirectPool>> pools;
+  ~DirectProgram();
 };
 
 struct DirectState {
@@ -467,18 +481,87 @@ struct DirectState {
 std::atomic<size_t> g_direct_pool_bytes{0};
 
 // Buffers between nodes, shared by the programs of one thread and stream,
-// or held by one binding.
+// or held by one binding. mtx guards bufs, assigned and bytes: a program
+// can go on the thread of a completion handler.
 struct DirectPool {
+  std::mutex mtx;
   std::vector<std::pair<size_t, mx::allocator::Buffer>> bufs;
   std::unordered_map<uint64_t, std::vector<const MTL::Buffer*>> assigned;
+  // The arrival counters of each program, its own: zeroed when made, and
+  // the kernels leave them zero.
+  std::unordered_map<
+      uint64_t,
+      std::vector<std::pair<size_t, mx::allocator::Buffer>>>
+      counters;
   size_t bytes{0};
   ~DirectPool() {
     for (auto& b : bufs) {
       mx::allocator::free(b.second);
     }
+    for (auto& [id, cs] : counters) {
+      for (auto& c : cs) {
+        mx::allocator::free(c.second);
+      }
+    }
     g_direct_pool_bytes -= bytes;
   }
 };
+
+// The buffer that stands for the pool in mlx's ordering between encoders,
+// or null for an empty pool.
+const void* direct_pool_rep(DirectPool& pool) {
+  std::lock_guard<std::mutex> lk(pool.mtx);
+  return pool.bufs.empty() ? nullptr : pool.bufs[0].second.ptr();
+}
+
+// A program that goes leaves the pool: the buffers no program left in it is
+// assigned go back to mlx. A program outlives its replays in flight (their
+// completion handlers hold it), so no command buffer still uses a buffer
+// freed here. The first buffer stands for the pool in mlx's ordering
+// between encoders (direct_replay), so it stays while any program does.
+void direct_pool_leave(DirectPool& pool, uint64_t id) {
+  std::lock_guard<std::mutex> lk(pool.mtx);
+  if (pool.assigned.erase(id) == 0) {
+    return;
+  }
+  if (auto it = pool.counters.find(id); it != pool.counters.end()) {
+    for (auto& [have, b] : it->second) {
+      mx::allocator::free(b);
+      pool.bytes -= have;
+      g_direct_pool_bytes -= have;
+    }
+    pool.counters.erase(it);
+  }
+  std::unordered_set<const MTL::Buffer*> live;
+  for (auto& a : pool.assigned) {
+    live.insert(a.second.begin(), a.second.end());
+  }
+  std::vector<std::pair<size_t, mx::allocator::Buffer>> keep;
+  keep.reserve(pool.bufs.size());
+  for (size_t i = 0; i < pool.bufs.size(); ++i) {
+    auto& [have, b] = pool.bufs[i];
+    if ((i == 0 && !pool.assigned.empty()) ||
+        live.count(static_cast<const MTL::Buffer*>(b.ptr())) != 0) {
+      keep.emplace_back(have, b);
+    } else {
+      mx::allocator::free(b);
+      pool.bytes -= have;
+      g_direct_pool_bytes -= have;
+    }
+  }
+  pool.bufs = std::move(keep);
+}
+
+DirectProgram::~DirectProgram() {
+  for (auto& w : pools) {
+    if (auto p = w.lock()) {
+      direct_pool_leave(*p, id);
+    }
+  }
+  for (auto& b : kept) {
+    mx::allocator::free(b);
+  }
+}
 
 std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
   thread_local std::unordered_map<int, std::shared_ptr<DirectPool>> pools;
@@ -491,11 +574,22 @@ std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
 
 // The buffer of every ref of `prog` that is the same on every call: held
 // constants are filled in by the caller, kept buffers and pool buffers here.
-const std::vector<const MTL::Buffer*>&
-direct_assign(DirectPool& pool, const DirectProgram& prog, const FusedTape& t) {
+// A program assigned in a shared pool (shared set) leaves it when it goes.
+// The entry returned stays in place while the program lives: the pool
+// erases only the entries of programs that went.
+const std::vector<const MTL::Buffer*>& direct_assign(
+    DirectPool& pool,
+    const DirectProgram& prog,
+    const FusedTape& t,
+    const std::shared_ptr<DirectPool>* shared = nullptr) {
+  std::lock_guard<std::mutex> lk(pool.mtx);
   auto it = pool.assigned.find(prog.id);
   if (it != pool.assigned.end()) {
     return it->second;
+  }
+  if (shared != nullptr) {
+    std::lock_guard<std::mutex> plk(prog.pools_mtx);
+    prog.pools.emplace_back(*shared);
   }
   std::vector<const MTL::Buffer*> base(prog.refs.size(), nullptr);
   std::vector<int> need;
@@ -508,6 +602,16 @@ direct_assign(DirectPool& pool, const DirectProgram& prog, const FusedTape& t) {
       base[r] = static_cast<const MTL::Buffer*>(prog.kept[ref.index].ptr());
     } else if (ref.cls == R_SCRATCH) {
       need.push_back(int(r));
+    } else if (ref.cls == R_COUNTER) {
+      // Made here, so in no command buffer yet: zeroed on the host.
+      auto b = mx::allocator::malloc(ref.len);
+      auto* mb = static_cast<MTL::Buffer*>(b.ptr());
+      std::memset(mb->contents(), 0, ref.len);
+      const size_t have = mb->length();
+      pool.counters[prog.id].emplace_back(have, b);
+      pool.bytes += have;
+      g_direct_pool_bytes += have;
+      base[r] = mb;
     }
   }
   // Largest first, each on the smallest free pool buffer that holds it and
@@ -551,6 +655,8 @@ struct DirectRecorder {
   // parameter values from (kq_param_value), with the array's offset.
   std::vector<DirectSite> sites;
   std::vector<std::pair<const void*, int64_t>> param_bufs;
+  // Declared by the primitives (kq_direct_counter).
+  std::unordered_set<const void*> counters;
 };
 
 thread_local DirectRecorder* g_recorder = nullptr;
@@ -689,11 +795,19 @@ Class direct_proxy_class() {
 //     levers, and the 16-byte alignment of x and w, which the per call
 //     input check holds fixed), KQuantHcLowrankMix, KQuantSkinnyMV,
 //     KQuantMoERouterTopK, KQuantMoEGLUShexpKQ, KQuantGatherQMVMixKQ (shape,
-//     codec and levers; the expert ids stay on the GPU), KQuantMoeStoreGLU
+//     codec and levers; the expert ids stay on the GPU), KQuantGatherQMM
+//     (route by codec, shape, sort flags and levers, x copied to a 16-byte
+//     boundary by its layout; the row and expert ids stay on the GPU),
+//     KQuantMoeStoreGLU
 //     and KQuantMoeStoreDown (the same; the slot table is read on the GPU),
 //     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
 //     KQuantKVAppend (shape, layout, levers, their own state, and values of a
-//     parameter block they declare with kq_param_site).
+//     parameter block they declare with kq_param_site), KQuantMatrixDense
+//     (as Contiguous: the input's layout decides between a view and a copy,
+//     the copy's arguments its shape and strides), KQuantQmvNorm and
+//     KQuantQmvNormPair (route by shape, levers and the alignment of x and
+//     w as KQuantMatmul; the arrival counter is a counter of the pool,
+//     kq_direct_counter, which the kernels return to zero).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -739,13 +853,17 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantMoEGLUShexpKQ",
       "KQuantGatherQMVMixKQ",
       "KQuantGatherQMVMixNSKQ",
+      "KQuantGatherQMM",
       "KQuantMoeStoreGLU",
       "KQuantMoeStoreDown",
       "KQDsaIndexerScoreDecode",
       "KQDsaTopKIndices",
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
-      "KQuantSDPAGQA"};
+      "KQuantSDPAGQA",
+      "KQuantMatrixDense",
+      "KQuantQmvNorm",
+      "KQuantQmvNormPair"};
   // mlx names a View with its dtype ("View int32").
   return listed.count(name) != 0 || name.rfind("Compiled", 0) == 0 ||
       name.rfind("View ", 0) == 0;
@@ -784,6 +902,25 @@ struct DirectPad {
   size_t lo[2];
   size_t hi[2];
 };
+
+// The layouts the padding below was read from. A new mlx that moves a field
+// stops the build here, so the zeroed ranges are read again.
+static_assert(sizeof(mlx::steel::GEMMParams) == 72);
+static_assert(offsetof(mlx::steel::GEMMParams, batch_ndim) == 64);
+static_assert(sizeof(MLXConvParams<1>) == 120);
+static_assert(sizeof(MLXConvParams<2>) == 176);
+static_assert(sizeof(MLXConvParams<3>) == 224);
+static_assert(offsetof(MLXConvParams<1>, flip) == 116);
+static_assert(offsetof(MLXConvParams<2>, flip) == 172);
+static_assert(offsetof(MLXConvParams<3>, flip) == 220);
+static_assert(offsetof(MLXConvParams<1>, in_strides) == 40);
+static_assert(offsetof(MLXConvParams<2>, in_strides) == 72);
+static_assert(offsetof(MLXConvParams<3>, in_strides) == 96);
+// A field moved into padding keeps every size and offset above, so the
+// ranges are pinned to the mlx they were read from too (0.32.3).
+static_assert(
+    MLX_VERSION_NUMERIC == 32003,
+    "read the padding of steel::GEMMParams and MLXConvParams again");
 
 template <int D>
 DirectPad direct_conv_pad() {
@@ -912,6 +1049,10 @@ std::unique_ptr<DirectTrace> direct_record(
       tr->refs.push_back({R_INPUT, it->second, 0, node, written.count(p) != 0});
     } else if (auto ic = const_of.find(p); ic != const_of.end()) {
       tr->refs.push_back({R_CONST, ic->second, 0, node, written.count(p) != 0});
+    } else if (rec.counters.count(p)) {
+      const size_t len = static_cast<const MTL::Buffer*>(p)->length();
+      tr->refs.push_back({R_COUNTER, int(tr->counters.size()), len, node});
+      tr->counters.push_back(len);
     } else {
       const size_t len = static_cast<const MTL::Buffer*>(p)->length();
       tr->refs.push_back({R_SCRATCH, -1, len, node});
@@ -1219,6 +1360,8 @@ std::shared_ptr<const DirectProgram> direct_compile(
       }
     } else if (rf.cls == R_OUTPUT) {
       p->fresh.emplace_back(int(r), rf.len);
+    } else if (rf.cls == R_COUNTER) {
+      p->counters.emplace_back(int(r), rf.len);
     } else if (rf.cls == R_SCRATCH) {
       p->scratch_bytes += rf.len;
     } else if (rf.cls == R_CONST) {
@@ -1262,7 +1405,8 @@ std::shared_ptr<const DirectProgram> direct_compile(
     // dispatch wrote) counts as written by every group that binds it.
     auto may_write = [&](int r) {
       auto& rf = tr.refs[r];
-      return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.written;
+      return rf.cls == R_SCRATCH || rf.cls == R_OUTPUT || rf.cls == R_COUNTER ||
+          rf.written;
     };
     std::unordered_map<int, int> table;
     std::vector<int> since;
@@ -1501,7 +1645,7 @@ void direct_replay(
   auto& ce = mx::metal::get_command_encoder(t.stream);
   auto* enc = ce.get_command_encoder();
   auto& pool = direct_pool(t.stream.index);
-  const auto& base = direct_assign(*pool, d, t);
+  const auto& base = direct_assign(*pool, d, t, &pool);
   const int nref = int(base.size());
   const MTL::Buffer* cur[kDirectMaxRefs];
   int64_t adj[kDirectMaxRefs];
@@ -1532,6 +1676,12 @@ void direct_replay(
     cur[d.fresh[j].first] = static_cast<const MTL::Buffer*>(fresh[j]);
     ce.all_outputs_.insert(fresh[j]);
   }
+  // A counter the replay writes: a later encoder that binds it waits for
+  // this one, as for a constant the record writes.
+  for (auto& [r, n] : d.counters) {
+    ce.all_inputs_.insert(cur[r]);
+    ce.all_outputs_.insert(cur[r]);
+  }
   for (size_t i = 0; i < outputs.size(); ++i) {
     auto& o = d.outs[i];
     mx::array::Flags f{o.contiguous, o.row_contiguous, o.col_contiguous};
@@ -1560,8 +1710,7 @@ void direct_replay(
   }
   // One pool buffer stands for the pool in mlx's ordering between
   // encoders: an encoder that replays waits for the last one that did.
-  if (!pool->bufs.empty()) {
-    const void* rep = pool->bufs[0].second.ptr();
+  if (const void* rep = direct_pool_rep(*pool)) {
     ce.all_inputs_.insert(rep);
     ce.all_outputs_.insert(rep);
   }
@@ -2210,7 +2359,8 @@ std::vector<std::string> fused_direct_calls(
     return out;
   }
   const DirectTrace& tr = *prog->trace;
-  static const char* cls[] = {"input", "const", "between", "output", "kept"};
+  static const char* cls[] = {
+      "input", "const", "between", "output", "kept", "counter"};
   auto hex = [](const uint8_t* p, size_t n) {
     static const char* d = "0123456789abcdef";
     std::string h;
@@ -2396,6 +2546,16 @@ int fused_constants(const std::shared_ptr<const FusedTape>& t) {
 // Parameter blocks and bound replay.
 // ---------------------------------------------------------------------------
 
+void kq_direct_counter(const mx::array& a) {
+#ifdef _METAL_
+  if (g_recorder != nullptr) {
+    g_recorder->counters.insert(a.buffer().ptr());
+  }
+#else
+  (void)a;
+#endif
+}
+
 int kq_param_value(const mx::array& p, int slot) {
   if (p.dtype() != mx::int32 || slot < 0 || slot >= int(p.size()) ||
       !p.flags().row_contiguous) {
@@ -2457,8 +2617,36 @@ void kq_param_site(
 #endif
 }
 
+#ifdef _METAL_
+namespace {
+// mlx's words for a failed command buffer (CommandEncoder::commit), so a
+// caller takes it as it takes mlx's; empty when it did not fail.
+std::string bound_failure(MTL::CommandBuffer* cbuf, const std::string& forced) {
+  std::string why;
+  if (!forced.empty()) {
+    why = forced;
+  } else if (
+      cbuf != nullptr && cbuf->status() == MTL::CommandBufferStatusError) {
+    auto* e = cbuf->error();
+    why = e != nullptr ? e->localizedDescription()->utf8String() : "unknown";
+  } else {
+    return why;
+  }
+  return "[METAL] Command buffer execution failed: " + why + ".";
+}
+} // namespace
+#endif
+
 struct FusedBinding {
 #ifdef _METAL_
+  // A command buffer the binding was encoded into failed: its arrival
+  // counters may hold a partial count, so it is not encoded again.
+  std::atomic<bool> failed{false};
+  // Test hook (fused_fail): the next detached commit of the binding takes
+  // its buffer as failed with this description. Under fail_mtx, as the
+  // hook may be set from another thread than the commit's.
+  std::mutex fail_mtx;
+  std::string fail_next;
   std::shared_ptr<const FusedTape> tape;
   std::shared_ptr<const DirectProgram> prog;
   std::shared_ptr<DirectPool> pool;
@@ -2610,8 +2798,23 @@ int32_t* fused_params(FusedBinding& b) noexcept {
 #endif
 }
 
-bool fused_encode(FusedBinding& b, void* compute_encoder) noexcept {
 #ifdef _METAL_
+namespace {
+void binding_check(const FusedBinding& b, const char* op) {
+  if (b.failed.load(std::memory_order_acquire)) {
+    throw std::runtime_error(
+        std::string(op) +
+        " a command buffer the binding was encoded into failed, so its "
+        "counters may hold a partial count: release the binding and bind "
+        "again.");
+  }
+}
+} // namespace
+#endif
+
+bool fused_encode(FusedBinding& b, void* compute_encoder) {
+#ifdef _METAL_
+  binding_check(b, "[mlx_kquant.fused_encode]");
   const DirectProgram& d = *b.prog;
   if (b.params != nullptr) {
     if (param_outside(*b.tape, b.params) >= 0) {
@@ -2642,7 +2845,12 @@ FusedBindingInfo fused_binding_info(const FusedBinding& b) {
   info.param_bytes = b.params ? b.tape->param_lo.size() * 4 : 0;
   info.blob_bytes = b.blob.size();
   info.scratch_bytes = b.prog->scratch_bytes;
-  info.pool_bytes = b.pool->bytes;
+  {
+    // Under the pool's lock like every read of its fields, though no
+    // program leaves a binding's own pool, so its bytes stay as assigned.
+    std::lock_guard<std::mutex> lk(b.pool->mtx);
+    info.pool_bytes = b.pool->bytes;
+  }
 #endif
   return info;
 }
@@ -2661,25 +2869,98 @@ std::vector<bool> fused_commit_detached(
     mx::Stream s) {
   std::vector<bool> ok(bindings.size(), false);
 #ifdef _METAL_
+  for (auto& b : bindings) {
+    binding_check(*b, "[mlx_kquant.fused_commit_detached]");
+  }
+  std::string fail;
+  for (auto& b : bindings) {
+    std::lock_guard lk(b->fail_mtx);
+    if (fail.empty()) {
+      fail = b->fail_next;
+    }
+    b->fail_next.clear();
+  }
   auto* queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
+  std::string what;
+  std::exception_ptr err;
   std::thread worker([&] {
     auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     MTL::CommandBuffer* cb = queue->commandBufferWithUnretainedReferences();
     MTL::ComputeCommandEncoder* enc =
         cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
-    for (size_t i = 0; i < bindings.size(); ++i) {
-      ok[i] = fused_encode(*bindings[i], enc);
+    try {
+      for (size_t i = 0; i < bindings.size(); ++i) {
+        ok[i] = fused_encode(*bindings[i], enc);
+      }
+    } catch (...) {
+      // A binding marked since the check above: nothing is committed.
+      err = std::current_exception();
+      enc->endEncoding();
+      return;
     }
     enc->endEncoding();
     cb->commit();
     cb->waitUntilCompleted();
+    what = bound_failure(cb, fail);
   });
   worker.join();
+  if (err) {
+    std::rethrow_exception(err);
+  }
+  if (!what.empty()) {
+    // The buffer may have stopped partway: no binding encoded into it is
+    // encoded again. One refused for a slot out of range sent nothing.
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (ok[i]) {
+        bindings[i]->failed.store(true, std::memory_order_release);
+      }
+    }
+    throw std::runtime_error(what);
+  }
 #else
   (void)bindings;
   (void)s;
 #endif
   return ok;
+}
+
+void fused_fail(FusedBinding& b, const std::string& what) {
+#ifdef _METAL_
+  std::lock_guard lk(b.fail_mtx);
+  b.fail_next = what;
+#else
+  (void)b;
+  (void)what;
+#endif
+}
+
+bool fused_encode_alone(FusedBinding& b, mx::Stream s) {
+#ifdef _METAL_
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  auto* queue = static_cast<MTL::CommandQueue*>(fused_command_queue(s));
+  MTL::CommandBuffer* cb = queue->commandBufferWithUnretainedReferences();
+  MTL::ComputeCommandEncoder* enc =
+      cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
+  bool ok = false;
+  try {
+    ok = fused_encode(b, enc);
+  } catch (...) {
+    enc->endEncoding();
+    throw;
+  }
+  enc->endEncoding();
+  cb->commit();
+  cb->waitUntilCompleted();
+  const std::string what = bound_failure(cb, {});
+  if (!what.empty()) {
+    throw std::runtime_error(what);
+  }
+  return ok;
+#else
+  (void)b;
+  (void)s;
+  return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2844,22 +3125,6 @@ int bound_attach(BoundSession& b, mx::Stream s) {
   return b.ce->encoder_.get() != nullptr ? 10 : 0;
 }
 
-// mlx's words for a failed command buffer (CommandEncoder::commit), so a
-// caller takes it as it takes mlx's; empty when it did not fail.
-std::string bound_failure(MTL::CommandBuffer* cbuf, const std::string& forced) {
-  std::string why;
-  if (!forced.empty()) {
-    why = forced;
-  } else if (
-      cbuf != nullptr && cbuf->status() == MTL::CommandBufferStatusError) {
-    auto* e = cbuf->error();
-    why = e != nullptr ? e->localizedDescription()->utf8String() : "unknown";
-  } else {
-    return why;
-  }
-  return "[METAL] Command buffer execution failed: " + why + ".";
-}
-
 void bound_note(BoundSession::Failure& f, std::string what) {
   std::lock_guard lk(f.mtx);
   if (!f.set.load(std::memory_order_relaxed)) {
@@ -2986,13 +3251,13 @@ int bound_call(
     return refuse(9);
   }
   BoundSession::Hold& h = *b.hold;
-  const auto& base = direct_assign(*b.pool, d, t);
+  const auto& base = direct_assign(*b.pool, d, t, &b.pool);
   // What this replay reads that an earlier encoder may have written: its
   // inputs, the held constants until the recording's buffer has completed,
-  // the constants it writes, and one buffer of each scratch pool (the
-  // session's, and the one replays inside an eval use).
+  // the constants it writes, its counters, and one buffer of each scratch
+  // pool (the session's, and the one replays inside an eval use).
   std::vector<const void*> reads;
-  reads.reserve(inputs.size() + d.const_written.size() + 2);
+  reads.reserve(inputs.size() + d.const_written.size() + d.counters.size() + 2);
   for (auto& a : inputs) {
     reads.push_back(a.buffer().ptr());
   }
@@ -3005,11 +3270,14 @@ int bound_call(
   for (const void* p : d.const_written) {
     reads.push_back(p);
   }
-  if (!b.pool->bufs.empty()) {
-    reads.push_back(b.pool->bufs[0].second.ptr());
+  for (auto& [r, n] : d.counters) {
+    reads.push_back(base[r]);
   }
-  if (auto& dp = direct_pool(t.stream.index); !dp->bufs.empty()) {
-    reads.push_back(dp->bufs[0].second.ptr());
+  if (const void* rep = direct_pool_rep(*b.pool)) {
+    reads.push_back(rep);
+  }
+  if (const void* rep = direct_pool_rep(*direct_pool(t.stream.index))) {
+    reads.push_back(rep);
   }
   std::vector<NS::SharedPtr<MTL::Fence>> need;
   if (b.enc != nullptr) {
@@ -3307,6 +3575,8 @@ void bound_fail(BoundSession& b, const std::string& what, bool next) {
 BoundSessionInfo bound_session_info(const BoundSession& b) {
 #ifdef _METAL_
   BoundSessionInfo info = b.info;
+  // A completion handler frees pool buffers on another thread.
+  std::lock_guard<std::mutex> lk(b.pool->mtx);
   info.pool_bytes = b.pool->bytes;
   return info;
 #else

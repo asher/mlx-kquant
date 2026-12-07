@@ -24,6 +24,15 @@ two leave on the table (single-row decode, expert-sorted prefill, fused bias/mix
 
 - **`quantized_matmul_qmv_bias`** - `x @ dequant(w) + bias` with the bias add fused into the matvec.
   Decode-only (single row); `q8_0` for now, other codecs fall through to matmul-then-add.
+- `quantized_matmul_rms_norm` - `rms_norm(x @ dequant(w)^T, norm_weight, eps)` for a `q8_0`
+  weight and 1 to 8 rows of float16 or bfloat16 x, with the bits of `quantized_matmul` then
+  `mx.fast.rms_norm`. One dispatch where `quantized_matmul` takes the split-K mat-vec (one row)
+  or the `verify_nax` form of the row-class kernel with no K split (the rows `KQ_QMV_NORM_M`
+  names); the two ops elsewhere.
+- `quantized_matmul_rms_norm_pair` - two `q8_0` projections of one x, the first normed as in
+  `quantized_matmul_rms_norm` (the q_a and kv_a projections of an MLA attention), in one dispatch
+  where each weight alone takes a split-K route at the rows `KQ_QMV_NORM_PAIR_M` names, with the
+  bits of the two ops; the two ops elsewhere.
 - **`gather_qmv_kq`** - gathered matvec for an expert stack, one activation row per expert slot: the
   MoE down projection at decode. Takes an optional per-expert bias for the fp4 wire codecs
   (`mxfp4`/`nvfp4`, gpt-oss experts).
@@ -435,10 +444,9 @@ Tuning levers (defaults are right for normal use):
   row. `0` restores `gather_qmv`, `1` takes split-K at any K that 256 divides, and unset follows
   the K and row-count rule above. `KQ_QMV_SPLITK` and `KQ_QMV_FINE` do not change it. Read live
   per call.
-- `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at a K under 256: one
-  activation row on every GPU, and 2 to 8 rows on a GPU of more than 40 cores (`KQ_GPU_CORES`
-  sets the count), reading each weight once for all rows. `0` restores `gather_qmv`, `1` takes
-  the kernel at 1 to 8 rows on any GPU. Read live per call.
+- `KQ_GATHER_ROWS` - the row-per-thread `q8_0` kernel for `gather_qmm` at a K under 256, at 1 to
+  8 activation rows on every GPU, reading each weight once for all rows. `0` restores
+  `gather_qmv`. Read live per call.
 - `KQ_QMV_SPLITK` - the `q6_k` and `q8_0` split-K kernels for one activation row. `0` restores
   the per-row kernels, as does a set `KQ_QMV_FINE`, so a tiling A/B keeps measuring the tiling it
   names. A lever that forces another route at one row, such as `KQ_VERIFY_NAX=1`, takes
@@ -446,10 +454,37 @@ Tuning levers (defaults are right for normal use):
 - `KQ_QMV_SPLITK_ROWS` - the `q8_0` split-K kernel over 2 to 8 activation rows
   (`kq_q8_0_qmv_splitk_rows`), each weight step decoded once for all rows. Unset takes it in
   place of the row-class kernel (a NAX GPU, `KQ_DENSE_ROWS` not `0`) on a GPU of more than 40
-  cores (`KQ_GPU_CORES` sets the count) at N 1024 and under through 6 rows, and at 2 rows where
-  K is at least 4096; elsewhere the row-class kernel runs. `0` keeps the
-  row-class kernel, `1` takes the kernel at 2 to 8 rows on any GPU. A lever that forces another
-  route, such as `KQ_VERIFY_NAX`, takes precedence. Read live per call.
+  cores (`KQ_GPU_CORES` sets the count): at 2 rows where N is 1024 or under or K is at least
+  3072, and on a GPU of exactly 80 cores also on bfloat16 x where N is 1056 to 2048 and K is
+  1024 to 2560; and at 3 to 6 rows where N is 1024 or under, outside these bands, where the
+  row-class kernel runs (rows: N at K):
+  - 3: 992-1024 at 2048-2560, 992 at 2816-3840, 1024 at 1536-3328.
+  - 4: 384 and 576 at 2304, 992-1024 at 2048-6144, 1024 at 256-8192, 10752 and 16384.
+  - 5: 512-576 at 2048-2560, 576 at 1536-2560, 832-1024 at 2048-2304, 992-1024 at 2048-6144,
+    1024 at 256-8192, 10752 and 16384.
+  - 6: 128 at 2560-3072, 256 at 768-1024 and 2304-3072, 384 at 2304, 512-576 at 1536-6144, 576
+    at 1536-7168, 704-1024 at 2048-2304, 768 at 768, 832-1024 at 2048-2816, 992-1024 at
+    2048-6144, 1024 at 256-8192, 10752 and 16384.
+
+  On N 1024 the K between 8192 and 16384 other than 10752 keep the split-K kernel: there some
+  K run the row-class kernel on 2 simdgroups (where the units of K have no divisor near 32),
+  37 to 61 steps of K each, against 2 to 4 at the timed K.
+
+  The row-class kernel rounds each `q8_0` weight (the code times the block scale) to half for the
+  NAX op, where the split-K kernel keeps that product in float. In the bands its mean error against
+  the float64 result is about 1.02x that of the split-K kernel on bfloat16 x, and 1.6x on float16
+  x, which runs only where the user asks for float16.
+
+  On an 80-core M5 Ultra, against the split-K kernel, the row-class kernel took 0.66-0.996x the time
+  in the bands at both core counts, and 1.00-1.64x outside them where both counts agree
+  (`kq_q8_0_rows_bands` in `src/kquant_matmul.cpp` gives the cells). At 2 rows the split-K kernel
+  took 0.91-0.97x the time of the row-class kernel on the lm heads N 128256 K 3072, N 152064 K 3584
+  and N 262144 K 3840, and 0.77-0.94x at N 1056 to 2048 and K 1024 to 2560 on bfloat16 x (under one
+  row-class threadgroup a core at 80 cores); at N 2560 to 3584 it took 0.92-1.08x and at N 4096 to
+  8192 1.02-1.15x, and the row-class kernel stays there. An untimed shape between a band cell and a
+  split-K cell keeps the split-K kernel. `0` keeps the row-class kernel, `1` takes the kernel at 2
+  to 8 rows on any GPU. A lever that forces another route, such as `KQ_VERIFY_NAX`, takes
+  precedence. Read live per call.
 - `KQ_QMV_SPLITK_TRIM` - `0` launches the `q6_k` and `q8_0` split-K kernels with all eight
   simdgroups at every K, as before, with the same output. Read live per call.
 - `KQ_LORA_SPLIT` - `0` runs the LoRA epilogue of the rows routes as one dispatch after the base
@@ -521,6 +556,16 @@ Tuning levers (defaults are right for normal use):
 - `KQ_VERIFY_NAX_NVFP4_SB` - probe lever: `1` runs `nvfp4` on the four-block `verify_nax` kernel and
   `0` on the two-block kernel at every K that is a multiple of 256, in place of the choice by shape.
   Read live per call.
+- `KQ_QMV_NORM` - the one-dispatch `quantized_matmul_rms_norm`. `0` runs `quantized_matmul` then
+  `mx.fast.rms_norm`, with the same bits. Read live per call.
+- `KQ_QMV_NORM_M` - the rows of x, a comma list of 2 to 8 or `none`, at which
+  `quantized_matmul_rms_norm` runs the norm in the row-class kernel's dispatch. Unset takes 4.
+  Read live per call.
+- `KQ_QMV_NORM_PAIR` - the pair kernel of `quantized_matmul_rms_norm_pair`. `0` runs its two ops,
+  with their bits. `1` takes the kernel whatever route each weight takes alone, with the bits of
+  the split-K routes. Read live per call.
+- `KQ_QMV_NORM_PAIR_M` - the rows of x, a comma list of 1 to 8 or `none`, the pair kernel
+  takes. Unset takes 1. Read live per call.
 - `KQ_VNAX_X16` - probe lever: `0` keeps the `verify_nax` kernels that load their activations per
   NAX op on one 8-byte load per op where the activations start on a 16-byte boundary, in place of
   one 16-byte load per two ops. The output is the same. In `KQ_QMM_LOG` the kernel name
@@ -536,6 +581,12 @@ Tuning levers (defaults are right for normal use):
   other routes. Unset takes the `verify_nax` form where it fits. Read live per call.
 - `KQ_DENSE_ROWS_NSG` - probe lever: the simdgroups per threadgroup of the dense row-class kernel,
   1 to 32, in place of the rule by N. Unset (off) by default. Read live per call.
+- `KQ_DENSE_ROWS_SPLIT` - the K shares of the dense row-class kernel (below), at most its unit
+  count. `1` keeps one share. Unset takes 2 on a GPU of more than 40 cores (c cores, `KQ_GPU_CORES`
+  sets the count) for K 8192 or more and 48 or more threadgroups (N / 32) in these bands, and 1
+  elsewhere: `q4_k` and `q6_k` to c threadgroups, and to 1.2 c where K has 64 units or more;
+  `q8_0` to 0.8 c, and from 1.1 c to 1.2 c; `q5_k` to c; `q4_0` from 0.8 c to c; `iq4_nl` from c
+  to 1.2 c. Every other codec keeps 1. Read live per call.
 - `KQ_DENSE_ROWS_MULTI` - `1` runs the weights of a `quantized_matmul_multi` call that the dense
   row-class kernel serves in one dispatch per four weights. Unset (off) by default: one dispatch
   a weight ran faster. Read live per call.
@@ -868,7 +919,7 @@ head.
 On a NAX GPU, transposed non-batched `quantized_matmul` calls on bfloat16 or float16 x run one
 kernel from the codec's entry to 16 rows (`kq_dense_rows.h`, `dense_rows` in
 `src/kquant_matmul.cpp`). It reads the GGUF wire blocks in place and is one dispatch with no
-partials in device memory.
+partials in device memory, except under the K split below.
 
 A threadgroup owns 32 weight rows. Each of its simdgroups decodes every weight of those rows in
 its share of K once, straight into the right operand of a NAX `matmul2d` 16x32x16, and one NAX
@@ -885,14 +936,119 @@ not whole units. The `verify_nax` form ran faster than the chunk form on every c
 both, from 2 to 16 rows, except `pq2_0` from 9 rows.
 
 The simdgroup count nsg is the divisor of the unit count nearest by ratio to 1280 / ceil(N / 32),
-at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipelines of both
-row classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
-count), a weight of at least 176 threadgroups and at least 32 units that 4 divides takes 4,
-except where the rule takes 3 over at most 384 threadgroups. On an 80-core M5 Ultra at 2 to 8
-rows that ran 0.77-0.99x the time of the rule's count on N 5632 to 24576 at K 6144 to 16384
-(`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N 17408 K 5120, with one loss: `q6_k` at N
-6144 K 6144, 1.11x at 8 rows (0.995x at 4). N 12288 at K 6144 keeps 3 (4 ran 1.05-1.19x), and
-N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and `q6_k`).
+at most 8 above N 1024 and at most 32 at N 1024 and under, halved until the pipelines of both row
+classes hold 32 * nsg threads. On a GPU of more than 40 cores (`KQ_GPU_CORES` sets the count), a
+weight whose units 4 divides takes 4 from 32 units at 176 threadgroups and more, and from 12 units
+at 256 and more, except where the rule takes 3 over at most 384 threadgroups (under 512 below 32
+units) or, under 32 units, 2 over at most 512 (under 768 on units of 256 weights). At exactly 80
+cores a table of timed picks comes first (below). A call that splits K keeps a floor of 32 units
+of its share. On an 80-core M5 Ultra at 2 to 8 rows that ran 0.77-0.99x the time of the rule's
+count on N 5632 to 24576 at K 6144 to 16384 (`q5_k`, `q8_0`, `q6_k`, `q4_k`) and 0.96-0.98x at N
+17408 K 5120, with one loss: `q6_k`
+at N 6144 K 6144, 1.11x at 8 rows (0.995x at 4). Under 32 units (`q8_0`, `q5_k` and `q6_k` at K
+1536 to 3072, `q4_k` at K 3072 to 7168, `iq4_nl` at K 3072 and 5120, at 2 to 12 rows) it ran
+0.88-1.01x from 256 threadgroups and 0.78-1.01x on lm heads (N 151936). N 12288 at K 3072 and 6144
+keeps 3 (4 ran 1.02-1.19x), and N 5120 and under keep the rule (4 ran 1.18-1.61x on `q5_k` and
+`q6_k`). Under 32 units the rule stays where 4 lost, and up to the next win where untimed: at 176
+to 255 threadgroups (4 ran 1.02-1.11x on `q5_k`, `q6_k` and `iq4_nl`), on a pick of 3 under 512 (4
+ran 1.00-1.03x at 384 on `q8_0` at K 1536 and 3072), on a pick of 2 at 512 (4 ran 1.02-1.03x on 20
+units of `iq4_nl` and `q4_k`) and, on units of 256 weights, on a pick of 2 under 768 (4 ran
+1.02-1.03x at 544 and 576 on 20 and 24 units of `q4_0` and `q4_k`, and 0.90-0.95x at 768 and 800).
+On units of 128 weights at 544 and 576 (K 2560 and 3072), 2 ran 1.10-1.13x the time of 4 on `q3_k`
+and 0.98-1.02x on `q5_k`, `q6_k` and `q8_0`, which take 4.
+
+On a GPU of exactly 80 cores, an unsplit call takes its nsg from a table of picks timed on an
+80-core M5 Ultra first: a codec, unit count and threadgroup count the table lists take its nsg. The
+table holds only for the form it was timed on: the `verify_nax` row kernel at the codec's own K
+step, on bfloat16 x with the 16-byte x loads enabled (`KQ_VNAX_X16`). The `_gen` and `_gen1` row
+kernels (`q8_0` takes `_gen1`, a step of 32, where K is not whole 128-weight steps) and float16 x
+keep the rule. This route binds x from a 16-byte boundary (it copies an x that starts off one), so
+the loads are x16 wherever `KQ_VNAX_X16` enables them, and a row's bits do not depend on where x
+starts. An entry spans only threadgroup counts on or between cells where its nsg ran faster than the
+rule's pick at 4 and 8 rows (and at 2 where timed), with ranges apart at one row count at least, and
+at 12 and 16 rows at its first and last count. The nsg serves every row count of the weight and its
+multi dispatch, so a row keeps its bits across row counts. Every codec, unit count and threadgroup
+count the table does not list keeps the rule, and so does every core count past 40 other than 80,
+where none of it was timed. Time against the rule's pick, over each entry's cells and row counts:
+
+| Codec | Units (K) | Threadgroups (N) | nsg | Rule's nsg | Time against the rule |
+|---|---|---|---|---|---|
+| `q3_k` | 12 (1536) | 400 to 480 (12769 to 15360) | 4 | 3 | 0.89-0.96x |
+| `q3_k` | 24 (3072) | 400 to 480 (12769 to 15360) | 4 | 3 | 0.92-0.99x |
+| `q3_k` | 30 (3840) | 416 to 496 (13281 to 15872) | 4 | 3 | 0.92-0.98x |
+| `q4_k` | 6 (1536) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.92-0.97x |
+| `q4_k` | 10 (2560) | 256 to 320 (8161 to 10240) | 4 | 5 | 0.92-0.94x |
+| `q4_k` | 12 (3072) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.86-0.95x |
+| `q4_k` | 18 (4608) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.83-0.92x |
+| `q4_k` | 24 (6144) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.83-0.92x |
+| `q4_k` | 30 (7680) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.81-0.91x |
+| `q5_k` | 12 (1536) | 416 to 480 (13281 to 15360) | 4 | 3 | 0.87-0.96x |
+| `q5_k` | 24 (3072) | 416 to 480 (13281 to 15360) | 4 | 3 | 0.83-0.87x |
+| `q5_k` | 30 (3840) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.83-0.91x |
+| `q6_k` | 12 (1536) | 384 to 496 (12257 to 15872) | 4 | 3 | 0.92-0.97x |
+| `q6_k` | 24 (3072) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.85-0.92x |
+| `q6_k` | 30 (3840) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.83-0.91x |
+| `q6_k` | 36 (4608) | 400 (12769 to 12800) | 8 | 4 | 0.96-0.98x |
+| `q6_k` | 48 (6144) | 352 (11233 to 11264) | 8 | 4 | 0.96-0.99x |
+| `q6_k` | 48 (6144) | 400 to 464 (12769 to 14848) | 8 | 4 | 0.94-0.98x |
+| `q8_0` | 6 (768) | 496 (15841 to 15872) | 2 | 3 | 0.97-0.99x |
+| `q8_0` | 12 (1536) | 416 to 496 (13281 to 15872) | 4 | 3 | 0.90-0.96x |
+| `q8_0` | 18 (2304) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.88-0.96x |
+| `q8_0` | 24 (3072) | 416 to 496 (13281 to 15872) | 4 | 3 | 0.87-0.95x |
+| `q8_0` | 30 (3840) | 416 to 496 (13281 to 15872) | 2 | 3 | 0.84-0.95x |
+
+Between two entries the rule stays: 48 units of `q6_k` keep 4 at 353 to 399 threadgroups. Taking
+2 in place of 3 lost on `q3_k` (1.05-1.27x at 400 to 496 threadgroups on 12, 24 and 30 units) and
+at 400 threadgroups on `q5_k` (1.10-1.13x). At 12 and 16 rows the picks that won at 4 and 8 did not
+beat the rule at 400 threadgroups on 18 and 24 units of `q8_0`, which keep the rule. 36 units of
+`q6_k` keep the rule at 416 to 480 threadgroups, where 8 was not timed at 12 and 16 rows.
+
+On every GPU, a grid above N 1024 of at most 256 threadgroups (232 on 9 units) where that count
+puts fewer than 960 simdgroups over the grid is starved: its simdgroups go to the most of 8, the
+unit count and 2048 / ceil(N / 32), and its units to the fewest steps that count allows, spread
+evenly (a count that need not divide the units). On an 80-core M5 Ultra at 4 and 8 rows, against
+the divisor count, and within 0.03 of it with the 40-core launches on the same grids:
+
+| shape | divisor count | starved count | time against the divisor count |
+|---|---|---|---|
+| `q4_k` K 2816 (11 units), N 2048 to 8192 | 1 | 6 | 0.29-0.58 |
+| `q6_k`, `q8_0` K 2816 (22 units), N 2048 to 4096 | 2 | 8 | 0.43-0.67 |
+| `q8_0` K 2816, N 8192 (256 threadgroups) | 2 | 8 | 0.96-0.99 |
+| `q4_0`, `q4_k`, `q5_0` at 9 units, to 232 threadgroups | 3 | 5 | 0.80-0.88 |
+| 20 to 100 units, K 2112 to 25600, 36 to 160 threadgroups | 4 to 6 | 7, 8 | 0.82-0.98 |
+| `q4_0` K 2304, `q4_k`, `q6_k`, `q8_0` K 2816, 218 to 248 threadgroups | 1 to 3 | 5 to 8 | 0.50-0.93 |
+
+`q8_0` with K split ran 0.98-1.01; at 40 cores, where K 12800 keeps one share, `q4_k`, `q6_k` and
+`q8_0` there ran 0.77-0.85 at 8. At K 2304 (9 units) and 4 to 8 rows, at both core counts, 5 ran
+0.87-0.89x the time of 3 at 232 threadgroups (N 7424) on `q4_0` and `q4_k`, 1.03-1.08x at 256 on
+both, and 1.07-1.08x at 288 on `q4_k`, so 9 units keep the divisor count past 232 threadgroups.
+
+On a GPU of more than 40 cores (c cores), a weight of K 8192 or more and at least 48 threadgroups
+(ceil(N / 32)) splits K in two on the codecs below, over the counts of threadgroups given. Every
+other codec keeps one share. Threadgroup row j of a ceil(N / 32) by 2 grid takes the j-th half of
+the units and stores float32 partials, and the split-K fold adds the halves in order and applies
+the output scale. The simdgroup count follows the rule above for the split grid. On an 80-core M5
+Ultra at 2 to 8 rows (`benchmarks/bench_decode_parts.py`), against the unsplit call, and in
+brackets with `KQ_GPU_CORES=40` where timed (which keeps the rule's count where 80 cores take 4 on
+a split grid of 176 and more):
+
+| codec | splits over | split / unsplit, by threadgroups |
+|---|---|---|
+| `q4_k` | to c, and to 1.2 c at 64 units and more | 48: 0.78-0.87 at K 8192 to 16384; 64: 0.69-0.80; 80: 0.88-0.97; 88 and 96: 0.93-0.94 at 64 units, 1.00-1.12 at 32 and 48 (whole); 112 and 128: 0.99-1.23 |
+| `q6_k` | to c, and to 1.2 c at 64 units and more | 48: 0.79-0.80 [0.80]; 64: 0.77 [0.76-0.77]; 80: 0.93-0.94 [0.93-0.94]; 96: 0.97-0.98 [0.96-0.98], at K 8192 |
+| `q8_0` | to 0.8 c, and from 1.1 c to 1.2 c | 48: 0.83-0.88; 64: 0.80-0.81 [0.80-0.81]; 72: 0.99-1.01 [1.00-1.01] (whole); 80: 1.01-1.04 at K 8192, 12288 and 12800 (whole); 88: 0.94-0.95 [0.98-1.01]; 96: 0.92-0.96; 128: 1.07-1.10 |
+| `q5_k` | to c | 48: 0.79-0.80 [0.81]; 64: 0.75-0.76 [0.73-0.76]; 80: 0.92-0.93 [0.92-0.93]; 96: 1.00-1.03 [1.03-1.06] (whole), at K 8192 |
+| `q4_0` | from 0.8 c to c | 64: 0.76-0.78 [0.77-0.79] at K 8192; 80: 0.92-0.94 [0.92-0.93] at K 10240 |
+| `iq4_nl` | from c to 1.2 c | 80: 0.87-0.93 at K 8192 and 14336; 96: 0.975-0.997; 128: 1.05-1.10 |
+
+At 32 threadgroups and under (N 1024 and under, where nsg runs to 32) the split ran 1.04-1.26x on
+`q4_k` and `q8_0`. An untimed count between a split end and a whole end keeps one share: 33 to 47,
+and on `q8_0` 65 to 71 and 81 to 87, on `q5_k` 81 to 95. The bounds were timed on 80 cores only;
+on another count past 40 they scale with it, untimed there.
+
+K under 8192 ran 1.01-1.15x (`q8_0` at N 1536, 3072 and 16384) and keeps one share. GPUs of 40
+cores or fewer keep one share. A split call's bits differ from the unsplit call's at rounding
+level; on one GPU a row still gives the same bits at every row count.
 
 Entries, measured on M5 Max over chains of dependent calls on the Qwen3.8-Flash-Next projection
 shapes (K 2560 and 6144, N 2560 to 12288): the fewest rows from which the kernel ran at or under
@@ -959,12 +1115,16 @@ above held its weights in half, so `mxfp4` has no entry and keeps the routes bef
 
   Where the dense row-class kernel (above) serves any of the weights, the op runs
   `quantized_matmul` per weight, so its outputs equal those calls bit for bit. Under
-  `KQ_DENSE_ROWS_MULTI=1`, where the kernel serves every weight, up to four weights run in one
+  `KQ_DENSE_ROWS_MULTI=1`, where the kernel serves every weight and no weight's own call splits
+  K, up to four weights run in one
   dispatch at 2 to 16 rows, with the same bits: each weight keeps the simdgroup count of its
   own call, and a threadgroup launches the largest of the dispatch. On M5 Max the one dispatch
   ran slower than a dispatch per weight (`q6_k`, K 2560, N 10240 and 6144, 8 rows, 36 pairs:
   2.94 ms against 2.75, and 2.85 to 2.87 against 2.82 with both weights on one simdgroup
-  count), so it is off by default.
+  count), so it is off by default. On an 80-core M5 Ultra the weights keep the 80-core table's
+  pick too (above): at `q8_0` K 3072, N 14336 a weight (448 threadgroups, which take 4), two
+  weights in one dispatch ran 92.39 and 93.31 us at 4 and 8 rows against 95.17 and 94.94 at the
+  rule's 3, and three weights 135.41 and 136.40 against 137.67 and 138.47.
 
   Every other case runs `quantized_matmul` per weight: one row or more than 8, a single weight,
   codecs without a verify_nax kernel, an inner dim that kernel does not step over, a weight whose
@@ -1313,6 +1473,12 @@ load feeds both projections.
   DeepSeek-V4), top-k with a min-index tie-break, optional bias-ranked selection, optional
   renormalization, and an optional per-expert scale. Indices are always in range: a row whose
   remaining logits are all NaN takes the lowest expert ids not yet picked, with NaN scores.
+  Up to top 4, each simdgroup lists its own top k and the lists merge by rank. Past top 4, a bound
+  with at least k experts at or above it (the least of each simdgroup's ceil(k / simdgroups)-th
+  best value) lists only the experts over it, each ranks itself among them, and the experts at
+  the bound fill the remaining slots by expert id, so ties and all-NaN rows cost no more. A list
+  longer than 128, as when one simdgroup's experts all score far under the rest, is bounded again
+  the same way over its own entries before the ranking.
 - **`moe_router_matmul_topk`** - the same router on `x @ weight.T`, with the logits computed inside
   the op by the `skinny_matmul` kernels: two dispatches and no logits array for up to 16 rows of
   float32, float16 or bfloat16 activations against a float32 router weight. Its outputs are those of
@@ -1409,9 +1575,13 @@ h = kq.moe_glu_gather_kq(x, gw, uw, codec, cut, act="silu", absent=True)
 y = kq.gather_qmv_mix_ns_kq(h, dw, codec, cut, scores, absent=True)
 ```
 
-A marked `[t, r]` pair gives zeros from the GLU and adds nothing to the mix. The other rows keep
-their bits. `absent=True` works on every codec with fused kernels and takes no biases or LoRA. A
-marked call skips the grouped forms that M5 runs at 5 to 16 rows.
+A marked `[t, r]` pair gives zeros from the GLU and adds nothing to the mix. `absent=True` works on
+every codec with fused kernels and takes no biases or LoRA. The other rows keep the bits of the
+call without marks wherever the two take one route. The score-mixed down skips a marked pair in
+its grouped form, so it runs grouped at the rows the plain call does (from 4 rows on M5, except on
+the qf codecs that keep their plain kernels). A marked call skips the grouped GLU, which M5 runs
+at 5 to 16 rows, and the tiled down from 8 rows, so at those rows its kept rows can differ from the
+plain call's by rounding.
 
 ### Gate and up in different codecs
 
@@ -1522,6 +1692,35 @@ two 2-byte loads, and in that form the gate/up gather took 4.1% longer, in all 2
 - `KQ_KQUANT_WORD=0` restores the per-byte loop, with the same output. Read once per process unless
   `KQ_TUNE_LIVE=1`.
 
+### Two chunks ahead
+
+A lane of the Ext gathers can issue the loads of two 16-weight chunks before their products
+(function constant 395), which keeps more weight reads in flight. Each sum still adds its chunks
+in order, so the output is the same bit for bit. Only `q6_k`, `q5_k`, `q8_0`, `iq3_xxs` and
+`iq2_xxs` compile the step in their down sums, and only `q8_0` in its GLU sums; the qf kernels, the
+tuned 8-lane `q8_0` GLU and the c32 and c64 steps have none. The host takes it on every GPU, only
+at the forms and row counts where it ran faster on an 80-core M5 Ultra at Hy4-flash expert shapes
+(512 experts of 1536 by 1536, top 16), timed by `benchmarks/bench_decode_parts.py`. Other row
+counts were not timed and take one chunk:
+
+- The slot-parallel and loop score-mixed downs with no shared expert: `q6_k` at 1 to 4 rows (37.1
+  to 35.2 us a call at 1 row, 108.2 to 99.2 at 4), `iq3_xxs` and `iq2_xxs` at 2 to 4 rows
+  (`iq3_xxs` 40.6 to 36.6 at 2 rows, 72.0 to 64.5 at 4; `iq2_xxs` 34.2 to 32.7 at 2), and `q5_k` at
+  1 and 2 rows (36.5 to 35.0, 55.5 to 53.4). `q5_k` from 3 rows and `q8_0` ran 1.6 to 2.6% slower
+  and keep one chunk.
+- The grouped score-mixed down with no shared expert: `q5_k`, `q8_0`, `iq3_xxs` and `iq2_xxs`, 0.6
+  to 2.2% less time at 5 and 6 rows. `q6_k` ran 6 to 8% slower and keeps one chunk.
+- The plain and dedupe GLU of `q8_0`: 1.0 to 2.7% less time at 1 to 4 rows (126.2 to 122.8 us at
+  2 rows). The other codecs ran flat or slower, and the grouped GLU slower on every codec, so they
+  keep one chunk.
+
+Four chunks ahead ran slower than two on every codec.
+
+- `KQ_MOE_STEP` - the chunks ahead in the score-mixed downs above: `1` keeps one, `2` takes two on
+  each of those forms whose codec compiles the step. Unset takes the defaults above. Read per call.
+  A/B lever.
+- `KQ_MOE_GLU_STEP` - the same for the plain and dedupe GLU. Read per call. A/B lever.
+
 ### Shared experts wider than a routed expert
 
 Some models merge several shared experts into one, so the shared expert is k routed experts wide
@@ -1623,6 +1822,9 @@ tied, so the tiles start at 8.
 - `KQ_MOE_GROUP_MIN_T`, `KQ_MOE_GROUP_MIX_MIN_T` - the fewest rows of the grouped GLU and of the
   grouped score-mixed down (default `5` each, at least `2`). Read per call, and for the shared
   expert's route when the call is built.
+- `KQ_MOE_GROUP_MIX_M` - row counts under `KQ_MOE_GROUP_MIX_MIN_T` that also take the grouped
+  score-mixed down: a comma list of 2 to 16, or `none` (default `4`). Read per call, and for the
+  shared expert's route when the call is built.
 - `KQ_MOE_GROUP_QF` - the grouped form of the qf codecs. Unset, `iq4_xs` and `iq4_nl` run the
   grouped qf loops and the other qf codecs keep their plain kernels. `1` puts every qf codec on the
   grouped qf loops and `0` on the grouped Ext loops. Read per call, and for the shared expert's
@@ -2056,9 +2258,39 @@ Tuning levers (defaults are right for normal use):
   16-lane width of the `q6_k` and `q8_0` GLU gathers, the slot-parallel downs of the 32-weight
   block codecs (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `iq4_nl`, `mxfp4`, `nvfp4`), and, under 4 tokens,
   the slot-parallel form of a shared-expert score-mixed down whose dedupe form runs 16 K-lanes.
-  The `iq2_xxs` GLU gathers keep the tuned target at 4 tokens and run 16 K-lanes in the grouped
-  form at 8 while the grid stays under twice the scaled target, where the M5 Ultra measured the
-  scaled pick 0.7-0.8% slower at 4 and 0.7-5.0% slower at 8.
+  The `iq2_xxs` GLU gathers keep the tuned target at 2 and 4 tokens and run 16 K-lanes in the
+  grouped form at 8 while the grid stays under twice the scaled target, where the M5 Ultra measured
+  the scaled pick 0.8-9.4% slower at 2, 0.7-0.8% slower at 4 and 0.7-5.0% slower at 8. The `iq1_m`
+  GLU gathers keep the tuned target at 2 tokens (the scaled pick 3.1-12.1% slower). At 2 tokens
+  only the gathers with no shared expert were timed, so a shared-expert gather keeps the scaled
+  pick there.
+  Past 40 cores the routed gathers with no shared expert (gate and up in one codec, no bias) change
+  the K-lane width at 1 to 3 tokens, at the K they were timed on. At 1 token the `q6_k` and `q5_k`
+  GLU gathers at K 1536 to 7168 and the `q6_k` score-mixed down at K 1536 to 2048 run 32
+  K-lanes; and the `q5_k` dedupe GLU at 2 tokens at K 1536 to 7168 runs 32 where K is a multiple
+  of 512. On an 80-core M5 Ultra these took 0.945-0.983, 0.951-0.968 and 0.956-0.999 of the time
+  of the pick (every route distinct at E 128 top 8, N 768 K 2048, E 256 top 8, N 2048 K 7168 and E
+  512 top 16, N 1536 K 1536, and for the dedupe GLU E 128 to 256 at K 2048 to 5120; a model's
+  routes at E 512 top 16, N 1536 K 1536). At K 768 the 32-lane down took 1.58 of it, so the down
+  keeps the pick under K 1536; at K 2816 the 32-lane dedupe GLU took 1.003-1.025 (E 128 and 256
+  top 8, N 704 to 2048), so a K that 512 does not divide keeps the pick. The `q5_k` GLU at 1 token
+  takes 32 lanes from N 1536 only (0.977-1.000 at E 128 top 8, N 1536 and 2048 K 2816); under it 32
+  lanes took 1.034-1.035 at N 704 and 1.005-1.016 at E 256 top 8, N 1024 K 2048. A K past the
+  timed range keeps the pick. The `q8_0` GLU at 1 token keeps it too: 32 lanes took 0.973 at E 128
+  top 8, N 768 K 2048, too little to change its low bits for. A width other than the pick's adds a row's K-lanes in another
+  order, so these gathers' low bits differ from a 40-core GPU's. `KQ_MOE_NX` overrides them.
+  On every GPU the dedupe GLU with no shared expert runs 8 K-lanes at 2 and 3 tokens on `q6_k` at
+  K 1536 to 4096 and on `iq2_xxs` and `iq1_m` at K 1536 to 2560. With the 40-core launches on the
+  M5 Ultra (every route distinct, E 128 to 512) they took 0.95-1.01 (`q6_k`), 0.86-1.00 (`iq2_xxs`)
+  and 0.92-1.00 (`iq1_m`) of the 16-lane pick's time at 2 tokens and 0.93-0.98 at 3; at 80 cores
+  `iq2_xxs` and `iq1_m` at 3 tokens took 0.86-0.97 of the scaled pick's. At K 3584 to 6144 (E 256
+  top 8) 8 lanes took 1.00-1.09 at 2 tokens on `iq2_xxs` and `iq1_m`, and at K 7168 1.04-1.09 on
+  `iq2_xxs`, so those keep the pick, as does a K under 1536.
+  On every GPU the `iq3_xxs` score-mixed down at 2 tokens and K 2048 to 5120 keeps 8 K-lanes, so it
+  runs the slot-parallel kernel rather than the 16-lane dedupe form: on an 80-core M5 Ultra it took
+  0.666-0.879 of the dedupe form's time at E 128 to 896 (every route distinct), and the same with
+  the 40-core launches. A call that runs the loop form (no dedupe, a slot-parallel grid too large)
+  and a forced `KQ_MOE_MIX_FORM` or `KQ_MOE_NX` keep the pick.
 
 ## Recorded graphs
 
@@ -2067,7 +2299,14 @@ with the same bits. With `direct=True` and `env_cache(True)` a record whose prim
 the direct list replays its Metal calls from the second eval on; `fused_direct_info` reports its
 state. A record runs its kernels in barrier groups (`level=2`, the default), and a replay takes a
 memory barrier ahead of its kernels only where mlx would put one ahead of a kernel that reads or
-writes the same buffers. Debug levers:
+writes the same buffers. `quantized_matmul_rms_norm` and `quantized_matmul_rms_norm_pair` count
+their threadgroups in a counter that the last one returns to zero, so a replay keeps its counter
+from call to call and `fused_bind` takes a record that holds them. A command buffer that fails
+partway can leave a partial count, which every later call on that counter would carry as wrong
+bits: after a command buffer a binding was encoded into fails, release the binding and bind again.
+`fused_commit_detached` marks the bindings it encoded into a failed buffer and raises when one is
+committed again, and a bound session raises on every call after a failed buffer. A caller that
+commits its own buffers after `fused_encode` reads their status itself. Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.

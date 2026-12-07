@@ -3,9 +3,11 @@
 The grouped kernels read each routed expert once for up to eight rows that
 route to it and dot its weights with four of them a pass. By default, on GPUs
 with the tensor-op units, the GLU and the score-mixed down run grouped from 5
-rows, up to 16 rows; KQ_MOE_GROUP=1 turns them on on any GPU, the grouped
-arm here.
-KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T move the two floors and
+rows, up to 16 rows, the down at 4 rows too, except on the qf codecs that keep
+their plain kernels; KQ_MOE_GROUP=1 turns them on on any GPU, the grouped arm
+here.
+KQ_MOE_GROUP_MIN_T and KQ_MOE_GROUP_MIX_MIN_T move the two floors,
+KQ_MOE_GROUP_MIX_M names the down's rows under its floor, and
 KQ_MOE_GROUP=0 keeps the per-row, pair and qf kernels, the base arm here.
 Every arm but those of the default-form test runs with KQ_MOE_TILE=0: from
 8 rows the tiled down (test_moe_tile.py) takes the score-mixed calls ahead
@@ -17,7 +19,9 @@ Every codec of the fused gathers runs both arms with each shared-expert
 codec it pairs with, with no shared expert, with a split shared expert and
 with a shared expert several slots wide, in float16 and bfloat16. A codec
 on the qf kernels keeps its bits under grouping. The others match within
-one output step.
+one output step. With absent=True the score-mixed down stays grouped where
+the plain call's is, and the kept rows keep the bits of the call without
+marks.
 
 Of the qf codecs only iq4_xs and iq4_nl take the grouped qf loops by
 default. The others keep their plain qf kernels, which are faster, and run
@@ -406,28 +410,44 @@ def test_group_low_floor(T, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "T,grouped,dense",
+    "T,glu,mix,dense",
     [
-        (1, False, False),
-        (4, False, True),
-        (5, True, True),
-        (8, True, False),
-        (16, True, False),
-        (17, False, True),
+        (1, False, False, False),
+        (2, False, False, False),
+        (3, False, False, False),
+        (4, False, True, True),
+        (5, True, True, True),
+        (8, True, True, False),
+        (16, True, True, False),
+        (17, False, False, True),
     ],
 )
 @pytest.mark.parametrize("arm", ["1", None])
-def test_group_default_floors(T, grouped, dense, arm, tmp_path):
-    """At the default floors both gathers run grouped from 5 to 16 rows, and
-    from 7 rows the grouped kernels take the shared expert themselves. With
-    KQ_MOE_GROUP unset that holds on GPUs with the tensor-op units; other
-    GPUs keep the pair kernels and the dense route from 4 rows."""
+def test_group_default_floors(T, glu, mix, dense, arm, tmp_path):
+    """At the default floors both gathers run grouped from 5 to 16 rows, the
+    score-mixed down at 4 rows too (KQ_MOE_GROUP_MIX_M), and from 7 rows the
+    grouped kernels take the shared expert themselves. With KQ_MOE_GROUP
+    unset that holds on GPUs with the tensor-op units; other GPUs keep the
+    pair kernels and the dense route from 4 rows."""
     _, log = _arm("iq3_xxs", "q6_k", T, arm, tmp_path)
     if arm is None and not NAX:
-        grouped, dense = False, T >= 4
-    assert ("_moe_glu_gather_shexp_grp_" in log) == grouped, log
-    assert ("_gather_qmv_mix_grp" in log) == grouped, log
+        glu, mix, dense = False, False, T >= 4
+    assert ("_moe_glu_gather_shexp_grp_" in log) == glu, log
+    assert ("_gather_qmv_mix_grp" in log) == mix, log
     assert ("kq_moe_shexp_glu_pre" in log) == dense, log
+
+
+@pytest.mark.parametrize(
+    "rows,T,mix",
+    [("2", 2, True), ("2", 4, False), ("none", 4, False), ("3,4", 3, True)],
+)
+def test_group_mix_rows_lever(rows, T, mix, tmp_path):
+    """KQ_MOE_GROUP_MIX_M names the row counts under the down's floor that
+    take the grouped score-mixed down in place of the default 4; the GLU
+    keeps its own floor."""
+    _, log = _arm("iq3_xxs", "q6_k", T, "1", tmp_path, {"KQ_MOE_GROUP_MIX_M": rows})
+    assert ("_gather_qmv_mix_grp" in log) == mix, log
+    assert "_moe_glu_gather_shexp_grp_" not in log, log
 
 
 @pytest.mark.parametrize("codec,scodec", [("iq3_xxs", "q6_k"), ("q5_0", "q8_0")])
@@ -445,6 +465,310 @@ def test_group_mix_tiles_keep_bits(codec, scodec, T, tmp_path):
         outs.append(got["mix"])
     for o in outs[1:]:
         assert np.array_equal(outs[0], o)
+
+
+_FOUR_SNIPPET = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+from kqref import is_synth, synth_wire
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+out_path = sys.argv[2]
+rng = np.random.default_rng(41)
+E, N, K, R, T = 12, 256, 512, 5, 4
+
+def wire(lead, n, k, c):
+    bpb, wpb = CODEC_GEOMETRY[c][2:]
+    if is_synth(c):
+        blocks = int(np.prod(lead, dtype=np.int64)) * n * (k // wpb)
+        w = synth_wire(rng, c, bpb, blocks, d_range=(0.004, 0.01),
+                       nvfp4_scales=(0x08, 0x19))
+        return mx.array(w.reshape(*lead, n, (k // wpb) * bpb))
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, c)
+    mx.eval(wq)
+    return wq
+
+def scale(shape):
+    return mx.array(rng.uniform(0.5, 2.0, shape).astype(np.float32))
+
+inds = np.stack([rng.permutation(E)[:R] for _ in range(T)])
+inds = mx.array(inds.astype(np.uint32))
+res, res_ns = {}, {}
+for codec, shared, scaled in CASES:
+    dw = wire((E,), K, N, codec)
+    sdws = {st: wire((), K, N, st) for st in shared}
+    kw = {"out_scale": scale((E, K))} if scaled else {}
+    for dname in ("float16", "bfloat16"):
+        dt = getattr(mx, dname)
+        h = (rng.standard_normal((T, R + 1, N)) * 0.02).astype(np.float32)
+        h = mx.array(h).astype(dt)
+        sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R + 1)).astype(np.float32))
+        tag = f"{codec}/{dname}"
+        res_ns[f"{tag}/mix_ns"] = kq.gather_qmv_mix_ns_kq(
+            h[:, :R], dw, codec, inds, sc[:, :R], **kw)
+        for st, sdw in sdws.items():
+            skw = dict(kw)
+            if scaled and st == "nvfp4":
+                skw["shexp_scale"] = scale((1,))
+            res[f"{tag}/mix_{st}"] = kq.gather_qmv_mix_kq(
+                h, dw, sdw, codec, inds, sc, shexp_kquant_type=st, **skw)
+# The ns down shares its kernel with the mix whose shared codec is the
+# expert codec, and the log names a kernel once: the ns ops run first.
+mx.eval(res_ns)
+print("[four] ns done", file=sys.stderr, flush=True)
+mx.eval(res)
+res.update(res_ns)
+np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
+"""
+# (expert codec, shared-expert codecs of its mix, output scales): a qf
+# codec kept on its plain kernels, a qf codec on the grouped qf loops, the
+# output-scale codec with a scale on the experts and on its nvfp4 shared
+# expert, and an Ext codec with an upcast shared expert.
+FOUR_CASES = [
+    ("q4_k", ("q4_k", "q6_k"), False),
+    ("iq4_xs", ("iq4_xs", "q6_k"), False),
+    ("nvfp4", ("nvfp4", "q8_0"), True),
+    ("iq3_xxs", ("q6_k",), False),
+]
+
+
+def _four(tmp_path, env):
+    out = tmp_path / f"four{len(env)}.npz"
+    code = _FOUR_SNIPPET.replace("CASES", repr(FOUR_CASES))
+    cenv = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    r = subprocess.run(
+        [sys.executable, "-c", code, HERE, str(out)],
+        capture_output=True,
+        text=True,
+        env={**cenv, "KQ_MOE_NX_LOG": "1", **env},
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    lines = r.stderr.splitlines()
+    assert "[four] ns done" in lines, r.stderr[-4000:]
+    cut = lines.index("[four] ns done")
+    names = {ln.split()[1] for ln in lines if ln[:9] == "[kq_moe] "}
+    ns_names = {ln.split()[1] for ln in lines[:cut] if ln[:9] == "[kq_moe] "}
+    return np.load(out), names, ns_names
+
+
+@pytest.mark.skipif(not NAX, reason="the 4-row grouped down is a NAX GPU default")
+@pytest.mark.parametrize("qf_grp", [False, True], ids=["default", "group_qf"])
+def test_group_mix_four_rows_default_keeps_the_route_bits(qf_grp, tmp_path):
+    """The default 4-row grouped score-mixed down against the route 4 rows
+    took before it (KQ_MOE_GROUP_MIX_M=none), with no shared expert and
+    with each shared codec: a codec on the qf kernels keeps its bits, an
+    output-scale codec with scales on the experts and the shared expert
+    too, and an Ext codec matches within one output step. q4_k and nvfp4
+    keep their plain qf downs at 4 rows by default and take the grouped qf
+    down under KQ_MOE_GROUP_QF=1 (group_qf)."""
+    lever = {}
+    if qf_grp:
+        for codec, _, _ in FOUR_CASES:
+            lever.update(_qf_env(codec))
+    got, names, ns_names = _four(tmp_path, lever)
+    ref, ref_names, _ = _four(tmp_path, {**lever, "KQ_MOE_GROUP_MIX_M": "none"})
+    assert not [n for n in ref_names if "_gather_qmv_mix_grp" in n], ref_names
+    for codec, shared, _ in FOUR_CASES:
+        grouped = qf_grp or codec not in QF or codec in QF_GRP
+        own = [n for n in names if n.startswith(f"kq_{codec}_")]
+        if not grouped:
+            assert not [n for n in own if "_gather_qmv_mix_grp" in n], sorted(own)
+            assert [n for n in own if "_qf_gather_qmv_mix_ns_" in n], sorted(own)
+            continue
+        want = f"{_stem(codec, codec)}_gather_qmv_mix_grp"
+        assert [n for n in ns_names if n.startswith(want)], (want, sorted(ns_names))
+        for sx in shared:
+            want = f"{_stem(codec, sx)}_gather_qmv_mix_grp"
+            assert [n for n in names if n.startswith(want)], (want, sorted(names))
+    for key in ref.files:
+        a, b = ref[key], got[key]
+        codec, dname = key.split("/")[:2]
+        assert np.isfinite(b).all() and np.abs(a).max() > 0, key
+        if codec in QF:
+            assert np.array_equal(a, b), (key, np.abs(a - b).max())
+        else:
+            rel = np.abs(a - b).max() / np.abs(a).max()
+            assert rel <= STEP[dname], (key, rel)
+
+
+_ABSENT_SNIPPET = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+from kqref import GT, is_synth, quants, synth_wire
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+codec, out_path = sys.argv[2], sys.argv[3]
+E, R, D, F = (int(v) for v in sys.argv[4:8])
+ABSENT = 0x80000000
+rng = np.random.default_rng(47)
+
+def wire(lead, n, k):
+    bpb, wpb = CODEC_GEOMETRY[codec][2:]
+    if is_synth(codec):
+        blocks = int(np.prod(lead, dtype=np.int64)) * n * (k // wpb)
+        w = synth_wire(rng, codec, bpb, blocks, d_range=(0.004, 0.01),
+                       nvfp4_scales=(0x08, 0x19))
+        return mx.array(w.reshape(*lead, n, (k // wpb) * bpb))
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, codec)
+    mx.eval(wq)
+    return wq
+
+def dense(wq):
+    a = np.array(wq)
+    return np.stack([quants.dequantize(np.ascontiguousarray(a[e]), GT.Q8_0)
+                     for e in range(a.shape[0])]).astype(np.float32)
+
+def scale(shape):
+    return mx.array(rng.uniform(0.5, 2.0, shape).astype(np.float32))
+
+gw, uw, dw = wire((E,), F, D), wire((E,), F, D), wire((E,), D, F)
+gkw, mkw = {}, {}
+if codec == "nvfp4":
+    gkw = dict(gate_scale=scale((E, F)), up_scale=scale((E, F)))
+    mkw = dict(out_scale=scale((E, D)))
+ref_w = (dense(gw), dense(uw), dense(dw)) if codec == "q8_0" else None
+cases, res = [], {}
+for T in (4, 2, 3, 5, 8, 16):
+    inds = np.stack([rng.permutation(E)[:R] for _ in range(T)]).astype(np.uint32)
+    for dname in ("float16", "bfloat16"):
+        dt = getattr(mx, dname)
+        x = mx.array((rng.standard_normal((T, D)) * 0.5).astype(np.float32))
+        h = mx.array((rng.standard_normal((T, R, F)) * 0.05).astype(np.float32))
+        x, h = x.astype(dt), h.astype(dt)
+        sc = rng.uniform(0.05, 0.9, (T, R)).astype(np.float32)
+        for keep in sorted({0, T // 2, T - 1}):
+            # The rows past keep name no expert, and one pair of row 0.
+            gone = np.zeros((T, R), bool)
+            gone[keep + 1:] = True
+            gone[0, R - 1] = True
+            tag = f"{T}/{dname}/{keep}"
+            res[f"{tag}/gone"] = mx.array(gone)
+            cases.append((T, tag, x, h, inds, sc, gone))
+            if ref_w is None:
+                continue
+            g, u, d = ref_w
+            xf, hf = np.array(x.astype(mx.float32)), np.array(h.astype(mx.float32))
+            glu = np.zeros((T, R, F), np.float32)
+            y = np.zeros((T, D), np.float32)
+            for t in range(T):
+                for s in range(R):
+                    if gone[t, s]:
+                        continue
+                    e = inds[t, s]
+                    a = xf[t] @ g[e].T
+                    glu[t, s] = a / (1.0 + np.exp(-a)) * (xf[t] @ u[e].T)
+                    y[t] += sc[t, s] * (hf[t, s] @ d[e].T)
+            res[f"{tag}/glu/dense"] = mx.array(glu)
+            res[f"{tag}/mix/dense"] = mx.array(y)
+
+# The kernel log names a kernel once, at its first dispatch: the marked
+# calls run first, 4 rows ahead of the others, each count closed by a line.
+last = None
+for T, tag, x, h, inds, sc, gone in cases:
+    if last is not None and T != last:
+        print(f"[absent] cut {last}", file=sys.stderr, flush=True)
+    last = T
+    cut = mx.array(np.where(gone, np.uint32(ABSENT), inds))
+    res[f"{tag}/glu/cut"] = kq.moe_glu_gather_kq(
+        x, gw, uw, codec, cut, act="silu", absent=True, **gkw)
+    res[f"{tag}/mix/cut"] = kq.gather_qmv_mix_ns_kq(
+        h, dw, codec, cut, mx.array(sc), absent=True, **mkw)
+    mx.eval(res[f"{tag}/glu/cut"], res[f"{tag}/mix/cut"])
+print(f"[absent] cut {last}", file=sys.stderr, flush=True)
+for T, tag, x, h, inds, sc, gone in cases:
+    res[f"{tag}/glu/ref"] = kq.moe_glu_gather_kq(
+        x, gw, uw, codec, mx.array(inds), act="silu", **gkw)
+    res[f"{tag}/mix/ref"] = kq.gather_qmv_mix_ns_kq(
+        h, dw, codec, mx.array(inds), mx.array(np.where(gone, 0, sc)), **mkw)
+mx.eval(res)
+np.savez(out_path, **{k: np.array(v.astype(mx.float32)) for k, v in res.items()})
+"""
+# (name, E, R, D, F): Inkling-2-Mini's experts (model width 2304, expert
+# width 1152, top 8) on 16 experts, and the gmlx tiny Inkling-2 test model.
+ABSENT_SHAPES = {"inkling2-mini": (16, 8, 2304, 1152), "tiny": (8, 2, 64, 32)}
+ABSENT_REL = {"float16": 2e-3, "bfloat16": 3e-3}
+
+
+@pytest.mark.parametrize("arm", ["1", None])
+@pytest.mark.parametrize(
+    "codec,shape,qf_grp",
+    [
+        ("q8_0", "inkling2-mini", False),
+        ("q8_0", "tiny", False),
+        ("pq2_0", "inkling2-mini", False),
+        ("ptq1_0", "inkling2-mini", False),
+        ("q4_0", "tiny", False),
+        ("q4_0", "tiny", True),
+        ("nvfp4", "inkling2-mini", False),
+        ("nvfp4", "inkling2-mini", True),
+    ],
+)
+def test_group_absent_rows_keep_the_route_bits(codec, shape, qf_grp, arm, tmp_path):
+    """absent=True on the score-mixed down takes the route of the call
+    without the marks: a marked pair adds nothing and the kept rows keep
+    their bits at 2 to 16 rows, the 4-row grouped down (an Inkling-2 verify
+    block) included. q4_0 and nvfp4 keep their plain qf downs by default
+    and take the grouped qf down under KQ_MOE_GROUP_QF=1 (qf_grp). The GLU
+    skips its grouped form, so its pairs keep their bits to 4 rows. Generic
+    q8_0 is also checked against the f32 dense product, nvfp4 runs with
+    output scales. KQ_MOE_TILE=0: the marked call skips the tiled down."""
+    out = tmp_path / "absent.npz"
+    cenv = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env = {**cenv, "KQ_MOE_TILE": "0", "KQ_MOE_NX_LOG": "1"}
+    if qf_grp:
+        env.update(_qf_env(codec))
+    if arm is not None:
+        env["KQ_MOE_GROUP"] = arm
+    dims = [str(v) for v in ABSENT_SHAPES[shape]]
+    r = subprocess.run(
+        [sys.executable, "-c", _ABSENT_SNIPPET, HERE, codec, str(out), *dims],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    lines = r.stderr.splitlines()
+    assert "[absent] cut 4" in lines, r.stderr[-4000:]
+    four = {
+        ln.split()[1]
+        for ln in lines[: lines.index("[absent] cut 4")]
+        if ln[:9] == "[kq_moe] "
+    }
+    res = np.load(out)
+    bad = []
+    for key in res.files:
+        if not key.endswith("/gone"):
+            continue
+        tag = key[: -len("/gone")]
+        T, dname, keep = tag.split("/")
+        T, keep = int(T), int(keep)
+        gone = res[key].astype(bool)
+        live = np.arange(T) <= keep
+        g, w = res[f"{tag}/glu/cut"], res[f"{tag}/glu/ref"]
+        if g[gone].any() or (T <= 4 and not np.array_equal(g[~gone], w[~gone])):
+            bad.append((tag, "glu", int((g[~gone] != w[~gone]).sum())))
+        y, v = res[f"{tag}/mix/cut"], res[f"{tag}/mix/ref"]
+        if y[~live].any() or not np.array_equal(y[live], v[live]):
+            bad.append((tag, "mix", int((y[live] != v[live]).sum())))
+        if f"{tag}/glu/dense" in res.files:
+            for op, got in (("glu", g[~gone]), ("mix", y[live])):
+                ref = res[f"{tag}/{op}/dense"][~gone if op == "glu" else live]
+                rel = np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-6)
+                if not rel < ABSENT_REL[dname]:
+                    bad.append((tag, f"{op} dense", float(rel)))
+    assert not bad, bad
+    grouped = (arm == "1" or (arm is None and NAX)) and (
+        qf_grp or codec not in QF or codec in QF_GRP
+    )
+    assert bool([n for n in four if "_gather_qmv_mix_grp" in n]) == grouped, four
 
 
 _QF_SNIPPET = r"""

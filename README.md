@@ -348,7 +348,8 @@ All optional; the defaults are right for normal use.
   them on the generic grouped kernels (set it before a compiled function is traced: the shared
   expert's route is chosen when the call is built). The other codecs differ at rounding level.
   `KQ_MOE_GROUP_MIN_T` and `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the
-  down. Read live once set. See
+  down, and `KQ_MOE_GROUP_MIX_M` (default `4`, a comma list or `none`) names the row counts under
+  the floor the down also takes on the codecs it groups. Read live once set. See
   [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
 - `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down (the plain
   one for a qf codec that is not grouped) at 8 to 16 rows instead of the tiled one, which sorts the
@@ -380,6 +381,12 @@ All optional; the defaults are right for normal use.
   run 16 K-lanes per row on M5 and later GPUs and 8 on earlier ones, and the down gathers run 8.
   `KQ_MOE_NX=8` or `16` forces a width, and `KQ_MOE_NX=32` keeps the 16-weight kernels. Read per
   call. The outputs differ from the 16-weight kernels only in summation order. A/B lever.
+- `KQ_MOE_STEP=1`, `KQ_MOE_GLU_STEP=1` - on Metal, decode one 16-weight chunk at a time in the
+  fused MoE score-mixed downs and in the GLU, instead of issuing two chunks' loads ahead of their
+  products where that ran faster (q6_k, q5_k, q8_0, iq3_xxs and iq2_xxs downs, the q8_0 GLU). `2`
+  takes two on each of those forms whose codec compiles the step. Read per call. Outputs are
+  bit-identical either way.
+  See [kernels.md](docs/kernels.md#two-chunks-ahead). A/B lever.
 - `KQ_QMV_C32` - on Metal, the same 32-weight step for the one-row `quantized_matmul` of a grid
   codec, on by default on M5 and later GPUs. `0` restores the per-row kernels, `1` runs it on any
   GPU, and `8` or `16` sets the K-lanes per row. Read per call. A/B lever.
@@ -387,6 +394,20 @@ All optional; the defaults are right for normal use.
   on its earlier routes instead of the row-class kernel, which serves each codec from the row count
   in its entry. `KQ_DENSE_ROWS_MIN_M=<m>` serves every codec from m rows. Read per call. See
   [kernels.md](docs/kernels.md). A/B lever.
+- `KQ_DENSE_ROWS_SPLIT=<n>` - split K of the row-class kernel into n shares whose float32 partials
+  a second dispatch adds. Unset takes 2 on a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
+  count) for a weight of K 8192 or more on `q4_k`, `q6_k`, `q8_0`, `q5_k`, `q4_0` and `iq4_nl`, at
+  per-codec counts of threadgroups between 48 and 1.2 a core
+  ([kernels.md](docs/kernels.md) lists them), and 1 elsewhere; `1` keeps one share. Outputs differ
+  at rounding level between counts. Read per call. A/B lever.
+- `KQ_QMV_NORM=0` - run `quantized_matmul_rms_norm` as `quantized_matmul` then
+  `mx.fast.rms_norm`, with the same bits, in place of one dispatch. `KQ_QMV_NORM_M=<list>` names
+  the rows of x, 2 to 8 or `none`, at which the row-class kernel runs the norm (unset: 4). Read
+  per call. A/B lever.
+- `KQ_QMV_NORM_PAIR=0` - run `quantized_matmul_rms_norm_pair` as its two ops; `1` takes its kernel
+  whatever route each weight takes alone, with the bits of the split-K routes.
+  `KQ_QMV_NORM_PAIR_M=<list>` names the rows of x, 1 to 8 or `none`, the kernel takes (unset:
+  1). Read per call. A/B lever.
 - `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8, also
   inside `moe_router_matmul_topk`. Unset, it runs on GPUs with the tensor-op units; `1` runs it on
   any GPU, `0` keeps the column kernel. The two differ at rounding level; in either form a row's

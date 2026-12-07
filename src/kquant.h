@@ -1485,7 +1485,8 @@ class KQuantDequantize : public mx::Primitive {
 // reports a dense layout whatever view it becomes. An input whose last two
 // dims are dense rows passes through with its buffer, strides and offset.
 // Any other input is copied row-major. With `whole`, an input passes
-// through only when all of its dims are row-major. Inference-only.
+// through only when all of its dims are row-major. The vjp passes the
+// cotangent through, as the values pass.
 class KQuantMatrixDense : public mx::Primitive {
  public:
   explicit KQuantMatrixDense(mx::Stream stream, bool whole = false)
@@ -1497,6 +1498,11 @@ class KQuantMatrixDense : public mx::Primitive {
   void eval_gpu(
       const std::vector<mx::array>& inputs,
       std::vector<mx::array>& outputs) override;
+  std::vector<mx::array> vjp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<mx::array>& outputs) override;
 
   std::vector<mx::Shape> output_shapes(
       const std::vector<mx::array>& inputs) override {
@@ -2519,6 +2525,130 @@ class KQuantMatmulResid : public mx::Primitive {
 
  private:
   std::string kquant_type_;
+};
+
+// Quantized matmul with an RMSNorm epilogue:
+//   y = rms_norm(x @ W^T, norm_weight, eps)
+// x [..., K] (float16/bfloat16; float32 runs in bfloat16), w 2-D uint8 wire
+// bytes [N, K bytes], scales as quantized_matmul takes them, norm_weight
+// [N]. For a q8_0 weight, 1 to 8 rows of a float16 or bfloat16 x,
+// norm_weight in x's dtype, K a multiple of 256 and N even and at most
+// 4096, on a GPU where quantized_matmul takes the split-K mat-vec (one
+// row) or the row-class kernel with no K split (4 rows; KQ_QMV_NORM_M, a
+// comma list of row counts 2 to 8, names others), one dispatch computes
+// the product and the norm with the bits of quantized_matmul then
+// mx.fast.rms_norm. KQ_QMV_NORM=0 turns the kernels off. Every other case
+// runs those two ops.
+mx::array quantized_matmul_rms_norm(
+    mx::array x,
+    mx::array w,
+    mx::array scales,
+    const std::string& kquant_type,
+    mx::array norm_weight,
+    float eps,
+    mx::StreamOrDevice s = {});
+
+// Quantized matmul with an RMSNorm epilogue (see quantized_matmul_rms_norm).
+// Inputs are x, w, scales and the norm weight. vjp, jvp and vmap are those
+// of the unfused ops; the quantized weight is frozen, as in KQuantMatmul.
+class KQuantQmvNorm : public mx::Primitive {
+ public:
+  KQuantQmvNorm(mx::Stream stream, float eps)
+      : mx::Primitive(stream), eps_(eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantQmvNorm";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+  std::vector<mx::array> vjp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<mx::array>& outputs) override;
+  std::vector<mx::array> jvp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& tangents,
+      const std::vector<int>& argnums) override;
+  std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+      const std::vector<mx::array>& inputs,
+      const std::vector<int>& axes) override;
+
+ private:
+  float eps_;
+};
+
+// Two q8_0 projections of one x, the first with an RMSNorm epilogue:
+//   [rms_norm(x @ W^T, norm_weight, eps), x @ W2^T]
+// as an MLA attention's query and key-value low-rank projections have them.
+// Where each weight alone takes the split-K mat-vec (kq_q8_0_qmv_splitk at
+// one row of x, kq_q8_0_qmv_splitk_rows at 2 to 8), one dispatch computes
+// both with the bits of quantized_matmul_rms_norm and quantized_matmul.
+// KQ_QMV_NORM_PAIR=0 turns the kernel off; 1 takes it whatever route each
+// weight takes alone. KQ_QMV_NORM_PAIR_M, a comma list of row counts 1 to
+// 8, names the rows of x it takes (unset: 1). Every other case builds
+// those two ops. Shapes and dtypes as in quantized_matmul_rms_norm; w2 is
+// [N2, K bytes].
+std::vector<mx::array> quantized_matmul_rms_norm_pair(
+    mx::array x,
+    mx::array w,
+    mx::array scales,
+    const std::string& kquant_type,
+    mx::array norm_weight,
+    float eps,
+    mx::array w2,
+    mx::array scales2,
+    mx::StreamOrDevice s = {});
+
+// The primitive of quantized_matmul_rms_norm_pair. Inputs are x, w,
+// scales, the norm weight, w2 and scales2; outputs the normed product and
+// the second product. vjp, jvp and vmap are those of the unfused ops.
+class KQuantQmvNormPair : public mx::Primitive {
+ public:
+  KQuantQmvNormPair(mx::Stream stream, float eps, bool forced)
+      : mx::Primitive(stream), eps_(eps), forced_(forced) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantQmvNormPair";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+  std::vector<mx::array> vjp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<mx::array>& outputs) override;
+  std::vector<mx::array> jvp(
+      const std::vector<mx::array>& primals,
+      const std::vector<mx::array>& tangents,
+      const std::vector<int>& argnums) override;
+  std::pair<std::vector<mx::array>, std::vector<int>> vmap(
+      const std::vector<mx::array>& inputs,
+      const std::vector<int>& axes) override;
+
+ private:
+  float eps_;
+  bool forced_;
 };
 
 // Fused causal short convolution for gated-delta prefill (KDA, GDN):
@@ -4547,7 +4677,17 @@ std::vector<bool> fused_used_inputs(
 // recorded layout; otherwise fused_bind throws. Each binding owns a pool of
 // the buffers between the record's kernels, scratch_bytes in all
 // (fused_binding_info), so stages in flight on separate command buffers
-// share none; the pool is freed with the binding.
+// share none; the pool is freed with the binding. The pool also holds the
+// arrival counters of kernels that count their threadgroups
+// (quantized_matmul_rms_norm and quantized_matmul_rms_norm_pair), zeroed
+// when bound and returned to zero by the kernels on every call. A command
+// buffer that fails partway can leave a partial count, which every later
+// call of the binding would carry as wrong bits with no error. Only
+// fused_commit_detached sees the status of the buffer it commits: it marks
+// the bindings it encoded into a failed buffer, and fused_encode then
+// throws for them. A caller that commits its own command buffers reads
+// their status itself, and after one a binding was encoded into fails it
+// releases the binding and binds again; nothing marks the binding for it.
 //
 // fused_patch writes one slot of the binding's parameter block (the buffer
 // of the block passed to fused_bind) and returns false, writing nothing,
@@ -4558,9 +4698,11 @@ std::vector<bool> fused_used_inputs(
 // fused_encode sends the record's Metal calls to `compute_encoder` (an
 // MTLComputeCommandEncoder of a command buffer of fused_command_queue's
 // queue, concurrent dispatch type as mlx's). It takes no lock, allocates
-// nothing and touches no mlx state: any thread may call it. It returns
-// false and sends nothing when a slot is outside its range. Rules for the
-// caller: one binding is encoded by one thread at a time; the block is not
+// nothing unless it throws and touches no mlx state: any thread may call
+// it. It returns
+// false and sends nothing when a slot is outside its range, and throws,
+// sending nothing, for a binding marked failed. Rules for the caller: one
+// binding is encoded by one thread at a time; the block is not
 // written between fused_encode and the completion of that command buffer
 // (kernels may read it on the GPU), so each stage in flight has its own
 // binding and block; the binding outlives every command buffer it was
@@ -4576,19 +4718,23 @@ std::shared_ptr<FusedBinding> fused_bind(
     std::vector<mx::array>& outputs);
 bool fused_patch(FusedBinding& binding, int slot, int32_t value) noexcept;
 int32_t* fused_params(FusedBinding& binding) noexcept;
-bool fused_encode(FusedBinding& binding, void* compute_encoder) noexcept;
+bool fused_encode(FusedBinding& binding, void* compute_encoder);
 void* fused_command_queue(mx::Stream s);
 struct FusedBindingInfo {
   size_t output_bytes{0}; // buffers allocated for the outputs
   size_t param_bytes{0};
   size_t blob_bytes{0}; // the binding's copy of the kernel arguments
   size_t scratch_bytes{0}; // bytes between kernels the record uses
-  size_t pool_bytes{0}; // the binding's own buffers between kernels
+  // the binding's own buffers between kernels and its arrival counters
+  size_t pool_bytes{0};
 };
 FusedBindingInfo fused_binding_info(const FusedBinding& binding);
 // Test helper: encodes the bindings in order into one command buffer of
 // its own on a new thread, commits and waits. The caller has no mlx work
-// in flight on the stream (mx::synchronize first).
+// in flight on the stream (mx::synchronize first). When the buffer fails
+// it marks every binding it encoded into it failed and throws mlx's words
+// for the failure; it throws, encoding nothing, when a binding is marked
+// failed.
 std::vector<bool> fused_commit_detached(
     const std::vector<std::shared_ptr<FusedBinding>>& bindings,
     mx::Stream s);

@@ -921,6 +921,86 @@ def test_router_topk_minus_inf_bias_ranks_last():
     assert np.array(inds)[0].tolist() == [63, 62, 61, 60, 0, 1]
 
 
+def _router_rows(e, rng, plus_inf):
+    """Rows that stress the bound a row lists its top R under: the top in
+    one simdgroup, ties above and across the bound, a tie block over many
+    words of the bits at the bound, a rising row, one value, NaN and inf,
+    and rows whose first list is long.
+    Logits that differ sit 8 / e apart in [-4, 7], where the scoring keeps
+    their order."""
+    idx = np.arange(e)
+    perm = rng.permutation(e).astype(np.float32) * (8.0 / e) - 4.0
+    rows = [perm]
+    top = perm.copy()
+    top[(idx % 256) < 32] += 3.0  # the whole list in one simdgroup
+    rows.append(top)
+    rows.append(np.round(perm * 4) / 4)  # ties above the bound
+    block = np.full(e, -2.0, np.float32)
+    block[rng.permutation(e)[: e // 2]] = 0.5  # straddles slot R
+    block[rng.permutation(e)[:3]] = [3.0, 2.0, 1.0]
+    rows.append(block)
+    rows.append(idx.astype(np.float32) * (8.0 / e) - 4.0)
+    rows.append(np.full(e, 0.25, np.float32))
+    part = perm.copy()
+    part[rng.permutation(e)[: e - 7]] = np.nan
+    rows.append(part)
+    inf = perm.copy()
+    if plus_inf:
+        inf[rng.permutation(e)[:3]] = np.inf
+    inf[rng.permutation(e)[:3]] = -np.inf
+    rows.append(inf)
+    # Experts far under the rest in one simdgroup's block, then with ties
+    # above the bound, then at every 8th expert: long lists bounded again.
+    dead = perm.copy()
+    dead[(idx % 256) < 32] -= 30.0
+    rows.append(dead)
+    rows.append(np.round(dead * 2) / 2)
+    stride = perm.copy()
+    stride[idx % 8 == 0] -= 30.0
+    rows.append(stride)
+    return np.stack(rows).astype(np.float32)
+
+
+@pytest.mark.parametrize("scoring", ["softmax", "sigmoid"])
+@pytest.mark.parametrize("e", [40, 100, 225, 250, 288, 512, 1000])
+def test_router_topk_bound_order(scoring, e):
+    """Exact order and the score in each slot on the bound's hard rows, at
+    every row count to 8 and at 33, E not a multiple of the threadgroup,
+    with and without a selection bias that takes experts out."""
+    rng = np.random.default_rng(e + 7)
+    kinds = _router_rows(e, rng, scoring == "sigmoid")
+    bias = np.zeros(e, np.float32)
+    bias[rng.permutation(e)[:5]] = -np.inf
+    for T in (1, 2, 3, 4, 5, 6, 7, 8, 33):
+        lg = kinds[(rng.permutation(T) + T) % len(kinds)]
+        with np.errstate(all="ignore"):
+            if scoring == "sigmoid":
+                p = 1.0 / (1.0 + np.exp(-lg.astype(np.float64)))
+            else:
+                p = np.exp(lg - np.nanmax(lg, -1, keepdims=True))
+        for b in (None, bias):
+            kw = {} if b is None else {"bias": mx.array(b)}
+            # A -inf logit scores 0, a candidate under every finite logit; a
+            # NaN logit or a -inf bias is not a candidate.
+            key = np.where(lg == -np.inf, -1e30, lg) + (0 if b is None else b)
+            idx = np.arange(e)
+            for r in (3, 5, 8, 10, 16):
+                inds, sc = kq.moe_router_topk(
+                    mx.array(lg), r, True, shared_gate=False, scoring=scoring, **kw
+                )
+                got, got_sc = np.array(inds), np.array(sc)
+                for t in range(T):
+                    ok = ~np.isnan(key[t]) & (key[t] != -np.inf)
+                    c = idx[ok]
+                    order = c[np.lexsort((c, -key[t][ok]))]
+                    want = np.concatenate([order, idx[~ok]])[:r]
+                    assert got[t].tolist() == want.tolist(), (T, r, t, b is None)
+                    pk = p[t, want]
+                    if np.isfinite(pk).all():
+                        ws = pk / (pk.sum() + (1e-20 if scoring == "sigmoid" else 0))
+                        np.testing.assert_allclose(got_sc[t], ws, rtol=2e-5, atol=1e-7)
+
+
 _LOWBIT_SHEXP = ("iq4_xs", "iq3_s", "q6_k")
 
 

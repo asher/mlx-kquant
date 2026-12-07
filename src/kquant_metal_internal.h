@@ -99,6 +99,52 @@ constexpr int kq_q8_0_splitk_nsg = 8;
 // (read live) dispatches the full nsg at every K.
 int kq_qmv_splitk_sgs(bool q6, int K);
 
+// Whether quantized_matmul on one row of a float16 or bfloat16 x of type
+// xt and a q8_0 weight w [N, K bytes], with no output scale or LoRA, takes
+// the split-K mat-vec (kq_q8_0_qmv_splitk) under the levers set now.
+bool kq_one_row_q8_0_splitk(
+    const array& w,
+    int N,
+    int K,
+    mx::Dtype xt,
+    Device& d);
+
+// Function constant 46 (kq_rms_rows.h): the q8_0 row-class kernel norms its
+// output rows in place in the same dispatch.
+constexpr int kq_fc_rms_epi = 46;
+
+// Whether kq_q8_0_rows_rms can take M rows under the levers set now, from
+// the shape alone: the weight's kernel and the pipeline are checked where it
+// runs.
+bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt);
+
+// quantized_matmul over M rows (2 to 8) of a float16 or bfloat16 x (row
+// contiguous, on a 16-byte boundary) and a q8_0 weight w [N, K bytes], with
+// no output scale or LoRA, then mx.fast.rms_norm with nw and eps, in one
+// dispatch: where quantized_matmul takes the row-class kernel with no K
+// split under the levers set now, that kernel with the RMSNorm epilogue
+// into out, with arrive a zeroed uint32 counter. Returns false, dispatching
+// nothing, on any other route.
+bool kq_q8_0_rows_rms(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    const array& nw,
+    array& arrive,
+    float eps,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const mx::Stream& s);
+
+// Whether quantized_matmul on M rows (2 to 8) of a row-contiguous float16
+// or bfloat16 x of type xt and a q8_0 weight [N, K bytes], with no output
+// scale or LoRA, takes the split-K mat-vec over rows
+// (kq_q8_0_qmv_splitk_rows) under the levers set now.
+bool kq_rows_q8_0_splitk(int M, int N, int K, mx::Dtype xt);
+
 // quantized.cpp:63-65 (kquant branch). KQuant blocks are 32 or 256 weights.
 inline int qmv_fast_k_align() {
   return 256;
@@ -581,6 +627,9 @@ constexpr int kq_fc_hc_epi_fn = 393;
 // Function constant 394 (kq_hc_lowrank.h): the front reads the streams and
 // folds the norm in with the norm kernel's bits.
 constexpr int kq_fc_hc_front_norm = 394;
+// Function constant 395 (kq_moe_glu_kq.h): chunks a MoE gather lane
+// decodes ahead of its sums (kq_get_kernel_step).
+constexpr int kq_fc_moe_step = 395;
 // Function constants 400 to 407 (kq_shape.h): shapes the host gives at
 // pipeline build (kq_get_kernel_shaped). kq_get_kernel gives slot 0 the
 // value -1, read at dispatch, to a function that declares it when the

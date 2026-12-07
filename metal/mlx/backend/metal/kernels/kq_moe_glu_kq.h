@@ -1146,12 +1146,160 @@ METAL_FUNC float4 kq_ext_dot64_rows(
   return out;
 }
 
+// Chunks a lane of a gather decodes ahead of its sums (function constant
+// 395, 1 when unset, 2 otherwise): the loads of two chunks issue before
+// their products, and each sum still adds its chunks in order, so the step
+// leaves the bits as they are.
+constant int kq_ext_step_fc [[function_constant(395)]];
+constant bool kq_ext_step =
+    is_function_constant_defined(kq_ext_step_fc) && kq_ext_step_fc > 1;
+
+// The codecs that carry the step: in the down sums the ones the host turns
+// it on for (q6_k, q5_k, q8_0, iq3_xxs, iq2_xxs), in the GLU sums q8_0.
+// The row helpers below take it only under their Step argument, which only
+// the kernels the host can give the constant pass: the slot-parallel and
+// loop score-mixed downs, the grouped one where the shared codec is the
+// routed one (the call with no shared expert), and the plain and dedupe
+// GLU. Every other kernel and codec compiles the one-chunk loop alone and
+// ignores the constant, which keeps the metallib small. The host
+// (kq_moe_step, kq_moe_glu_step) asks a step only of these kernels.
+template <typename Codec>
+struct KqExtStep {
+  MLX_MTL_CONST bool down = false;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqQ6_KExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqQ5_KExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqQ8_0Ext> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = true;
+};
+template <>
+struct KqExtStep<KqIq3_xxsExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+template <>
+struct KqExtStep<KqIq2_xxsExt> {
+  MLX_MTL_CONST bool down = true;
+  MLX_MTL_CONST bool glu = false;
+};
+
+// Chunks ich, ich + NX, ... of weight row w_row against rows xs[0..NR),
+// two at a time, while two remain; returns the first chunk left.
+template <typename T, typename Codec, int NX, int NR>
+METAL_FUNC int kq_ext_rows_chunks(
+    const device uint8_t* w_row,
+    const thread array<const device T*, 4>& xs,
+    int ich,
+    int K,
+    thread float4& acc,
+    const threadgroup uint8_t* luts) {
+  constexpr short chpb = Codec::superblock / 16;
+  for (; 16 * (ich + NX) < K; ich += 2 * NX) {
+    float4x4 lw[2];
+    float sc[2];
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+      const int c = ich + u * NX;
+      KqTgLuts<Codec>::deq_chunk16s(
+          w_row + (int64_t)(c / chpb) * Codec::block_bytes,
+          short(c % chpb),
+          lw[u],
+          luts,
+          sc[u]);
+    }
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        const device T* xp = xs[r] + (ich + u * NX) * 16;
+        acc[r] += sc[u] *
+            (dot(lw[u][0], kq_ld4(xp + 0)) + dot(lw[u][1], kq_ld4(xp + 4)) +
+             dot(lw[u][2], kq_ld4(xp + 8)) + dot(lw[u][3], kq_ld4(xp + 12)));
+      }
+    }
+  }
+  return ich;
+}
+
+// The GLU form of kq_ext_rows_chunks: gate and up sums of rows xs[0..NR)
+// in ag and au.
+template <typename T, typename Codec, int NX, int NR>
+METAL_FUNC int kq_ext_glu_chunks(
+    const device uint8_t* g_row,
+    const device uint8_t* u_row,
+    const thread array<const device T*, 4>& xs,
+    int ich,
+    int K,
+    thread float4& ag,
+    thread float4& au,
+    const threadgroup uint8_t* luts,
+    const threadgroup uint8_t* uluts) {
+  typedef typename KqGluTraits<Codec>::gate G;
+  typedef typename KqGluTraits<Codec>::up Up;
+  constexpr short gch = G::superblock / 16;
+  constexpr short uch = Up::superblock / 16;
+  for (; 16 * (ich + NX) < K; ich += 2 * NX) {
+    float4x4 lg[2], lu[2];
+    float sg[2], su[2];
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+      const int c = ich + u * NX;
+      KqTgLuts<G>::deq_chunk16s(
+          g_row + (int64_t)(c / gch) * G::block_bytes,
+          short(c % gch),
+          lg[u],
+          luts,
+          sg[u]);
+      KqTgLuts<Up>::deq_chunk16s(
+          u_row + (int64_t)(c / uch) * Up::block_bytes,
+          short(c % uch),
+          lu[u],
+          uluts,
+          su[u]);
+    }
+#pragma unroll
+    for (short u = 0; u < 2; ++u) {
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        const device T* xp = xs[r] + (ich + u * NX) * 16;
+        const float4 a0 = kq_ld4(xp + 0);
+        const float4 a1 = kq_ld4(xp + 4);
+        const float4 a2 = kq_ld4(xp + 8);
+        const float4 a3 = kq_ld4(xp + 12);
+        ag[r] += sg[u] *
+            (dot(lg[u][0], a0) + dot(lg[u][1], a1) + dot(lg[u][2], a2) +
+             dot(lg[u][3], a3));
+        au[r] += su[u] *
+            (dot(lu[u][0], a0) + dot(lu[u][1], a1) + dot(lu[u][2], a2) +
+             dot(lu[u][3], a3));
+      }
+    }
+  }
+  return ich;
+}
+
 // Partial dot of x (one activation row) against wire-byte weight row `row`,
 // this thread's K-stripe only (chunks tx, tx + NX, ...). `luts` is the
 // codec's threadgroup-staged table block (KqTgLuts; unused for table-free
 // codecs). With C32 a lane steps one 32-weight group at a time through
 // KqExtC32 (the "_c32" kernels).
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float kq_ext_span_partial(
     const device uint8_t* w_row,
     const device T* x,
@@ -1180,7 +1328,14 @@ METAL_FUNC float kq_ext_span_partial(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::down && kq_ext_step) {
+    const array<const device T*, 4> xa = {x, x, x, x};
+    float4 a4 = float4(acc, 0.0f, 0.0f, 0.0f);
+    ich0 = kq_ext_rows_chunks<T, Codec, NX, 1>(w_row, xa, ich0, K, a4, luts);
+    acc = a4.x;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     float4x4 lw;
@@ -1195,7 +1350,12 @@ METAL_FUNC float kq_ext_span_partial(
 }
 
 // kq_ext_span_partial over weight row `row`, K weights wide.
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float kq_ext_row_partial(
     const device uint8_t* w,
     const device T* x,
@@ -1204,7 +1364,7 @@ METAL_FUNC float kq_ext_row_partial(
     short tx,
     const threadgroup uint8_t* luts) {
   const int nb = K / Codec::superblock;
-  return kq_ext_span_partial<T, Codec, NX, C32>(
+  return kq_ext_span_partial<T, Codec, NX, C32, Step>(
       w + row * (int64_t)nb * Codec::block_bytes, x, K, tx, luts);
 }
 
@@ -1234,7 +1394,12 @@ METAL_FUNC float kq_ext_piece_partial(
 // GLU pair variant: gate and up rows share each activation chunk load.
 // Codec is one codec or a KqGluPair. With C32 the loop steps 32 weights
 // where either codec has the c32 step.
-template <typename T, typename Codec, int NX, bool C32 = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool C32 = false,
+    bool Step = false>
 METAL_FUNC float2 kq_ext_glu_row_partial(
     const device uint8_t* gw,
     const device uint8_t* uw,
@@ -1288,7 +1453,15 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::glu && kq_ext_step) {
+    const array<const device T*, 4> xa = {x, x, x, x};
+    float4 ag = float4(0.0f), au = float4(0.0f);
+    ich0 = kq_ext_glu_chunks<T, Codec, NX, 1>(
+        g_row, u_row, xa, ich0, K, ag, au, luts, uluts);
+    acc = float2(ag.x, au.x);
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device T* xp = x + ich * 16;
     const float4 a0 = kq_ld4(xp + 0);
     const float4 a1 = kq_ld4(xp + 4);
@@ -1472,7 +1645,7 @@ template <
   out += ((int64_t)tid.z * R + tid.y) * N;
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
-  const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, C32>(
+  const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, C32, true>(
       gw, uw, x, (int64_t)expert * N + out_row, K, tx, kq_luts);
   const float g = kq_ext_reduce<NX>(gu.x);
   const float u = kq_ext_reduce<NX>(gu.y);
@@ -1804,7 +1977,7 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
     result += KQ_MOE_MUL(
                   scores[tid.z * S + slot],
                   kq_moe_row_scale(out_scale, expert, N, out_row)) *
-        kq_ext_row_partial<T, Codec, NX, C32>(
+        kq_ext_row_partial<T, Codec, NX, C32, true>(
                   w, xs, (int64_t)expert * N + out_row, K, tx, kq_luts);
   }
   result = kq_ext_reduce<NX>(result);
@@ -1865,7 +2038,7 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
   const device T* xs = h + ((int64_t)tid.z * S + slot) * K;
   parts[lrow][tx][slot] = (expert & KQ_MOE_ABSENT_ID)
       ? 0.0f
-      : kq_ext_row_partial<T, Codec, NX, C32>(
+      : kq_ext_row_partial<T, Codec, NX, C32, true>(
             w, xs, (int64_t)expert * N + out_row, K, tx, kq_luts);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2117,7 +2290,7 @@ kq_dd_partner(const device uint32_t* indices, int p, int P, uint32_t e) {
   return -1; // sole owner
 }
 
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float2 kq_ext_span_partial_pair(
     const device uint8_t* w_row,
     const device T* x0,
@@ -2136,7 +2309,14 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::down && kq_ext_step) {
+    const array<const device T*, 4> xa = {x0, x1, x0, x0};
+    float4 a4 = float4(0.0f);
+    ich0 = kq_ext_rows_chunks<T, Codec, NX, 2>(w_row, xa, ich0, K, a4, luts);
+    acc = a4.xy;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     float4x4 lw;
@@ -2154,7 +2334,7 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
   return acc;
 }
 
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float2 kq_ext_row_partial_pair(
     const device uint8_t* w,
     const device T* x0,
@@ -2164,7 +2344,7 @@ METAL_FUNC float2 kq_ext_row_partial_pair(
     short tx,
     const threadgroup uint8_t* luts) {
   const int nb = K / Codec::superblock;
-  return kq_ext_span_partial_pair<T, Codec, NX>(
+  return kq_ext_span_partial_pair<T, Codec, NX, Step>(
       w + row * (int64_t)nb * Codec::block_bytes, x0, x1, K, tx, luts);
 }
 
@@ -2193,7 +2373,7 @@ METAL_FUNC float2 kq_ext_piece_partial_pair(
 }
 
 // GLU pair form: (gate, up) for row x0 in .xy and for row x1 in .zw.
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_glu_row_partial_pair(
     const device uint8_t* gw,
     const device uint8_t* uw,
@@ -2224,7 +2404,15 @@ METAL_FUNC float4 kq_ext_glu_row_partial_pair(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::glu && kq_ext_step) {
+    const array<const device T*, 4> xa = {x0, x1, x0, x0};
+    float4 ag = float4(0.0f), au = float4(0.0f);
+    ich0 = kq_ext_glu_chunks<T, Codec, NX, 2>(
+        g_row, u_row, xa, ich0, K, ag, au, luts, uluts);
+    acc = float4(ag.x, au.x, ag.y, au.y);
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     const device T* xp = x0 + ich * 16;
     const float4 a0 = kq_ld4(xp + 0);
     const float4 a1 = kq_ld4(xp + 4);
@@ -2300,8 +2488,8 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
   if (q < 0) {
-    const float2 gu =
-        kq_ext_glu_row_partial<T, Codec, NX>(gw, uw, x, wrow, K, tx, kq_luts);
+    const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, false, true>(
+        gw, uw, x, wrow, K, tx, kq_luts);
     const float g = kq_ext_reduce<NX>(gu.x);
     const float u = kq_ext_reduce<NX>(gu.y);
     if (tx == 0) {
@@ -2311,7 +2499,7 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
     return;
   }
   const device T* x1 = x + (int64_t)(q / R - int(tid.z)) * K;
-  const float4 gu = kq_ext_glu_row_partial_pair<T, Codec, NX>(
+  const float4 gu = kq_ext_glu_row_partial_pair<T, Codec, NX, true>(
       gw, uw, x, x1, wrow, K, tx, kq_luts);
   const float g0 = kq_ext_reduce<NX>(gu.x);
   const float u0 = kq_ext_reduce<NX>(gu.y);
@@ -2668,7 +2856,7 @@ METAL_FUNC int kq_grp_run(
    dot(lw[2], kq_ld4(xp + 8)) + dot(lw[3], kq_ld4(xp + 12)))
 
 // kq_ext_row_partial for four activation rows, one sum per component.
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_row_partial_quad(
     const device uint8_t* w,
     const device T* x0,
@@ -2691,7 +2879,12 @@ METAL_FUNC float4 kq_ext_row_partial_quad(
     }
     return acc;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  int ich0 = tx;
+  if (Step && KqExtStep<Codec>::down && kq_ext_step) {
+    const array<const device T*, 4> xa = {x0, x1, x2, x3};
+    ich0 = kq_ext_rows_chunks<T, Codec, NX, 4>(w_row, xa, ich0, K, acc, luts);
+  }
+  for (int ich = ich0; 16 * ich < K; ich += NX) {
     float4x4 lw;
     float sc;
     KqTgLuts<Codec>::deq_chunk16s(
@@ -2814,7 +3007,7 @@ METAL_FUNC void kq_ext_glu_row_partial_grp(
   }
 }
 
-template <typename T, typename Codec, int NX>
+template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_row_partial_grp(
     const device uint8_t* w,
     const device T* x,
@@ -2825,15 +3018,15 @@ METAL_FUNC float4 kq_ext_row_partial_grp(
     short tx,
     const threadgroup uint8_t* luts) {
   if (cnt == 1) {
-    return float4(
-        kq_ext_row_partial<T, Codec, NX>(w, x + xo.x, row, K, tx, luts));
+    return float4(kq_ext_row_partial<T, Codec, NX, false, Step>(
+        w, x + xo.x, row, K, tx, luts));
   }
   if (cnt == 2) {
-    return kq_ext_row_partial_pair<T, Codec, NX>(
+    return kq_ext_row_partial_pair<T, Codec, NX, Step>(
                w, x + xo.x, x + xo.y, row, K, tx, luts)
         .xyxx;
   }
-  return kq_ext_row_partial_quad<T, Codec, NX>(
+  return kq_ext_row_partial_quad<T, Codec, NX, Step>(
       w, x + xo.x, x + xo.y, x + xo.z, x + xo.w, row, K, tx, luts);
 }
 
@@ -3103,6 +3296,11 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
     }
     cnt = min(KQ_GRP_MAX, T_ - int(tid.z));
   } else {
+    // An id that names no expert leaves its part rows unwritten
+    // (kq_moe_mix_grp_sum skips its slot) and joins no run.
+    if (indices[int(tid.z) * n_route + int(tid.y)] & KQ_MOE_ABSENT_ID) {
+      return;
+    }
     cnt = kq_grp_run(
         indices,
         T_ * n_route,
@@ -3148,7 +3346,11 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
         const int4 m = int4(mem[q0], mem[q0 + 1], mem[q0 + 2], mem[q0 + 3]);
         const int4 r = m / n_route;
         mp = r * S + (m - r * n_route);
-        acc = kq_ext_row_partial_grp<T, Codec, NX>(
+        acc = kq_ext_row_partial_grp<
+            T,
+            Codec,
+            NX,
+            metal::is_same_v<Codec, SCodec>>(
             w, h, mp * K, qc, (int64_t)expert * N + out_row, K, tx, kq_luts);
       }
       for (int i = 0; i < qc; ++i) {
@@ -3164,7 +3366,8 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
 // out[t, n] = sum over slots of score * part[t, slot, n], the shared slots
 // under their score or an implicit 1 (SC == S - NS), or from shexp_pre
 // [T, N] with kq_shexp_pre. With output scales a slot's weight carries the
-// scale of its expert's row. Grid (N, 1, T) threads.
+// scale of its expert's row. A routed slot whose id names no expert
+// (KQ_MOE_ABSENT_ID) adds nothing. Grid (N, 1, T) threads.
 template <typename T>
 [[kernel]] void KQ_MOE_KERNEL(kq_moe_mix_grp_sum)(
     const device float* part [[buffer(0)]],
@@ -3177,16 +3380,18 @@ template <typename T>
     const device uint32_t* indices [[buffer(7)]],
     KQ_SHEXP_PRE_ARG,
     uint3 gid [[thread_position_in_grid]] KQ_MOE_ARGS_MIX) {
-  (void)indices; // read only by the output scale forms
   const int n = int(gid.x);
   const int t = int(gid.z);
   const int n_route = S - NS;
   const device float* p = part + (int64_t)t * S * N + n;
   float result = 0.0f;
   for (int s = 0; s < n_route; ++s) {
-    result += KQ_MOE_MUL(
-                  scores[t * SC + s],
-                  kq_moe_row_scale(out_scale, indices[t * n_route + s], N, n)) *
+    const uint e = indices[t * n_route + s];
+    if (e & KQ_MOE_ABSENT_ID) {
+      continue;
+    }
+    result +=
+        KQ_MOE_MUL(scores[t * SC + s], kq_moe_row_scale(out_scale, e, N, n)) *
         p[(int64_t)s * N];
   }
   if (kq_shexp_pre) {
@@ -3255,6 +3460,81 @@ template <typename T>
 // ---------------------------------------------------------------------------
 #define KQ_ROUTER_MAX_E 1024
 #define KQ_ROUTER_MAX_R 16
+// Up to this R each simdgroup lists its own top R; past it a row lists
+// the entries over a bound.
+#define KQ_ROUTER_LIST_R 4
+// Largest J (see the kernel) a row bounds its list at; past it every
+// candidate is listed.
+#define KQ_ROUTER_BOUND_J 2
+// Longest list a row ranks as it is; a longer one is bounded again.
+#define KQ_ROUTER_LIST_CAP 128
+
+// Ranks entry i of the router's list of n (ranking values and experts)
+// and, when it is in the top R, puts it in its slot.
+METAL_FUNC void kq_router_rank(
+    const threadgroup float4* dv,
+    const threadgroup uint4* di,
+    const threadgroup float* dp,
+    int n,
+    int i,
+    int R,
+    uint tid,
+    device uint32_t* indices,
+    threadgroup float* win_v,
+    threadgroup uint* win_i) {
+  const float4 cv4 = float4(reinterpret_cast<const threadgroup float*>(dv)[i]);
+  const uint ci = reinterpret_cast<const threadgroup uint*>(di)[i];
+  const uint4 ci4 = uint4(ci);
+  uint4 acc = uint4(0);
+  const int nb = n / 4;
+  for (int b = 0; b < nb; b++) {
+    const uint4 gt = select(uint4(0), uint4(1), dv[b] > cv4);
+    const uint4 eq = select(uint4(0), uint4(1), dv[b] == cv4);
+    const uint4 lo = select(uint4(0), uint4(1), di[b] < ci4);
+    acc += gt | (eq & lo);
+  }
+  if (n % 4) {
+    // The slots past the list's end hold stale entries.
+    const uint4 in =
+        select(uint4(0), uint4(1), int4(4 * nb) + int4(0, 1, 2, 3) < int4(n));
+    const uint4 gt = select(uint4(0), uint4(1), dv[nb] > cv4);
+    const uint4 eq = select(uint4(0), uint4(1), dv[nb] == cv4);
+    const uint4 lo = select(uint4(0), uint4(1), di[nb] < ci4);
+    acc += in & (gt | (eq & lo));
+  }
+  const uint rank = acc.x + acc.y + acc.z + acc.w;
+  if (rank < uint(R)) {
+    indices[(int64_t)tid * R + rank] = ci;
+    // Emitted score is the unbiased one.
+    win_v[rank] = dp[i];
+    win_i[rank] = ci;
+  }
+}
+
+// The J-th best of a simdgroup's values v[k] (of entries lid + k * NT under
+// n), counted with repeats: the largest value under the last, until J
+// entries are at or above it. Each step adds an entry or finds none under
+// the last and gives -inf, so a simdgroup of fewer than J gives -inf.
+template <int NT>
+METAL_FUNC float kq_router_jth(const thread float* v, int n, int J, uint lid) {
+  float cur = 0.0f;
+  int c = 0;
+  for (int j = 0; j < J && c < J; j++) {
+    float lm = -INFINITY;
+    for (int k = 0, x = lid; x < n; k++, x += NT) {
+      if (j == 0 || v[k] < cur) {
+        lm = metal::max(lm, v[k]);
+      }
+    }
+    cur = simd_max(lm);
+    int m = 0;
+    for (int k = 0, x = lid; x < n; k++, x += NT) {
+      m += v[k] >= cur ? 1 : 0;
+    }
+    c = simd_sum(m);
+  }
+  return cur;
+}
 
 template <typename T>
 [[kernel]] void kq_moe_router_topk(
@@ -3290,10 +3570,16 @@ template <typename T>
   constexpr uint NONE = 0xffffffffu;
   threadgroup float red_m[NSG];
   threadgroup float red_s[NSG];
-  // Each simdgroup's own top R, in order: ranking value, expert, score.
-  threadgroup float cand_v[NSG * KQ_ROUTER_MAX_R];
-  threadgroup uint cand_i[NSG * KQ_ROUTER_MAX_R];
-  threadgroup float cand_p[NSG * KQ_ROUTER_MAX_R];
+  // The list (ranking value, expert, score): each simdgroup's top R in
+  // turn, or the entries over the row's bound, with each simdgroup's bound,
+  // the list's length (one counter a pass) and the bits of the entries at
+  // the bound.
+  threadgroup float sg_t[NSG];
+  threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];
+  threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];
+  threadgroup float mem_p[KQ_ROUTER_MAX_E];
+  threadgroup atomic_uint n_mem[2];
+  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
   threadgroup float win_v[KQ_ROUTER_MAX_R];
   threadgroup uint win_i[KQ_ROUTER_MAX_R];
 
@@ -3362,81 +3648,204 @@ template <typename T>
   }
 
   // The order is: candidates by value, the lower expert first on a tie,
-  // then the entries that are not candidates by expert. An expert in the
-  // row's top R is in its simdgroup's top R, so each simdgroup lists its
-  // own top R with simd reductions and no barrier.
-  uint taken = 0;
-  for (int r = 0; r < R; r++) {
-    float bv = -INFINITY;
-    uint bi = NONE;
-    uint fi = NONE;
-    for (int k = 0, e = lid; e < E; k++, e += NT) {
-      if ((taken >> k) & 1u) {
-        continue;
+  // then the entries that are not candidates by expert. The slot of a
+  // listed entry is how many listed entries come before it.
+  threadgroup float* mem_v = reinterpret_cast<threadgroup float*>(mem_v4);
+  threadgroup uint* mem_i = reinterpret_cast<threadgroup uint*>(mem_i4);
+  if (R <= KQ_ROUTER_LIST_R) {
+    // An expert in the row's top R is in its simdgroup's top R, so each
+    // simdgroup lists its own top R with simd reductions and no barrier.
+    uint taken = 0;
+    for (int r = 0; r < R; r++) {
+      float bv = -INFINITY;
+      uint bi = NONE;
+      uint fi = NONE;
+      for (int k = 0, e = lid; e < E; k++, e += NT) {
+        if ((taken >> k) & 1u) {
+          continue;
+        }
+        const float v = kv[k];
+        if (as_type<uint>(v) == NEG_INF) {
+          fi = metal::min(fi, uint(e));
+        } else if (bi == NONE || v > bv || (v == bv && uint(e) < bi)) {
+          bv = v;
+          bi = uint(e);
+        }
       }
-      const float v = kv[k];
-      if (as_type<uint>(v) == NEG_INF) {
-        fi = metal::min(fi, uint(e));
-      } else if (bi == NONE || v > bv || (v == bv && uint(e) < bi)) {
-        bv = v;
-        bi = uint(e);
+      const float sv = simd_max(bv);
+      uint wi = simd_min((bi != NONE && bv == sv) ? bi : NONE);
+      float wv = sv;
+      if (wi == NONE) {
+        wi = simd_min(fi);
+        wv = as_type<float>(NEG_INF);
+      }
+      const int c = int(simd_gid) * R + r;
+      if (wi == NONE) {
+        if (simd_lid == 0) {
+          mem_v[c] = wv;
+          mem_i[c] = NONE;
+          mem_p[c] = 0.0f;
+        }
+      } else if (wi % uint(NT) == lid) {
+        const uint k = wi / uint(NT);
+        taken |= 1u << k;
+        mem_v[c] = wv;
+        mem_i[c] = wi;
+        mem_p[c] = pl[k];
       }
     }
-    const float sv = simd_max(bv);
-    uint wi = simd_min((bi != NONE && bv == sv) ? bi : NONE);
-    float wv = sv;
-    if (wi == NONE) {
-      wi = simd_min(fi);
-      wv = as_type<float>(NEG_INF);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // One thread per list entry, one barrier for any R.
+    const int NC = NSG * R;
+    if (int(lid) < NC && mem_i[lid] != NONE) {
+      kq_router_rank(
+          mem_v4, mem_i4, mem_p, NC, lid, R, tid, indices, win_v, win_i);
     }
-    const int c = int(simd_gid) * R + r;
-    if (wi == NONE) {
+  } else {
+    // A bound t with at least R entries at or above it holds the row's top
+    // R: each of the S simdgroups with experts finds the J-th best ranking
+    // value of its own (J = ceil(R / S)) and t is the least of those.
+    // Entries over t are listed and each ranks itself among them; the
+    // entries at t follow by expert. Rows of all one value or of no
+    // candidates have nothing over t.
+    constexpr uint WORD = 32;
+    const int S = metal::min(NSG, (E + int(WORD) - 1) / int(WORD));
+    const int J = (R + S - 1) / S;
+    if (lid < 2) {
+      atomic_store_explicit(&n_mem[lid], 0u, memory_order_relaxed);
+    }
+    if (J <= KQ_ROUTER_BOUND_J && int(simd_gid) < S) {
+      const float cur = kq_router_jth<NT>(kv, E, J, lid);
       if (simd_lid == 0) {
-        cand_v[c] = wv;
-        cand_i[c] = NONE;
-        cand_p[c] = 0.0f;
+        sg_t[simd_gid] = cur;
       }
-    } else if (wi % uint(NT) == lid) {
-      const uint k = wi / uint(NT);
-      taken |= 1u << k;
-      cand_v[c] = wv;
-      cand_i[c] = wi;
-      cand_p[c] = pl[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float t = as_type<float>(NEG_INF);
+    if (J <= KQ_ROUTER_BOUND_J) {
+      t = sg_t[0];
+      for (int i = 1; i < S; i++) {
+        t = metal::min(t, sg_t[i]);
+      }
+    }
+    uint mine = 0;
+    for (int k = 0, e = lid; e < E; k++, e += NT) {
+      mine += kv[k] > t ? 1u : 0u;
+    }
+    uint at = simd_sum(mine);
+    if (simd_lid == 0 && at > 0) {
+      at = atomic_fetch_add_explicit(&n_mem[0], at, memory_order_relaxed);
+    }
+    at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(mine);
+    // A simdgroup's k-th experts are one word of the bits at t.
+    for (int k = 0, e0 = int(lid - simd_lid); e0 < E; k++, e0 += NT) {
+      const int e = e0 + int(simd_lid);
+      const bool in = e < E;
+      const uint w = uint(uint64_t(simd_ballot(in && kv[k] == t)));
+      if (simd_lid == 0) {
+        atomic_store_explicit(&eqm[e0 / int(WORD)], w, memory_order_relaxed);
+      }
+      if (in && kv[k] > t) {
+        mem_v[at] = kv[k];
+        mem_i[at] = uint(e);
+        mem_p[at] = pl[k];
+        at++;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int g = int(atomic_load_explicit(&n_mem[0], memory_order_relaxed));
+    if (g > KQ_ROUTER_LIST_CAP) {
+      // A long list (most of the row over t, as when a simdgroup's experts
+      // all score far under the rest) is bounded again over its own slots:
+      // entry i to thread i % NT.
+      float rv[OWN];
+      uint ri[OWN];
+      float rp[OWN];
+      for (int k = 0, i = lid; i < g; k++, i += NT) {
+        rv[k] = mem_v[i];
+        ri[k] = mem_i[i];
+        rp[k] = mem_p[i];
+      }
+      const int S2 = metal::min(NSG, g / int(WORD));
+      const int J2 = (R + S2 - 1) / S2;
+      if (int(simd_gid) < S2) {
+        const float cur = kq_router_jth<NT>(rv, g, J2, lid);
+        if (simd_lid == 0) {
+          sg_t[simd_gid] = cur;
+        }
+      }
+      if (lid < KQ_ROUTER_MAX_E / WORD) {
+        atomic_store_explicit(&eqm[lid], 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      // The new bound is never under t: the list is all over it.
+      float t2 = sg_t[0];
+      for (int i = 1; i < S2; i++) {
+        t2 = metal::min(t2, sg_t[i]);
+      }
+      t = metal::max(t, t2);
+      mine = 0;
+      for (int k = 0, i = lid; i < g; k++, i += NT) {
+        mine += rv[k] > t ? 1u : 0u;
+      }
+      at = simd_sum(mine);
+      if (simd_lid == 0 && at > 0) {
+        at = atomic_fetch_add_explicit(&n_mem[1], at, memory_order_relaxed);
+      }
+      at = simd_broadcast_first(at) + simd_prefix_exclusive_sum(mine);
+      for (int k = 0, i = lid; i < g; k++, i += NT) {
+        if (rv[k] > t) {
+          mem_v[at] = rv[k];
+          mem_i[at] = ri[k];
+          mem_p[at] = rp[k];
+          at++;
+        }
+      }
+      for (int k = 0, e = lid; e < E; k++, e += NT) {
+        if (kv[k] == t) {
+          atomic_fetch_or_explicit(
+              &eqm[uint(e) / WORD],
+              1u << (uint(e) % WORD),
+              memory_order_relaxed);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      g = int(atomic_load_explicit(&n_mem[1], memory_order_relaxed));
+    }
+
+    for (int i = lid; i < g; i += NT) {
+      kq_router_rank(
+          mem_v4, mem_i4, mem_p, g, i, R, tid, indices, win_v, win_i);
+    }
+    if (g < R) {
+      // The entries at t follow, the lower expert first: lane l holds word
+      // l of the bits and the count of the words before it.
+      const uint wl =
+          atomic_load_explicit(&eqm[simd_lid], memory_order_relaxed);
+      const uint before = simd_prefix_exclusive_sum(uint(metal::popcount(wl)));
+      for (int k = 0, e0 = int(lid - simd_lid); e0 < E; k++, e0 += NT) {
+        const ushort wd = ushort(e0 / int(WORD));
+        const uint w = simd_shuffle(wl, wd);
+        const uint rank = uint(g) + simd_shuffle(before, wd) +
+            metal::popcount(w & ((1u << simd_lid) - 1u));
+        if (e0 + int(simd_lid) < E && ((w >> simd_lid) & 1u) &&
+            rank < uint(R)) {
+          indices[(int64_t)tid * R + rank] = uint(e0) + simd_lid;
+          win_v[rank] = pl[k];
+          win_i[rank] = uint(e0) + simd_lid;
+        }
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Merge: the slot of a listed expert is how many listed experts come
-  // before it. One thread per list entry, one barrier for any R.
-  const int NC = NSG * R;
-  if (int(lid) < NC) {
-    const uint ci = cand_i[lid];
-    if (ci != NONE) {
-      const float4 cv4 = float4(cand_v[lid]);
-      const uint4 ci4 = uint4(ci);
-      const threadgroup float4* dv =
-          reinterpret_cast<const threadgroup float4*>(cand_v);
-      const threadgroup uint4* di =
-          reinterpret_cast<const threadgroup uint4*>(cand_i);
-      uint4 acc = uint4(0);
-      for (int b = 0; b < NC / 4; b++) {
-        const uint4 gt = select(uint4(0), uint4(1), dv[b] > cv4);
-        const uint4 eq = select(uint4(0), uint4(1), dv[b] == cv4);
-        const uint4 lo = select(uint4(0), uint4(1), di[b] < ci4);
-        acc += gt | (eq & lo);
-      }
-      const uint rank = acc.x + acc.y + acc.z + acc.w;
-      if (rank < uint(R)) {
-        indices[(int64_t)tid * R + rank] = ci;
-        // Emitted score is the unbiased one.
-        win_v[rank] = cand_p[lid];
-        win_i[rank] = ci;
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (lid == 0) {
+  // One thread a slot. Each sums the picked scores in slot order, as one
+  // thread did before.
+  device float* srow = scores + (int64_t)tid * (R + SHARED);
+  if (int(lid) < R) {
     float gsum = 1.0f;
     if (SCORING == 0) {
       gsum = 0;
@@ -3449,17 +3858,13 @@ template <typename T>
       ps += win_v[r];
     }
     const float denom = NORM ? (SCORING != 0 ? ps + 1e-20f : ps) : gsum;
-    device float* srow = scores + (int64_t)tid * (R + SHARED);
-    for (int r = 0; r < R; r++) {
-      float sv = win_v[r] / denom;
-      if (HAS_PES) {
-        sv *= pes[win_i[r]];
-      }
-      srow[r] = sv * SCALE;
+    float sv = win_v[lid] / denom;
+    if (HAS_PES) {
+      sv *= pes[win_i[lid]];
     }
-    if (SHARED) {
-      srow[R] = 1.0f / (1.0f + metal::exp(-float(lrow[E])));
-    }
+    srow[lid] = sv * SCALE;
+  } else if (SHARED && int(lid) == R) {
+    srow[R] = 1.0f / (1.0f + metal::exp(-float(lrow[E])));
   }
 }
 

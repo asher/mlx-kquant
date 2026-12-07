@@ -51,6 +51,25 @@ void kq_param_site(
     int64_t lo = INT32_MIN,
     int64_t hi = INT32_MAX);
 
+// An arrival counter the eval of a primitive makes, zeroes on the host and
+// binds for its kernel to count in, held as a temporary until the command
+// buffer completes, which the kernel returns to zero before it ends. A
+// direct replay binds a counter of its pool in its place, zeroed once and
+// held by the program. Declared after the array is held, so no later
+// allocation of the recording takes its buffer.
+void kq_direct_counter(const mx::array& a);
+
+// Test hooks of bound replay (kquant.h, bindings: _binding_fail and
+// _binding_encode). fused_fail: the next fused_commit_detached of the
+// binding takes its buffer, once completed, as failed with Metal's
+// description `what`. fused_encode_alone: fused_encode into a command
+// buffer of its own on the calling thread, committed and waited for, as a
+// caller that owns its buffers would; it throws when that buffer fails,
+// marking nothing.
+struct FusedBinding;
+void fused_fail(FusedBinding& binding, const std::string& what);
+bool fused_encode_alone(FusedBinding& binding, mx::Stream s);
+
 // Integer value of the environment lever `name`. Absent or empty reads as
 // `unset`; 0, false, off and no read as 0; 1, true, on and yes read as 1;
 // any other integer reads as itself. Any other value reads as `unset`, with
@@ -81,6 +100,10 @@ int gpu_core_count();
 // a GPU with more cores than that; one with 40 or fewer, or an unknown
 // count, keeps the tuned value. KQ_GPU_CORES sets the count, read live.
 constexpr int kq_tuned_cores = 40;
+// The one core count past the tuned one where the launch picks that hold
+// only where they were timed fire (an 80-core M5 Ultra); every other count
+// past the tuned one keeps the rule around them.
+constexpr int kq_timed_cores = 80;
 inline int64_t kq_fill_scaled(int64_t tuned) {
   const int cores = gpu_core_count();
   return cores > kq_tuned_cores ? tuned * cores / kq_tuned_cores : tuned;
@@ -200,8 +223,10 @@ inline bool kq_matrix_rows_dense(const mx::array& a) {
   if (nd < 2) {
     return a.strides()[0] == 1;
   }
+  // A matrix of one row has no row stride to read.
   return a.strides()[nd - 1] == 1 &&
-      a.strides()[nd - 2] == static_cast<int64_t>(a.shape(nd - 1));
+      (a.shape(nd - 2) == 1 ||
+       a.strides()[nd - 2] == static_cast<int64_t>(a.shape(nd - 1)));
 }
 
 // Op-builder form. An x with memory comes back as it is when its matrix

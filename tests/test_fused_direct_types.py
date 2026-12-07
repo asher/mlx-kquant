@@ -319,6 +319,98 @@ def test_router_matmul_topk(T, dtype, lever_cache):
     _check(build, inputs_of, "KQuantMoERouterTopK")
 
 
+# Gathered matmuls (KQuantGatherQMM), a case a route: the per-head q8_0
+# projections of an absorbed MLA (the row kernel at 1 to 8 rows, a wider
+# gather past them) and expert gathers on ids that vary per call (gather_qmv
+# at 2 rows, the tiled gather_qmm at 32, the sorted-rhs kernel at one row
+# over 64 sorted ids). The row and expert ids stay on the GPU.
+
+HEADS, HEAD_K, HEAD_N = 8, 192, 64
+
+
+@pytest.mark.parametrize("M", [1, 4, 8, 32])
+def test_gather_qmm_per_head(M, lever_cache):
+    w = _wire((HEADS, HEAD_N, HEAD_K), "q8_0", 21)
+    heads = mx.arange(HEADS, dtype=mx.uint32)
+    mx.eval(heads)
+
+    def build(x):
+        return [
+            kq.gather_qmm(
+                x,
+                w,
+                mx.zeros((1,), mx.uint8),
+                "q8_0",
+                lhs_indices=heads,
+                rhs_indices=heads,
+            )
+        ]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (HEADS, M, HEAD_K), mx.bfloat16)])
+
+    _check(build, inputs_of, "KQuantGatherQMM")
+
+
+@pytest.mark.parametrize("M", [1, 4])
+def test_gather_qmm_per_head_view(M, lever_cache):
+    """The q_nope of an absorbed MLA query: a per-head view of the query,
+    built in the record, whose x gather_qmm lays out through a
+    KQuantMatrixDense node (read in place at one row, copied at four)."""
+    w = _wire((HEADS, HEAD_N, HEAD_K), "q8_0", 21)
+    heads = mx.arange(HEADS, dtype=mx.uint32)
+    mx.eval(heads)
+
+    def build(q):
+        return [
+            kq.gather_qmm(
+                q[..., :HEAD_K],
+                w,
+                mx.zeros((1,), mx.uint8),
+                "q8_0",
+                lhs_indices=heads,
+                rhs_indices=heads,
+            )
+        ]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (HEADS, M, HEAD_K + 64), mx.bfloat16)])
+
+    _check(build, inputs_of, "KQuantMatrixDense")
+
+
+@pytest.mark.parametrize(
+    "M,B,sort",
+    [(2, R, False), (32, R, False), (1, 64, True)],
+    ids=["vector", "tiled", "sorted"],
+)
+def test_gather_qmm_experts(M, B, sort, lever_cache):
+    w = _wire((E, 128, 256), "q4_k", 22)
+
+    def build(x, ids):
+        return [
+            kq.gather_qmm(
+                x,
+                w,
+                mx.zeros((1,), mx.uint8),
+                "q4_k",
+                rhs_indices=ids,
+                sorted_indices=sort,
+            )
+        ]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        ids = rng.integers(0, E, size=B)
+        ids = np.sort(ids) if sort else ids
+        x = _normal(rng, (B, M, 256), mx.bfloat16)
+        return _evaled([x, mx.array(ids.astype(np.uint32))])
+
+    _check(build, inputs_of, "KQuantGatherQMM")
+
+
 # Attention.
 
 
@@ -623,3 +715,203 @@ def test_row_keep_cut_rows(name, lever_cache):
         return [mx.take(inds, src, axis=-2)]
 
     _check(build, _row_keep_inputs(L, k), name)
+
+
+# The q8_0 matmuls with an RMSNorm after them, at the shapes an absorbed
+# MLA serves: the one-row pair (q_a and kv_a), the one-row single op and
+# the four-row epilogue on q_a (N 1024, K 3072), each on its own kernel's
+# arrival. Each call counts its threadgroups in a counter that
+# its last threadgroup returns to zero, so a replay holds one counter and
+# replays queued together, in a bound session or in one binding committed
+# again must each find it at zero.
+
+NORM_K = 3072
+NORM_NO_SCALES = mx.zeros((1,), mx.uint8)
+
+
+def _psos(fn):
+    """The pipeline names one plain call of fn launches."""
+    mx.eval(fn())
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    y = fn()
+    mx.async_eval(y)
+    lines = kq.encoder_trace_end()
+    mx.eval(y)
+    return [line[4:] for line in lines if line.startswith("pso ")]
+
+
+# (case, rows): the pair kernel, the one-row single op's split-K kernel and
+# the row-class kernel's epilogue.
+NORM_CASES = [("pair", 1), ("single", 1), ("rows", 4)]
+
+
+def _norm_case(case, M):
+    wa = _wire((1024, NORM_K), "q8_0", 70)
+    wb = _wire((576, NORM_K), "q8_0", 71)
+    rng = np.random.default_rng(72)
+    nw = mx.array(rng.uniform(0.5, 1.5, (1024,)).astype(np.float32))
+    nw = nw.astype(mx.bfloat16)
+    mx.eval(nw)
+    if case == "pair":
+
+        def build(x):
+            return kq.quantized_matmul_rms_norm_pair(
+                x, wa, NORM_NO_SCALES, "q8_0", nw, 1e-6, wb, NORM_NO_SCALES
+            )
+
+        def took(names):
+            return any("qmv_splitk_norm_pair" in p for p in names)
+
+        name = "KQuantQmvNormPair"
+    else:
+
+        def build(x):
+            return [
+                kq.quantized_matmul_rms_norm(x, wa, NORM_NO_SCALES, "q8_0", nw, 1e-6)
+            ]
+
+        if case == "single":
+
+            def took(names):
+                return (
+                    len(names) == 1
+                    and "qmv_splitk_norm_" in names[0]
+                    and "pair" not in names[0]
+                )
+
+        else:
+
+            def took(names):
+                return len(names) == 1 and names[0].endswith("_rms")
+
+        name = "KQuantQmvNorm"
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (M, NORM_K), mx.bfloat16)])
+
+    return build, inputs_of, name, took
+
+
+@pytest.mark.parametrize("case,M", NORM_CASES)
+def test_quantized_matmul_rms_norm(case, M, lever_cache):
+    if M > 1 and not NAX:
+        pytest.skip("the row-class epilogue is a NAX GPU route")
+    build, inputs_of, name, took = _norm_case(case, M)
+    ins = inputs_of(0)
+    names = _psos(lambda: build(*ins))
+    assert took(names), names
+    _check(build, inputs_of, name, calls=6)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    ses = kq.bound_session()
+    try:
+        _learn_norm(handle, inputs_of)
+        # The counter binds as a counter of the pool, held for good.
+        calls = kq.fused_direct_calls(handle)
+        assert any(c.endswith(" counter") for c in calls), calls
+        # Replays queued in one command buffer, and over two in flight.
+        seeds = range(10, 16)
+        got = [kq.fused_call(handle, inputs_of(s)) for s in seeds]
+        mx.async_eval(got[:3])
+        mx.eval(got)
+        _same_as_plain(build, inputs_of, seeds, got)
+        # Bound calls in one session, over two command buffers.
+        seeds = range(20, 26)
+        got = []
+        for s in seeds:
+            got.append(kq.bound_call(ses, handle, inputs_of(s)))
+            if s == 22:
+                assert kq.bound_commit(ses)
+        assert all(isinstance(g, list) for g in got), got
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        _same_as_plain(build, inputs_of, seeds, got)
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+def _learn_norm(handle, inputs_of):
+    for seed in (1, 2):
+        mx.eval(kq.fused_call(handle, inputs_of(seed)))
+    assert kq.fused_direct_info(handle)["state"] == "replay"
+
+
+def _same_as_plain(build, inputs_of, seeds, got):
+    for s, outs in zip(seeds, got, strict=True):
+        for a, b in zip(outs, build(*inputs_of(s)), strict=True):
+            assert _same(a, b), s
+
+
+@pytest.mark.parametrize("case,M", NORM_CASES)
+def test_quantized_matmul_rms_norm_binds(case, M, lever_cache):
+    # Two bindings of one record, each with its own counter, committed
+    # again and again, one of them twice in a command buffer.
+    if M > 1 and not NAX:
+        pytest.skip("the row-class epilogue is a NAX GPU route")
+    build, inputs_of, _, _ = _norm_case(case, M)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    binds = []
+    try:
+        _learn_norm(handle, inputs_of)
+        seeds = (30, 31)
+        xs = [inputs_of(s) for s in seeds]
+        mx.synchronize()
+        for x in xs:
+            binds.append(kq.fused_bind(handle, x))
+        for order in ([0, 1], [1, 0, 1], [0, 0, 1], [1]):
+            mx.synchronize()
+            assert kq.fused_commit_detached([binds[i][0] for i in order]) == [
+                True
+            ] * len(order)
+            for (_, outs), x in zip(binds, xs, strict=True):
+                for a, b in zip(outs, build(*x), strict=True):
+                    assert _same(a, b), order
+    finally:
+        for b, _ in binds:
+            kq.fused_unbind(b)
+        kq.fuse_release(handle)
+
+
+def test_a_failed_commit_refuses_its_bindings(lever_cache):
+    # A buffer that fails may leave a held counter at a partial count, so
+    # its bindings are refused until bound again. The failure is the test
+    # hook's: the buffer ran, and is taken as failed once it completed.
+    from mlx_kquant._ext import _binding_encode, _binding_fail
+
+    build, inputs_of, _, _ = _norm_case("single", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    binds = []
+    try:
+        _learn_norm(handle, inputs_of)
+        xs = [inputs_of(s) for s in (40, 41)]
+        mx.synchronize()
+        binds = [kq.fused_bind(handle, x) for x in xs]
+        _binding_fail(binds[0][0], "test")
+        with pytest.raises(RuntimeError, match="execution failed: test"):
+            kq.fused_commit_detached([binds[0][0]])
+        # Refused before anything is encoded: the other binding, not in the
+        # failed buffer, is not marked.
+        with pytest.raises(RuntimeError, match="bind again"):
+            kq.fused_commit_detached([binds[1][0], binds[0][0]])
+        with pytest.raises(RuntimeError, match="bind again"):
+            kq.fused_commit_detached([binds[0][0]])
+        # fused_encode itself, as a caller that owns its buffers calls it.
+        with pytest.raises(RuntimeError, match=r"fused_encode\] .*bind again"):
+            _binding_encode(binds[0][0])
+        assert _binding_encode(binds[1][0]) is True
+        assert kq.fused_commit_detached([binds[1][0]]) == [True]
+        kq.fused_unbind(binds[0][0])
+        binds[0] = kq.fused_bind(handle, xs[0])
+        mx.synchronize()
+        assert kq.fused_commit_detached([b for b, _ in binds]) == [True, True]
+        for (_, outs), x in zip(binds, xs, strict=True):
+            for a, b in zip(outs, build(*x), strict=True):
+                assert _same(a, b)
+    finally:
+        for b, _ in binds:
+            kq.fused_unbind(b)
+        kq.fuse_release(handle)

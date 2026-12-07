@@ -131,6 +131,13 @@ def test_shaped_pipelines_give_the_bits_of_the_dispatch_shapes(tmp_path):
                 if k.startswith("kq_q8_0") and op in k and k.endswith(f"_s_{K}_{N}")
             ]
             assert got, (op, K, N, sorted(on))
+    # The plain q8_0 Ext GLU, which reads its shapes, takes the decode-ahead
+    # step and the shapes in one pipeline.
+    assert [
+        k
+        for k in on
+        if "q8_0_ext_moe_glu_gather_silu" in k and "_dd_" not in k and "_st2_s_" in k
+    ], sorted(on)
     # With the lever off no key carries shapes, and the off arm built the
     # plain pipelines of the same kernels; the flip back builds nothing.
     assert off and not [k for k in off if "_s_" in k], sorted(off)

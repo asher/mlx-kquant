@@ -9,6 +9,10 @@ a dtype round trip and a residual between them, at 1 and 8 rows.
 
 from __future__ import annotations
 
+import re
+import time
+from pathlib import Path
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -883,6 +887,38 @@ def test_direct_call_list_of_the_listed_mlx_types(m, lever_cache, compile_on):
 
 
 @metal
+def test_direct_call_list_of_the_indexer_scores(lever_cache, monkeypatch):
+    # The simdgroup score kernel takes steel::GEMMParams at index 4; the
+    # struct's tail padding (bytes 68 to 71) goes out zeroed, so records of
+    # one key show the same bytes. The type is off the direct list.
+    monkeypatch.setenv("KQ_DISABLE_INDEXER_MMA", "1")
+    monkeypatch.setenv("KQ_FUSED_DIRECT_ANY", "1")
+    B, H, M, N, D = 1, 16, 64, 256, 128
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        q = mx.array(rng.standard_normal((B, H, M, D)) * 0.4).astype(mx.bfloat16)
+        k = mx.array(rng.standard_normal((B, 1, N, D)) * 0.4).astype(mx.bfloat16)
+        w = mx.array(np.abs(rng.standard_normal((B, M, H))) * 0.2).astype(mx.bfloat16)
+        mx.eval(q, k, w)
+        return [q, k, w]
+
+    def build(q, k, w):
+        return [kq.dsa_indexer_scores(q, k, w, causal=False)]
+
+    lists = _calls_of(build, inputs_of, range(4))
+    params = [
+        c.split()[4]
+        for c in lists[0]
+        if c.split()[1:4] == ["KQDsaIndexerScores", "bytes", "4"]
+    ]
+    assert len(params) == 1, lists[0]
+    assert len(params[0]) == 2 * 72 and params[0][2 * 68 :] == "00" * 4, params
+    for other in lists[1:]:
+        assert other == lists[0]
+
+
+@metal
 def test_direct_release_with_a_call_pending(lever_cache):
     c1, c2, m = "q4_k", "q8_0", 8
     handle, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)
@@ -922,6 +958,143 @@ def test_direct_records_share_the_buffers_between_nodes(lever_cache):
     finally:
         kq.fuse_release(first)
         kq.fuse_release(second)
+
+
+def _settled(read):
+    """read() once mlx is drained and its value holds for 50 ms (5 s at
+    most): a dropped record leaves its pool from the completion handler of
+    its last replay, which can run after an earlier test returned."""
+    mx.synchronize()
+    end = time.monotonic() + 5
+    last, since = read(), time.monotonic()
+    while time.monotonic() < end:
+        time.sleep(0.005)
+        now = read()
+        if now != last:
+            last, since = now, time.monotonic()
+        elif time.monotonic() - since >= 0.05:
+            break
+    return last
+
+
+def _back_to(read, want):
+    """read() once it is `want`, or after 5 s."""
+    end = time.monotonic() + 5
+    while read() != want and time.monotonic() < end:
+        time.sleep(0.001)
+    return read()
+
+
+@metal
+def test_direct_pool_gives_back_a_dropped_records_buffers(lever_cache):
+    # Records of other shapes made, run and dropped in turn, as a server
+    # that records a new width or another model: the pool keeps what the
+    # records still held need, not the buffers of every record made.
+    c1, c2, dtype = "q4_k", "q8_0", mx.bfloat16
+    keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
+    try:
+        _learn(keep, w1, c1, w2, c2, 2, dtype)
+
+        def pool():
+            return kq.fused_direct_info(keep)["pool_bytes"]
+
+        base = _settled(pool)
+        for m in (8, 32, 128):
+            h, _, _ = _record(c1, c2, m, dtype, direct=True)
+            _learn(h, w1, c1, w2, c2, m, dtype)
+            assert pool() > base
+            kq.fuse_release(h)
+            mx.synchronize()
+            assert _back_to(pool, base) == base
+        x = _x(2, dtype, 40)
+        assert _same(kq.fused_call(keep, [x])[0], _layer(x, w1, c1, w2, c2)[0])
+    finally:
+        kq.fuse_release(keep)
+
+
+@metal
+def test_direct_record_dropped_in_flight_keeps_its_buffers(lever_cache):
+    # A record dropped while its replays run: its buffers go back with the
+    # last replay's completion handler, not at the drop. The replays wait on
+    # a shared event, so they stay in flight until the test sets it.
+    c1, c2, dtype, m = "q4_k", "q8_0", mx.bfloat16, 32
+    keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
+    h, _, _ = _record(c1, c2, m, dtype, direct=True)
+    gate = kq.shared_event_create()
+    try:
+        _learn(keep, w1, c1, w2, c2, 2, dtype)
+
+        def pool():
+            return kq.fused_direct_info(keep)["pool_bytes"]
+
+        base = _settled(pool)
+        _learn(h, w1, c1, w2, c2, m, dtype)
+        x = _x(m, dtype, 50)
+        mx.eval(x)
+        with mx.stream(mx.gpu):
+            got = kq.event_wait(x, gate, 1)
+        for _ in range(8):
+            got = kq.fused_call(h, [got])[0]
+        mx.async_eval(got)
+        kq.fuse_release(h)
+        h = None
+        # Dropped, its replays held at the gate: the buffers stay.
+        assert pool() > base
+        fill = [mx.full((m, K), 7.0 + i, mx.float32) for i in range(16)]
+        mx.async_eval(fill)
+        kq.shared_event_set(gate, 1)
+        want = x
+        for _ in range(8):
+            want = _layer(want, w1, c1, w2, c2)[0]
+        assert _same(got, want)
+        assert all(bool(mx.all(f == 7.0 + i).item()) for i, f in enumerate(fill))
+        mx.synchronize()
+        assert _back_to(pool, base) == base
+    finally:
+        kq.shared_event_set(gate, 2**64 - 1)
+        kq.shared_event_destroy(gate)
+        kq.fuse_release(keep)
+        if h is not None:
+            kq.fuse_release(h)
+
+
+@metal
+def test_bound_session_pool_gives_back_a_dropped_records_buffers(lever_cache):
+    # A session held for the life of a thread runs records of other shapes,
+    # dropped in turn: its own pool keeps what the records still held need.
+    c1, c2, dtype = "q4_k", "q8_0", mx.bfloat16
+    keep, w1, w2 = _record(c1, c2, 2, dtype, direct=True)
+    ses = kq.bound_session()
+
+    def pool():
+        return kq.bound_session_info(ses)["pool_bytes"]
+
+    def run(handle, m, seed):
+        x = _x(m, dtype, seed)
+        mx.eval(x)
+        out = kq.bound_call(ses, handle, [x])
+        assert isinstance(out, list)
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        assert _same(out[0], _layer(x, w1, c1, w2, c2)[0])
+
+    try:
+        _learn(keep, w1, c1, w2, c2, 2, dtype)
+        run(keep, 2, 40)
+        base = _settled(pool)
+        assert base > 0
+        for m in (8, 32, 128):
+            h, _, _ = _record(c1, c2, m, dtype, direct=True)
+            _learn(h, w1, c1, w2, c2, m, dtype)
+            run(h, m, 41)
+            assert pool() > base
+            kq.fuse_release(h)
+            assert _back_to(pool, base) == base
+        run(keep, 2, 42)
+        assert pool() == base
+    finally:
+        kq.bound_session_close(ses)
+        kq.fuse_release(keep)
 
 
 def test_direct_on_a_cpu_stream_runs_the_primitives():
@@ -2001,3 +2174,287 @@ def test_a_bound_buffer_open_at_a_failure_is_still_committed(lever_cache):
         assert _same(y, want)
     finally:
         kq.fuse_release(handle)
+
+
+# Every mlx_kquant primitive type is on the direct list or named here with
+# the reason it is not, so a new primitive fails this test until someone
+# decides. A record that holds an unlisted type runs the per-primitive loop.
+# It reads the source only, so it runs off Metal too.
+
+_NOT_REVIEWED = "not reviewed for direct replay"
+DIRECT_EXCLUDED = {
+    "KQuantCbCommitMark": "a commit boundary of the command buffer",
+    "KQuantEventSignal": "ends the encoder and encodes an event signal",
+    "KQuantEventWait": "ends the encoder and encodes an event wait",
+    "KQuantFileRows": "reads file rows on the host",
+    "KQuantFusedGraph": "a record itself",
+    "KQuantHcFrontExpandCollapse": (
+        "a host-zeroed arrival counter its kernel does not return to zero; "
+        "listing it needs kq_direct_counter and a kernel that does"
+    ),
+    **{
+        n: _NOT_REVIEWED
+        for n in (
+            "KQDsaIndexerQat",
+            "KQDsaIndexerQatPack",
+            "KQDsaIndexerQatQuant",
+            "KQDsaIndexerScores",
+            "KQDsaIndexerScoresQ",
+            "KQDsaKvQat",
+            "KQDsaSparseAttention",
+            "KQKvarnDequant",
+            "KQKvarnQuantize",
+            "KQLatentFp4Pack",
+            "KQLatentFp4Unpack",
+            "KQSdpaSparseDecode",
+            "KQSdpaSparsePrefill",
+            "KQuantAddRMSNorm",
+            "KQuantAddRMSNormNorm",
+            "KQuantConv3x3",
+            "KQuantDequantRoute",
+            "KQuantDequantize",
+            "KQuantExpertTileMap",
+            "KQuantGatherMix",
+            "KQuantGatherQMMSeg",
+            "KQuantGatherQMVBias",
+            "KQuantGatherQMVKQ",
+            "KQuantGatherQMVMixBias",
+            "KQuantGluHadamard",
+            "KQuantHadamard",
+            "KQuantHcExpand",
+            "KQuantHcFrontExpandReduce",
+            "KQuantHcFrontReduce",
+            "KQuantHcLowrankEpilogue",
+            "KQuantHcLowrankFront",
+            "KQuantHcLowrankNorm",
+            "KQuantHcSinkhornCollapse",
+            "KQuantInt8Matmul",
+            "KQuantInt8QuantizeRows",
+            "KQuantKdaChunk",
+            "KQuantKdaConv",
+            "KQuantLoraBandedInput",
+            "KQuantMatmulFused",
+            "KQuantMatmulLora",
+            "KQuantMatmulResid",
+            "KQuantMoEGLU",
+            "KQuantMoeStorePack",
+            "KQuantMoeStoreSeg",
+            "KQuantQkNormRope",
+            "KQuantQmvBias",
+            "KQuantQuantize",
+            "KQuantRMSNorm2Add",
+            "KQuantRMSNormGate",
+            "KQuantRMSNormMulti3",
+            "KQuantRouteShed",
+            "KQuantSDPA",
+            "KQuantSDPABSPrefill",
+            "KQuantSDPACascade",
+            "KQuantSDPAFAIndexed",
+            "KQuantSDPAFAVerify",
+            "KQuantSDPAQK8",
+            "KQuantSDPAQK8Inputs",
+            "KQuantSDPAWindow",
+            "KQuantVSABlockSparse",
+            "KQuantVSAFixedShapes",
+            "KQuantVSAGatherSource",
+            "KQuantVSATileSums",
+        )
+    },
+}
+
+_SRC = Path(__file__).resolve().parent.parent / "src"
+
+
+# A class or struct definition: its name and its base list, if any. An
+# attribute, alignas or an upper-case macro may stand ahead of the name.
+_CLASS_HEAD = re.compile(
+    r"\b(?:class|struct)\s+"
+    r"(?:(?:\[\[[^\]]*\]\]\s*|alignas\s*\([^)]*\)\s*|[A-Z][A-Z0-9_]*\s+))*"
+    r"(\w+)\s*(?:final\s*)?(?::([^{;]*))?\{"
+)
+# A declaration or out-of-class definition of eval_gpu, not a call.
+_EVAL_DECL = re.compile(r"\bvoid\s+eval_gpu\s*\(")
+_EVAL_OUTSIDE = re.compile(r"\bvoid\s+(?:\w+\s*::\s*)*?(\w+)\s*::\s*eval_gpu\s*\(")
+_PRIMITIVE_BASES = {"Primitive", "UnaryPrimitive"}
+_SOURCE_SUFFIXES = {".h", ".hpp", ".cpp", ".cc", ".mm"}
+_TOKEN_CHARS = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.")
+
+
+def _code_only(s):
+    """s with comments, string and char literals blanked, offsets kept."""
+    out = list(s)
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if s.startswith("//", i):
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+        elif s.startswith("/*", i):
+            j = s.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+        elif c in "\"'":
+            k = i
+            while k > 0 and s[k - 1] in _TOKEN_CHARS:
+                k -= 1
+            token = s[k:i]
+            if c == "'" and token[:1].isdigit():
+                # A digit separator (1'000), not a char literal.
+                i += 1
+                continue
+            if c == '"' and token in ("R", "u8R", "uR", "UR", "LR"):
+                # A raw string: R"delim( ... )delim".
+                p = s.find("(", i)
+                close = ")" + s[i + 1 : p] + '"'
+                end = s.find(close, p) if p >= 0 else -1
+                j = n if end < 0 else end + len(close)
+            else:
+                j = i + 1
+                while j < n and s[j] != c:
+                    j += 2 if s[j] == "\\" else 1
+                j += 1
+        else:
+            i += 1
+            continue
+        for k in range(i, min(j, n)):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def _base_names(bases):
+    """The class names of a base list, with access, virtual and namespaces
+    dropped (public ::mlx::core::Primitive is Primitive)."""
+    names, depth, cur = [], 0, ""
+    for ch in (bases or "") + ",":
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            words = re.sub(r"\b(?:public|private|protected|virtual)\b", " ", cur)
+            words = words.split()
+            if words:
+                names.append(words[-1].split("::")[-1])
+            cur = ""
+            continue
+        if depth == 0 and ch not in "<>":
+            cur += ch
+    return names
+
+
+def _block(code, start):
+    """Span of the brace block that opens at the first { from start."""
+    i = code.index("{", start)
+    depth = 0
+    for j in range(i, len(code)):
+        if code[j] == "{":
+            depth += 1
+        elif code[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return i, j + 1
+    raise AssertionError(f"unbalanced braces from offset {start}")
+
+
+def _sources():
+    """The C++ sources of the extension: src/** and bindings.cpp."""
+    files = [
+        f
+        for f in sorted(_SRC.rglob("*"))
+        if f.suffix in _SOURCE_SUFFIXES and f.is_file()
+    ]
+    root = _SRC.parent / "bindings.cpp"
+    return files + ([root] if root.is_file() else [])
+
+
+def _own_level(code):
+    """A class body with every nested brace block blanked: what is left is
+    the class's own declarations, not its method bodies or nested types."""
+    out, depth = list(code), 0
+    for i, ch in enumerate(code):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth > 1 and ch != "\n":
+            out[i] = " "
+    return "".join(out)
+
+
+def _class_defs():
+    """Each class or struct defined in the sources, as (file:class, class,
+    base names, body code, body text), and the classes with an eval_gpu
+    defined out of the class."""
+    defs, outside = [], set()
+    for f in _sources():
+        text = f.read_text()
+        code = _code_only(text)
+        for m in _CLASS_HEAD.finditer(code):
+            lo, hi = _block(code, m.end() - 1)
+            key = f"{f.relative_to(_SRC.parent)}:{m[1]}"
+            defs.append((key, m[1], _base_names(m[2]), code[lo:hi], text[lo:hi]))
+        outside |= set(_EVAL_OUTSIDE.findall(code))
+    return defs, outside
+
+
+def _primitive_set(defs):
+    """Classes that derive from Primitive or UnaryPrimitive, directly or
+    through another class of src."""
+    prims, grew = set(), True
+    while grew:
+        grew = False
+        for _, cls, bases, _, _ in defs:
+            if cls not in prims and any(
+                b in _PRIMITIVE_BASES or b in prims for b in bases
+            ):
+                prims.add(cls)
+                grew = True
+    return prims
+
+
+def _primitive_classes():
+    """{file:class: names its name() can return} for each primitive in src/**."""
+    defs, _ = _class_defs()
+    prims = _primitive_set(defs)
+    found = {}
+    for key, cls, _, code, text in defs:
+        if cls not in prims:
+            continue
+        body = re.search(r"\bname\s*\(\s*\)\s*const\b[^{;]*\{", code)
+        names = set()
+        if body:
+            a, b = _block(code, body.start())
+            names = set(re.findall(r'"([^"\\]*)"', text[a:b]))
+        found[key] = names
+    return found
+
+
+def _direct_listed():
+    s = (_SRC / "kquant_fused_graph.cpp").read_text()
+    return set(re.findall(r'"(\w+)"', re.search(r"listed = \{(.*?)\};", s, re.S)[1]))
+
+
+def test_every_primitive_is_listed_or_excluded_with_a_reason():
+    classes = _primitive_classes()
+    # 86 primitive classes when this guard was written. A class whose
+    # name() returns no string literal would leave its names unchecked.
+    assert len(classes) >= 86, sorted(classes)
+    blind = sorted(c for c, n in classes.items() if not n)
+    assert not blind, ("name() returns no string literal", blind)
+    # Every class that declares eval_gpu is one the parse took for a
+    # primitive, so a base list it cannot read fails here.
+    defs, outside = _class_defs()
+    prims = _primitive_set(defs)
+    evals = {cls for _, cls, _, code, _ in defs if _EVAL_DECL.search(_own_level(code))}
+    assert evals | outside <= prims, sorted((evals | outside) - prims)
+    names = set().union(*classes.values())
+    listed = _direct_listed() & names
+    kq_listed = {n for n in _direct_listed() if n.startswith("KQ")}
+    assert kq_listed <= names, kq_listed - names
+    assert not listed & DIRECT_EXCLUDED.keys(), listed & DIRECT_EXCLUDED.keys()
+    assert all(DIRECT_EXCLUDED.values())
+    undecided = names - listed - DIRECT_EXCLUDED.keys()
+    assert not undecided, ("neither listed nor in DIRECT_EXCLUDED", undecided)
+    gone = DIRECT_EXCLUDED.keys() - names
+    assert not gone, ("excluded but not a primitive", gone)

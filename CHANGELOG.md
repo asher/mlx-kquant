@@ -6,6 +6,59 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `quantized_matmul_rms_norm` runs a one-row q8_0 matmul and the rms norm after it as one dispatch,
+  same output; an MLA query's low-rank norm decodes one dispatch less a layer.
+- `quantized_matmul_rms_norm` at 4 rows on the q8_0 row-class kernel norms in the same dispatch,
+  same output: a 4-row verify of an MLA model 0.04 ms faster (M5 Ultra).
+- `quantized_matmul_rms_norm_pair` runs a normed q8_0 matmul and a second one on the same x as one
+  dispatch at one row, same output: Hy4-flash plain decode 0.02-0.07 ms a token faster (M5 Ultra).
+
+### Changed
+- The score-mixed MoE down at 4 rows runs grouped, except on qf codecs kept on their plain kernels
+  (`KQ_MOE_GROUP_MIX_M`), within rounding: a 4-row Hy4-flash verify 0.03-0.05 ms faster (M5 Ultra).
+- `gather_qmm` without sorted indices reads a one-row x whose heads sit apart (an absorbed MLA's
+  q_nope view) in place: one copy less a call, same output.
+- `sdpa_sparse_decode` over several key splits runs up to 19% faster at 1 query and up to 16% at
+  2 to 6, same output: its merge loads four splits before it adds them (M5 Ultra, also 40 cores).
+- `moe_router_topk` runs faster at every top k, same output: 2.8-6.0 us less a call at 512 experts
+  and top 16 (about 10 to 5.5-7 us), 0.6-3.0 us less at top 6 to 10, 0.3-0.5 us at top 4 (M5 Ultra).
+- MoE layers with no shared expert run faster at up to 6 rows on q6_k, q5_k, q8_0, iq3_xxs and
+  iq2_xxs experts, same output: down gathers and the q8_0 GLU load two chunks ahead (M5 Ultra).
+- On M5 GPUs with more than 40 cores, verify-width `quantized_matmul` on q4_k, q5_k, q6_k, q8_0,
+  q4_0 and iq4_nl splits K in two on parts of N 1505-3072 from K 8192, up to 31% faster (M5 Ultra).
+- On M5 GPUs with more than 40 cores, `q8_0` `quantized_matmul` at 2 rows takes the split-K
+  kernel from K 3072 (was 4096), about 10% faster at N 16384 K 3072 (M5 Ultra).
+- On 80-core M5 GPUs, `q8_0` `quantized_matmul` at 2 rows on bfloat16 activations also takes the
+  split-K kernel at N 1056-2048 and K 1024-2560, up to 22% faster (M5 Ultra).
+- On 80-core M5 GPUs, `sdpa_sparse_decode` of 64 heads over a 512-row window with no picks at 2
+  queries runs about 3% faster: it keeps the 40-core split count (M5 Ultra).
+- On M5 GPUs with more than 40 cores, the verify-width row kernel is up to 15% faster (22% at 12
+  rows) at N 8192 and up and K 1536-3072 (q4_k 3072-7168, iq4_nl 5120), lm heads too (M5 Ultra).
+- On 80-core M5 GPUs, the verify-width row kernel on q3_k, q4_k, q5_k, q6_k and q8_0 is up to 19%
+  faster on bfloat16 activations at N 8161-15872 and K 768-7680 (M5 Ultra).
+- On GPUs with more than 40 cores, MoE layers with q6_k, q5_k or iq2_xxs experts and no
+  shared expert run their gathers up to 5% faster at 1 to 3 rows, iq2_xxs up to 18% (M5 Ultra).
+  Their low bits change: the wider K-lanes add in another order.
+- MoE layers with iq3_xxs experts and no shared expert run their down gather 12-34% faster at 2
+  rows (M5 Ultra, also `KQ_GPU_CORES=40`).
+- On M5 GPUs, `quantized_matmul` at verify widths runs up to 3.5x faster where few K steps meet a
+  small grid (N 1025 to 8192), as q4_k, q6_k, q8_0 at K 2816 (M5 Ultra, also `KQ_GPU_CORES=40`).
+- On GPUs of 40 cores or fewer too, the per-head q8_0 query projections of an absorbed MLA take the
+  one-read row kernel at 2 to 8 rows, up to 4.8x faster (M5 Ultra under `KQ_GPU_CORES=40`).
+- On M5 GPUs with more than 40 cores, q8_0 `quantized_matmul` at 3 to 6 rows takes the row kernel
+  on parts of N 128-1024 (most at N 992-1024 and 5-6 rows), up to 34% faster (M5 Ultra).
+- MoE layers with q6_k, iq2_xxs or iq1_m experts and no shared expert run their GLU gather up to 14%
+  faster at 2 and 3 rows (M5 Ultra, also `KQ_GPU_CORES=40`; K 1536-4096 q6_k, 1536-2560 others).
+- On GPUs with more than 40 cores, MoE layers with iq2_xxs or iq1_m experts and no shared expert
+  run their GLU gather up to 11% faster at 2 rows on wide routes (E 896, top 16; M5 Ultra).
+- Recorded graphs (`fuse_graph(direct=True)`) holding `gather_qmm`, such as the per-head query
+  projections of an absorbed MLA, replay their Metal calls in place of running the graph.
+
+### Fixed
+- A long-running process that drops direct-replay recordings (`fuse_graph(direct=True)`), as a
+  server does on a new width or another model, no longer keeps their GPU memory until it exits.
+
 ## [0.5.19]
 
 ### Added
