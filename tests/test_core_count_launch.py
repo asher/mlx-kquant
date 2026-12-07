@@ -226,10 +226,11 @@ OPS = {
     # Just past the slot-parallel range: K 5632 keeps the pick.
     "down_iq3_xxs_n6144_k5632_t2": (lambda: _down("iq3_xxs", 2, 6144, 5632), False),
     "down_q4_k_t2": (lambda: _down("q4_k", 2), False),
-    # K-lanes past 40 cores: 32 on the q6_k, q8_0 and q5_k GLU and the q6_k
-    # down at 1 row and 32 on the q5_k dedupe GLU at 2 rows; at every count
-    # 8 on the q6_k and iq2_xxs dedupe GLU at 2 and 3 rows on K 2048.
+    # K-lanes past 40 cores: 32 on the q6_k and q5_k GLU and the q6_k down at
+    # 1 row and 32 on the q5_k dedupe GLU at 2 rows; at every count 8 on the
+    # q6_k and iq2_xxs dedupe GLU at 2 and 3 rows on K 2048.
     "glu_q6_k_t1": (lambda: _glu("q6_k", 1), False),
+    # The q8_0 GLU at 1 row keeps the pick at every count.
     "glu_q8_0_t1": (lambda: _glu("q8_0", 1), False),
     "glu_q5_k_t1": (lambda: _glu("q5_k", 1), False),
     "glu_q5_k_t2": (lambda: _glu("q5_k", 2), False),
@@ -646,12 +647,6 @@ PINS = {
             [
                 "kq_q8_0_ext_moe_glu_gather_silu_nx16_bfloat16_t_st2_s_6144_2048",
                 "groups 512x8x1 by 32x2x1",
-            ]
-        ],
-        "80": [
-            [
-                "kq_q8_0_ext_moe_glu_gather_silu_nx32_bfloat16_t_st2_s_6144_2048",
-                "groups 1024x8x1 by 32x2x1",
             ]
         ],
     },

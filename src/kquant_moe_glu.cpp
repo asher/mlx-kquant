@@ -326,12 +326,13 @@ inline int kq_moe_glu_nx(
 // 8, N 768 K 2048, q6_k and q8_0; E 256 top 8, N 2048 K 7168, q6_k, q5_k,
 // iq2_xxs; E 512 top 16, N 1536 K 1536, q5_k, iq2_xxs) and on a model's
 // routes (E 512 top 16, N 1536 K 1536, q6_k):
-// - q6_k, q8_0 and q5_k GLU at 1 token: 32 lanes at K 1536 to 7168, the
-//   timed widths, 0.945-0.983 against 16 on all six; q5_k only from N 1536
+// - q6_k and q5_k GLU at 1 token: 32 lanes at K 1536 to 7168, the timed
+//   widths, 0.945-0.983 against 16; q5_k only from N 1536
 //   (its output width), where it ran 0.977-1.000 at E 128 top 8 K 2816 (N
 //   1536 and 2048). Under N 1536 q5_k keeps the pick: 32 lanes ran
 //   1.034-1.035 at N 704 and, at N 1024, 0.984-0.986 at K 2816 but
-//   1.005-1.016 at E 256 top 8 K 2048.
+//   1.005-1.016 at E 256 top 8 K 2048. q8_0 keeps the pick: 32 lanes ran
+//   0.973 at N 768 K 2048, and they change its low bits.
 // - q5_k GLU in the dedupe form at 2 tokens: 32 lanes at K 1536 to 7168
 //   where K is a multiple of 512, so each lane takes as many chunks of 16
 //   weights: 0.956-0.999 against 16 at K 1536, 2048, 2560, 3072, 4096,
@@ -379,8 +380,8 @@ inline int kq_moe_glu_nx_tuned(
   if (gpu_core_count() <= kq_tuned_cores) {
     return nx;
   }
-  if ((t == "q6_k" || t == "q8_0" || (t == "q5_k" && N >= 1536)) && T == 1 &&
-      K >= 1536 && K <= 7168) {
+  if ((t == "q6_k" || (t == "q5_k" && N >= 1536)) && T == 1 && K >= 1536 &&
+      K <= 7168) {
     return 32;
   }
   if (t == "q5_k" && dd && T == 2 && K >= 1536 && K <= 7168 && K % 512 == 0) {
