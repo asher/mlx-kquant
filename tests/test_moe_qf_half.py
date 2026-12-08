@@ -9,7 +9,7 @@ On the Qwen4-35B-A3B down (N 2048, K 512, 8 routed slots, a q8_0 shared
 expert; 16 experts here) and at K 256, with each shared codec the qf
 kernels take, float16 and bfloat16, scores with and without the shared
 weight, at 1 to 7 rows (the dense shared route from 4): the half-lane
-layout, the pair layout (KQ_MOE_QF_HALF=0) and the loop kernel
+layout (KQ_MOE_QF_HALF=1), the pair layout (the default) and the loop kernel
 (KQ_MOE_MIX_FORM=loop) give the same bytes, and the launch log shows
 which layout ran. K 768 keeps the pair layout. The levers are read once
 set, so each arm runs in a child.
@@ -68,8 +68,8 @@ print("RESULT " + json.dumps(out))
 
 _SP = {"KQ_MOE_SP": "1", "KQ_MOE_MIX_FORM": "sp"}
 _ARMS = {
-    "half": _SP,
-    "pair": {**_SP, "KQ_MOE_QF_HALF": "0"},
+    "half": {**_SP, "KQ_MOE_QF_HALF": "1"},
+    "pair": _SP,
     "loop": {"KQ_MOE_MIX_FORM": "loop"},
 }
 

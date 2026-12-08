@@ -1047,10 +1047,12 @@ inline bool kq_moe_shexp_dense(int T) {
 // superblocks, where lanes 16 to 31 of the loop take no superblock, run one
 // simdgroup a slot for the pair's rows, with the same bits. A one-row
 // Qwen4-35B-A3B Q4_K_S decode step (K 512, 8 routed slots and a q8_0
-// shared one) took 0.115 ms less GPU time over its 40 downs (se 0.026,
-// M5 Ultra). KQ_MOE_QF_HALF=0 keeps the pair. Read per call.
+// shared one) took 0.077 ms less GPU time over its 40 downs (se 0.016,
+// M5 Ultra), but its served one-request decode was flat, so the pair
+// stays the default. KQ_MOE_QF_HALF=1 runs the half-lane layout. Read per
+// call.
 inline bool kq_qf_half16(const std::string& t, int K) {
-  return t == "q4_k" && K <= 2 * 256 && kq_env_flag("KQ_MOE_QF_HALF", 1) != 0;
+  return t == "q4_k" && K <= 2 * 256 && kq_env_flag("KQ_MOE_QF_HALF", 0) != 0;
 }
 
 // A shared expert the qf kernels take: the routed codec, or a q5_k, q6_k
