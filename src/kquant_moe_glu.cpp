@@ -1045,14 +1045,20 @@ inline bool kq_moe_shexp_dense(int T) {
 // The half-lane routed slots (KqQfHalf, kq_moe_qf.h) of the slot-parallel
 // score-mixed down with a shared expert: q4_k rows of at most two
 // superblocks, where lanes 16 to 31 of the loop take no superblock, run one
-// simdgroup a slot for the pair's rows, with the same bits. A one-row
-// Qwen4-35B-A3B Q4_K_S decode step (K 512, 8 routed slots and a q8_0
-// shared one) took 0.077 ms less GPU time over its 40 downs (se 0.016,
-// M5 Ultra), but its served one-request decode was flat, so the pair
-// stays the default. KQ_MOE_QF_HALF=1 runs the half-lane layout. Read per
-// call.
-inline bool kq_qf_half16(const std::string& t, int K) {
-  return t == "q4_k" && K <= 2 * 256 && kq_env_flag("KQ_MOE_QF_HALF", 0) != 0;
+// simdgroup a slot for the pair's rows, with the same bits. It runs from
+// two rows of x by default. On Qwen4-35B-A3B Q4_K_S (K 512, 8 routed slots
+// and a q8_0 shared one, M5 Ultra) a one-row decode step took 0.077 ms
+// less GPU time over its 40 downs (se 0.016) in one process, but served
+// one-request decode ran 0.4 to 0.6% slower in paired requests, so one
+// row keeps the pair. Served DFlash2 decode, whose verify calls took it at
+// 2 to 7 rows, ran 1.4 to 2.0% faster in paired requests. KQ_MOE_QF_HALF=1
+// runs the half-lane layout at every row count, 0 at none. Read per call.
+inline bool kq_qf_half16(const std::string& t, int K, int T) {
+  if (t != "q4_k" || K > 2 * 256) {
+    return false;
+  }
+  const int lever = kq_env_flag("KQ_MOE_QF_HALF", -1);
+  return lever == -1 ? T >= 2 : lever != 0;
 }
 
 // A shared expert the qf kernels take: the routed codec, or a q5_k, q6_k
@@ -2136,7 +2142,7 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     const int SC = scores.shape(1);
     ce.set_bytes(SC, 9);
     // The half-lane layout: a simdgroup a routed slot, then the shared pair.
-    const int half16 = sp && kq_qf_half16(kquant_type_, K);
+    const int half16 = sp && kq_qf_half16(kquant_type_, K, T);
     ce.set_bytes(half16, 10);
     kq_moe_bind_scales(ce, inputs, out_scale_bits_, false);
     const int sgs = half16 ? (S - 1) + 2 * (pairs - (S - 1)) : 2 * pairs;

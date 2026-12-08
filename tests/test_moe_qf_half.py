@@ -9,10 +9,11 @@ On the Qwen4-35B-A3B down (N 2048, K 512, 8 routed slots, a q8_0 shared
 expert; 16 experts here) and at K 256, with each shared codec the qf
 kernels take, float16 and bfloat16, scores with and without the shared
 weight, at 1 to 7 rows (the dense shared route from 4): the half-lane
-layout (KQ_MOE_QF_HALF=1), the pair layout (the default) and the loop kernel
-(KQ_MOE_MIX_FORM=loop) give the same bytes, and the launch log shows
-which layout ran. K 768 keeps the pair layout. The levers are read once
-set, so each arm runs in a child.
+layout (KQ_MOE_QF_HALF=1), the pair layout (KQ_MOE_QF_HALF=0), the
+default (the pair at one row, the half-lane layout from two) and the loop
+kernel (KQ_MOE_MIX_FORM=loop) give the same bytes, and the launch log
+shows which layout ran at each row count. K 768 keeps the pair layout.
+The levers are read once set, so each arm runs in a child.
 """
 
 from __future__ import annotations
@@ -69,9 +70,13 @@ print("RESULT " + json.dumps(out))
 _SP = {"KQ_MOE_SP": "1", "KQ_MOE_MIX_FORM": "sp"}
 _ARMS = {
     "half": {**_SP, "KQ_MOE_QF_HALF": "1"},
-    "pair": _SP,
+    "pair": {**_SP, "KQ_MOE_QF_HALF": "0"},
+    "default": _SP,
     "loop": {"KQ_MOE_MIX_FORM": "loop"},
 }
+
+
+_LAUNCH = r"\[kq qmm\] (kq_q4_k_qf_sx_\w+_gather_qmv_mix\w*) M=(\d+) .* tg=32,(\d+),1"
 
 
 def _child(sx, k, dtype, env):
@@ -84,14 +89,12 @@ def _child(sx, k, dtype, env):
     assert r.returncode == 0, f"--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}"
     line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")]
     assert line, r.stdout + r.stderr
-    # [kq qmm] <name> M=.. N=.. K=.. grid=x,y,z tg=32,<simdgroups>,1 ...
+    # [kq qmm] <name> M=<rows> N=.. K=.. grid=x,y,z tg=32,<simdgroups>,1 ...
     groups = set()
     for ln in r.stderr.splitlines():
-        m = re.match(
-            r"\[kq qmm\] (kq_q4_k_qf_sx_\w+_gather_qmv_mix\w*) .* tg=32,(\d+),1", ln
-        )
+        m = re.match(_LAUNCH, ln)
         if m:
-            groups.add((m[1], int(m[2])))
+            groups.add((m[1], int(m[2]), int(m[3])))
     return json.loads(line[-1][len("RESULT ") :]), groups
 
 
@@ -99,18 +102,25 @@ def _child(sx, k, dtype, env):
 @pytest.mark.parametrize("sx", ["q8_0", "q4_k", "q5_k", "q6_k"])
 @pytest.mark.parametrize("k", [512, 256])
 def test_half_lane_layout_gives_the_pair_layout_s_bytes(k, sx, dtype):
-    """At K 512 and 256 the half-lane slot-parallel down, the pair one and
-    the loop kernel give the same bytes at 1 to 7 rows, with and without the
-    shared slot's score. The half-lane launch has a simdgroup a routed slot
-    and the shared pair (10 simdgroups for 9 slots), or the routed slots
-    alone where the dense route took the shared expert (8 from 4 rows)."""
+    """At K 512 and 256 the half-lane slot-parallel down, the pair one, the
+    default and the loop kernel give the same bytes at 1 to 7 rows, with and
+    without the shared slot's score. The half-lane launch has a simdgroup a
+    routed slot and the shared pair (10 simdgroups for 9 slots), or the
+    routed slots alone where the dense route took the shared expert (8 from
+    4 rows). The default runs the pair at one row."""
     got = {arm: _child(sx, k, dtype, env) for arm, env in _ARMS.items()}
-    assert got["half"][0] == got["pair"][0] == got["loop"][0], (k, sx, dtype)
+    want = got["loop"][0]
+    assert all(got[a][0] == want for a in ("half", "pair", "default")), (k, sx, dtype)
     t = "bfloat16_t" if dtype == "bfloat16" else "float16_t"
     sp = f"kq_q4_k_qf_sx_{sx}_gather_qmv_mix_sp_{t}"
-    assert got["half"][1] == {(sp, 10), (sp, 8)}, sorted(got["half"][1])
-    assert got["pair"][1] == {(sp, 18), (sp, 16)}, sorted(got["pair"][1])
-    assert all("_mix_sp_" not in n for n, _ in got["loop"][1]), sorted(got["loop"][1])
+    rows = (1, 2, 3, 4, 7)
+    half = {(sp, m, 10 if m < 4 else 8) for m in rows}
+    pair = {(sp, m, 18 if m < 4 else 16) for m in rows}
+    assert got["half"][1] == half, sorted(got["half"][1])
+    assert got["pair"][1] == pair, sorted(got["pair"][1])
+    default = {g for g in half if g[1] > 1} | {(sp, 1, 18)}
+    assert got["default"][1] == default, sorted(got["default"][1])
+    assert all("_mix_sp_" not in g[0] for g in got["loop"][1]), sorted(got["loop"][1])
 
 
 def test_rows_of_three_superblocks_keep_the_pair_layout():
@@ -120,4 +130,4 @@ def test_rows_of_three_superblocks_keep_the_pair_layout():
     loop, _ = _child("q8_0", 768, "bfloat16", _ARMS["loop"])
     assert half == loop
     sp = "kq_q4_k_qf_sx_q8_0_gather_qmv_mix_sp_bfloat16_t"
-    assert groups == {(sp, 18), (sp, 16)}, sorted(groups)
+    assert {(n, g) for n, _, g in groups} == {(sp, 18), (sp, 16)}, sorted(groups)

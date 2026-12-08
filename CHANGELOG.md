@@ -6,9 +6,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Added
-- `KQ_MOE_QF_HALF=1` runs the one-row q4_k MoE down of K 512 or less with a shared expert on half
-  the simdgroups, same output. Off by default: served decode was flat on Qwen4-35B-A3B Q4_K_S.
+### Changed
+- The q4_k MoE down of K 512 or less with a shared expert runs faster at 2 to 7 rows, same
+  output: DFlash2 on Qwen4-35B-A3B Q4_K_S decodes 1.4 to 2.0% faster (M5 Ultra).
 
 ## [0.5.20]
 
