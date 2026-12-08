@@ -68,13 +68,20 @@ METAL_FUNC void kq_q4_k_dequantize_impl(
 // kVM of 2 to 4 (kRows only) dots the activation rows kq_x1 to kq_x3
 // against the same weights, decoding each weight once; each row's sums are
 // the one-row form's.
+// kHalf (kRows, kVM 1, rows of at most two superblocks, where lanes 16 to
+// 31 take no superblock): one simdgroup takes the tile's two simdgroups'
+// rows, lanes 0 to 15 the first's and lanes 16 to 31 the second's on the
+// lane map of lane % 16, and writes 2 * results_per_simdgroup sums. The
+// upper rows' partials move to lanes 0 to 15 before their simd_sum, so
+// every row's simd_sum sees the vector of the one-row form: the same sums.
 template <
     typename T,
     int group_size,
     int bits,
     int results_per_simdgroup = 2,
     bool kRows = false,
-    int kVM = 1>
+    int kVM = 1,
+    bool kHalf = false>
 METAL_FUNC void kq_q4_k_qmv_fast_impl(
     const device uint8_t* w,
     const device T* x,
@@ -93,6 +100,7 @@ METAL_FUNC void kq_q4_k_qmv_fast_impl(
   static_assert(bits == 4, "Q4_K kernel requires bits=4");
   static_assert(
       kVM == 1 || (kVM >= 2 && kVM <= 4 && kRows), "more rows need kRows");
+  static_assert(!kHalf || (kRows && kVM == 1), "kHalf returns one row's sums");
 
   constexpr int num_simdgroups = 2;
   constexpr int sb_stride = 4;
@@ -112,14 +120,15 @@ METAL_FUNC void kq_q4_k_qmv_fast_impl(
     }
   }
 
-  const int ix = simd_lid / 8;
-  const int it = simd_lid % 8;
+  const uint lane = kHalf ? simd_lid % 16 : simd_lid;
+  const int ix = lane / 8;
+  const int it = lane % 8;
   const int iq = it / 4;
   const int ir = it % 4;
 
   const int row_bytes = in_vec_size * KQ_Q4_K_BLOCK_BYTES / KQ_Q4_K_SUPERBLOCK;
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
-      simd_gid * results_per_simdgroup;
+      (kHalf ? simd_lid / 16 : simd_gid) * results_per_simdgroup;
 
   const int nb = in_vec_size / KQ_Q4_K_SUPERBLOCK;
 
@@ -221,6 +230,15 @@ METAL_FUNC void kq_q4_k_qmv_fast_impl(
     }
   }
 
+  if constexpr (kHalf) {
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      const U up = simd_shuffle_down(result[0][row], ushort(16));
+      kq_rows[row] = simd_sum(simd_lid < 16 ? result[0][row] : U(0));
+      kq_rows[results_per_simdgroup + row] =
+          simd_sum(simd_lid < 16 ? up : U(0));
+    }
+    return;
+  }
   for (int row = 0; row < results_per_simdgroup; row++) {
 #pragma unroll
     for (int v = 0; v < kVM; v++) {

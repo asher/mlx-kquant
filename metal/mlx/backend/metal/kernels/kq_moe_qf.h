@@ -12,7 +12,8 @@
 // Launch: threadgroups of (32, 2, 1), each computing 2 * rps output rows,
 // grid (N / (2 * rps), slots, T). The slot-parallel mixes take (32, 2 * S, 1)
 // with one simdgroup pair per slot, (32, 2 * (S - 1), 1) when the shared slot
-// came from the dense route. The host keeps N % (2 * rps) == 0 and K
+// came from the dense route; the q4_k mix at K <= 512 gives each routed slot
+// one simdgroup (KqQfHalf). The host keeps N % (2 * rps) == 0 and K
 // a whole number of blocks (of 256 for a q8_0 shared expert). Compiled in
 // kq_moe_qf.metal and, with output scales, kq_moe_qf_os.metal, after
 // kq_moe_glu_kq.h for its epilogue and output-scale hooks.
@@ -109,6 +110,32 @@ KQ_QF_CORE_PAIR(KqQfIq4_xs, kq_iq4_xs_qmv_impl, KQ_IQ4_XS_SUPERBLOCK, 4, 2, KQ_I
 KQ_QF_CORE_PAIR(KqQfMxfp4, kq_mxfp4_qmv_impl, KQ_MXFP4_GROUP, 4, 4, KQ_MXFP4_BLOCK_BYTES)
 KQ_QF_CORE_PAIR(KqQfQ2_0, kq_q2_0_qmv_impl, KQ_Q2_0_SUPERBLOCK, 2, 2, KQ_Q2_0_BLOCK_BYTES)
 // clang-format on
+
+// A core's half-lane form, for rows of at most two superblocks, where
+// lanes 16 to 31 of its loop take no superblock: rows<T, R>(w, x, ...)
+// writes the sums of rows [2 R tile, + 2 R) to res from one simdgroup, each
+// row the bits of rows<T, R>. The host takes it (kq_qf_half16) where on.
+template <typename C>
+struct KqQfHalf {
+  MLX_MTL_CONST bool on = false;
+};
+
+template <>
+struct KqQfHalf<KqQfQ4_K> {
+  MLX_MTL_CONST bool on = true;
+  template <typename T, int R>
+  static METAL_FUNC void rows(
+      const device uint8_t* w,
+      const device T* x,
+      const constant int& K,
+      const constant int& N,
+      uint tile,
+      uint lid,
+      thread float* res) {
+    kq_q4_k_qmv_fast_impl<T, KQ_Q4_K_SUPERBLOCK, 4, R, true, 1, true>(
+        w, x, nullptr, K, N, uint3(0, tile, 0), 0, lid, res);
+  }
+};
 
 // q8_0 and nvfp4 take one more argument ahead of the capture; nvfp4 pairs.
 struct KqQfQ8_0 {
@@ -674,7 +701,11 @@ template <typename T, typename C, typename SCd>
 
 // Slot-parallel kq_qf_gather_qmv_mix: pair p < S - 1 computes routed slot
 // p, pair S - 1 the shared slot. Group (32, 2 S, 1), or (32, 2 (S - 1), 1)
-// with kq_shexp_pre; the host keeps the pairs <= KQ_MOE_SP_MAX_S.
+// with kq_shexp_pre; the host keeps the pairs <= KQ_MOE_SP_MAX_S. With
+// half16 (a core with KqQfHalf, rows of at most two superblocks) simdgroup
+// p < S - 1 computes routed slot p in the half-lane form and the shared
+// pair follows: group (32, S + 1, 1), or (32, S - 1, 1) with kq_shexp_pre.
+// Every row has the same bits in both layouts.
 template <typename T, typename C, typename SCd>
 [[kernel]] void KQ_MOE_KERNEL(kq_qf_gather_qmv_mix_sp)(
     const device uint8_t* w [[buffer(0)]],
@@ -687,16 +718,42 @@ template <typename T, typename C, typename SCd>
     const constant int& N [[buffer(7)]],
     const constant int& S [[buffer(8)]],
     const constant int& SC [[buffer(9)]],
+    const constant int& half16 [[buffer(10)]],
     KQ_SHEXP_PRE_ARG,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_MIX) {
   constexpr int RPS = C::rps;
-  const int pair = int(simd_gid >> 1);
-  const uint half_ = simd_gid & 1;
   const int n_route = S - 1;
+  int pair = int(simd_gid >> 1);
+  uint half_ = simd_gid & 1;
+  bool packed = false;
   threadgroup float parts[KQ_MOE_SP_MAX_S][2 * RPS];
-  {
+  if constexpr (KqQfHalf<C>::on) {
+    if (half16 != 0) {
+      packed = true;
+      pair = min(int(simd_gid), n_route);
+      half_ = simd_gid - uint(pair);
+      if (pair < n_route) {
+        float r[2 * RPS];
+        const uint expert = indices[tid.z * n_route + pair];
+        KqQfHalf<C>::template rows<T, RPS>(
+            w + (int64_t)expert * N * C::row_bytes(K),
+            h + ((int64_t)tid.z * S + pair) * K,
+            K,
+            N,
+            tid.x,
+            simd_lid,
+            r);
+        if (simd_lid == 0) {
+          for (int i = 0; i < 2 * RPS; i++) {
+            parts[pair][i] = r[i];
+          }
+        }
+      }
+    }
+  }
+  if (!packed || pair == n_route) {
     float r[RPS] = {0};
     const device T* xs = h + ((int64_t)tid.z * S + pair) * K;
     if (pair < n_route) {
@@ -720,8 +777,11 @@ template <typename T, typename C, typename SCd>
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (pair == 0 && simd_lid < uint(RPS)) {
-    const int lr = half_ * RPS + simd_lid;
+  // The mix: simdgroups 0 and 1, lanes under RPS, or simdgroup 0, lanes
+  // under 2 RPS, in the half-lane layout.
+  if (packed ? simd_gid == 0 && simd_lid < uint(2 * RPS)
+             : pair == 0 && simd_lid < uint(RPS)) {
+    const int lr = packed ? int(simd_lid) : half_ * RPS + simd_lid;
     const int row = tid.x * 2 * RPS + lr;
     float acc = 0.0f;
     for (int s = 0; s < n_route; s++) {

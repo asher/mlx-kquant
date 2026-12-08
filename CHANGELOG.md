@@ -6,6 +6,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- The one-row score-mixed MoE down on q4_k experts of K 512 or less with a shared expert runs
+  faster, same output: a Qwen4-35B-A3B Q4_K_S decode step 0.115 ms less GPU time (M5 Ultra).
+
 ## [0.5.20]
 
 ### Added
