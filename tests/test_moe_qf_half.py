@@ -131,3 +131,20 @@ def test_rows_of_three_superblocks_keep_the_pair_layout():
     assert half == loop
     sp = "kq_q4_k_qf_sx_q8_0_gather_qmv_mix_sp_bfloat16_t"
     assert {(n, g) for n, _, g in groups} == {(sp, 18), (sp, 16)}, sorted(groups)
+
+
+def test_a_thread_cap_the_half_lane_layout_fits_keeps_it():
+    """Eight routed slots and the shared pair are 10 simdgroups in the
+    half-lane layout and 18 in the pair layout. Under a cap of 320 threads
+    the half-lane layout still runs, the pair layout gives way to the loop
+    kernel, and the bytes are the same."""
+    cap = {"KQ_MOE_SP_THREAD_CAP": "320"}
+    half, hg = _child("q8_0", 512, "bfloat16", {**_ARMS["half"], **cap})
+    pair, pg = _child("q8_0", 512, "bfloat16", {**_ARMS["pair"], **cap})
+    assert half == pair
+    assert {(m, g) for n, m, g in hg if "_sp_" in n and m in (1, 2, 3)} == {
+        (1, 10),
+        (2, 10),
+        (3, 10),
+    }, hg
+    assert not [n for n, m, g in pg if "_sp_" in n and m in (1, 2, 3)], pg

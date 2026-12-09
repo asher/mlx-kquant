@@ -2122,7 +2122,10 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     };
     std::string kname = qf_name(sp);
     auto kernel = kq_get_kernel_os(d, kname, out_scale_bits_, nullptr);
-    if (sp && 64 * pairs > kq_moe_sp_cap(kernel)) {
+    // The half-lane layout: a simdgroup a routed slot, then the shared pair.
+    const int half16 = sp && kq_qf_half16(kquant_type_, K, T);
+    const int sgs = half16 ? (S - 1) + 2 * (pairs - (S - 1)) : 2 * pairs;
+    if (sp && 32 * sgs > kq_moe_sp_cap(kernel)) {
       sp = false;
       kname = qf_name(sp);
       kernel = kq_get_kernel_os(d, kname, out_scale_bits_, nullptr);
@@ -2141,11 +2144,8 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     ce.set_bytes(S, 8);
     const int SC = scores.shape(1);
     ce.set_bytes(SC, 9);
-    // The half-lane layout: a simdgroup a routed slot, then the shared pair.
-    const int half16 = sp && kq_qf_half16(kquant_type_, K, T);
     ce.set_bytes(half16, 10);
     kq_moe_bind_scales(ce, inputs, out_scale_bits_, false);
-    const int sgs = half16 ? (S - 1) + 2 * (pairs - (S - 1)) : 2 * pairs;
     MTL::Size group_dims(32, sp ? sgs : 2, 1);
     MTL::Size grid_dims(N / (2 * rps), 1, T);
     kq_log_dispatch(kname, x, out, grid_dims, group_dims);
