@@ -6,9 +6,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `kv_append_batch` appends a batch of new K/V rows into per-row cache buffers in one dispatch.
+- `qsa_batch_dense_attend` runs dense attention over per-row segmented base+tail caches in one
+  dispatch (decode and causal or non-causal multi-query verify).
+
 ### Changed
-- The q4_k MoE down of K 512 or less with a shared expert runs faster at 2 to 7 rows, same
-  output: DFlash2 on Qwen4-35B-A3B Q4_K_S decodes 1.4 to 2.0% faster (M5 Ultra).
+- The q4_k and q5_k MoE downs of K 512 or less with a shared expert run faster at 2 to 7 rows,
+  same output.
+- On GPUs with more than 40 cores, 8 to 16 row score-mixed MoE down projections default to the
+  grouped path instead of the tiled path, and score-mixed shared experts below 7 rows stay fused
+  with the routed experts.
+- Direct Metal fused-graph replay now covers `gather_qmv_kq`.
 
 ## [0.5.20]
 

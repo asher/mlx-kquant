@@ -794,7 +794,8 @@ Class direct_proxy_class() {
 //   - mlx_kquant: KQuantMatmul and KQuantMatmulMulti (route by codec, shape,
 //     levers, and the 16-byte alignment of x and w, which the per call
 //     input check holds fixed), KQuantHcLowrankMix, KQuantSkinnyMV,
-//     KQuantMoERouterTopK, KQuantMoEGLUShexpKQ, KQuantGatherQMVMixKQ (shape,
+//     KQuantMoERouterTopK, KQuantMoEGLUShexpKQ, KQuantGatherQMVKQ,
+//     KQuantGatherQMVMixKQ (shape,
 //     codec and levers; the expert ids stay on the GPU), KQuantGatherQMM
 //     (route by codec, shape, sort flags and levers, x copied to a 16-byte
 //     boundary by its layout; the row and expert ids stay on the GPU),
@@ -851,6 +852,7 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantMoERouterTopK",
       "KQuantMoEGLUKQ",
       "KQuantMoEGLUShexpKQ",
+      "KQuantGatherQMVKQ",
       "KQuantGatherQMVMixKQ",
       "KQuantGatherQMVMixNSKQ",
       "KQuantGatherQMM",
