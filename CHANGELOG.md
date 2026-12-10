@@ -34,6 +34,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   0.32.3; mlx 0.32.5 left them out of its residency sets and wired none of them.
 - A direct replay or bound call whose pool buffers mlx refuses at its memory limit gives back the
   ones it made first; they stayed held for the life of the pool.
+- Dropping a direct record can no longer abort the process when memory is short: giving back its
+  pool buffers allocates nothing.
 
 ## [0.5.20]
 
