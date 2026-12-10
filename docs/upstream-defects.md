@@ -150,33 +150,6 @@ print((out[:, 0] != want).sum())  # 0
   `test_lora_unfused_bands_build_slice_updates_and_no_concatenate`, in the default suite, checks
   that a composed call with bands builds slice updates and no `mx.concatenate`.
 
-## Matmul and convolution pass parameter structs with unset padding bytes on the GPU
-
-- Dependency: mlx 0.32.3, GPU streams. Measured on Matmul; the convolution struct layout is read
-  from the headers the wheel ships.
-- Affected: the setBytes calls of a steel GEMM, which Matmul runs at more than one row and more
-  than one column, and Convolution runs for its explicit GEMM path: `steel::GEMMParams` at index 4
-  is 68 bytes of fields in 72. Convolution also passes `MLXConvParams` at index 2 or 3, with 4
-  unset bytes before its 64-bit strides at 2 spatial dims and 3 after `flip` at 1, 2 and 3.
-- What goes wrong: mlx builds the structs by aggregate initialization on the stack, which leaves
-  the padding as the stack held it, so two evals of one shape hand Metal different bytes. No kernel
-  reads them and every result is right. A tool that compares the calls of two evals sees a
-  difference: before the guard, `fuse_graph(direct=True)` could refuse a record holding such a
-  matmul ("two recordings differ in their Metal calls").
-- Not affected: results; Matmul at one row or one column (a GEMV with scalar parameters); the
-  split-K GEMM, whose `GEMMSpiltKParams` has no padding.
-
-Repro: the test below records a graph whose Matmul is [8, 512] by [512, 512] bfloat16 once per
-input and lists each record's calls with `fused_direct_calls`. Without the guard the last 4 bytes
-of the Matmul's setBytes at index 4 read 00000000 in the first record and 02000000 in another on
-an M5 Ultra, in each of 8 runs, with every field equal.
-
-- Guard: `direct_zero_padding` in `src/kquant_fused_graph.cpp`. A recording zeroes those bytes,
-  found from the structs' field offsets in the mlx headers, in the calls of Matmul and Convolution
-  whose index and size match a struct.
-- Test: `test_direct_call_list_of_the_listed_mlx_types` in `tests/test_fused_graph.py` at 8 rows
-  compares the call lists of records made on four inputs, a Matmul among them.
-
 ## A reduction on the CPU misreads past INT32_MAX element offsets
 
 - Dependency: mlx 0.32.3, CPU streams, measured. The GPU stream is right. Fixed in mlx 0.32.5,
@@ -224,8 +197,8 @@ died of SIGBUS.
 
 ## mlx binds its GEMM and convolution parameters with padding unset
 
-- Dependency: mlx 0.32.5, GPU streams, measured. The structs and their initializers are the same
-  in 0.32.3, not measured there.
+- Dependency: mlx 0.32.3 and 0.32.5, GPU streams, measured on the matmul in both. The convolution
+  layouts are read from the headers each wheel ships.
 - Affected: a matmul that mlx runs on its steel GEMM kernels, alone or behind a convolution,
   which take `steel::GEMMParams` at buffer 4; a convolution, whose kernels take
   `MLXConvParams<1>`, `<2>` or `<3>` at buffer 2 (explicit GEMM, Winograd) or 3 (implicit GEMM,
@@ -244,20 +217,24 @@ died of SIGBUS.
   `ImplicitGemmConv3DParams`, `Conv2DGeneralJumpParams`, `Conv2DGeneralBaseInfo`), which have no
   padding; `steel::AttnParams` and `AttnMaskParams` of attention, which have none either.
 
-Smallest repro: none from Python, as mlx gives no view of the bytes it binds. On a build without
-the guard, `test_direct_call_list_of_the_listed_mlx_types[8]` in `tests/test_fused_graph.py`
-failed in 3 of 21 runs, at the last 4 bytes of a `Matmul bytes 4` line: 0 in one record, 10 in
-another. `test_direct_records_of_a_matmul_carry_the_same_bytes` failed in 20 of 20, with the
-padding at 1 or 9. On a build that zeroed only the GEMM padding,
-`test_direct_records_of_a_conv_carry_the_same_bytes[conv2d]` failed in 2 of 2 runs, with
-`01000000` at bytes 68 to 71 of a `Convolution bytes 3` line.
+Smallest repro: none from Python, as mlx gives no view of the bytes it binds. On a build without the
+guard on mlx 0.32.3, a record of an [8, 512] by [512, 512] bfloat16 matmul made once per input read
+00000000 in the last 4 bytes of its `Matmul bytes 4` line in one record and 02000000 in another, in
+each of 8 runs on an M5 Ultra, with every field equal. On mlx 0.32.5,
+`test_direct_call_list_of_the_listed_mlx_types[8]` in `tests/test_fused_graph.py` failed in 3 of 21
+runs, at the last 4 bytes of a `Matmul bytes 4` line: 0 in one record, 10 in another.
+`test_direct_records_of_a_matmul_carry_the_same_bytes` failed in 20 of 20, with the padding at 1 or
+9. On a build that zeroed only the GEMM padding,
+`test_direct_records_of_a_conv_carry_the_same_bytes[conv2d]` failed in 2 of 2 runs, with `01000000`
+at bytes 68 to 71 of a `Convolution bytes 3` line.
 
 - Guard: `direct_clear_padding` in `src/kquant_fused_graph.cpp`. A recording zeroes the padding
   of a `setBytes` at buffer 4 of a `Matmul` or `Convolution` whose length is that of
   `steel::GEMMParams`, and at buffer 2 or 3 of a `Convolution` whose length is that of an
   `MLXConvParams`. The offsets come from the structs in mlx's headers, with `static_assert`s on
-  each, so a build against headers that move them fails. At the pinned mlx those primitives bind
-  no other bytes of those lengths there.
+  each, so a build against headers that move them fails, and on the mlx version, since a field
+  moved into the padding keeps every size and offset. At the pinned mlx those primitives bind no
+  other bytes of those lengths there.
 - Test: `test_direct_records_of_a_matmul_carry_the_same_bytes` and
   `test_direct_records_of_a_conv_carry_the_same_bytes` in `tests/test_fused_graph.py`, which hold
   the records of one key, made between other evals for the conv, to one call list and the
