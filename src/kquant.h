@@ -4652,6 +4652,10 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& tape);
 // buffers for, and of those the ones not yet dropped. A dropped program
 // leaves the pool as it goes, so the two are equal.
 std::pair<int, int> direct_pool_programs(int stream_index);
+// Test hook (bindings: _direct_assign_fault): of the buffers the calling
+// thread's direct_assign calls make from now, the n-th (from 0) throws, as
+// mlx's malloc does at its resource limit; -1 for none. Once.
+void direct_assign_fault(int n);
 // The Metal calls a direct tape replays, one line a call as its primitives
 // made them, buffers by role, then one line a buffer and one an output.
 // Empty until the tape has a program. Two tapes of one key give the same

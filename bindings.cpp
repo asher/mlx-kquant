@@ -4182,6 +4182,13 @@ NB_MODULE(_ext, m) {
       "those the ones not yet dropped. A dropped program leaves the pool "
       "as it goes, so the two are equal.");
   m.def(
+      "_direct_assign_fault",
+      &mlx_kquant::direct_assign_fault,
+      "n"_a,
+      "Test hook: of the buffers this thread's direct replays and bound "
+      "calls make for their pools from now, the n-th (from 0) raises; -1 "
+      "for none. Once.");
+  m.def(
       "bound_session_close",
       [](int session) {
         auto& st = kq_session_table();

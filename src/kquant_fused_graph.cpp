@@ -505,23 +505,27 @@ struct DirectState {
 // Bytes of every pool of the process.
 std::atomic<size_t> g_direct_pool_bytes{0};
 
+// What a program is assigned in a pool.
+struct DirectPoolEntry {
+  // The buffer of each ref that is the same on every call (direct_assign).
+  std::vector<const MTL::Buffer*> base;
+  // Its arrival counters, its own: zeroed when made, and the kernels leave
+  // them zero.
+  std::vector<std::pair<size_t, mx::allocator::Data>> counters;
+};
+
 // Buffers between nodes, shared by the programs of one thread and stream,
-// or held by one binding or session. mtx guards bufs, assigned, counters
-// and bytes: a program can go on the thread of a completion handler.
+// or held by one binding or session. mtx guards bufs, assigned and bytes:
+// a program can go on the thread of a completion handler.
 struct DirectPool {
   std::mutex mtx;
   std::vector<std::pair<size_t, mx::allocator::Data>> bufs;
-  std::unordered_map<uint64_t, std::vector<const MTL::Buffer*>> assigned;
-  // The arrival counters of each program, its own: zeroed when made, and
-  // the kernels leave them zero.
-  std::unordered_map<
-      uint64_t,
-      std::vector<std::pair<size_t, mx::allocator::Data>>>
-      counters;
+  // By program id.
+  std::unordered_map<uint64_t, DirectPoolEntry> assigned;
   size_t bytes{0};
   ~DirectPool() {
     bufs.clear();
-    counters.clear();
+    assigned.clear();
     g_direct_pool_bytes -= bytes;
   }
 };
@@ -540,20 +544,19 @@ const void* direct_pool_rep(DirectPool& pool) {
 // between encoders (direct_replay), so it stays while any program does.
 void direct_pool_leave(DirectPool& pool, uint64_t id) {
   std::lock_guard<std::mutex> lk(pool.mtx);
-  if (pool.assigned.erase(id) == 0) {
+  auto it = pool.assigned.find(id);
+  if (it == pool.assigned.end()) {
     return;
   }
-  // A Data frees its buffer when it goes.
-  if (auto it = pool.counters.find(id); it != pool.counters.end()) {
-    for (auto& [have, b] : it->second) {
-      pool.bytes -= have;
-      g_direct_pool_bytes -= have;
-    }
-    pool.counters.erase(it);
+  for (auto& c : it->second.counters) {
+    pool.bytes -= c.first;
+    g_direct_pool_bytes -= c.first;
   }
+  // A Data frees its buffer when it goes: the entry's counters go with it.
+  pool.assigned.erase(it);
   std::unordered_set<const MTL::Buffer*> live;
   for (auto& a : pool.assigned) {
-    live.insert(a.second.begin(), a.second.end());
+    live.insert(a.second.base.begin(), a.second.base.end());
   }
   std::vector<std::pair<size_t, mx::allocator::Data>> keep;
   keep.reserve(pool.bufs.size());
@@ -587,47 +590,55 @@ std::shared_ptr<DirectPool>& direct_pool(int stream_index) {
   return p;
 }
 
+// Test hook (direct_assign_fault): the buffer direct_assign makes on this
+// thread that throws, counted from 0; -1 for none.
+thread_local int t_assign_fault = -1;
+
+mx::allocator::Data direct_assign_malloc(size_t len) {
+  if (t_assign_fault >= 0 && t_assign_fault-- == 0) {
+    throw std::runtime_error(
+        "[mlx_kquant] test fault: a direct_assign buffer was refused.");
+  }
+  return mx::allocator::malloc(len);
+}
+
 // The buffer of every ref of `prog` that is the same on every call: held
 // constants are filled in by the caller, kept buffers and pool buffers here.
 // A program assigned in a shared pool (shared set) leaves it when it goes.
 // The entry returned stays in place while the program lives: the pool
-// erases only the entries of programs that went.
+// erases only the entries of programs that went. A buffer that cannot be
+// made (mlx's malloc throws at its resource limit) leaves the pool and the
+// program as they were: the entry and its new buffers are made aside, and
+// put in place only once all of them are.
 const std::vector<const MTL::Buffer*>& direct_assign(
     DirectPool& pool,
     const DirectProgram& prog,
     const FusedTape& t,
     const std::shared_ptr<DirectPool>* shared = nullptr) {
   std::lock_guard<std::mutex> lk(pool.mtx);
-  auto it = pool.assigned.find(prog.id);
-  if (it != pool.assigned.end()) {
-    return it->second;
+  if (auto it = pool.assigned.find(prog.id); it != pool.assigned.end()) {
+    return it->second.base;
   }
-  if (shared != nullptr) {
-    std::lock_guard<std::mutex> plk(prog.pools_mtx);
-    prog.pools.emplace_back(*shared);
-  }
-  std::vector<const MTL::Buffer*> base(prog.refs.size(), nullptr);
+  DirectPoolEntry e;
+  e.base.assign(prog.refs.size(), nullptr);
   std::vector<int> need;
   for (size_t r = 0; r < prog.refs.size(); ++r) {
     auto& ref = prog.refs[r];
     if (ref.cls == R_CONST) {
-      base[r] = static_cast<const MTL::Buffer*>(
+      e.base[r] = static_cast<const MTL::Buffer*>(
           t.constants[ref.index].buffer().ptr());
     } else if (ref.cls == R_KEPT) {
-      base[r] =
+      e.base[r] =
           static_cast<const MTL::Buffer*>(prog.kept[ref.index].buffer().ptr());
     } else if (ref.cls == R_SCRATCH) {
       need.push_back(int(r));
     } else if (ref.cls == R_COUNTER) {
       // Made here, so in no command buffer yet: zeroed on the host.
-      auto b = mx::allocator::malloc(ref.len);
+      auto b = direct_assign_malloc(ref.len);
       auto* mb = static_cast<MTL::Buffer*>(b.buffer().ptr());
       std::memset(mb->contents(), 0, ref.len);
-      const size_t have = mb->length();
-      pool.counters[prog.id].emplace_back(have, std::move(b));
-      pool.bytes += have;
-      g_direct_pool_bytes += have;
-      base[r] = mb;
+      e.counters.emplace_back(mb->length(), std::move(b));
+      e.base[r] = mb;
     }
   }
   // Largest first, each on the smallest free pool buffer that holds it and
@@ -635,32 +646,54 @@ const std::vector<const MTL::Buffer*>& direct_assign(
   std::sort(need.begin(), need.end(), [&](int a, int b) {
     return prog.refs[a].len > prog.refs[b].len;
   });
-  std::vector<uint8_t> used(pool.bufs.size(), 0);
+  const size_t n_bufs = pool.bufs.size();
+  std::vector<uint8_t> used(n_bufs, 0);
+  std::vector<std::pair<size_t, mx::allocator::Data>> made;
   for (int r : need) {
     const size_t len = prog.refs[r].len;
     int best = -1;
-    for (size_t i = 0; i < used.size(); ++i) {
+    for (size_t i = 0; i < n_bufs; ++i) {
       const size_t have = pool.bufs[i].first;
       if (!used[i] && have >= len && have < 2 * len + 4096 &&
           (best < 0 || have < pool.bufs[best].first)) {
         best = int(i);
       }
     }
-    if (best < 0) {
-      auto b = mx::allocator::malloc(len);
-      const size_t have =
-          static_cast<const MTL::Buffer*>(b.buffer().ptr())->length();
-      pool.bufs.emplace_back(have, std::move(b));
-      pool.bytes += have;
-      g_direct_pool_bytes += have;
-      used.push_back(0);
-      best = int(pool.bufs.size()) - 1;
+    if (best >= 0) {
+      used[best] = 1;
+      e.base[r] = static_cast<const MTL::Buffer*>(
+          pool.bufs[best].second.buffer().ptr());
+      continue;
     }
-    used[best] = 1;
-    base[r] =
-        static_cast<const MTL::Buffer*>(pool.bufs[best].second.buffer().ptr());
+    auto b = direct_assign_malloc(len);
+    auto* mb = static_cast<const MTL::Buffer*>(b.buffer().ptr());
+    e.base[r] = mb;
+    made.emplace_back(mb->length(), std::move(b));
   }
-  return pool.assigned.emplace(prog.id, std::move(base)).first->second;
+  // Room first, then the entry: nothing after it throws.
+  const size_t want = n_bufs + made.size();
+  if (want > pool.bufs.capacity()) {
+    pool.bufs.reserve(std::max(want, 2 * pool.bufs.capacity()));
+  }
+  std::unique_lock<std::mutex> plk;
+  if (shared != nullptr) {
+    plk = std::unique_lock<std::mutex>(prog.pools_mtx);
+    prog.pools.reserve(prog.pools.size() + 1);
+  }
+  auto& placed = pool.assigned.emplace(prog.id, std::move(e)).first->second;
+  for (auto& b : made) {
+    pool.bytes += b.first;
+    g_direct_pool_bytes += b.first;
+    pool.bufs.push_back(std::move(b));
+  }
+  for (auto& c : placed.counters) {
+    pool.bytes += c.first;
+    g_direct_pool_bytes += c.first;
+  }
+  if (shared != nullptr) {
+    prog.pools.emplace_back(*shared);
+  }
+  return placed.base;
 }
 
 // The proxy. One recording at a time per thread.
@@ -2479,6 +2512,14 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   }
 #endif
   return info;
+}
+
+void direct_assign_fault(int n) {
+#ifdef _METAL_
+  t_assign_fault = n;
+#else
+  (void)n;
+#endif
 }
 
 std::pair<int, int> direct_pool_programs(int stream_index) {

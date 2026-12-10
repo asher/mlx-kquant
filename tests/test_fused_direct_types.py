@@ -12,6 +12,8 @@ scores, slot tables, key ends); weights, stores and tables are held.
 
 from __future__ import annotations
 
+import time
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -873,6 +875,74 @@ def test_quantized_matmul_rms_norm_binds(case, M, lever_cache):
         for b, _ in binds:
             kq.fused_unbind(b)
         kq.fuse_release(handle)
+
+
+def _norm_then_matmul():
+    """The one-row normed q8_0 matmul, then a q8_0 matmul of its output: a
+    record with an arrival counter and a buffer between its kernels."""
+    build_norm, inputs_of, _, _ = _norm_case("single", 1)
+    wc = _wire((256, 1024), "q8_0", 73)
+
+    def build(x):
+        n = build_norm(x)[0]
+        return [kq.quantized_matmul(n, wc, NORM_NO_SCALES, "q8_0", transpose=True)]
+
+    return build, inputs_of
+
+
+def _bound_run(ses, handle, x):
+    out = kq.bound_call(ses, handle, x)
+    assert isinstance(out, list), out
+    assert kq.bound_commit(ses)
+    kq.bound_wait(ses)
+    return out
+
+
+def test_a_refused_pool_buffer_leaves_the_pool_as_it_was(lever_cache):
+    # mlx's malloc throws at its resource limit. A bound call whose pool
+    # buffers cannot all be made keeps none of them, the counter made before
+    # the refused buffer included, so a call after it, or a drop of the
+    # record, leaves the pool as a clean run does. The refusal is the test
+    # hook's.
+    from mlx_kquant._ext import _direct_assign_fault
+
+    build, inputs_of = _norm_then_matmul()
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    ses = kq.bound_session()
+    clean = kq.bound_session()
+    try:
+        _learn_norm(handle, inputs_of)
+        calls = kq.fused_direct_calls(handle)
+        assert any(c.endswith(" counter") for c in calls), calls
+        assert any(c.endswith(" between") for c in calls), calls
+        # The counter is made first, then the buffer between the kernels.
+        for refused in (1, 0):
+            _direct_assign_fault(refused)
+            try:
+                with pytest.raises(RuntimeError, match="test fault"):
+                    kq.bound_call(ses, handle, inputs_of(50))
+            finally:
+                _direct_assign_fault(-1)
+            assert kq.bound_session_info(ses)["pool_bytes"] == 0, refused
+        x = inputs_of(51)
+        got = _bound_run(ses, handle, x)
+        assert _same(got[0], build(*x)[0])
+        _bound_run(clean, handle, inputs_of(52))
+        held = kq.bound_session_info(clean)["pool_bytes"]
+        assert held > 0
+        assert kq.bound_session_info(ses)["pool_bytes"] == held
+        kq.fuse_release(handle)
+        handle = None
+        end = time.monotonic() + 10
+        while kq.bound_session_info(ses)["pool_bytes"] != 0 and time.monotonic() < end:
+            time.sleep(0.005)
+        assert kq.bound_session_info(ses)["pool_bytes"] == 0
+    finally:
+        kq.bound_session_close(ses)
+        kq.bound_session_close(clean)
+        if handle is not None:
+            kq.fuse_release(handle)
 
 
 def test_a_failed_commit_refuses_its_bindings(lever_cache):
