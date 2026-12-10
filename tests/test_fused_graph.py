@@ -2587,6 +2587,7 @@ def test_a_bound_buffer_open_at_a_failure_is_still_committed(lever_cache):
 _NOT_REVIEWED = "not reviewed for direct replay"
 DIRECT_EXCLUDED = {
     "KQuantCbCommitMark": "a commit boundary of the command buffer",
+    "KQuantCbProbe": "logs the evaluating thread's commits on the host at its eval",
     "KQuantEventSignal": "ends the encoder and encodes an event signal",
     "KQuantEventWait": "ends the encoder and encodes an event wait",
     "KQuantFileRows": "reads file rows on the host",
