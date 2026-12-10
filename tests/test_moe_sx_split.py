@@ -305,14 +305,16 @@ def test_sx_split_forms_bit_identical(runs):
 def test_sx_split_slot_parallel_launch(runs):
     """The slot-parallel launch holds one simdgroup pair per routed slot and
     per piece of each shared slot, at the bound past it, and one piece for
-    a shared expert in the routed codec. Every count whose pairs fit the
-    pipeline's thread limit runs the slot-parallel kernel, so a clamped
-    count shows its bound, and a count past the limit runs the loop kernel.
-    The limit is the one the log gives for the kernel the one-piece call
-    launched; when that call ran the loop kernel, no count fits."""
+    a shared expert in the routed codec. From two rows the q4_k qf mix at
+    K 512 gives a routed slot one simdgroup (the half-lane layout,
+    test_moe_qf_half). Every count whose pairs fit the pipeline's thread
+    limit runs the slot-parallel kernel, so a clamped count shows its
+    bound, and a count past the limit runs the loop kernel. The limit is
+    the one the log gives for the kernel the one-piece call launched; when
+    that call ran the loop kernel, no count fits."""
     _, log = runs
     tg, caps = _launches(log)
-    for name, _cd, _sd, k, _n, forced, bound in CASES:
+    for name, cd, _sd, k, n, forced, bound in CASES:
         for t in ROWS:
             first = tg.get(f"{name}/sp1/{t}")
             cap = caps[first[0]] if first else 64 * (R + k) - 1
@@ -325,7 +327,9 @@ def test_sx_split_slot_parallel_launch(runs):
                 key = f"{name}/{arm}/{t}"
                 if 64 * pairs <= cap:
                     assert key in tg, (key, pairs, cap)
-                    assert tg[key][1] == 2 * pairs, (key, tg[key], pairs)
+                    half = cd == "q4_k" and n <= 512 and t >= 2 and "_qf_" in tg[key][0]
+                    want = R + 2 * (pairs - R) if half else 2 * pairs
+                    assert tg[key][1] == want, (key, tg[key], pairs)
                 else:
                     assert key not in tg, (key, pairs, cap)
 

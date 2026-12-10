@@ -366,6 +366,10 @@ All optional; the defaults are right for normal use.
   fused shared-expert MoE gathers: `kq.shexp_glu_combo_has_kernel` and
   `kq.shexp_mix_combo_has_kernel` return False for `shared_slots` above 1, and the ops raise an
   error. Read per call. A/B lever.
+- `KQ_MOE_QF_HALF=0|1` - on Metal, the slot-parallel `gather_qmv_mix_kq` on q4_k experts of K
+  512 or less gives each routed slot one simdgroup in place of a pair from two rows of x, and its
+  upper 16 lanes take the rows the second simdgroup would. 1 runs that layout at every row count,
+  0 at none. Read per call. Both layouts give the same bytes. A/B lever.
 - `KQ_MOE_SP_THREAD_CAP=<n>` - on Metal, lower the thread limit of the slot-parallel score-mixed
   MoE down gathers to n, so a launch of more threads runs the loop kernel. Read per call. Test
   lever.

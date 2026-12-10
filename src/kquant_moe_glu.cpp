@@ -1042,6 +1042,25 @@ inline bool kq_moe_shexp_dense(int T) {
   return m > 0 && T >= m;
 }
 
+// The half-lane routed slots (KqQfHalf, kq_moe_qf.h) of the slot-parallel
+// score-mixed down with a shared expert: q4_k rows of at most two
+// superblocks, where lanes 16 to 31 of the loop take no superblock, run one
+// simdgroup a slot for the pair's rows, with the same bits. It runs from
+// two rows of x by default. On Qwen4-35B-A3B Q4_K_S (K 512, 8 routed slots
+// and a q8_0 shared one, M5 Ultra) a one-row decode step took 0.077 ms
+// less GPU time over its 40 downs (se 0.016) in one process, but served
+// one-request decode ran 0.4 to 0.6% slower in paired requests, so one
+// row keeps the pair. Served DFlash2 decode, whose verify calls took it at
+// 2 to 7 rows, ran 1.4 to 2.0% faster in paired requests. KQ_MOE_QF_HALF=1
+// runs the half-lane layout at every row count, 0 at none. Read per call.
+inline bool kq_qf_half16(const std::string& t, int K, int T) {
+  if (t != "q4_k" || K > 2 * 256) {
+    return false;
+  }
+  const int lever = kq_env_flag("KQ_MOE_QF_HALF", -1);
+  return lever == -1 ? T >= 2 : lever != 0;
+}
+
 // A shared expert the qf kernels take: the routed codec, or a q5_k, q6_k
 // or q8_0 upcast at K % 256 == 0 (the q8_0 loop steps 256 weights).
 inline bool kq_qf_shexp_ok(const std::string& t, const std::string& st, int K) {
@@ -2103,7 +2122,10 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     };
     std::string kname = qf_name(sp);
     auto kernel = kq_get_kernel_os(d, kname, out_scale_bits_, nullptr);
-    if (sp && 64 * pairs > kq_moe_sp_cap(kernel)) {
+    // The half-lane layout: a simdgroup a routed slot, then the shared pair.
+    const int half16 = sp && kq_qf_half16(kquant_type_, K, T);
+    const int sgs = half16 ? (S - 1) + 2 * (pairs - (S - 1)) : 2 * pairs;
+    if (sp && 32 * sgs > kq_moe_sp_cap(kernel)) {
       sp = false;
       kname = qf_name(sp);
       kernel = kq_get_kernel_os(d, kname, out_scale_bits_, nullptr);
@@ -2122,8 +2144,9 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     ce.set_bytes(S, 8);
     const int SC = scores.shape(1);
     ce.set_bytes(SC, 9);
+    ce.set_bytes(half16, 10);
     kq_moe_bind_scales(ce, inputs, out_scale_bits_, false);
-    MTL::Size group_dims(32, sp ? 2 * pairs : 2, 1);
+    MTL::Size group_dims(32, sp ? sgs : 2, 1);
     MTL::Size grid_dims(N / (2 * rps), 1, T);
     kq_log_dispatch(kname, x, out, grid_dims, group_dims);
     ce.dispatch_threadgroups(grid_dims, group_dims);

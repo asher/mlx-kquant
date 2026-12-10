@@ -1753,6 +1753,20 @@ shared). When the pipeline takes fewer threads, the call runs on the loop kernel
 - `KQ_MOE_SP_THREAD_CAP=<n>` lowers the thread limit of the slot-parallel downs (both score-mixed
   gathers) to n, so a launch of more than n threads runs the loop kernel. Read per call. Test lever.
 
+From two rows of x, on q4_k experts of K 512 or less, the qf slot-parallel `gather_qmv_mix_kq`
+gives each routed slot one simdgroup in place of a pair. The q4_k loop strides superblocks by four
+lane groups of eight, so at two superblocks a row lanes 16 to 31 take none. Lanes 0 to 15 take the
+first simdgroup's rows and lanes 16 to 31 the second's on the lane map of lane % 16; their partials
+move down by 16 lanes before each row's `simd_sum`, which then sees the pair layout's vector, so
+the bytes are the same. The launch has S + 1 simdgroups for S slots (S - 1 with the dense shared route). On
+Qwen4-35B-A3B Q4_K_S (8 routed slots and a q8_0 shared one at K 512, M5 Ultra), a one-row decode
+step took 0.077 ms less GPU time over its 40 downs (se 0.016) in one process, but served
+one-request decode ran 0.4 to 0.6% slower in paired requests, so one row keeps the pair layout.
+Served DFlash2 decode, whose verify rounds run 2 to 7 rows, ran 1.4 to 2.0% faster.
+
+- `KQ_MOE_QF_HALF=1` runs the half-lane layout at every row count and `0` at none. Read per call.
+  A/B lever.
+
 ### Shared rows in pieces
 
 A shared expert is often stored in a wider codec than the routed experts (`q8_0` or `q5_k` over
