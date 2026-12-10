@@ -273,10 +273,12 @@ All optional; the defaults are right for normal use.
   inline). `KQ_CPU_SPIN_US` sets a spin-before-park window for the pool (default `0` = park).
 - `KQ_CPU_NEON=0` - disable the arm64 NEON int8 GEMV kernels and run the scalar decode-then-dot
   matmul, which is bit-exact (the NEON path is tolerance-level; see [How it works](#how-it-works)).
-- `KQ_GPU_CORES` - opt-in scaling of the per-codec ceiling on N below which the single-row
-  mat-vec takes the fine tiling. The ceilings were calibrated on a 40-core GPU and apply as-is
-  when unset; set it to the part's core count (`kq.gpu_core_count()` reads it from IOKit, 0 in a
-  virtual machine) to scale them by cores/40. `kq.qmv_fine_max_n(codec)` reports the ceiling in effect.
+- `KQ_GPU_CORES` - the GPU core count the decode and verify launches size their grids by (default:
+  the IOKit count, `kq.gpu_core_count()`, 0 in a virtual machine). The launch shapes were tuned on a
+  40-core GPU: past 40 cores the fill targets follow the count, and at 40 or fewer, or an unknown
+  count, they keep the tuned values. The per-codec ceiling on N below which the single-row mat-vec
+  takes the fine tiling scales by cores/40 past 40 cores; on a GPU of 40 or fewer it scales only
+  when this is set. Read live per call. `kq.qmv_fine_max_n(codec)` reports the ceiling in effect.
   `q6_k` takes the fine tiling only where its split-K mat-vec does not run
   ([kernels.md](docs/kernels.md#quantized-matmul-and-moe-gather-fusions)).
 - `KQ_DISABLE_VERIFY_QMV=1` - on Metal, force the plain per-row `qmv` path instead of the
@@ -311,10 +313,14 @@ All optional; the defaults are right for normal use.
   instead of one grid. Read once per process. A/B lever.
 - `KQ_NAX_BM128_MIN_TPC` - the fewest threadgroups a GPU core the 128-row NAX tile's grid needs
   before `quantized_matmul` takes it (default `3`, `0` no floor). Read once per process. A/B lever.
+- `KQ_NAX_BM32_FILL` - the widest 64-row NAX tile grid, in threadgroups, that `quantized_matmul`
+  runs on 32-row tiles from 129 rows (`0` never, as with `KQ_NAX_SMALL_BM=0`). Unset: q8_0 on
+  GPUs past 40 cores, up to half a threadgroup a core. Outputs are bit-identical either way. Read
+  once per process. A/B lever.
 - `KQ_MOE_DEDUP=0` - on Metal, run the fused MoE gathers at verify widths (2 to 8 rows per
   step) as one dispatch per (row, expert) pair instead of the default dedupe kernels, which
-  dequantize an expert once per pair of rows that select it (2 to 4 rows where the grouped
-  gathers run, `KQ_MOE_GROUP`). Read per call. Outputs are bit-identical either way;
+  dequantize an expert once per pair of rows that select it (2 to 4 rows for a codec whose
+  grouped gathers run, `KQ_MOE_GROUP`). Read per call. Outputs are bit-identical either way;
   `KQ_MOE_HALF=1` keeps its own kernels at every width. A/B lever.
 - `KQ_MOE_QF=0` - on Metal, run the fused MoE gathers of q2_k, q3_k, q4_k, iq4_xs, q4_0, q4_1,
   q5_0, q5_1, iq4_nl, mxfp4, nvfp4 and q2_0 on the generic kernels instead of the kernels built
@@ -336,13 +342,19 @@ All optional; the defaults are right for normal use.
   Read per call. `loop` and `sp` give identical bytes. A/B lever.
 - `KQ_MOE_GROUP` - on Metal, the grouped fused MoE gathers at 5 to 16 rows, which read an expert
   once for up to eight (row, slot) pairs that route to it. Unset, they run on GPUs with the
-  tensor-op units; `1` runs them on any GPU and `0` keeps the dedupe and per-row kernels. Codecs on
-  the qf kernels keep their bits; the others differ at rounding level. `KQ_MOE_GROUP_MIN_T` and
-  `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the down. Read live once
-  set. See [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
-- `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down at 8 to 16
-  rows instead of the tiled one, which sorts the pairs by expert into tiles; a tiled row's bits
-  depend on the call's width. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
+  tensor-op units; `1` runs them on any GPU and `0` keeps the dedupe and per-row kernels. Of the
+  codecs on the qf kernels, iq4_xs and iq4_nl run grouped and the others keep their plain kernels,
+  which are faster, all with the same bits; `KQ_MOE_GROUP_QF=1` groups every qf codec and `0` runs
+  them on the generic grouped kernels (set it before a compiled function is traced: the shared
+  expert's route is chosen when the call is built). The other codecs differ at rounding level.
+  `KQ_MOE_GROUP_MIN_T` and `KQ_MOE_GROUP_MIX_MIN_T` (default `5`) move the floors of the GLU and the
+  down, and `KQ_MOE_GROUP_MIX_M` (default `4`, a comma list or `none`) names the row counts under
+  the floor the down also takes on the codecs it groups. Read live once set. See
+  [kernels.md](docs/kernels.md#grouped-and-tiled-gathers-at-verify-widths).
+- `KQ_MOE_TILE=0` - on GPUs with the tensor-op units, keep the grouped score-mixed down (the plain
+  one for a qf codec that is not grouped) at 8 to 16 rows instead of the tiled one, which sorts the
+  pairs by expert into tiles; a tiled row's bits depend on the call's width. Set it before a
+  compiled function is traced. `KQ_MOE_TILE_MIN_T` (default `8`) moves its floor. Read per call.
   A/B lever. The expert store's levers (`KQ_MOE_STORE_*`) are in
   [kernels.md](docs/kernels.md#expert-store).
 - `KQ_MOE_SX_SPLIT=<n>` - on Metal, run each shared row of `gather_qmv_mix_kq` as n pieces of
@@ -354,6 +366,10 @@ All optional; the defaults are right for normal use.
   fused shared-expert MoE gathers: `kq.shexp_glu_combo_has_kernel` and
   `kq.shexp_mix_combo_has_kernel` return False for `shared_slots` above 1, and the ops raise an
   error. Read per call. A/B lever.
+- `KQ_MOE_QF_HALF=0|1` - on Metal, the slot-parallel `gather_qmv_mix_kq` on q4_k experts of K
+  512 or less gives each routed slot one simdgroup in place of a pair from two rows of x, and its
+  upper 16 lanes take the rows the second simdgroup would. 1 runs that layout at every row count,
+  0 at none. Read per call. Both layouts give the same bytes. A/B lever.
 - `KQ_MOE_SP_THREAD_CAP=<n>` - on Metal, lower the thread limit of the slot-parallel score-mixed
   MoE down gathers to n, so a launch of more threads runs the loop kernel. Read per call. Test
   lever.
@@ -369,6 +385,12 @@ All optional; the defaults are right for normal use.
   run 16 K-lanes per row on M5 and later GPUs and 8 on earlier ones, and the down gathers run 8.
   `KQ_MOE_NX=8` or `16` forces a width, and `KQ_MOE_NX=32` keeps the 16-weight kernels. Read per
   call. The outputs differ from the 16-weight kernels only in summation order. A/B lever.
+- `KQ_MOE_STEP=1`, `KQ_MOE_GLU_STEP=1` - on Metal, decode one 16-weight chunk at a time in the
+  fused MoE score-mixed downs and in the GLU, instead of issuing two chunks' loads ahead of their
+  products where that ran faster (q6_k, q5_k, q8_0, iq3_xxs and iq2_xxs downs, the q8_0 GLU). `2`
+  takes two on each of those forms whose codec compiles the step. Read per call. Outputs are
+  bit-identical either way.
+  See [kernels.md](docs/kernels.md#two-chunks-ahead). A/B lever.
 - `KQ_QMV_C32` - on Metal, the same 32-weight step for the one-row `quantized_matmul` of a grid
   codec, on by default on M5 and later GPUs. `0` restores the per-row kernels, `1` runs it on any
   GPU, and `8` or `16` sets the K-lanes per row. Read per call. A/B lever.
@@ -376,10 +398,24 @@ All optional; the defaults are right for normal use.
   on its earlier routes instead of the row-class kernel, which serves each codec from the row count
   in its entry. `KQ_DENSE_ROWS_MIN_M=<m>` serves every codec from m rows. Read per call. See
   [kernels.md](docs/kernels.md). A/B lever.
-- `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8. Unset,
-  it runs on GPUs with the tensor-op units; `1` runs it on any GPU, `0` keeps the column kernel.
-  The two differ at rounding level; in either form a row's bits do not depend on the row count.
-  Read per call. A/B lever.
+- `KQ_DENSE_ROWS_SPLIT=<n>` - split K of the row-class kernel into n shares whose float32 partials
+  a second dispatch adds. Unset takes 2 on a GPU of more than 40 cores (`KQ_GPU_CORES` sets the
+  count) for a weight of K 8192 or more on `q4_k`, `q6_k`, `q8_0`, `q5_k`, `q4_0` and `iq4_nl`, at
+  per-codec counts of threadgroups between 48 and 1.2 a core
+  ([kernels.md](docs/kernels.md) lists them), and 1 elsewhere; `1` keeps one share. Outputs differ
+  at rounding level between counts. Read per call. A/B lever.
+- `KQ_QMV_NORM=0` - run `quantized_matmul_rms_norm` as `quantized_matmul` then
+  `mx.fast.rms_norm`, with the same bits, in place of one dispatch. `KQ_QMV_NORM_M=<list>` names
+  the rows of x, 2 to 8 or `none`, at which the row-class kernel runs the norm (unset: 4). Read
+  per call. A/B lever.
+- `KQ_QMV_NORM_PAIR=0` - run `quantized_matmul_rms_norm_pair` as its two ops; `1` takes its kernel
+  whatever route each weight takes alone, with the bits of the split-K routes.
+  `KQ_QMV_NORM_PAIR_M=<list>` names the rows of x, 1 to 8 or `none`, the kernel takes (unset:
+  1). Read per call. A/B lever.
+- `KQ_SKINNY_MMA` - the simdgroup-matrix form of `skinny_matmul` where K is a multiple of 8, also
+  inside `moe_router_matmul_topk`. Unset, it runs on GPUs with the tensor-op units; `1` runs it on
+  any GPU, `0` keeps the column kernel. The two differ at rounding level; in either form a row's
+  bits do not depend on the row count. Read per call. A/B lever.
 - `KQ_SDPA_BS_SPLITS` - pieces each page list of `sdpa_prefill_block_sparse` is split into, with the
   partial results merged: `0` picks from the grid and the lists, `1` runs one pass, n splits n
   ways. Unset, `0` on GPUs with the tensor-op units and `1` elsewhere. Split and one-pass outputs
@@ -388,9 +424,11 @@ All optional; the defaults are right for normal use.
   one-lane kernel). Unset, `8` on GPUs with the tensor-op units and `0` elsewhere; the two kernels
   differ at rounding level. `hc_lowrank_mix` folds the norm into its front only when the lanes are
   not `0`. Read per call. A/B lever.
-- `KQ_HC_MIX_FN=0` - run `hc_lowrank_mix` on float32 streams as its three kernels (norm, front,
-  epilogue), with the bits of the three ops, in place of the front that folds the norm in. Read per
-  call. A/B lever.
+- `KQ_HC_MIX_FN=0|1|2` - `0` runs `hc_lowrank_mix` on float32 streams as its three kernels (norm,
+  front, epilogue), with the bits of the three ops, in place of a front that folds the norm in.
+  Unset or `1` folds it where the down is q8_0 and the inject float32: for a q8_0 up with other
+  bits, for an up of another codec with the bits of the three kernels. `2` gives an up of any
+  codec the q8_0 up's fold (other bits). Read per call. A/B lever.
 - `KQ_HC_EPI_MMA=<rows>` - the fewest rows (default `2`, up to 16) at which the folded
   `hc_lowrank_mix` runs its epilogue on the simdgroup-matrix kernel; `0` keeps the lane kernel. The
   two differ at rounding level. Read per call. A/B lever.

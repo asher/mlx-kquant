@@ -1337,8 +1337,9 @@ def test_sdpa_fa_verify_bq64_strided_kv(fa_pass1):
 def test_sdpa_fa_verify_default_splits(D, Hkv, G, qL, kL, want, monkeypatch):
     # On the large GPU classes splits=0 raises the count past the decode
     # bucket to fill the GPU; elsewhere it keeps the bucket. Counts of the
-    # simdgroup-matrix pass 1.
+    # simdgroup-matrix pass 1 at 40 cores (test_core_count_launch.py has 80).
     monkeypatch.setenv("KQ_FA_VERIFY_NAX", "0")
+    monkeypatch.setenv("KQ_GPU_CORES", "40")
     if mx.device_info()["architecture"][-1] not in "scd":
         want = 16 if kL <= 8192 else 32
     _check_default_splits(D, Hkv, G, qL, kL, want)
@@ -1370,10 +1371,12 @@ def _check_default_splits(D, Hkv, G, qL, kL, want):
         (128, 3, 8, 2, 4096, 16),  # 3 kv heads count as 4
     ],
 )
-def test_sdpa_fa_verify_nax_default_splits(D, Hkv, G, qL, kL, want):
-    # splits=0 on the tensor-op pass 1 aims at about 64 threadgroups.
+def test_sdpa_fa_verify_nax_default_splits(D, Hkv, G, qL, kL, want, monkeypatch):
+    # splits=0 on the tensor-op pass 1 aims at about 64 threadgroups at 40
+    # cores.
     if not kq.nax_available():
         pytest.skip("the tensor-op pass 1 needs NAX")
+    monkeypatch.setenv("KQ_GPU_CORES", "40")
     _check_default_splits(D, Hkv, G, qL, kL, want)
 
 
@@ -1481,18 +1484,24 @@ def test_sdpa_fa_verify_lazy_strided_q():
     # Regression: an UNEVALUATED strided q view (here a chunk of a folded
     # tile) must not be trusted as row-contiguous at op-build time; the op
     # wraps q in mx.contiguous unconditionally, which resolves at eval.
+    # Each chunk is checked against an evaluated contiguous copy of the same
+    # rows, so both calls take the same split count at any core count.
     D, qL, kL = 256, 4, 4096
     scale = 1.0 / (D**0.5)
     q, k, v = _make(1, 2, 2, 32, kL, D, mx.bfloat16, seed=7, strided=False)
-    whole = kq.sdpa_fa_verify(q, k, v, scale, q_len=qL)
     qc = q.reshape(1, 2, 2, 16, D)
+    flat = [mx.contiguous(qc[:, :, i]) for i in range(2)]
+    mx.eval(flat)
+    want = mx.concatenate(
+        [kq.sdpa_fa_verify(c, k, v, scale, q_len=qL) for c in flat], axis=2
+    )
     lazy_chunks = [qc[:, :, i] for i in range(2)]  # NOT evaluated
     got = mx.concatenate(
         [kq.sdpa_fa_verify(c, k, v, scale, q_len=qL) for c in lazy_chunks],
         axis=2,
     )
-    _eval_or_skip(whole, got)
-    rel = _rel(got, whole)
+    _eval_or_skip(want, got)
+    rel = _rel(got, want)
     print(f"  [fa] lazy strided q chunks: rel={rel:.3e}")
     assert rel < 1e-6, f"lazy strided q gave rel {rel:.3e}"
 
@@ -1631,9 +1640,11 @@ def test_sdpa_cascade_fused_bq48():
         (8, 24, 4, 256, 16385, 128),  # 48 shared rows past 16k keys
     ],
 )
-def test_sdpa_cascade_default_shared_splits(B, Hq, Hkv, D, P, want):
+def test_sdpa_cascade_default_shared_splits(B, Hq, Hkv, D, P, want, monkeypatch):
     # The shared-prefix pass takes sdpa_fa_verify's split count on the
-    # large GPU classes; elsewhere it keeps the decode bucket.
+    # large GPU classes (here at 40 cores); elsewhere it keeps the decode
+    # bucket.
+    monkeypatch.setenv("KQ_GPU_CORES", "40")
     if mx.device_info()["architecture"][-1] not in "scd":
         want = 16 if P <= 8192 else 32
     Sp = 257
@@ -2416,10 +2427,11 @@ def test_sdpa_fa_indexed_splits(splits):
 
 
 @pytest.mark.parametrize("Q,want", [(1, 16), (3, 8), (8, 4), (16, 2)])
-def test_sdpa_fa_indexed_default_splits(Q, want):
+def test_sdpa_fa_indexed_default_splits(Q, want, monkeypatch):
     # The NAX kernel on the large GPU classes drops the split count as the
-    # queries grow, since each split writes float32 partials; elsewhere the
-    # decode bucket stays.
+    # queries grow, since each split writes float32 partials (here at 40
+    # cores); elsewhere the decode bucket stays.
+    monkeypatch.setenv("KQ_GPU_CORES", "40")
     if not kq.nax_available() or mx.device_info()["architecture"][-1] not in "scd":
         want = 16
     q, kv, idx = _make_indexed(64, Q, 4096, 2051, 0, mx.bfloat16, seed=Q)

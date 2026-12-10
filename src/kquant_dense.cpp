@@ -304,4 +304,15 @@ void KQuantMatrixDense::eval_cpu(
   });
 }
 
+// The output holds the input's values, so the cotangent passes through: an
+// activation laid out by kq_matrix_dense (gather_qmm's x) trains as one
+// laid out by mx::contiguous.
+std::vector<mx::array> KQuantMatrixDense::vjp(
+    const std::vector<mx::array>&,
+    const std::vector<mx::array>& cotangents,
+    const std::vector<int>&,
+    const std::vector<mx::array>&) {
+  return {cotangents[0]};
+}
+
 } // namespace mlx_kquant

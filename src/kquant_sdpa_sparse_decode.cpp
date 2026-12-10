@@ -162,17 +162,42 @@ void KQSdpaSparseDecode::eval_gpu(
   const int hgroups = (H + hg - 1) / hg;
   const int Hp = hgroups * hg;
   const int key_block = use_nax ? kNaxKeyBlock : kKeyBlock;
+  const int groups = hgroups * B * L;
   int n_splits = splits_;
   if (n_splits <= 0) {
     static const char* env = kq_getenv("KQ_SDPA_SPARSE_SPLITS");
     n_splits = env ? std::atoi(env) : 0;
   }
+  // Past the tuned core count the NAX kernel aims at 1.6 threadgroups a
+  // core, and the tile rounding below keeps the grid at or under that. On
+  // an 80-core M5 Ultra, 2048 selected keys and a 128-key window took 47.3
+  // us at 4 queries in 16 splits (128 threadgroups) against 100.4 in 4,
+  // and a grid of 132 to 144 ran up to 1.45x slower than one of 120 or 128.
+  // At exactly 80 cores (kq_timed_cores) one shape keeps the tuned aim of
+  // 8 splits, the one timed: a window-only call (at most one listed slot)
+  // of one batch row, 2 queries and 64 heads, bfloat16 q with the 64-wide
+  // score-only tail and int32 idx, over 513 or 514 keys (a 512-row window
+  // at 2 queries).
+  // There 9 splits (8 asked, whole tiles) ran in 0.972 of the time of 17
+  // (23.20 against 23.87 us a call, ranges apart). At 1 and 3 queries 9
+  // splits ran 1.09x and a tie against 17, so 17 stay there, as at every
+  // other shape and core count past the tuned one.
+  int64_t nax_cap = 0;
   if (n_splits <= 0) {
-    const int groups = hgroups * B * L;
+    const int cores = gpu_core_count();
+    const bool window_pair = cores == kq_timed_cores && use_nax && band_ == 0 &&
+        N <= 1 && B == 1 && L == 2 && H == 64 && score_tail_ == 64 &&
+        q.dtype() == mx::bfloat16 && idx.dtype() == mx::int32 && total >= 513 &&
+        total <= 514;
+    if (use_nax && cores > kq_tuned_cores && !window_pair) {
+      nax_cap = static_cast<int64_t>(cores) * 8 / 5;
+    }
     // The NAX kernel fans a lone query out over splits; queries enough to
     // fill the GPU take one split each and write the output themselves.
-    n_splits = use_nax ? std::max(1, kNaxGroups / groups)
-                       : (160 + groups - 1) / groups;
+    n_splits = use_nax
+        ? std::max(
+              1, static_cast<int>((nax_cap ? nax_cap : kNaxGroups) / groups))
+        : (160 + groups - 1) / groups;
   }
   n_splits = std::max(1, std::min({n_splits, kMaxSplits, std::max(1, total)}));
   int keys_per_split = (total + n_splits - 1) / n_splits;
@@ -187,7 +212,9 @@ void KQSdpaSparseDecode::eval_gpu(
         key_block,
         (total + n_splits * key_block / 2) / (n_splits * key_block) *
             key_block);
-    while ((total + keys_per_split - 1) / keys_per_split > kMaxSplits) {
+    while ((total + keys_per_split - 1) / keys_per_split > kMaxSplits ||
+           (nax_cap > 0 && keys_per_split < total &&
+            (total + keys_per_split - 1) / keys_per_split * groups > nax_cap)) {
       keys_per_split += key_block;
     }
   } else {
@@ -306,7 +333,10 @@ void KQSdpaSparseDecode::eval_gpu(
   ce.set_input_array(sinks ? *sinks : q, 3);
   ce.set_output_array(o, 4);
   ce.set_bytes(params, 5);
-  ce.dispatch_threadgroups(MTL::Size(H, L, B), MTL::Size(D / 4, 1, 1));
+  // A thread for each 4 output columns: a score-only tail has none (the NAX
+  // split kernel leaves its partial columns unwritten), and the merge needs
+  // only the output columns.
+  ce.dispatch_threadgroups(MTL::Size(H, L, B), MTL::Size(params.Do / 4, 1, 1));
 }
 
 #else // !_METAL_

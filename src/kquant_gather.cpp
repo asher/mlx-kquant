@@ -282,8 +282,19 @@ void gather_qmv(
 // between -4% and +4%, the sign changing from run to run. q6_k at K 768 ran
 // 7-14% slower at B 1 and 2 in every run (up to 13% faster at B 4 to 16).
 // Both keep gather_qmv there.
+// Past the tuned core count the row bound is 65536 scaled by cores / 40 and
+// inclusive. On an 80-core M5 Ultra q8_0 groups of 1024 x 4096 took 65.0 us
+// in split-K at 16 groups (16384 rows) against 140.4 in gather_qmv, 126.0
+// against 250.9 at 32 groups, 246.9 against 559.4 at 64 and 489.4 against
+// 1068.3 at 128. q6_k moved under 1% either way.
 bool gather_qmv_splitk_on(bool q6, int K, size_t rows) {
-  return K >= (q6 ? 1024 : 2048) && rows < 16384;
+  if (K < (q6 ? 1024 : 2048)) {
+    return false;
+  }
+  if (gpu_core_count() > kq_tuned_cores) {
+    return rows <= static_cast<size_t>(kq_fill_scaled(65536));
+  }
+  return rows < 16384;
 }
 
 // Gathered M=1 mat-vec through the split-K tile of q6_k or q8_0
@@ -365,14 +376,26 @@ bool gather_qmv_splitk(
   return true;
 }
 
-// Gathered M=1 mat-vec with one thread a row (kq_q8_0_gather_qmv_rows): q8_0
+// Gathered mat-vec with one thread a row (kq_q8_0_gather_qmv_rows): q8_0
 // at a K under 256 that 32 divides, which the fast tile cannot run and the
 // general tile runs with lanes idle. A per-head 128-wide projection (the
 // embed_q of an absorbed MLA) of 64 heads by 512 rows took 9.6 us against
 // 20.2 us on M5 Max, and 5.8 against 12.6 at 32 heads. Against gather_qmv the
-// outputs differ only in float32 summation order. KQ_GATHER_ROWS, read per
-// call: 0 keeps gather_qmv. Returns false, dispatching nothing, when the
-// codec or shape does not fit.
+// outputs differ only in float32 summation order. The kernel reads each
+// weight once for up to kq_gather_rows_max_m activation rows, where
+// gather_qmv runs a threadgroup a row. It runs at 1 to kq_gather_rows_max_m
+// rows on every GPU: on an 80-core M5 Ultra the 64-head 512 x 192 embed_q
+// of an absorbed MLA, over 78 layers, took 1.33 to 2.07 ms at 2 to 8 rows
+// against 1.89 to 5.22 in gather_qmv (1.21 at one row), and with the
+// 40-core launches, in a chain of one call, 0.36-0.67 of gather_qmv's time
+// at 2 to 8 rows at 64 heads, 0.61-0.96 at 32 heads, and 0.21-0.47 at 96
+// heads of 512 x 128.
+// KQ_GATHER_ROWS, read per call: 0 keeps gather_qmv, 1 or unset takes the
+// kernel at 1 to kq_gather_rows_max_m rows.
+// Returns false, dispatching nothing, when the codec, shape or row count
+// does not fit.
+constexpr int kq_gather_rows_max_m = 8; // KQ_GATHER_ROWS_MAX_M in the kernel
+
 bool gather_qmv_rows(
     const array& x,
     const array& w,
@@ -382,18 +405,21 @@ bool gather_qmv_rows(
     array& out,
     int group_size,
     int bits,
+    int M,
     int N,
     int K,
     Device& d,
     const Stream& s,
     const std::string& kquant_type) {
-  if (kquant_type != "q8_0" || K % 32 != 0 || K >= qmv_fast_k_align()) {
+  if (kquant_type != "q8_0" || K % 32 != 0 || K >= qmv_fast_k_align() ||
+      M < 1 || M > kq_gather_rows_max_m) {
     return false;
   }
-  if (kq_env_flag("KQ_GATHER_ROWS", -1) == 0) {
+  const int lever = kq_env_flag("KQ_GATHER_ROWS", -1);
+  if (lever == 0) {
     return false;
   }
-  const int B = out.size() / N;
+  const int B = out.size() / (static_cast<size_t>(N) * M);
   std::string kname;
   kname.reserve(64);
   mx::concatenate(
@@ -1035,11 +1061,15 @@ void KQuantGatherQMM::eval_gpu(
   auto& d = mx::metal::device(s.device);
   auto& out = outputs[0];
 
-  // inputs are row-contiguous (ensured by the op):
+  // inputs (made dense by the op):
   //   x (float), w (uint8), scales, lhs_indices (uint32), rhs_indices (uint32),
   //   and with an output scale, the scale last.
-  // x is bound from a 16-byte boundary (kq_x_aligned_gpu).
-  const mx::array x = kq_x_aligned_gpu(inputs[0], s, "gather_qmm x");
+  // x has dense matrix rows, its batch dims at any stride where the rhs is
+  // not sorted. It is bound from a 16-byte boundary, each batch stride a
+  // multiple of 16 bytes.
+  const mx::array x = inputs[0].flags().row_contiguous
+      ? kq_x_aligned_gpu(inputs[0], s, "gather_qmm x")
+      : kq_strides_aligned_gpu(inputs[0], s, "gather_qmm x");
   const auto& w = inputs[1];
   const auto& scales = inputs[2];
   const auto& lhs_indices = inputs[3];
@@ -1140,21 +1170,22 @@ void KQuantGatherQMM::eval_gpu(
   }
 
   if (transpose_) {
-    if (M == 1 && !os &&
-        (gather_qmv_splitk(
-             x,
-             w,
-             scales,
-             lhs_indices,
-             rhs_indices,
-             out,
-             group_size_,
-             bits_,
-             N,
-             K,
-             d,
-             s,
-             kquant_type_) ||
+    if (!os &&
+        ((M == 1 &&
+          gather_qmv_splitk(
+              x,
+              w,
+              scales,
+              lhs_indices,
+              rhs_indices,
+              out,
+              group_size_,
+              bits_,
+              N,
+              K,
+              d,
+              s,
+              kquant_type_)) ||
          gather_qmv_rows(
              x,
              w,
@@ -1164,6 +1195,7 @@ void KQuantGatherQMM::eval_gpu(
              out,
              group_size_,
              bits_,
+             M,
              N,
              K,
              d,

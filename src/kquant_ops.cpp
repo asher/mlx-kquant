@@ -906,7 +906,11 @@ mx::array gather_qmm(
   // otherwise, routing to a strided-safe leaf), and scales is a (1,)
   // placeholder.
   bool rhs_reachable = right_sorted && transpose && codec->has_matmul_kernel;
-  auto x_c = kq_dense_x(mx::astype(x, out_type, s), s);
+  // Without a sorted rhs every leaf walks x's batch strides, so x needs
+  // dense matrix rows only: a per-head view (the q_nope of an absorbed MLA
+  // query, heads strided by the full head width) is read in place.
+  auto x_c = right_sorted ? kq_dense_x(mx::astype(x, out_type, s), s)
+                          : kq_matrix_dense(mx::astype(x, out_type, s), s);
   // Where the rhs leaf is reachable, w is made row-major at eval: flags of
   // an unevaluated array (e.g. a fresh gate/up slice view) mean nothing at
   // op-build time, and the stride-less rhs kernels mis-walk an expert

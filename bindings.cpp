@@ -10,6 +10,7 @@
 #include "kquant_codec.h"
 #include "kquant_cpu_neon.h"
 #include "kquant_gguf.h"
+#include "kquant_internal.h"
 #include "mlx/version.h"
 
 namespace nb = nanobind;
@@ -1705,6 +1706,90 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "quantized_matmul_rms_norm",
+      &mlx_kquant::quantized_matmul_rms_norm,
+      "x"_a,
+      "w"_a,
+      "scales"_a,
+      "kquant_type"_a,
+      "norm_weight"_a,
+      "eps"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Quantized matmul with an RMSNorm epilogue:
+        y = rms_norm(x @ W^T, norm_weight, eps).
+
+        A low-rank projection and the norm on its output, as an MLA query
+        path has them. For a q8_0 weight, 1 to 8 rows of a float16 or
+        bfloat16 x, norm_weight in x's dtype, K a multiple of 256 and N even
+        and at most 4096, on a GPU where quantized_matmul takes the split-K
+        mat-vec (one row) or the row-class kernel with no K split (4 rows;
+        KQ_QMV_NORM_M, a comma list of row counts 2 to 8, names others),
+        one dispatch computes the product and the norm, with the bits of
+        quantized_matmul then mx.fast.rms_norm. KQ_QMV_NORM=0 turns the
+        kernels off. Every other case runs those two ops. mx.grad,
+        mx.jvp and mx.vmap run on the two ops; the weight is frozen, as in
+        quantized_matmul.
+
+        Args:
+            x (array): [..., K], float16/bfloat16. float32 runs in bfloat16.
+            w (array): [N, K bytes] uint8 wire bytes.
+            scales (array): vestigial placeholder, as quantized_matmul
+                takes it; ignored by the kernel.
+            kquant_type (str): the codec of w.
+            norm_weight (array): [N], the norm's weight.
+            eps (float): the norm's epsilon.
+
+        Returns:
+            array: [..., N] in the dtype quantized_matmul gives for x.
+      )");
+
+  m.def(
+      "quantized_matmul_rms_norm_pair",
+      &mlx_kquant::quantized_matmul_rms_norm_pair,
+      "x"_a,
+      "w"_a,
+      "scales"_a,
+      "kquant_type"_a,
+      "norm_weight"_a,
+      "eps"_a,
+      "w2"_a,
+      "scales2"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Two projections of one x, the first with an RMSNorm epilogue:
+        [rms_norm(x @ W^T, norm_weight, eps), x @ W2^T].
+
+        An MLA attention's query and key-value low-rank projections on
+        their shared input. For q8_0 weights, 1 to 8 rows of a float16 or
+        bfloat16 x, norm_weight in x's dtype, K a multiple of 256, both N
+        even and the first at most 4096, where each weight alone takes the
+        split-K mat-vec, one dispatch computes both, with the bits of
+        quantized_matmul_rms_norm and quantized_matmul.
+        KQ_QMV_NORM_PAIR=0 turns the kernel off; 1 takes it whatever route
+        each weight takes alone. KQ_QMV_NORM_PAIR_M, a comma list of row
+        counts 1 to 8, names the rows of x it takes (unset: 1). Every
+        other case builds those two ops.
+        mx.grad, mx.jvp and mx.vmap run on the two ops; the weights are
+        frozen, as in quantized_matmul.
+
+        Args:
+            x (array): [..., K], float16/bfloat16.
+            w (array): [N, K bytes] uint8 wire bytes, the normed projection.
+            scales (array): vestigial placeholder; ignored by the kernel.
+            kquant_type (str): the codec of w and w2.
+            norm_weight (array): [N], the norm's weight.
+            eps (float): the norm's epsilon.
+            w2 (array): [N2, K bytes] uint8 wire bytes.
+            scales2 (array): vestigial placeholder; ignored by the kernel.
+
+        Returns:
+            list[array]: [..., N] and [..., N2].
+      )");
+
+  m.def(
       "kda_conv",
       &mlx_kquant::kda_conv,
       "x"_a,
@@ -3188,6 +3273,40 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "moe_router_matmul_topk",
+      &mlx_kquant::moe_router_matmul_topk,
+      "x"_a,
+      "weight"_a,
+      "top_k"_a,
+      "norm_topk_prob"_a = true,
+      "shared_gate"_a = true,
+      "per_expert_scale"_a = nb::none(),
+      "bias"_a = nb::none(),
+      "scoring"_a = "softmax",
+      "scale"_a = 1.0f,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        moe_router_topk on the logits x @ weight.T, which the op computes
+        in float32 with the skinny_matmul kernels: two dispatches and no
+        logits array, in place of a cast, a matmul and the router. The
+        logits differ from an mlx matmul's at rounding level, so two
+        experts whose scores are that close may swap.
+
+        Args:
+            x (array): activations [T, D], float32/float16/bfloat16;
+                T <= 16, D a multiple of 4.
+            weight (array): float32 router weight [E + shared_gate, D],
+                the shared-gate row last; E <= 1024.
+            top_k, norm_topk_prob, shared_gate, per_expert_scale, bias,
+            scoring, scale: as for moe_router_topk.
+
+        Returns:
+            tuple: (indices [T, top_k] uint32,
+            scores [T, top_k + shared_gate] float32).
+      )");
+
+  m.def(
       "hadamard_rotate",
       &mlx_kquant::hadamard_rotate,
       "x"_a,
@@ -3595,6 +3714,7 @@ NB_MODULE(_ext, m) {
       "down_type"_a = "",
       "inject_type"_a = "",
       "up_type"_a = "",
+      "mixed_dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         The low-rank hyper-connection mixer (qwen4exp) as one op:
@@ -3621,9 +3741,13 @@ NB_MODULE(_ext, m) {
                 q8_0. Ignored for a float weight.
             inject_type (str): the same for w_inject.
             up_type (str): the same for w_up.
+            mixed_dtype (Dtype, optional): dtype of the mixed row. On
+                float32 streams the gamma dtype makes the epilogue write
+                the row in it: the bits of mixed.astype(gamma.dtype), with
+                no dispatch added. Default: the h dtype.
 
         Returns:
-            tuple: (mixed [..., D] in the h dtype, inj [..., 4] in the
+            tuple: (mixed [..., D] in mixed_dtype, inj [..., 4] in the
             dtype of h @ w_inject.T: the h dtype for wire).
       )");
 
@@ -3835,7 +3959,12 @@ NB_MODULE(_ext, m) {
         (binding, outputs): the outputs are evaluated arrays over buffers
         allocated here, filled each time the binding is encoded and its
         command buffer completes. The binding holds its own buffers between
-        kernels, so two stages in flight share none.
+        kernels and its own arrival counters (quantized_matmul_rms_norm and
+        its pair count their threadgroups), so two stages in flight share
+        none. A counter returns to zero at the end of every call, but a
+        command buffer that fails partway can leave a partial count that
+        every later call would carry: after a command buffer the binding was
+        encoded into fails, release the binding and bind again.
       )");
   m.def(
       "fused_patch",
@@ -3870,7 +3999,41 @@ NB_MODULE(_ext, m) {
       "bindings"_a,
       "Test helper: encode the bindings in order into one command buffer on "
       "a new thread without the GIL, commit and wait. Call mx.synchronize() "
-      "first. Returns one bool a binding (False: a slot was out of range).");
+      "first. Returns one bool a binding (False: a slot was out of range). "
+      "A failed buffer marks every binding encoded into it failed and "
+      "raises, and a commit of a binding so marked raises: release it and "
+      "bind again.");
+  m.def(
+      "_binding_encode",
+      [](int binding) {
+        auto& bt = kq_binding_table();
+        if (binding < 0 || binding >= int(bt.size()) || !bt[binding]) {
+          throw std::invalid_argument(
+              "[mlx_kquant._binding_encode] bad binding.");
+        }
+        auto b = bt[binding];
+        nb::gil_scoped_release release;
+        return mlx_kquant::fused_encode_alone(
+            *b, mx::default_stream(mx::Device::gpu));
+      },
+      "binding"_a,
+      "Test hook: fused_encode of the binding into a command buffer of its "
+      "own, committed and waited for. Call mx.synchronize() first. Returns "
+      "what fused_encode returns, and raises what it raises.");
+  m.def(
+      "_binding_fail",
+      [](int binding, const std::string& what) {
+        auto& bt = kq_binding_table();
+        if (binding < 0 || binding >= int(bt.size()) || !bt[binding]) {
+          throw std::invalid_argument(
+              "[mlx_kquant._binding_fail] bad binding.");
+        }
+        mlx_kquant::fused_fail(*bt[binding], what.empty() ? "test" : what);
+      },
+      "binding"_a,
+      "what"_a,
+      "Test hook: the next fused_commit_detached of the binding takes its "
+      "buffer, once completed, as failed with Metal's description `what`.");
   m.def(
       "bound_session",
       []() {
@@ -4016,7 +4179,8 @@ NB_MODULE(_ext, m) {
       "stream"_a,
       "Test hook: (entries, live) of the calling thread's pool for GPU "
       "stream `stream`: the direct programs it holds buffers for, and of "
-      "those the ones not yet dropped.");
+      "those the ones not yet dropped. A dropped program leaves the pool "
+      "as it goes, so the two are equal.");
   m.def(
       "bound_session_close",
       [](int session) {

@@ -110,6 +110,52 @@ constexpr int kq_q8_0_splitk_nsg = 8;
 // (read live) dispatches the full nsg at every K.
 int kq_qmv_splitk_sgs(bool q6, int K);
 
+// Whether quantized_matmul on one row of a float16 or bfloat16 x of type
+// xt and a q8_0 weight w [N, K bytes], with no output scale or LoRA, takes
+// the split-K mat-vec (kq_q8_0_qmv_splitk) under the levers set now.
+bool kq_one_row_q8_0_splitk(
+    const array& w,
+    int N,
+    int K,
+    mx::Dtype xt,
+    Device& d);
+
+// Function constant 46 (kq_rms_rows.h): the q8_0 row-class kernel norms its
+// output rows in place in the same dispatch.
+constexpr int kq_fc_rms_epi = 46;
+
+// Whether kq_q8_0_rows_rms can take M rows under the levers set now, from
+// the shape alone: the weight's kernel and the pipeline are checked where it
+// runs.
+bool kq_q8_0_rows_rms_route(int M, int N, int K, mx::Dtype xt);
+
+// quantized_matmul over M rows (2 to 8) of a float16 or bfloat16 x (row
+// contiguous, on a 16-byte boundary) and a q8_0 weight w [N, K bytes], with
+// no output scale or LoRA, then mx.fast.rms_norm with nw and eps, in one
+// dispatch: where quantized_matmul takes the row-class kernel with no K
+// split under the levers set now, that kernel with the RMSNorm epilogue
+// into out, with arrive a zeroed uint32 counter. Returns false, dispatching
+// nothing, on any other route.
+bool kq_q8_0_rows_rms(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    const array& nw,
+    array& arrive,
+    float eps,
+    int M,
+    int N,
+    int K,
+    Device& d,
+    const mx::Stream& s);
+
+// Whether quantized_matmul on M rows (2 to 8) of a row-contiguous float16
+// or bfloat16 x of type xt and a q8_0 weight [N, K bytes], with no output
+// scale or LoRA, takes the split-K mat-vec over rows
+// (kq_q8_0_qmv_splitk_rows) under the levers set now.
+bool kq_rows_q8_0_splitk(int M, int N, int K, mx::Dtype xt);
+
 // quantized.cpp:63-65 (kquant branch). KQuant blocks are 32 or 256 weights.
 inline int qmv_fast_k_align() {
   return 256;
@@ -205,14 +251,17 @@ inline int kquant_qmv_fine_default_max_n(const std::string& kquant_type) {
 // The ceilings above were calibrated on a 40-core GPU. A part with fewer
 // cores saturates its grid at a proportionally smaller N, so when
 // KQ_GPU_CORES names the part's core count the ceiling scales with it.
-// Unset, the calibrated value applies on every part (the scaling is not
-// yet measured on a smaller GPU).
+// Unset, the calibrated value applies on a part of 40 cores or fewer (the
+// scaling is not yet measured on a smaller GPU), and a larger part scales.
 constexpr int kq_fine_reference_cores = 40;
 inline int kq_fine_cores_scaled(int n) {
-  if (n == 0 || kq_getenv("KQ_GPU_CORES") == nullptr) {
+  if (n == 0) {
     return n;
   }
   const int cores = gpu_core_count();
+  if (kq_getenv("KQ_GPU_CORES") == nullptr && cores <= kq_tuned_cores) {
+    return n;
+  }
   if (cores <= 0 || cores == kq_fine_reference_cores) {
     return n;
   }
@@ -459,6 +508,16 @@ void kq_log_dispatch(
     const MTL::Size& grid,
     const MTL::Size& group);
 
+// The skinny matmul dispatch (kquant_skinny_mv.cpp): out [..., M, N] =
+// x [..., M, K] @ w [N, K].T with x and w bound as they are, both
+// row-major from a 16-byte boundary, and out allocated by the caller.
+void kq_skinny_mv_gpu(
+    Device& d,
+    const mx::Stream& s,
+    const array& x,
+    const array& w,
+    array& out);
+
 // Function constants 390 (kq_x16.h) and 391 (kq_moe_glu_kq.h). A kernel
 // compiled once for float16 and bfloat16 activations has "kq_x16" in place
 // of the type at the end of its name, and kq_x_bf16 picks the type. A GLU
@@ -568,6 +627,28 @@ bool kq_kquant_word_on();
 // the caller passes none.
 constexpr int kq_fc_out_scale = 380;
 constexpr int kq_out_scale_slot = 30;
+// Function constant 392 (kq_hc_lowrank.h): an hc epilogue of float32
+// streams writes its mixed row in the half dtype. kq_get_kernel gives
+// false to a function that declares the constant when the caller passes
+// none.
+constexpr int kq_fc_hc_mixed_half = 392;
+// Function constant 393 (kq_hc_ext.h): the codec epilogue rebuilds xn from
+// the streams, inv and gamma (the folded-norm front's partner).
+constexpr int kq_fc_hc_epi_fn = 393;
+// Function constant 394 (kq_hc_lowrank.h): the front reads the streams and
+// folds the norm in with the norm kernel's bits.
+constexpr int kq_fc_hc_front_norm = 394;
+// Function constant 395 (kq_moe_glu_kq.h): chunks a MoE gather lane
+// decodes ahead of its sums (kq_get_kernel_step).
+constexpr int kq_fc_moe_step = 395;
+// Function constants 400 to 407 (kq_shape.h): shapes the host gives at
+// pipeline build (kq_get_kernel_shaped). kq_get_kernel gives slot 0 the
+// value -1, read at dispatch, to a function that declares it when the
+// caller passes none. KQ_SHAPE_FC=0 keeps every shape at dispatch (read
+// once per process unless KQ_TUNE_LIVE=1).
+constexpr int kq_fc_shape0 = 400;
+constexpr int kq_shape_slots = 8;
+bool kq_shape_fc_on();
 // The fused MoE ops (kq_moe_glu_kq.h) also bind a GLU's up scale and a
 // shared expert's scales.
 constexpr int kq_up_scale_slot = 29;
@@ -584,15 +665,19 @@ constexpr int kq_shexp_pre_slot = 25;
 bool kq_nax_has_bk128(const std::string& t);
 
 // The library function that serves kname (kq_find_function), and whether
-// it declares the decode constant and the output scale constant. Reads the
-// unspecialized function once.
+// it declares the decode constant, the output scale constant and the hc
+// constants. Reads the unspecialized function once.
 struct KqFunctionInfo {
   bool exists = false;
   bool word = false;
   bool out_scale = false;
+  bool hc_mixed_half = false;
+  bool hc_epi_fn = false;
+  bool hc_front_norm = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
+  bool shape = false;
 };
 inline KqFunctionInfo kq_function_info(
     MTL::Library* lib,
@@ -614,6 +699,10 @@ inline KqFunctionInfo kq_function_info(
   };
   info.word = declares("kq_kquant_word");
   info.out_scale = declares("kq_out_scale_fc");
+  info.hc_mixed_half = declares("kq_hc_mixed_half_fc");
+  info.hc_epi_fn = declares("kq_hc_epi_fn_fc");
+  info.hc_front_norm = declares("kq_hc_front_norm_fc");
+  info.shape = declares("kq_shape0_fc");
   return info;
 }
 
@@ -623,10 +712,14 @@ inline KqFunctionInfo kq_function_info(
 struct KqPipelines {
   bool word = false;
   bool out_scale = false;
+  bool hc_mixed_half = false;
+  bool hc_epi_fn = false;
+  bool hc_front_norm = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
   MTL::ComputePipelineState* ps[2] = {nullptr, nullptr};
+  bool shape = false;
 };
 
 // The keys of the pipelines kq_get_kernel has built in this process, in
@@ -685,9 +778,13 @@ inline MTL::ComputePipelineState* kq_get_kernel(
   if (ps == nullptr) {
     bool word = false;
     bool out_scale = false;
+    bool hc_mixed_half = false;
+    bool hc_epi_fn = false;
+    bool hc_front_norm = false;
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
+    bool shape = false;
     {
       std::unique_lock<std::shared_mutex> lock(mu);
       auto it = cache.find(key);
@@ -706,17 +803,25 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                      KqPipelines{
                          info.word,
                          info.out_scale,
+                         info.hc_mixed_half,
+                         info.hc_epi_fn,
+                         info.hc_front_norm,
                          info.fn,
                          info.x_bf16,
                          info.glu_act,
                          {nullptr, nullptr}})
                  .first;
+        it->second.shape = info.shape;
       }
       word = it->second.word;
       out_scale = it->second.out_scale;
+      hc_mixed_half = it->second.hc_mixed_half;
+      hc_epi_fn = it->second.hc_epi_fn;
+      hc_front_norm = it->second.hc_front_norm;
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
+      shape = it->second.shape;
       ps = it->second.ps[word ? on : 1];
     }
     const int i = word ? on : 1;
@@ -731,6 +836,32 @@ inline MTL::ComputePipelineState* kq_get_kernel(
           })) {
         static const int off = 0;
         fc.emplace_back(&off, MTL::DataType::DataTypeInt, kq_fc_out_scale);
+      }
+      if (hc_mixed_half &&
+          std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_mixed_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_mixed_half);
+      }
+      if (hc_epi_fn && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_epi_fn;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_epi_fn);
+      }
+      if (hc_front_norm &&
+          std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_front_norm;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_front_norm);
+      }
+      if (shape && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_shape0;
+          })) {
+        static const int at_dispatch = -1;
+        fc.emplace_back(&at_dispatch, MTL::DataType::DataTypeInt, kq_fc_shape0);
       }
       static const bool bf16[2] = {false, true};
       static const int acts[3] = {0, 1, 2};
@@ -773,6 +904,33 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     Device& d,
     const std::string& kname) {
   return kq_get_kernel(d, kname, kname, {});
+}
+
+// kname's pipeline with shapes folded in (kq_shape.h): shapes[i] is slot i,
+// a negative value leaves that slot to dispatch. The key gains "_s" and the
+// values. The kernel still binds every shape at dispatch, so the same call
+// serves KQ_SHAPE_FC=0. Give only shapes that are fixed for a model: each
+// distinct list builds a pipeline that lives for the process.
+inline MTL::ComputePipelineState* kq_get_kernel_shaped(
+    Device& d,
+    const std::string& kname,
+    const std::vector<int>& shapes,
+    const std::string& hash_name = std::string(),
+    mx::metal::MTLFCList fc = {}) {
+  const std::string& base = hash_name.empty() ? kname : hash_name;
+  if (!kq_shape_fc_on() || shapes.empty()) {
+    return kq_get_kernel(d, kname, base, fc);
+  }
+  if (static_cast<int>(shapes.size()) > kq_shape_slots) {
+    throw std::invalid_argument("[mlx_kquant] too many kernel shapes");
+  }
+  std::string key = base + "_s";
+  for (size_t i = 0; i < shapes.size(); i++) {
+    key += "_" + std::to_string(shapes[i]);
+    fc.emplace_back(
+        &shapes[i], MTL::DataType::DataTypeInt, kq_fc_shape0 + int(i));
+  }
+  return kq_get_kernel(d, kname, key, fc);
 }
 
 // The same, for a kernel a lever setting selects: a name the metallib does
@@ -834,6 +992,34 @@ inline MTL::ComputePipelineState* kq_get_kernel_os(
   fc.emplace_back(&bits, MTL::DataType::DataTypeInt, kq_fc_out_scale);
   return kq_get_kernel(
       d, kname, kname + "_os" + std::to_string(bits), fc, setting);
+}
+
+// The same with shapes folded in (kq_get_kernel_shaped).
+inline MTL::ComputePipelineState* kq_get_kernel_os(
+    Device& d,
+    const std::string& kname,
+    int bits,
+    const char* setting,
+    const std::vector<int>& shapes) {
+  if (!kq_shape_fc_on() || shapes.empty()) {
+    return kq_get_kernel_os(d, kname, bits, setting);
+  }
+  if (static_cast<int>(shapes.size()) > kq_shape_slots) {
+    throw std::invalid_argument("[mlx_kquant] too many kernel shapes");
+  }
+  mx::metal::MTLFCList fc;
+  std::string key = kname;
+  if (bits != 0) {
+    fc.emplace_back(&bits, MTL::DataType::DataTypeInt, kq_fc_out_scale);
+    key += "_os" + std::to_string(bits);
+  }
+  key += "_s";
+  for (size_t i = 0; i < shapes.size(); i++) {
+    key += "_" + std::to_string(shapes[i]);
+    fc.emplace_back(
+        &shapes[i], MTL::DataType::DataTypeInt, kq_fc_shape0 + int(i));
+  }
+  return kq_get_kernel(d, kname, key, fc, setting);
 }
 
 } // namespace mlx_kquant

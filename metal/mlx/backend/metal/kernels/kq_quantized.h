@@ -1885,6 +1885,133 @@ METAL_FUNC void kq_q8_0_qmv_splitk_impl(
 // kq_q8_0_splitk_rps/nsg in src/kquant_metal_internal.h.
 KQ_Q8_0_DEFINE_QMV_SPLITK(kq_q8_0_qmv_splitk, 2, 8)
 
+#define KQ_Q8_0_SPLITK_ROWS_MAX_M 8
+
+// Split-K mat-vec over M of at most KQ_Q8_0_SPLITK_ROWS_MAX_M rows of x: the
+// launch and lane mapping of kq_q8_0_qmv_splitk_impl, with each step's
+// weights dequantized once into registers and applied to every row of x.
+// The grid stays N / rps threadgroups at any M, where the row-class kernel
+// takes N / 32. A row's sums run in the same order at every M, so its
+// output does not depend on M. Partials reduce through `red` (nsg * rps *
+// KQ_Q8_0_SPLITK_ROWS_MAX_M floats). Needs N % rps == 0, K % 256 == 0 and M
+// from 1 to KQ_Q8_0_SPLITK_ROWS_MAX_M.
+template <typename T, int rps, int nsg>
+METAL_FUNC void kq_q8_0_qmv_splitk_rows_impl(
+    const device uint8_t* w,
+    const device T* x,
+    device T* y,
+    const int in_vec_size,
+    const int out_vec_size,
+    const int M,
+    threadgroup float* red,
+    uint3 tid,
+    uint simd_gid,
+    uint simd_lid,
+    uint sgs) {
+  typedef float U;
+  constexpr int MM = KQ_Q8_0_SPLITK_ROWS_MAX_M;
+  constexpr int step = 8 * KQ_Q8_0_GROUP;
+  thread U result[MM][rps];
+#pragma unroll
+  for (int m = 0; m < MM; m++) {
+#pragma unroll
+    for (int row = 0; row < rps; row++) {
+      result[m][row] = U(0);
+    }
+  }
+
+  const int row_bytes = in_vec_size * KQ_Q8_0_BLOCK_BYTES / KQ_Q8_0_GROUP;
+  const int out_row = tid.y * rps;
+  const int lane_k = simd_lid * 8;
+  const int quarter = simd_lid % 4;
+  const device uint8_t* w0 = w + static_cast<int64_t>(out_row) * row_bytes +
+      (simd_lid / 4) * KQ_Q8_0_BLOCK_BYTES;
+
+  for (int k = int(simd_gid) * step; k < in_vec_size; k += nsg * step) {
+    const int boff = (k / KQ_Q8_0_GROUP) * KQ_Q8_0_BLOCK_BYTES;
+    thread U d[rps];
+    thread float2 q[rps][4];
+#pragma unroll
+    for (int row = 0; row < rps; row++) {
+      const device uint8_t* b = w0 + row * row_bytes + boff;
+      d[row] = U(*(const device half*)b);
+      const device ushort* qs =
+          (const device ushort*)(b + KQ_Q8_0_Q_OFFSET + quarter * 8);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        q[row][i] = float2(as_type<char2>(qs[i]));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < MM; m++) {
+      if (m >= M) {
+        break;
+      }
+      const device T* xm = x + static_cast<int64_t>(m) * in_vec_size;
+      const vec<T, 4> xa = *(const device vec<T, 4>*)(xm + k + lane_k);
+      const vec<T, 4> xb = *(const device vec<T, 4>*)(xm + k + lane_k + 4);
+      const U x0 = U(xa[0]), x1 = U(xa[1]), x2 = U(xa[2]), x3 = U(xa[3]);
+      const U x4 = U(xb[0]), x5 = U(xb[1]), x6 = U(xb[2]), x7 = U(xb[3]);
+#pragma unroll
+      for (int row = 0; row < rps; row++) {
+        const U p = q[row][0].x * x0 + q[row][0].y * x1 + q[row][1].x * x2 +
+            q[row][1].y * x3 + q[row][2].x * x4 + q[row][2].y * x5 +
+            q[row][3].x * x6 + q[row][3].y * x7;
+        result[m][row] += d[row] * p;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < MM; m++) {
+    if (m >= M) {
+      break;
+    }
+#pragma unroll
+    for (int row = 0; row < rps; row++) {
+      const U s = simd_sum(result[m][row]);
+      if (simd_lid == 0) {
+        red[(simd_gid * MM + m) * rps + row] = s;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0 && simd_lid < uint(rps * M)) {
+    const int m = simd_lid / rps;
+    const int row = simd_lid % rps;
+    const int used = min(min(int(sgs), nsg), in_vec_size / step);
+    U t = U(0);
+    for (int g = 0; g < used; g++) {
+      t += red[(g * MM + m) * rps + row];
+    }
+    y[static_cast<int64_t>(m) * out_vec_size + out_row + row] =
+        static_cast<T>(t);
+  }
+}
+
+// Split-K q8_0 mat-vec over 1 to KQ_Q8_0_SPLITK_ROWS_MAX_M rows of x on the
+// tile of kq_q8_0_qmv_splitk. M is the row count of x.
+template <typename T, int group_size, int bits, bool batched>
+[[kernel, max_total_threads_per_threadgroup(32 * 8)]] void
+kq_q8_0_qmv_splitk_rows(
+    const device uint8_t* w,
+    const device T* x,
+    device T* y,
+    const constant int& in_vec_size,
+    const constant int& out_vec_size,
+    const constant int& M,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint sgs [[simdgroups_per_threadgroup]]) {
+  static_assert(
+      group_size == KQ_Q8_0_GROUP, "Q8_0 kernel requires group_size=32");
+  static_assert(bits == 8, "Q8_0 kernel requires bits=8");
+  threadgroup float red[8 * 2 * KQ_Q8_0_SPLITK_ROWS_MAX_M];
+  kq_q8_0_qmv_splitk_rows_impl<T, 2, 8>(
+      w, x, y, in_vec_size, out_vec_size, M, red, tid, simd_gid, simd_lid, sgs);
+}
+
 // Bias-fused variant of kq_q8_0_qmv_fast: decode-only (B=1) fast path for a
 // KQuantLinear whose GGUF weight carries a real linear bias (e.g. gpt-oss
 // attention QKVO). Fuses the post-matmul add into this kernel's own output
@@ -3541,13 +3668,16 @@ KQUANT_DEFINE_GATHER_QMV_SPLITK(
 
 #undef KQUANT_DEFINE_GATHER_QMV_SPLITK
 
-// Row-per-thread gathered M=1 mat-vec for q8_0: lane simd_lid of simdgroup
+// Row-per-thread gathered mat-vec for q8_0: lane simd_lid of simdgroup
 // simd_gid in threadgroup tid.y folds output row tid.y * 64 + simd_gid * 32 +
-// simd_lid of batch entry tid.z, whole. The tiled kernels spread a row's K
+// simd_lid of batch entry tid.z, whole, for each of the entry's M activation
+// rows (at most KQ_GATHER_ROWS_MAX_M). The tiled kernels spread a row's K
 // over the 32 lanes, eight weights a lane, so a row under 256 weights leaves
 // lanes idle and still pays the sum across them; here every lane has a row.
-// The host takes it at M == 1 for a K under 256 that 32 divides
-// (gather_qmv_rows in src/kquant_gather.cpp).
+// A weight block is read once for all M rows, and each row's sum runs in the
+// same order at every M. The host takes it for a K under 256 that 32
+// divides (gather_qmv_rows in src/kquant_gather.cpp).
+#define KQ_GATHER_ROWS_MAX_M 8
 template <typename T, int group_size, int bits>
 [[kernel]] void kq_q8_0_gather_qmv_rows(
     const device uint8_t* w,
@@ -3575,13 +3705,14 @@ template <typename T, int group_size, int bits>
   static_assert(
       group_size == KQ_Q8_0_GROUP, "Q8_0 kernel requires group_size=32");
   static_assert(bits == 8, "Q8_0 kernel requires bits=8");
+  const int M = x_shape[x_batch_ndims];
   kq_adjust_matrix_offsets<T>(
       x,
       w,
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size,
+      out_vec_size * M,
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -3599,19 +3730,35 @@ template <typename T, int group_size, int bits>
   }
   const int row_bytes = in_vec_size * KQ_Q8_0_BLOCK_BYTES / KQ_Q8_0_GROUP;
   const device uint8_t* block = w + static_cast<int64_t>(row) * row_bytes;
-  float acc = 0;
+  float acc[KQ_GATHER_ROWS_MAX_M] = {0};
   for (int k = 0; k < in_vec_size; k += KQ_Q8_0_GROUP) {
     const float d = kq_q8_0_d(block);
     const device int8_t* q = kq_q8_0_q_ptr(block);
-    float part = 0;
+    float qf[KQ_Q8_0_GROUP];
 #pragma unroll
     for (int i = 0; i < KQ_Q8_0_GROUP; i++) {
-      part += float(x[k + i]) * float(q[i]);
+      qf[i] = float(q[i]);
     }
-    acc += d * part;
+#pragma unroll
+    for (int m = 0; m < KQ_GATHER_ROWS_MAX_M; m++) {
+      if (m < M) {
+        const device T* xm = x + m * in_vec_size + k;
+        float part = 0;
+#pragma unroll
+        for (int i = 0; i < KQ_Q8_0_GROUP; i++) {
+          part += float(xm[i]) * qf[i];
+        }
+        acc[m] += d * part;
+      }
+    }
     block += KQ_Q8_0_BLOCK_BYTES;
   }
-  y[row] = static_cast<T>(acc);
+#pragma unroll
+  for (int m = 0; m < KQ_GATHER_ROWS_MAX_M; m++) {
+    if (m < M) {
+      y[m * out_vec_size + row] = static_cast<T>(acc[m]);
+    }
+  }
 }
 
 // Sorted-rhs gather GEMM (ALU/steel path), the non-NAX counterpart of

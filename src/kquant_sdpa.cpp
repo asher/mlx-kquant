@@ -214,7 +214,8 @@ int kq_fa_verify_splits(
   }
   const int bq = n_rows <= 32 ? 32 : n_rows <= 48 ? 48 : 64;
   const int sg_per_tg = D == 512 ? 8 : bq / 8;
-  const int fill = (D >= 256 ? 512 : 1024) / (B * n_kv_heads * sg_per_tg);
+  const int fill = static_cast<int>(
+      kq_fill_scaled(D >= 256 ? 512 : 1024) / (B * n_kv_heads * sg_per_tg));
   int s_fill = 1;
   while (s_fill * 2 <= fill) {
     s_fill *= 2;
@@ -235,9 +236,17 @@ int kq_fa_verify_splits(
 // simdgroup-matrix kernel, so the float32 partials and their merge weigh
 // more: the count aims at about 64 threadgroups over the kv heads, at least
 // 4 and at most 64, and drops while a split would hold under 64 keys. Tuned
-// on M5 Max at 1 to 32 kv heads.
-int kq_fa_verify_nax_splits(int n_heads, int kL) {
+// on M5 Max at 1 to 32 kv heads. From 80 cores the aim and the cap are 128,
+// except at head_dim 256 under 32 folded rows: on an 80-core M5 Ultra 8 KV
+// heads of 8 rows took 134.1 us at 32768 keys against 216.0 at the 40-core
+// count, and 2 KV heads at head_dim 256 of 32 rows 89.6 against 122.4, but
+// of 16 rows 39.8 at 8192 keys against 34.3.
+int kq_fa_verify_nax_splits(int n_heads, int n_rows, int D, int kL) {
   int splits = 64;
+  while (splits < 128 && splits * 2 <= kq_fill_scaled(64) &&
+         (D < 256 || n_rows >= 32)) {
+    splits *= 2;
+  }
   for (int h = 1; h < n_heads && splits > 4; h *= 2) {
     splits /= 2;
   }
@@ -266,7 +275,8 @@ int kq_fa_indexed_splits(
     return splits;
   }
   const int strips = (n_heads + 31) / 32;
-  const int fill = 512 / (strips * n_queries * 8);
+  const int fill =
+      static_cast<int>(kq_fill_scaled(512) / (strips * n_queries * 8));
   int s_fill = 2;
   while (s_fill * 2 <= fill) {
     s_fill *= 2;
@@ -279,8 +289,8 @@ int kq_fa_indexed_splits(
 // kQGqaNaxGroups threadgroups, and 1 once kv heads x batch alone passes
 // that count. On M5 Max that count ran fastest for 1, 2 and
 // 4 KV heads and at batch 4 from 17k keys up, 2-9% ahead of twice the splits
-// and 18-24% ahead of half. It ignores the depth, so a decode run keeps one
-// pipeline.
+// and 18-24% ahead of half. At 40 cores or fewer it ignores the depth, so a
+// decode run keeps one pipeline.
 constexpr int kQGqaNaxGroups = 32;
 
 // The tensor-op pass 1 takes over once (kv heads x batch x keys) reaches
@@ -300,12 +310,20 @@ constexpr size_t kQGqaNax128MinRows = 64;
 // two that keeps (kv heads x batch x splits) at or under 256 threadgroups up
 // to 2048 keys and 128 above, at most 32, and at most one split per 32-key
 // tile; from 16384 keys at least 4. On M5 Max over batch 1 to 8 and 4 and 8
-// KV heads it ran within 1% of the fastest split count on average.
+// KV heads it ran within 1% of the fastest split count on average. Past the
+// tuned core count the target is 128 at every depth, and above 2048 keys the
+// cap scales by cores / 40: on an 80-core M5 Ultra 2 KV heads at 32768 keys
+// took 47.2 us in 64 splits against 64.4 in 32, 8 KV heads at 2048 keys 19.4
+// in 16 against 20.9 in 32, while 2 KV heads at 2048 keys ran 17.5 in 64
+// against 14.9 in 32.
 int kq_gqa_nax128_splits(int n_kv_heads, int B, int kL) {
   const int rows = n_kv_heads * B;
-  const int groups = kL <= 2048 ? 256 : 128;
+  const bool large = gpu_core_count() > kq_tuned_cores;
+  const int64_t groups = large || kL > 2048 ? 128 : 256;
+  const int64_t max_splits = kL > 2048 ? kq_fill_scaled(32) : 32;
   int splits = 1;
-  while (splits < 32 && splits * 2 * rows <= groups && splits * 2 * 32 <= kL) {
+  while (splits < max_splits && splits * 2 * rows <= groups &&
+         splits * 2 * 32 <= kL) {
     splits *= 2;
   }
   while (kL >= 16384 && splits < 4) {
@@ -314,11 +332,22 @@ int kq_gqa_nax128_splits(int n_kv_heads, int B, int kL) {
   return splits;
 }
 
-int kq_gqa_nax_splits(int n_kv_heads, int B) {
+// Past the tuned core count, above 2048 keys, the count keeps doubling to a
+// target scaled by cores / 40 while each split holds at least 512 keys: on
+// an 80-core M5 Ultra 4 KV heads took 97.6 us at 8192 keys in 16 splits
+// against 101.4 in 8, and 2 KV heads 177.7 at 32768 keys in 32 against
+// 188.0 in 16, but 64.1 at 8192 keys in 32 against 62.2 in 16.
+int kq_gqa_nax_splits(int n_kv_heads, int B, int kL) {
   const int rows = n_kv_heads * B;
   int splits = 1;
   while (splits * 2 * rows <= kQGqaNaxGroups) {
     splits *= 2;
+  }
+  if (kL > 2048 && gpu_core_count() > kq_tuned_cores) {
+    const int64_t groups = kq_fill_scaled(kQGqaNaxGroups);
+    while (splits * 2 * rows <= groups && splits * 2 * 512 <= kL) {
+      splits *= 2;
+    }
   }
   return splits;
 }
@@ -527,7 +556,7 @@ void KQuantSDPAGQA::eval_gpu(
   int splits = splits_;
   if (splits == 0 && use_nax) {
     splits = D == 128 ? kq_gqa_nax128_splits(n_kv_heads, B, kL)
-                      : kq_gqa_nax_splits(n_kv_heads, B);
+                      : kq_gqa_nax_splits(n_kv_heads, B, kL);
   } else if (splits == 0) {
     const int span = paged ? n_pages * tile_c_ : kL;
     splits = span <= 8192 ? 16 : span <= 24576 ? 32 : span <= 49152 ? 64 : 128;
@@ -834,7 +863,7 @@ void KQuantSDPAFAVerify::eval_gpu(
       kq_env_flag("KQ_FA_VERIFY_NAX", 1) != 0 && kq_is_nax_available();
   int splits = splits_;
   if (splits == 0) {
-    splits = nax_pass1 ? kq_fa_verify_nax_splits(B * n_kv_heads, kL)
+    splits = nax_pass1 ? kq_fa_verify_nax_splits(B * n_kv_heads, n_rows, D, kL)
                        : kq_fa_verify_splits(B, n_kv_heads, n_rows, D, kL, d);
   }
 
