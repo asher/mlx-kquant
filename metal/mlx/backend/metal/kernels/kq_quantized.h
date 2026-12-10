@@ -6,6 +6,7 @@
 
 #include "mlx/backend/metal/kernels/kq_out_scale.h"
 #include "mlx/backend/metal/kernels/kq_quantized_iq_tables.h"
+#include "mlx/backend/metal/kernels/kq_x16.h"
 
 // Byte -> packed float bit patterns of (low-nibble value, high-nibble
 // value) from kvalues_iq4nl; read with as_type<float2>. One gather
@@ -724,6 +725,23 @@ struct KqExtDeq {
   }
 };
 
+// Affine chunk dequant (w = dl * q - ml): codecs that specialize this emit raw
+// unsigned codes q plus (dl, ml) so dot loops compute dl * dot(q, x) - ml *
+// sum(x) instead of 16 affine FMAs per chunk.
+template <typename Codec>
+struct KqExtAffine {
+  MLX_MTL_CONST bool ok = false;
+  static METAL_FUNC void deq_chunk16a(
+      const device uint8_t*,
+      short,
+      thread float4x4&,
+      thread float& dl,
+      thread float& ml) {
+    dl = 1.0f;
+    ml = 0.0f;
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Flat-with-M verify mat-vec (port of ggml-metal kernel_mul_mv_ext_q4x4),
 // codec-agnostic. The per-row qmv puts M on grid_dims.x, so each of the M rows
@@ -799,10 +817,10 @@ METAL_FUNC void kq_mv_ext_impl(
 #pragma unroll
     for (short ir1 = 0; ir1 < r1ptg; ++ir1) {
       const device T* yp = y_col[ir1];
-      const float4 a0 = float4(*(const device vec<T, 4>*)(yp + 0));
-      const float4 a1 = float4(*(const device vec<T, 4>*)(yp + 4));
-      const float4 a2 = float4(*(const device vec<T, 4>*)(yp + 8));
-      const float4 a3 = float4(*(const device vec<T, 4>*)(yp + 12));
+      const float4 a0 = kq_ld4(yp + 0);
+      const float4 a1 = kq_ld4(yp + 4);
+      const float4 a2 = kq_ld4(yp + 8);
+      const float4 a3 = kq_ld4(yp + 12);
       sumf[ir1] += sc *
           (dot(lx[0], a0) + dot(lx[1], a1) + dot(lx[2], a2) + dot(lx[3], a3));
       y_col[ir1] += nxpsg * 16;
@@ -1020,10 +1038,10 @@ METAL_FUNC void kq_mv_ext_nr_impl(
 #pragma unroll
     for (short ir1 = 0; ir1 < r1ptg; ++ir1) {
       const device T* yp = y_col[ir1];
-      const float4 a0 = float4(*(const device vec<T, 4>*)(yp + 0));
-      const float4 a1 = float4(*(const device vec<T, 4>*)(yp + 4));
-      const float4 a2 = float4(*(const device vec<T, 4>*)(yp + 8));
-      const float4 a3 = float4(*(const device vec<T, 4>*)(yp + 12));
+      const float4 a0 = kq_ld4(yp + 0);
+      const float4 a1 = kq_ld4(yp + 4);
+      const float4 a2 = kq_ld4(yp + 8);
+      const float4 a3 = kq_ld4(yp + 12);
 #pragma unroll
       for (short ir0 = 0; ir0 < nr0; ++ir0) {
         sumf[ir0][ir1] += dot(lx[ir0][0], a0) + dot(lx[ir0][1], a1) +

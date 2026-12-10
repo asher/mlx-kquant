@@ -50,6 +50,40 @@
 #define KQ_GLU_ACT_FC 4
 constant int kq_glu_act [[function_constant(391)]];
 
+#define KQ_EXT_NX_FC 0
+constant int kq_moe_nx_fc [[function_constant(397)]];
+
+template <int NX>
+inline int kq_ext_nx_of() {
+  return NX;
+}
+
+template <>
+inline int kq_ext_nx_of<KQ_EXT_NX_FC>() {
+  return kq_moe_nx_fc;
+}
+
+// Half-float shared-expert weight codec (bf16 and f16 folded into one code
+// shape): function constant 396 selects bfloat16 (true) or float16 (false).
+// 32-weight virtual blocks match KqQ8_0Ext and align with every routed codec.
+constant bool kq_sw_bf16 [[function_constant(396)]];
+
+struct KqF16xExt {
+  MLX_MTL_CONST int superblock = 32;
+  MLX_MTL_CONST int block_bytes = 64;
+  static METAL_FUNC void
+  deq_chunk16(const device uint8_t* block, short il, thread float4x4& reg) {
+    const device ushort4* p =
+        reinterpret_cast<const device ushort4*>(block + 32 * il);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const ushort4 b = p[i];
+      reg[i] =
+          kq_sw_bf16 ? float4(as_type<bfloat4>(b)) : float4(as_type<half4>(b));
+    }
+  }
+};
+
 // Only the KQ_GLU_ACT_FC kernels read the constant.
 template <int ACT>
 inline int kq_glu_act_of() {
@@ -792,7 +826,7 @@ template <typename T, int ACT>
   }
 }
 
-template <typename T, int results_per_simdgroup = 4>
+template <typename T, int results_per_simdgroup = 4, bool SW_F16X = false>
 [[kernel]] void kq_q8_0_gather_qmv_mix(
     const device uint8_t* w [[buffer(0)]],
     const device uint8_t* sw [[buffer(1)]],
@@ -825,36 +859,69 @@ template <typename T, int results_per_simdgroup = 4>
   for (int slot = 0; slot < (kq_shexp_pre ? n_route : S); slot++) {
     // Shared slot j reads columns [j K, (j + 1) K) of each shared row.
     const bool shared_slot = slot >= n_route;
-    const device uint8_t* src =
-        shared_slot ? sw + (int64_t)(slot - n_route) * row_bytes : w;
-    const int64_t rstride = (int64_t)(shared_slot ? NS : 1) * row_bytes;
-    const int expert = shared_slot ? 0 : int(indices[tid.z * n_route + slot]);
     // SC == S - NS: the shared slots' weight is an implicit 1
     const U score = slot < SC ? U(scores[tid.z * SC + slot]) : U(1);
     const device T* xs = h + ((int64_t)tid.z * S + slot) * K;
-    const int64_t row0 = (int64_t)expert * N + out_row;
-
     thread U acc[results_per_simdgroup] = {0};
-    for (int k = 0; k < K; k += block_size) {
-      const int k_global = k + lane_k_offset;
+    bool ran_f16x = false;
+    if constexpr (SW_F16X) {
+      if (shared_slot) {
+        ran_f16x = true;
+        const int s_row_bytes = K * 2;
+        const device uint8_t* src =
+            sw + (int64_t)(slot - n_route) * s_row_bytes;
+        const int64_t rstride = (int64_t)NS * s_row_bytes;
+        for (int k = 0; k < K; k += block_size) {
+          const int k_global = k + lane_k_offset;
 #pragma unroll
-      for (int i = 0; i < values_per_thread; i++) {
-        x_thread[i] = U(xs[k_global + i]);
+          for (int i = 0; i < values_per_thread; i++) {
+            x_thread[i] = U(xs[k_global + i]);
+          }
+          for (int row = 0; row < results_per_simdgroup; row++) {
+            const device ushort4* p = reinterpret_cast<const device ushort4*>(
+                src + (int64_t)(out_row + row) * rstride + k_global * 2);
+            const ushort4 b0 = p[0];
+            const ushort4 b1 = p[1];
+            const float4 w0 = kq_sw_bf16 ? float4(as_type<bfloat4>(b0))
+                                         : float4(as_type<half4>(b0));
+            const float4 w1 = kq_sw_bf16 ? float4(as_type<bfloat4>(b1))
+                                         : float4(as_type<half4>(b1));
+            acc[row] += x_thread[0] * w0[0] + x_thread[1] * w0[1] +
+                x_thread[2] * w0[2] + x_thread[3] * w0[3] +
+                x_thread[4] * w1[0] + x_thread[5] * w1[1] +
+                x_thread[6] * w1[2] + x_thread[7] * w1[3];
+          }
+        }
       }
-      const int block_id = k_global / KQ_Q8_0_GROUP;
-      const int within = k_global - block_id * KQ_Q8_0_GROUP;
+    }
+    if (!ran_f16x) {
+      const device uint8_t* src =
+          shared_slot ? sw + (int64_t)(slot - n_route) * row_bytes : w;
+      const int64_t rstride = (int64_t)(shared_slot ? NS : 1) * row_bytes;
+      const int expert = shared_slot ? 0 : int(indices[tid.z * n_route + slot]);
+      const int64_t row0 = (int64_t)expert * N + out_row;
 
-      for (int row = 0; row < results_per_simdgroup; row++) {
-        const device uint8_t* block_addr =
-            src + (row0 + row) * rstride + block_id * KQ_Q8_0_BLOCK_BYTES;
-        const U d = U(kq_q8_0_d(block_addr));
-        const device int8_t* q_ptr = kq_q8_0_q_ptr(block_addr) + within;
-        U partial = 0;
+      for (int k = 0; k < K; k += block_size) {
+        const int k_global = k + lane_k_offset;
 #pragma unroll
         for (int i = 0; i < values_per_thread; i++) {
-          partial += x_thread[i] * U(q_ptr[i]);
+          x_thread[i] = U(xs[k_global + i]);
         }
-        acc[row] += d * partial;
+        const int block_id = k_global / KQ_Q8_0_GROUP;
+        const int within = k_global - block_id * KQ_Q8_0_GROUP;
+
+        for (int row = 0; row < results_per_simdgroup; row++) {
+          const device uint8_t* block_addr =
+              src + (row0 + row) * rstride + block_id * KQ_Q8_0_BLOCK_BYTES;
+          const U d = U(kq_q8_0_d(block_addr));
+          const device int8_t* q_ptr = kq_q8_0_q_ptr(block_addr) + within;
+          U partial = 0;
+#pragma unroll
+          for (int i = 0; i < values_per_thread; i++) {
+            partial += x_thread[i] * U(q_ptr[i]);
+          }
+          acc[row] += d * partial;
+        }
       }
     }
     for (int row = 0; row < results_per_simdgroup; row++) {
@@ -1205,12 +1272,46 @@ METAL_FUNC int kq_ext_rows_chunks(
     thread float4& acc,
     const threadgroup uint8_t* luts) {
   constexpr short chpb = Codec::superblock / 16;
-  for (; 16 * (ich + NX) < K; ich += 2 * NX) {
+  const int nx = kq_ext_nx_of<NX>();
+  if (KqExtAffine<Codec>::ok) {
+    for (; 16 * (ich + nx) < K; ich += 2 * nx) {
+      float4x4 lw[2];
+      float dl[2], ml[2];
+#pragma unroll
+      for (short u = 0; u < 2; ++u) {
+        const int c = ich + u * nx;
+        KqExtAffine<Codec>::deq_chunk16a(
+            w_row + (int64_t)(c / chpb) * Codec::block_bytes,
+            short(c % chpb),
+            lw[u],
+            dl[u],
+            ml[u]);
+      }
+#pragma unroll
+      for (short u = 0; u < 2; ++u) {
+#pragma unroll
+        for (short r = 0; r < NR; ++r) {
+          const device T* xp = xs[r] + (ich + u * nx) * 16;
+          const float4 a0 = kq_ld4(xp + 0);
+          const float4 a1 = kq_ld4(xp + 4);
+          const float4 a2 = kq_ld4(xp + 8);
+          const float4 a3 = kq_ld4(xp + 12);
+          const float4 as = a0 + a1 + a2 + a3;
+          acc[r] += dl[u] *
+                  (dot(lw[u][0], a0) + dot(lw[u][1], a1) + dot(lw[u][2], a2) +
+                   dot(lw[u][3], a3)) -
+              ml[u] * (as.x + as.y + as.z + as.w);
+        }
+      }
+    }
+    return ich;
+  }
+  for (; 16 * (ich + nx) < K; ich += 2 * nx) {
     float4x4 lw[2];
     float sc[2];
 #pragma unroll
     for (short u = 0; u < 2; ++u) {
-      const int c = ich + u * NX;
+      const int c = ich + u * nx;
       KqTgLuts<Codec>::deq_chunk16s(
           w_row + (int64_t)(c / chpb) * Codec::block_bytes,
           short(c % chpb),
@@ -1222,7 +1323,7 @@ METAL_FUNC int kq_ext_rows_chunks(
     for (short u = 0; u < 2; ++u) {
 #pragma unroll
       for (short r = 0; r < NR; ++r) {
-        const device T* xp = xs[r] + (ich + u * NX) * 16;
+        const device T* xp = xs[r] + (ich + u * nx) * 16;
         acc[r] += sc[u] *
             (dot(lw[u][0], kq_ld4(xp + 0)) + dot(lw[u][1], kq_ld4(xp + 4)) +
              dot(lw[u][2], kq_ld4(xp + 8)) + dot(lw[u][3], kq_ld4(xp + 12)));
@@ -1249,12 +1350,13 @@ METAL_FUNC int kq_ext_glu_chunks(
   typedef typename KqGluTraits<Codec>::up Up;
   constexpr short gch = G::superblock / 16;
   constexpr short uch = Up::superblock / 16;
-  for (; 16 * (ich + NX) < K; ich += 2 * NX) {
+  const int nx = kq_ext_nx_of<NX>();
+  for (; 16 * (ich + nx) < K; ich += 2 * nx) {
     float4x4 lg[2], lu[2];
     float sg[2], su[2];
 #pragma unroll
     for (short u = 0; u < 2; ++u) {
-      const int c = ich + u * NX;
+      const int c = ich + u * nx;
       KqTgLuts<G>::deq_chunk16s(
           g_row + (int64_t)(c / gch) * G::block_bytes,
           short(c % gch),
@@ -1272,7 +1374,7 @@ METAL_FUNC int kq_ext_glu_chunks(
     for (short u = 0; u < 2; ++u) {
 #pragma unroll
       for (short r = 0; r < NR; ++r) {
-        const device T* xp = xs[r] + (ich + u * NX) * 16;
+        const device T* xp = xs[r] + (ich + u * nx) * 16;
         const float4 a0 = kq_ld4(xp + 0);
         const float4 a1 = kq_ld4(xp + 4);
         const float4 a2 = kq_ld4(xp + 8);
@@ -1307,16 +1409,17 @@ METAL_FUNC float kq_ext_span_partial(
     short tx,
     const threadgroup uint8_t* luts) {
   constexpr short chpb = Codec::superblock / 16;
+  const int nx = kq_ext_nx_of<NX>();
   float acc = 0.0f;
   if (KqExtC64<Codec>::ok) {
-    for (int ic = tx; 64 * ic < K; ic += NX) {
+    for (int ic = tx; 64 * ic < K; ic += nx) {
       acc += kq_ext_dot64x<T, Codec>(x + ic * 64, w_row, ic, luts);
     }
     return acc;
   }
   if (C32 && KqExtC32<Codec>::ok) {
     constexpr short gpb = Codec::superblock / 32;
-    for (int ig = tx; 32 * ig < K; ig += NX) {
+    for (int ig = tx; 32 * ig < K; ig += nx) {
       float4x4 l0, l1;
       const float2 sc = KqExtC32<Codec>::deq_group32s(
           w_row + (int64_t)(ig / gpb) * Codec::block_bytes,
@@ -1335,7 +1438,27 @@ METAL_FUNC float kq_ext_span_partial(
     ich0 = kq_ext_rows_chunks<T, Codec, NX, 1>(w_row, xa, ich0, K, a4, luts);
     acc = a4.x;
   }
-  for (int ich = ich0; 16 * ich < K; ich += NX) {
+  if (KqExtAffine<Codec>::ok) {
+    for (int ich = ich0; 16 * ich < K; ich += nx) {
+      const device uint8_t* block =
+          w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
+      float4x4 lw;
+      float dl, ml;
+      KqExtAffine<Codec>::deq_chunk16a(block, short(ich % chpb), lw, dl, ml);
+      const device T* xp = x + ich * 16;
+      const float4 a0 = kq_ld4(xp + 0);
+      const float4 a1 = kq_ld4(xp + 4);
+      const float4 a2 = kq_ld4(xp + 8);
+      const float4 a3 = kq_ld4(xp + 12);
+      const float4 as = a0 + a1 + a2 + a3;
+      acc += dl *
+              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
+               dot(lw[3], a3)) -
+          ml * (as.x + as.y + as.z + as.w);
+    }
+    return acc;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += nx) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     float4x4 lw;
@@ -1417,9 +1540,10 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
   const device uint8_t* u_row =
       uw + row * (int64_t)(K / U::superblock) * U::block_bytes;
   const threadgroup uint8_t* uluts = luts + KqGluTraits<Codec>::up_luts;
+  const int nx = kq_ext_nx_of<NX>();
   float2 acc = float2(0.0f);
   if (KqExtC64<G>::ok || KqExtC64<U>::ok) {
-    for (int ic = tx; 64 * ic < K; ic += NX) {
+    for (int ic = tx; 64 * ic < K; ic += nx) {
       float4 a[16];
       kq_ext_x64(x + ic * 64, a);
       acc.x += kq_ext_dot64<G>(g_row, ic, a, luts);
@@ -1428,7 +1552,7 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
     return acc;
   }
   if (C32 && (KqExtC32<G>::ok || KqExtC32<U>::ok)) {
-    for (int ig = tx; 32 * ig < K; ig += NX) {
+    for (int ig = tx; 32 * ig < K; ig += nx) {
       const device T* xp = x + ig * 32;
       float4 a[8];
 #pragma unroll
@@ -1453,6 +1577,40 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
     }
     return acc;
   }
+  if (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const device T* xp = x + ich * 16;
+      const float4 a0 = kq_ld4(xp + 0);
+      const float4 a1 = kq_ld4(xp + 4);
+      const float4 a2 = kq_ld4(xp + 8);
+      const float4 a3 = kq_ld4(xp + 12);
+      const float4 as = a0 + a1 + a2 + a3;
+      const float xsum = as.x + as.y + as.z + as.w;
+      float4x4 lw;
+      float dl, ml;
+      KqExtAffine<G>::deq_chunk16a(
+          g_row + (int64_t)(ich / gch) * G::block_bytes,
+          short(ich % gch),
+          lw,
+          dl,
+          ml);
+      acc.x += dl *
+              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
+               dot(lw[3], a3)) -
+          ml * xsum;
+      KqExtAffine<U>::deq_chunk16a(
+          u_row + (int64_t)(ich / uch) * U::block_bytes,
+          short(ich % uch),
+          lw,
+          dl,
+          ml);
+      acc.y += dl *
+              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
+               dot(lw[3], a3)) -
+          ml * xsum;
+    }
+    return acc;
+  }
   int ich0 = tx;
   if (Step && KqExtStep<Codec>::glu && kq_ext_step) {
     const array<const device T*, 4> xa = {x, x, x, x};
@@ -1461,7 +1619,7 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
         g_row, u_row, xa, ich0, K, ag, au, luts, uluts);
     acc = float2(ag.x, au.x);
   }
-  for (int ich = ich0; 16 * ich < K; ich += NX) {
+  for (int ich = ich0; 16 * ich < K; ich += nx) {
     const device T* xp = x + ich * 16;
     const float4 a0 = kq_ld4(xp + 0);
     const float4 a1 = kq_ld4(xp + 4);
@@ -1508,8 +1666,21 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
 // shipped 3-step order bit-identical.
 template <int NX>
 METAL_FUNC float kq_ext_reduce(float v) {
-  for (short off = NX / 2; off > 0; off >>= 1) {
-    v += simd_shuffle_down(v, ushort(off));
+  const int nx = kq_ext_nx_of<NX>();
+  if (nx >= 32) {
+    v += simd_shuffle_down(v, 16);
+  }
+  if (nx >= 16) {
+    v += simd_shuffle_down(v, 8);
+  }
+  if (nx >= 8) {
+    v += simd_shuffle_down(v, 4);
+  }
+  if (nx >= 4) {
+    v += simd_shuffle_down(v, 2);
+  }
+  if (nx >= 2) {
+    v += simd_shuffle_down(v, 1);
   }
   return v;
 }
@@ -1623,11 +1794,12 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_GLU) {
-  constexpr int RPS = 32 / NX; // rows per simdgroup (tptg.y simdgroups per tg)
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx; // rows per simdgroup (tptg.y simdgroups per tg)
   const int K = KQ_SHAPE(0, K_rt);
   const int N = KQ_SHAPE(1, N_rt);
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int expert = indices[tid.z * R + tid.y];
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
@@ -1676,9 +1848,10 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_GLU) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int expert = indices[tid.z * R + tid.y];
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
@@ -1726,9 +1899,10 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_ROUTED) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int64_t row_idx = (int64_t)tid.z * R + tid.y;
   const int expert = indices[row_idx];
@@ -1764,11 +1938,12 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_ROUTED) {
-  constexpr int RPS = 32 / NX;
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
   const int K = KQ_SHAPE(0, K_rt);
   const int N = KQ_SHAPE(1, N_rt);
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int64_t row_idx = (int64_t)tid.z * R + tid.y;
   const int expert = indices[row_idx];
@@ -1799,9 +1974,10 @@ template <typename T, typename Codec, int NX>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
@@ -1837,9 +2013,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_SHEXP_GLU) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int n_route = tpg.y - NS;
   const bool shared_slot = int(tid.y) >= n_route;
   // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
@@ -1873,7 +2050,12 @@ template <
     KQ_MOE_DO(kq_s = float2(
                   kq_moe_row_scale(out_scale, expert, N, out_row),
                   kq_moe_row_scale(up_scale, expert, N, out_row));)
-    gu = kq_ext_glu_row_partial<T, Codec, NX, C32>(
+    gu = kq_ext_glu_row_partial<
+        T,
+        Codec,
+        NX,
+        C32,
+        metal::is_same_v<SCodec, KqF16xExt>>(
         gw, uw, x, (int64_t)expert * N + out_row, K, tx, kq_luts);
   }
   const float g = kq_ext_reduce<NX>(gu.x);
@@ -1912,9 +2094,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int n_route = tpg.y - NS;
   const bool shared_slot = int(tid.y) >= n_route;
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
@@ -1960,9 +2143,10 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG, bool C32 = false>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_ROUTED) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
@@ -2085,9 +2269,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_MIX) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
@@ -2298,10 +2483,11 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
     int K,
     short tx,
     const threadgroup uint8_t* luts) {
+  const int nx = kq_ext_nx_of<NX>();
   constexpr short chpb = Codec::superblock / 16;
   float2 acc = float2(0.0f);
   if (KqExtC64<Codec>::ok) {
-    for (int ic = tx; 64 * ic < K; ic += NX) {
+    for (int ic = tx; 64 * ic < K; ic += nx) {
       const int o = ic * 64;
       acc += kq_ext_dot64_rows<T, Codec, 2>(
                  w_row, ic, x0 + o, x1 + o, x0 + o, x0 + o, luts)
@@ -2316,7 +2502,37 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
     ich0 = kq_ext_rows_chunks<T, Codec, NX, 2>(w_row, xa, ich0, K, a4, luts);
     acc = a4.xy;
   }
-  for (int ich = ich0; 16 * ich < K; ich += NX) {
+  if (KqExtAffine<Codec>::ok) {
+    for (int ich = ich0; 16 * ich < K; ich += nx) {
+      const device uint8_t* block =
+          w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
+      float4x4 lw;
+      float dl, ml;
+      KqExtAffine<Codec>::deq_chunk16a(block, short(ich % chpb), lw, dl, ml);
+      const device T* xp = x0 + ich * 16;
+      const float4 a0 = kq_ld4(xp + 0);
+      const float4 a1 = kq_ld4(xp + 4);
+      const float4 a2 = kq_ld4(xp + 8);
+      const float4 a3 = kq_ld4(xp + 12);
+      const float4 as = a0 + a1 + a2 + a3;
+      acc.x += dl *
+              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
+               dot(lw[3], a3)) -
+          ml * (as.x + as.y + as.z + as.w);
+      xp = x1 + ich * 16;
+      const float4 b0 = kq_ld4(xp + 0);
+      const float4 b1 = kq_ld4(xp + 4);
+      const float4 b2 = kq_ld4(xp + 8);
+      const float4 b3 = kq_ld4(xp + 12);
+      const float4 bs = b0 + b1 + b2 + b3;
+      acc.y += dl *
+              (dot(lw[0], b0) + dot(lw[1], b1) + dot(lw[2], b2) +
+               dot(lw[3], b3)) -
+          ml * (bs.x + bs.y + bs.z + bs.w);
+    }
+    return acc;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += nx) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     float4x4 lw;
@@ -2392,15 +2608,65 @@ METAL_FUNC float4 kq_ext_glu_row_partial_pair(
   const device uint8_t* u_row =
       uw + row * (int64_t)(K / U::superblock) * U::block_bytes;
   const threadgroup uint8_t* uluts = luts + KqGluTraits<Codec>::up_luts;
+  const int nx = kq_ext_nx_of<NX>();
   float4 acc = float4(0.0f);
   if (KqExtC64<G>::ok || KqExtC64<U>::ok) {
-    for (int ic = tx; 64 * ic < K; ic += NX) {
+    for (int ic = tx; 64 * ic < K; ic += nx) {
       const int o = ic * 64;
       const float4 g = kq_ext_dot64_rows<T, G, 2>(
           g_row, ic, x0 + o, x1 + o, x0 + o, x0 + o, luts);
       const float4 u = kq_ext_dot64_rows<T, U, 2>(
           u_row, ic, x0 + o, x1 + o, x0 + o, x0 + o, uluts);
       acc += float4(g.x, u.x, g.y, u.y);
+    }
+    return acc;
+  }
+  if (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const device T* xp = x0 + ich * 16;
+      const float4 a0 = kq_ld4(xp + 0);
+      const float4 a1 = kq_ld4(xp + 4);
+      const float4 a2 = kq_ld4(xp + 8);
+      const float4 a3 = kq_ld4(xp + 12);
+      const float4 as = a0 + a1 + a2 + a3;
+      const float xsum0 = as.x + as.y + as.z + as.w;
+      const device T* yp = x1 + ich * 16;
+      const float4 b0 = kq_ld4(yp + 0);
+      const float4 b1 = kq_ld4(yp + 4);
+      const float4 b2 = kq_ld4(yp + 8);
+      const float4 b3 = kq_ld4(yp + 12);
+      const float4 bs = b0 + b1 + b2 + b3;
+      const float xsum1 = bs.x + bs.y + bs.z + bs.w;
+      float4x4 lw;
+      float dl, ml;
+      KqExtAffine<G>::deq_chunk16a(
+          g_row + (int64_t)(ich / gch) * G::block_bytes,
+          short(ich % gch),
+          lw,
+          dl,
+          ml);
+      acc.x += dl *
+              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
+               dot(lw[3], a3)) -
+          ml * xsum0;
+      acc.z += dl *
+              (dot(lw[0], b0) + dot(lw[1], b1) + dot(lw[2], b2) +
+               dot(lw[3], b3)) -
+          ml * xsum1;
+      KqExtAffine<U>::deq_chunk16a(
+          u_row + (int64_t)(ich / uch) * U::block_bytes,
+          short(ich % uch),
+          lw,
+          dl,
+          ml);
+      acc.y += dl *
+              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
+               dot(lw[3], a3)) -
+          ml * xsum0;
+      acc.w += dl *
+              (dot(lw[0], b0) + dot(lw[1], b1) + dot(lw[2], b2) +
+               dot(lw[3], b3)) -
+          ml * xsum1;
     }
     return acc;
   }
@@ -2412,7 +2678,7 @@ METAL_FUNC float4 kq_ext_glu_row_partial_pair(
         g_row, u_row, xa, ich0, K, ag, au, luts, uluts);
     acc = float4(ag.x, au.x, ag.y, au.y);
   }
-  for (int ich = ich0; 16 * ich < K; ich += NX) {
+  for (int ich = ich0; 16 * ich < K; ich += nx) {
     const device T* xp = x0 + ich * 16;
     const float4 a0 = kq_ld4(xp + 0);
     const float4 a1 = kq_ld4(xp + 4);
@@ -2463,9 +2729,10 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_GLU) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int p = int(tid.z) * R + int(tid.y);
   const uint32_t expert = indices[p];
@@ -2537,9 +2804,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_SHEXP_GLU) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int n_route = tpg.y - NS;
   const int T_ = int(tpg.z);
   const bool shared_slot = int(tid.y) >= n_route;
@@ -2600,10 +2868,18 @@ template <
                   kq_moe_row_scale(out_scale, expert, N, out_row),
                   kq_moe_row_scale(up_scale, expert, N, out_row));)
     if (q < 0) {
-      gu.xy =
-          kq_ext_glu_row_partial<T, Codec, NX>(gw, uw, x, wrow, K, tx, kq_luts);
+      gu.xy = kq_ext_glu_row_partial<
+          T,
+          Codec,
+          NX,
+          false,
+          metal::is_same_v<SCodec, KqF16xExt>>(gw, uw, x, wrow, K, tx, kq_luts);
     } else {
-      gu = kq_ext_glu_row_partial_pair<T, Codec, NX>(
+      gu = kq_ext_glu_row_partial_pair<
+          T,
+          Codec,
+          NX,
+          metal::is_same_v<SCodec, KqF16xExt>>(
           gw, uw, x, x1, wrow, K, tx, kq_luts);
     }
   }
@@ -2652,9 +2928,10 @@ template <typename T, typename Codec, typename SCodec, bool SHEXP, int NX>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_MIX) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
   const int ra = 2 * int(tid.z);
   const int rb = ra + 1;
@@ -2855,6 +3132,22 @@ METAL_FUNC int kq_grp_run(
   (dot(lw[0], kq_ld4(xp + 0)) + dot(lw[1], kq_ld4(xp + 4)) + \
    dot(lw[2], kq_ld4(xp + 8)) + dot(lw[3], kq_ld4(xp + 12)))
 
+template <typename T>
+METAL_FUNC float kq_grp_affine16(
+    const thread float4x4& lw,
+    const device T* xp,
+    float dl,
+    float ml) {
+  const float4 a0 = kq_ld4(xp + 0);
+  const float4 a1 = kq_ld4(xp + 4);
+  const float4 a2 = kq_ld4(xp + 8);
+  const float4 a3 = kq_ld4(xp + 12);
+  const float4 as = a0 + a1 + a2 + a3;
+  return dl *
+      (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) + dot(lw[3], a3)) -
+      ml * (as.x + as.y + as.z + as.w);
+}
+
 // kq_ext_row_partial for four activation rows, one sum per component.
 template <typename T, typename Codec, int NX, bool Step = false>
 METAL_FUNC float4 kq_ext_row_partial_quad(
@@ -2870,9 +3163,10 @@ METAL_FUNC float4 kq_ext_row_partial_quad(
   constexpr short chpb = Codec::superblock / 16;
   const int nb = K / Codec::superblock;
   const device uint8_t* w_row = w + row * (int64_t)nb * Codec::block_bytes;
+  const int nx = kq_ext_nx_of<NX>();
   float4 acc = float4(0.0f);
   if (KqExtC64<Codec>::ok) {
-    for (int ic = tx; 64 * ic < K; ic += NX) {
+    for (int ic = tx; 64 * ic < K; ic += nx) {
       const int o = ic * 64;
       acc += kq_ext_dot64_rows<T, Codec, 4>(
           w_row, ic, x0 + o, x1 + o, x2 + o, x3 + o, luts);
@@ -2884,7 +3178,25 @@ METAL_FUNC float4 kq_ext_row_partial_quad(
     const array<const device T*, 4> xa = {x0, x1, x2, x3};
     ich0 = kq_ext_rows_chunks<T, Codec, NX, 4>(w_row, xa, ich0, K, acc, luts);
   }
-  for (int ich = ich0; 16 * ich < K; ich += NX) {
+  if (KqExtAffine<Codec>::ok) {
+    for (int ich = ich0; 16 * ich < K; ich += nx) {
+      float4x4 lw;
+      float dl, ml;
+      KqExtAffine<Codec>::deq_chunk16a(
+          w_row + (int64_t)(ich / chpb) * Codec::block_bytes,
+          short(ich % chpb),
+          lw,
+          dl,
+          ml);
+      const int o = ich * 16;
+      acc.x += kq_grp_affine16(lw, x0 + o, dl, ml);
+      acc.y += kq_grp_affine16(lw, x1 + o, dl, ml);
+      acc.z += kq_grp_affine16(lw, x2 + o, dl, ml);
+      acc.w += kq_grp_affine16(lw, x3 + o, dl, ml);
+    }
+    return acc;
+  }
+  for (int ich = ich0; 16 * ich < K; ich += nx) {
     float4x4 lw;
     float sc;
     KqTgLuts<Codec>::deq_chunk16s(
@@ -2926,10 +3238,11 @@ METAL_FUNC void kq_ext_glu_row_partial_quad(
   const device uint8_t* u_row =
       uw + row * (int64_t)(K / U::superblock) * U::block_bytes;
   const threadgroup uint8_t* uluts = luts + KqGluTraits<Codec>::up_luts;
+  const int nx = kq_ext_nx_of<NX>();
   ag = float4(0.0f);
   au = float4(0.0f);
   if (KqExtC64<G>::ok || KqExtC64<U>::ok) {
-    for (int ic = tx; 64 * ic < K; ic += NX) {
+    for (int ic = tx; 64 * ic < K; ic += nx) {
       const int o = ic * 64;
       ag += kq_ext_dot64_rows<T, G, 4>(
           g_row, ic, x0 + o, x1 + o, x2 + o, x3 + o, luts);
@@ -2938,7 +3251,35 @@ METAL_FUNC void kq_ext_glu_row_partial_quad(
     }
     return;
   }
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  if (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const int o = ich * 16;
+      float4x4 lw;
+      float dl, ml;
+      KqExtAffine<G>::deq_chunk16a(
+          g_row + (int64_t)(ich / gch) * G::block_bytes,
+          short(ich % gch),
+          lw,
+          dl,
+          ml);
+      ag.x += kq_grp_affine16(lw, x0 + o, dl, ml);
+      ag.y += kq_grp_affine16(lw, x1 + o, dl, ml);
+      ag.z += kq_grp_affine16(lw, x2 + o, dl, ml);
+      ag.w += kq_grp_affine16(lw, x3 + o, dl, ml);
+      KqExtAffine<U>::deq_chunk16a(
+          u_row + (int64_t)(ich / uch) * U::block_bytes,
+          short(ich % uch),
+          lw,
+          dl,
+          ml);
+      au.x += kq_grp_affine16(lw, x0 + o, dl, ml);
+      au.y += kq_grp_affine16(lw, x1 + o, dl, ml);
+      au.z += kq_grp_affine16(lw, x2 + o, dl, ml);
+      au.w += kq_grp_affine16(lw, x3 + o, dl, ml);
+    }
+    return;
+  }
+  for (int ich = tx; 16 * ich < K; ich += nx) {
     const int o = ich * 16;
     float4x4 lw;
     float sc;
@@ -3054,9 +3395,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_SHEXP_GLU) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int slots = int(tpg.y);
   const int n_route = slots - NS;
   const int T_ = int(tpg.z);
@@ -3181,9 +3523,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int slots = int(tpg.y);
   const int n_route = slots - NS;
   const int T_ = int(tpg.z);
@@ -3282,9 +3625,10 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int n_route = S - NS;
   const int T_ = int(tpg.z);
   const bool shared_slot = int(tid.y) >= n_route;
@@ -3425,8 +3769,7 @@ template <typename T>
 // Kernel names "kq_<codec>_sx_<shared codec>_<op>_grp...", the shared codec
 // named also when it is the routed one.
 #define instantiate_kq_ext_grp(stem, traits, straits, type)                   \
-  instantiate_kq_ext_grp_nx(stem, traits, straits, type, 8, "")               \
-  instantiate_kq_ext_grp_nx(stem, traits, straits, type, 16, "_nx16")
+  instantiate_kq_ext_grp_nx(stem, traits, straits, type, KQ_EXT_NX_FC, "")
 
 #if KQ_MOE_OS
 #define instantiate_kq_moe_grp_common()                                       \
@@ -3917,8 +4260,9 @@ METAL_FUNC float kq_ext_row_partial_h(
   constexpr short chpb = Codec::superblock / 16;
   const int nb = K / Codec::superblock;
   const device uint8_t* w_row = w + row * (int64_t)nb * Codec::block_bytes;
+  const int nx = kq_ext_nx_of<NX>();
   float acc = 0.0f;
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  for (int ich = tx; 16 * ich < K; ich += nx) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
     half4x4 lw;
@@ -3946,8 +4290,9 @@ METAL_FUNC float2 kq_ext_glu_row_partial_h(
   const int64_t row_off = row * (int64_t)nb * Codec::block_bytes;
   const device uint8_t* g_row = gw + row_off;
   const device uint8_t* u_row = uw + row_off;
+  const int nx = kq_ext_nx_of<NX>();
   float2 acc = float2(0.0f);
-  for (int ich = tx; 16 * ich < K; ich += NX) {
+  for (int ich = tx; 16 * ich < K; ich += nx) {
     const int64_t boff = (int64_t)(ich / chpb) * Codec::block_bytes;
     const short cch = short(ich % chpb);
     const threadgroup half4* xp = xs + ich * 4;
@@ -3986,9 +4331,10 @@ template <typename T, typename Codec, int ACT, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int expert = indices[tid.z * R + tid.y];
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
@@ -4025,9 +4371,10 @@ template <typename T, typename Codec, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int R = tpg.y;
   const int64_t row_idx = (int64_t)tid.z * R + tid.y;
   const int expert = indices[row_idx];
@@ -4073,9 +4420,10 @@ template <
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int n_route = tpg.y - NS;
   const bool shared_slot = int(tid.y) >= n_route;
   // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
@@ -4139,9 +4487,10 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
     uint3 tptg [[threads_per_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 32 / NX;
-  const short tx = short(simd_lid % NX);
-  const short ty = short(simd_lid / NX);
+  const int nx = kq_ext_nx_of<NX>();
+  const int RPS = 32 / nx;
+  const short tx = short(simd_lid % nx);
+  const short ty = short(simd_lid / nx);
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
   const ushort lin = ushort(simd_gid * 32 + simd_lid);
   const ushort nth = ushort(32 * tptg.y);
@@ -4216,9 +4565,7 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
       KQ_MOE_KERNEL(kq_ext_gather_qmv_mix_sp), type, traits, straits, 8)
 
 #define instantiate_kq_ext_uniform(codec, traits, type)                       \
-  instantiate_kq_ext_uniform_nx(codec, traits, type, 8, "")                   \
-  instantiate_kq_ext_uniform_nx(codec, traits, type, 16, "_nx16")             \
-  instantiate_kq_ext_uniform_nx(codec, traits, type, 32, "_nx32")             \
+  instantiate_kq_ext_uniform_nx(codec, traits, type, KQ_EXT_NX_FC, "")        \
   instantiate_kq_ext_mix_sp(#codec, traits, traits, type)                     \
   instantiate_kq_ext_grp(#codec "_sx_" #codec, traits, traits, type)
 
@@ -4239,9 +4586,7 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
       KQ_MOE_KERNEL(kq_ext_gather_qmv_mix_pair), type, traits, straits, true, nx)
 
 #define instantiate_kq_ext_sx(codec, traits, scodec, straits, type)           \
-  instantiate_kq_ext_sx_nx(codec, traits, scodec, straits, type, 8, "")       \
-  instantiate_kq_ext_sx_nx(codec, traits, scodec, straits, type, 16, "_nx16") \
-  instantiate_kq_ext_sx_nx(codec, traits, scodec, straits, type, 32, "_nx32") \
+  instantiate_kq_ext_sx_nx(codec, traits, scodec, straits, type, KQ_EXT_NX_FC, "") \
   instantiate_kq_ext_mix_sp(#codec "_sx_" #scodec, traits, straits, type)     \
   instantiate_kq_ext_grp(#codec "_sx_" #scodec, traits, straits, type)
 
@@ -4258,9 +4603,7 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
 // The slot-parallel variant is NX = 8 only (wide K-lanes measured
 // flat-to-negative; sp multiplies threads without shortening K-chains).
 #define instantiate_kq_ext_mix_ns(codec, traits)                              \
-  instantiate_kq_ext_mix_ns_nx(codec, traits, 8, "")                          \
-  instantiate_kq_ext_mix_ns_nx(codec, traits, 16, "_nx16")                    \
-  instantiate_kq_ext_mix_ns_nx(codec, traits, 32, "_nx32")                    \
+  instantiate_kq_ext_mix_ns_nx(codec, traits, KQ_EXT_NX_FC, "")               \
   instantiate_kernel(                                                         \
       "kq_" #codec "_gather_qmv_mix_ns_sp_kq_x16",                            \
       KQ_MOE_KERNEL(kq_ext_gather_qmv_mix_ns_sp), kq_x16, traits, 8)
@@ -4277,22 +4620,27 @@ template <typename T, typename Codec, typename SCodec, int NX = KQ_EXT_NXPSG>
       KQ_MOE_KERNEL(kq_ext_gather_qmv_bias), type, traits, nx)
 
 #define instantiate_kq_ext_bias(codec, traits, type)                          \
-  instantiate_kq_ext_bias_nx(codec, traits, type, 8, "")                      \
-  instantiate_kq_ext_bias_nx(codec, traits, type, 16, "_nx16")                \
-  instantiate_kq_ext_bias_nx(codec, traits, type, 32, "_nx32")
+  instantiate_kq_ext_bias_nx(codec, traits, type, KQ_EXT_NX_FC, "")
 
 // q5_k shexp over any expert codec (UD-style upcast where the shexp lands
 // one tier below q6_k): nx 8 and 16 only, the auto pick caps at 16.
 #define instantiate_kq_ext_sx_q5k(codec, traits, type)                        \
-  instantiate_kq_ext_sx_nx(codec, traits, q5_k, KqQ5_KExt, type, 8, "")       \
-  instantiate_kq_ext_sx_nx(codec, traits, q5_k, KqQ5_KExt, type, 16, "_nx16") \
+  instantiate_kq_ext_sx_nx(codec, traits, q5_k, KqQ5_KExt, type, KQ_EXT_NX_FC, "") \
   instantiate_kq_ext_mix_sp(#codec "_sx_q5_k", traits, KqQ5_KExt, type)       \
   instantiate_kq_ext_grp(#codec "_sx_q5_k", traits, KqQ5_KExt, type)
+
+// Half-float (bf16 / f16 via kq_sw_bf16) shared expert over any expert codec:
+// nx 8 and 16 only, matching q5_k.
+#define instantiate_kq_ext_sx_f16x(codec, traits, type)                       \
+  instantiate_kq_ext_sx_nx(codec, traits, f16x, KqF16xExt, type, KQ_EXT_NX_FC, "") \
+  instantiate_kq_ext_mix_sp(#codec "_sx_f16x", traits, KqF16xExt, type)       \
+  instantiate_kq_ext_grp(#codec "_sx_f16x", traits, KqF16xExt, type)
 
 #define instantiate_kq_ext_all(codec, traits)                                 \
   instantiate_kq_ext_uniform(codec, traits, kq_x16)                       \
   instantiate_kq_ext_mix_ns(codec, traits)                                    \
   instantiate_kq_ext_sx(codec, traits, q6_k, KqQ6_KExt, kq_x16)           \
   instantiate_kq_ext_sx(codec, traits, q8_0, KqQ8_0Ext, kq_x16)           \
-  instantiate_kq_ext_sx_q5k(codec, traits, kq_x16)
+  instantiate_kq_ext_sx_q5k(codec, traits, kq_x16)                        \
+  instantiate_kq_ext_sx_f16x(codec, traits, kq_x16)
 // clang-format on

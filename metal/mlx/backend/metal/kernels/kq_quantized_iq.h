@@ -55,10 +55,11 @@ template <typename T, int group_size, int bits>
 // (natural order [il*16, il*16+16)). chunk il -> ib32 = il/2, half = il&1
 // (low/high nibbles of qs[0..15] of that ib32). signed 6-bit per-32 scale (ls -
 // 32), LUT.
-inline void kq_iq4_xs_deq_chunk16(
+inline void kq_iq4_xs_deq_chunk16s(
     const device uint8_t* block,
     short il,
-    thread float4x4& reg) {
+    thread float4x4& reg,
+    thread float& scale) {
   const int ib = il / 2; // ib32 within the super-block
   const int shift = (il & 1) ? 4 : 0; // low or high nibble
   const float d = float(*(const device half*)block);
@@ -66,7 +67,7 @@ inline void kq_iq4_xs_deq_chunk16(
   const device uint8_t* scales_l = block + KQ_IQ4_XS_SCALESL_OFFSET;
   const int ls = ((scales_l[ib / 2] >> (4 * (ib & 1))) & 0xf) |
       (((scales_h >> (2 * ib)) & 3) << 4);
-  const float dl = d * float(ls - 32);
+  scale = d * float(ls - 32);
   // qs is 8-aligned (block 136 bytes, quants at +8, ib*16): two uint2 loads
   // + kq_iq4nl_pairs replace sixteen byte loads and kvalues gathers,
   // bit-identically.
@@ -80,7 +81,19 @@ inline void kq_iq4_xs_deq_chunk16(
         as_type<float2>(kq_iq4nl_pairs[(n32 & 0xf) | ((n32 >> 4) & 0xf0)]);
     const float2 kv23 = as_type<float2>(
         kq_iq4nl_pairs[((n32 >> 16) & 0xf) | ((n32 >> 20) & 0xf0)]);
-    reg[u] = float4(kv01.x, kv01.y, kv23.x, kv23.y) * dl;
+    reg[u] = float4(kv01.x, kv01.y, kv23.x, kv23.y);
+  }
+}
+
+inline void kq_iq4_xs_deq_chunk16(
+    const device uint8_t* block,
+    short il,
+    thread float4x4& reg) {
+  float scale;
+  kq_iq4_xs_deq_chunk16s(block, il, reg, scale);
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    reg[u] *= scale;
   }
 }
 
@@ -90,6 +103,17 @@ struct KqIq4_xsExt {
   static METAL_FUNC void
   deq_chunk16(const device uint8_t* block, short il, thread float4x4& reg) {
     kq_iq4_xs_deq_chunk16(block, il, reg);
+  }
+};
+
+template <>
+struct KqExtDeq<KqIq4_xsExt> {
+  static METAL_FUNC void deq_chunk16s(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      thread float& scale) {
+    kq_iq4_xs_deq_chunk16s(block, il, reg, scale);
   }
 };
 
@@ -5031,8 +5055,7 @@ struct KqTgLuts {
       thread float4x4& reg,
       const threadgroup uint8_t*,
       thread float& scale) {
-    Codec::deq_chunk16(block, il, reg);
-    scale = 1.0f;
+    KqExtDeq<Codec>::deq_chunk16s(block, il, reg, scale);
   }
 };
 

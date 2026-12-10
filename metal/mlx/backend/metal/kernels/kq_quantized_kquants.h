@@ -977,40 +977,45 @@ template <typename T, int group_size, int bits>
 // q4_k flat-with-M verify mat-vec: kq_mv_ext_impl (see kq_quantized.h) + the
 // per-codec chunk dequant below. Direct port of ggml-metal dequantize_q4_K (16
 // contiguous weights of chunk il, natural order [il*16, il*16+16)).
+inline void kq_q4_k_deq_chunk16a(
+    const device uint8_t* block,
+    short il,
+    thread float4x4& reg,
+    thread float& dl,
+    thread float& ml) {
+  const half2 dd = *(const device half2*)block;
+  const uchar2 sc = kq_get_scale_min_k4_just2(
+      (il / 4) * 2, (il & 3) / 2, kq_q4_k_scales12_ptr(block));
+  dl = float(dd.x) * float(sc[0]);
+  ml = float(dd.y) * float(sc[1]);
+  if (kq_kquant_word) {
+    const uint4 qs = *(const device uint4*)(kq_q4_k_qs_ptr(block) +
+                                            32 * (il / 4) + 16 * (il & 1));
+    const uint4 c = (qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      reg[i] = float4(as_type<uchar4>(c[i]));
+    }
+    return;
+  }
+  const device uint8_t* q =
+      kq_q4_k_qs_ptr(block) + (il / 4) * 32 + 16 * (il & 1);
+  const uint shift = (il & 2) ? 4u : 0u;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    reg[i / 4][i % 4] = float((q[i] >> shift) & 0x0F);
+  }
+}
+
 inline void kq_q4_k_deq_chunk16(
     const device uint8_t* block,
     short il,
     thread float4x4& reg) {
-  if (kq_kquant_word) {
-    // One 16-byte load. The byte loop scales the high nibble as
-    // (d / 16) * (16 * q4); d * q4 is the same product.
-    const uint4 qs = *(const device uint4*)(kq_q4_k_qs_ptr(block) +
-                                            32 * (il / 4) + 16 * (il & 1));
-    const uchar2 sc = kq_get_scale_min_k4_just2(
-        (il / 4) * 2, (il & 3) / 2, kq_q4_k_scales12_ptr(block));
-    const float dl = kq_q4_k_d(block) * float(sc[0]);
-    const float ml = kq_q4_k_dmin(block) * float(sc[1]);
-    const uint4 c = (qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu;
+  float dl, ml;
+  kq_q4_k_deq_chunk16a(block, il, reg, dl, ml);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      reg[i] = dl * float4(as_type<uchar4>(c[i])) - ml;
-    }
-    return;
-  }
-  const device uint8_t* q = kq_q4_k_qs_ptr(block);
-  const short is = (il / 4) * 2;
-  q = q + (il / 4) * 32 + 16 * (il & 1);
-  il = il & 3;
-  const uchar2 sc =
-      kq_get_scale_min_k4_just2(is, il / 2, kq_q4_k_scales12_ptr(block));
-  const float d = il < 2 ? kq_q4_k_d(block) : kq_q4_k_d(block) / 16.0f;
-  const float dmin = kq_q4_k_dmin(block);
-  const float dl = d * float(sc[0]);
-  const float ml = dmin * float(sc[1]);
-  const uint16_t mask = il < 2 ? 0x0F : 0xF0;
-#pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    reg[i / 4][i % 4] = dl * float(q[i] & mask) - ml;
+  for (int i = 0; i < 4; ++i) {
+    reg[i] = dl * reg[i] - ml;
   }
 }
 
@@ -1020,6 +1025,19 @@ struct KqQ4_KExt {
   static METAL_FUNC void
   deq_chunk16(const device uint8_t* block, short il, thread float4x4& reg) {
     kq_q4_k_deq_chunk16(block, il, reg);
+  }
+};
+
+template <>
+struct KqExtAffine<KqQ4_KExt> {
+  MLX_MTL_CONST bool ok = true;
+  static METAL_FUNC void deq_chunk16a(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      thread float& dl,
+      thread float& ml) {
+    kq_q4_k_deq_chunk16a(block, il, reg, dl, ml);
   }
 };
 
@@ -2094,49 +2112,51 @@ template <typename T, int group_size, int bits>
 // per-codec chunk dequant below. Direct port of ggml-metal dequantize_q5_K (16
 // contiguous weights of chunk il, natural order [il*16, il*16+16)). The 5th bit
 // (qh) is added in as qh_val before the dl scale, matching ggml.
-inline void kq_q5_k_deq_chunk16(
+inline void kq_q5_k_deq_chunk16a(
     const device uint8_t* block,
     short il,
-    thread float4x4& reg) {
+    thread float4x4& reg,
+    thread float& dl,
+    thread float& ml) {
+  const half2 dd = *(const device half2*)block;
+  const uchar2 sc = kq_get_scale_min_k4_just2(
+      (il / 4) * 2, (il & 3) / 2, kq_q5_k_scales12_ptr(block));
+  dl = float(dd.x) * float(sc[0]);
+  ml = float(dd.y) * float(sc[1]);
   if (kq_kquant_word) {
-    // One 16-byte load each for qs and qh; nibble il & 2 and qh bit il / 2
-    // form the 5-bit code. The byte loop scales the high nibble as
-    // (d / 16) * (16 * q5); d * q5 is the same product.
     const uint4 qs = *(const device uint4*)(kq_q5_k_qs_ptr(block) +
                                             32 * (il / 4) + 16 * (il & 1));
     const uint4 qh =
         *(const device uint4*)(kq_q5_k_qh_ptr(block) + 16 * (il & 1));
-    const uchar2 sc = kq_get_scale_min_k4_just2(
-        (il / 4) * 2, (il & 3) / 2, kq_q5_k_scales12_ptr(block));
-    const float dl = kq_q5_k_d(block) * float(sc[0]);
-    const float ml = kq_q5_k_dmin(block) * float(sc[1]);
     const uint4 c = ((qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu) |
         (((qh >> uint(il / 2)) & 0x01010101u) << 4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      reg[i] = dl * float4(as_type<uchar4>(c[i])) - ml;
+      reg[i] = float4(as_type<uchar4>(c[i]));
     }
     return;
   }
-  const device uint8_t* q = kq_q5_k_qs_ptr(block);
-  const device uint8_t* qh = kq_q5_k_qh_ptr(block);
-  const short is = (il / 4) * 2;
-  q = q + 32 * (il / 4) + 16 * (il & 1);
-  qh = qh + 16 * (il & 1);
+  const device uint8_t* q =
+      kq_q5_k_qs_ptr(block) + 32 * (il / 4) + 16 * (il & 1);
+  const device uint8_t* qh = kq_q5_k_qh_ptr(block) + 16 * (il & 1);
+  const uint shift = (il & 2) ? 4u : 0u;
   const uint8_t ul = 1 << (il / 2);
-  il = il & 3;
-  const uchar2 sc =
-      kq_get_scale_min_k4_just2(is, il / 2, kq_q5_k_scales12_ptr(block));
-  const float d = il < 2 ? kq_q5_k_d(block) : kq_q5_k_d(block) / 16.0f;
-  const float dmin = kq_q5_k_dmin(block);
-  const float dl = d * float(sc[0]);
-  const float ml = dmin * float(sc[1]);
-  const uint16_t mask = il < 2 ? 0x0F : 0xF0;
-  const float qh_val = il < 2 ? 16.0f : 256.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
     reg[i / 4][i % 4] =
-        dl * (float(q[i] & mask) + (qh[i] & ul ? qh_val : 0.0f)) - ml;
+        float(((q[i] >> shift) & 0x0F) + ((qh[i] & ul) ? 16 : 0));
+  }
+}
+
+inline void kq_q5_k_deq_chunk16(
+    const device uint8_t* block,
+    short il,
+    thread float4x4& reg) {
+  float dl, ml;
+  kq_q5_k_deq_chunk16a(block, il, reg, dl, ml);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    reg[i] = dl * reg[i] - ml;
   }
 }
 
@@ -2146,6 +2166,19 @@ struct KqQ5_KExt {
   static METAL_FUNC void
   deq_chunk16(const device uint8_t* block, short il, thread float4x4& reg) {
     kq_q5_k_deq_chunk16(block, il, reg);
+  }
+};
+
+template <>
+struct KqExtAffine<KqQ5_KExt> {
+  MLX_MTL_CONST bool ok = true;
+  static METAL_FUNC void deq_chunk16a(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      thread float& dl,
+      thread float& ml) {
+    kq_q5_k_deq_chunk16a(block, il, reg, dl, ml);
   }
 };
 
@@ -3165,12 +3198,14 @@ template <typename T, int group_size, int bits, bool batched>
 // per-codec chunk dequant below.
 
 // Dequantize the 16 contiguous weights of chunk `il` (in [0,15]) of a q6_k
-// super-block into a float4x4 (natural element order il*16 .. il*16+15). Direct
-// port of ggml-metal dequantize_q6_K.
-inline void kq_q6_k_deq_chunk16(
+// super-block into a float4x4 (natural element order il*16 .. il*16+15),
+// returning the hoisted chunk scale d_all * sc in scale. Direct port of
+// ggml-metal dequantize_q6_K.
+inline void kq_q6_k_deq_chunk16s(
     const device uint8_t* block,
     short il,
-    thread float4x4& reg) {
+    thread float4x4& reg,
+    thread float& scale) {
   const float d_all = kq_q6_k_d(block);
   const device uint16_t* ql = (const device uint16_t*)kq_q6_k_ql_ptr(block);
   const device uint16_t* qh = (const device uint16_t*)kq_q6_k_qh_ptr(block);
@@ -3178,17 +3213,12 @@ inline void kq_q6_k_deq_chunk16(
 
   ql = ql + 32 * (il / 8) + 16 * ((il / 2) & 1) + 8 * (il & 1);
   qh = qh + 16 * (il / 8) + 8 * (il & 1);
-  const float sc = float(scales[(il % 2) + 2 * (il / 2)]);
+  scale = d_all * float(scales[(il % 2) + 2 * (il / 2)]);
   il = (il / 2) & 3;
 
   const uint32_t kmask1 = il > 1 ? (il > 2 ? 0xC0C0C0C0 : 0x30303030)
                                  : (il > 0 ? 0x0C0C0C0C : 0x03030303);
   const uint32_t kmask2 = il > 1 ? 0xF0F0F0F0 : 0x0F0F0F0F;
-  const float ml = d_all * sc * 32.0f;
-  const float dl0 = d_all * sc;
-  const float dl1 = dl0 / 256.0f;
-  const float dl2 = dl0 / (256.0f * 256.0f);
-  const float dl3 = dl0 / (256.0f * 256.0f * 256.0f);
   const uint8_t shr_h = il > 2 ? 2 : 0;
   const uint8_t shl_h = il > 1 ? 0 : (il > 0 ? 2 : 4);
   const uint8_t shr_l = il > 1 ? 4 : 0;
@@ -3198,10 +3228,19 @@ inline void kq_q6_k_deq_chunk16(
     const uint32_t high =
         (qh[2 * i] | ((uint32_t)qh[2 * i + 1] << 16)) & kmask1;
     const uint32_t q = ((high << shl_h) >> shr_h) | (low >> shr_l);
-    reg[i][0] = dl0 * float(q & 0xFF) - ml;
-    reg[i][1] = dl1 * float(q & 0xFF00) - ml;
-    reg[i][2] = dl2 * float(q & 0xFF0000) - ml;
-    reg[i][3] = dl3 * float(q & 0xFF000000) - ml;
+    reg[i] = float4(as_type<uchar4>(q)) - 32.0f;
+  }
+}
+
+inline void kq_q6_k_deq_chunk16(
+    const device uint8_t* block,
+    short il,
+    thread float4x4& reg) {
+  float sc;
+  kq_q6_k_deq_chunk16s(block, il, reg, sc);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    reg[i] *= sc;
   }
 }
 
@@ -3211,6 +3250,17 @@ struct KqQ6_KExt {
   static METAL_FUNC void
   deq_chunk16(const device uint8_t* block, short il, thread float4x4& reg) {
     kq_q6_k_deq_chunk16(block, il, reg);
+  }
+};
+
+template <>
+struct KqExtDeq<KqQ6_KExt> {
+  static METAL_FUNC void deq_chunk16s(
+      const device uint8_t* block,
+      short il,
+      thread float4x4& reg,
+      thread float& scale) {
+    kq_q6_k_deq_chunk16s(block, il, reg, scale);
   }
 };
 

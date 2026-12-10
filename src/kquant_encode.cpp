@@ -6,6 +6,7 @@
 // runs on either stream.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -70,13 +71,16 @@ void KQuantQuantize::eval_cpu(
     encoder.set_input_array(inputs[1]);
   }
   encoder.set_output_array(out);
+  encoder.set_output_array(scales_placeholder);
   encoder.dispatch([w = mx::array::unsafe_weak_copy(w),
                     imat = mx::array::unsafe_weak_copy(imat_src),
                     out = mx::array::unsafe_weak_copy(out),
+                    scales = mx::array::unsafe_weak_copy(scales_placeholder),
                     has_imatrix,
                     num_weights,
                     K,
                     kquant_type = kquant_type_]() mutable {
+    std::memset(scales.data<uint8_t>(), 0, scales.nbytes());
     const float* imatrix = has_imatrix ? imat.data<float>() : nullptr;
     uint8_t* outp = out.data<uint8_t>();
     auto dt = w.dtype();
@@ -109,6 +113,8 @@ void KQuantQuantize::eval_gpu(
   out.set_data(mx::allocator::malloc(out.nbytes()));
   scales_placeholder.set_data(
       mx::allocator::malloc(scales_placeholder.nbytes()));
+  std::memset(
+      scales_placeholder.data<uint8_t>(), 0, scales_placeholder.nbytes());
 
   // inputs[0] = w (float, row-contiguous via the op); inputs[1] = imatrix (opt,
   // float32, row-contiguous via the op).

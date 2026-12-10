@@ -160,7 +160,7 @@ inline int kq_weight_base_align(const std::string& kquant_type) {
   if (t == "q4_k" || t == "q5_k") {
     return 16;
   }
-  if (t == "iq4_xs" || t == "iq1_m") {
+  if (t == "iq4_xs" || t == "iq1_m" || t == "bf16" || t == "f16") {
     return 8;
   }
   if (t == "q2_k" || t == "q4_1" || t == "q5_1" || t == "ptq1_0" ||
