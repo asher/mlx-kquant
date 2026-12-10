@@ -945,6 +945,39 @@ def test_a_refused_pool_buffer_leaves_the_pool_as_it_was(lever_cache):
             kq.fuse_release(handle)
 
 
+def test_a_record_keeps_no_list_entry_for_closed_sessions(lever_cache):
+    # A record called in one bound session after another, as a server that
+    # opens a session per request, holds the pool of each session it was
+    # assigned in until it goes. A pool gone since (a closed session) leaves
+    # that list at the record's next assign in another pool.
+    from mlx_kquant._ext import _direct_program_pools
+
+    build, inputs_of, _, _ = _norm_case("single", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    try:
+        _learn_norm(handle, inputs_of)
+        # The replay of the learning call is assigned in this thread's pool.
+        assert _direct_program_pools(handle) == (1, 1)
+        for i in range(6):
+            ses = kq.bound_session()
+            try:
+                x = inputs_of(60 + i)
+                got = _bound_run(ses, handle, x)
+                assert _same(got[0], build(*x)[0])
+            finally:
+                kq.bound_session_close(ses)
+            # The session's last completion handler drops its pool.
+            end = time.monotonic() + 10
+            while _direct_program_pools(handle)[1] > 1 and time.monotonic() < end:
+                time.sleep(0.005)
+            assert _direct_program_pools(handle)[1] == 1, i
+        # This thread's pool, and the last session's until a next assign.
+        assert _direct_program_pools(handle) == (2, 1)
+    finally:
+        kq.fuse_release(handle)
+
+
 def test_a_failed_commit_refuses_its_bindings(lever_cache):
     # A buffer that fails may leave a held counter at a partial count, so
     # its bindings are refused until bound again. The failure is the test

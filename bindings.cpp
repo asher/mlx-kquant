@@ -4182,6 +4182,19 @@ NB_MODULE(_ext, m) {
       "those the ones not yet dropped. A dropped program leaves the pool "
       "as it goes, so the two are equal.");
   m.def(
+      "_direct_program_pools",
+      [](int handle) {
+        auto& tab = kq_fused_table();
+        if (handle < 0 || handle >= int(tab.size()) || !tab[handle]) {
+          throw std::invalid_argument(
+              "[mlx_kquant._direct_program_pools] bad handle.");
+        }
+        return mlx_kquant::direct_program_pools(tab[handle]);
+      },
+      "handle"_a,
+      "Test hook: (entries, live) of the pools the record's program is "
+      "assigned in; (0, 0) with no program.");
+  m.def(
       "_direct_assign_fault",
       &mlx_kquant::direct_assign_fault,
       "n"_a,

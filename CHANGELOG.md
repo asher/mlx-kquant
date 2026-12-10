@@ -36,6 +36,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ones it made first; they stayed held for the life of the pool.
 - Dropping a direct record can no longer abort the process when memory is short: giving back its
   pool buffers allocates nothing.
+- A direct record called in one bound session after another no longer keeps an entry for each
+  closed session for its whole life.
 
 ## [0.5.20]
 

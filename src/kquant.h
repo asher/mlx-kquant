@@ -4652,6 +4652,11 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& tape);
 // buffers for, and of those the ones not yet dropped. A dropped program
 // leaves the pool as it goes, so the two are equal.
 std::pair<int, int> direct_pool_programs(int stream_index);
+// Test hook (bindings: _direct_program_pools): (entries, live) of the list
+// of pools the record's program is assigned in, which it leaves when it
+// goes; (0, 0) with no program.
+std::pair<int, int> direct_program_pools(
+    const std::shared_ptr<const FusedTape>& tape);
 // Test hook (bindings: _direct_assign_fault): of the buffers the calling
 // thread's direct_assign calls make from now, the n-th (from 0) throws, as
 // mlx's malloc does at its resource limit; -1 for none. Once.

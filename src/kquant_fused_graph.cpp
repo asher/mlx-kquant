@@ -707,6 +707,9 @@ const std::vector<const MTL::Buffer*>& direct_assign(
   std::unique_lock<std::mutex> plk;
   if (shared != nullptr) {
     plk = std::unique_lock<std::mutex>(prog.pools_mtx);
+    // Pools gone since (a closed session, a thread that ended) leave the
+    // list, so it holds no more than the live ones and this one.
+    std::erase_if(prog.pools, [](const auto& w) { return w.expired(); });
     prog.pools.reserve(prog.pools.size() + 1);
   }
   auto& placed = pool.assigned.emplace(prog.id, std::move(e)).first->second;
@@ -2556,6 +2559,29 @@ void direct_assign_fault(int n) {
   t_assign_fault = n;
 #else
   (void)n;
+#endif
+}
+
+std::pair<int, int> direct_program_pools(
+    const std::shared_ptr<const FusedTape>& t) {
+#ifdef _METAL_
+  std::shared_ptr<const DirectProgram> prog;
+  if (t->dstate) {
+    std::lock_guard lk(t->dstate->mtx);
+    prog = t->dstate->prog;
+  }
+  if (!prog) {
+    return {0, 0};
+  }
+  std::lock_guard lk(prog->pools_mtx);
+  int live = 0;
+  for (const auto& w : prog->pools) {
+    live += !w.expired();
+  }
+  return {int(prog->pools.size()), live};
+#else
+  (void)t;
+  return {0, 0};
 #endif
 }
 
