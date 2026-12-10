@@ -68,11 +68,22 @@ instantiate_kernel(
 
 instantiate_kq_ext_all(q2_k, KqQ2_KExt)
 instantiate_kq_ext_all(q3_k, KqQ3_KExt)
-instantiate_kq_ext_all(q4_k, KqQ4_KExt)
+instantiate_kq_ext_uniform(q4_k, KqQ4_KExt, kq_x16)
+instantiate_kq_ext_mix_ns(q4_k, KqQ4_KExt)
+instantiate_kq_ext_sx(q4_k, KqQ4_KExt, q6_k, KqQ6_KExt, kq_x16)
+instantiate_kq_ext_sx_nx(q4_k, KqQ4_KExt, q8_0, KqQ8_0Ext, kq_x16, KQ_EXT_NX_FC, "")
+instantiate_kq_ext_mix_sp("q4_k_sx_q8_0", KqQ4_KExt, KqQ8_0Ext, kq_x16)
+instantiate_kq_ext_grp_nx("q4_k_sx_q8_0", KqQ4_KExt, KqQ8_0Ext, kq_x16, 8, "")
+instantiate_kq_ext_grp_nx("q4_k_sx_q8_0", KqQ4_KExt, KqQ8_0Ext, kq_x16, 16, "_nx16")
+instantiate_kq_ext_sx_q5k(q4_k, KqQ4_KExt, kq_x16)
+instantiate_kq_ext_sx_f16x(q4_k, KqQ4_KExt, kq_x16)
 instantiate_kq_ext_uniform(q5_k, KqQ5_KExt, kq_x16)
 instantiate_kq_ext_mix_ns(q5_k, KqQ5_KExt)
 instantiate_kq_ext_sx(q5_k, KqQ5_KExt, q6_k, KqQ6_KExt, kq_x16)
-instantiate_kq_ext_sx(q5_k, KqQ5_KExt, q8_0, KqQ8_0Ext, kq_x16)
+instantiate_kq_ext_sx_nx(q5_k, KqQ5_KExt, q8_0, KqQ8_0Ext, kq_x16, KQ_EXT_NX_FC, "")
+instantiate_kq_ext_mix_sp("q5_k_sx_q8_0", KqQ5_KExt, KqQ8_0Ext, kq_x16)
+instantiate_kq_ext_grp_nx("q5_k_sx_q8_0", KqQ5_KExt, KqQ8_0Ext, kq_x16, 8, "")
+instantiate_kq_ext_grp_nx("q5_k_sx_q8_0", KqQ5_KExt, KqQ8_0Ext, kq_x16, 16, "_nx16")
 instantiate_kq_ext_sx_f16x(q5_k, KqQ5_KExt, kq_x16)
 instantiate_kq_ext_all(q4_0, KqQ4_0Ext)
 instantiate_kq_ext_all(q4_1, KqQ4_1Ext)
@@ -105,7 +116,12 @@ instantiate_kq_ext_sx(q8_0, KqQ8_0Ext, q6_k, KqQ6_KExt, kq_x16)
 instantiate_kq_ext_sx_q5k(q6_k, KqQ6_KExt, kq_x16)
 instantiate_kq_ext_sx_q5k(q8_0, KqQ8_0Ext, kq_x16)
 instantiate_kq_ext_sx_f16x(q6_k, KqQ6_KExt, kq_x16)
-instantiate_kq_ext_sx_f16x(q8_0, KqQ8_0Ext, kq_x16)
+// Keep explicit NX = 8, 16 on q8_0_sx_f16x grouped kernels so compile-time
+// stride arithmetic stays intact.
+instantiate_kq_ext_sx_nx(q8_0, KqQ8_0Ext, f16x, KqF16xExt, kq_x16, KQ_EXT_NX_FC, "")
+instantiate_kq_ext_mix_sp("q8_0_sx_f16x", KqQ8_0Ext, KqF16xExt, kq_x16)
+instantiate_kq_ext_grp_nx("q8_0_sx_f16x", KqQ8_0Ext, KqF16xExt, kq_x16, 8, "")
+instantiate_kq_ext_grp_nx("q8_0_sx_f16x", KqQ8_0Ext, KqF16xExt, kq_x16, 16, "_nx16")
 
 // Split-codec shared expert (kq_ext_moe_glu_gather_shexp2): the per-tensor
 // codec picks of the low-bit i-quant builds, where the shared expert's gate

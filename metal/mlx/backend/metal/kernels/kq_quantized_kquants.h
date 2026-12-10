@@ -983,14 +983,13 @@ inline void kq_q4_k_deq_chunk16a(
     thread float4x4& reg,
     thread float& dl,
     thread float& ml) {
-  const half2 dd = *(const device half2*)block;
-  const uchar2 sc = kq_get_scale_min_k4_just2(
-      (il / 4) * 2, (il & 3) / 2, kq_q4_k_scales12_ptr(block));
-  dl = float(dd.x) * float(sc[0]);
-  ml = float(dd.y) * float(sc[1]);
   if (kq_kquant_word) {
     const uint4 qs = *(const device uint4*)(kq_q4_k_qs_ptr(block) +
                                             32 * (il / 4) + 16 * (il & 1));
+    const uchar2 sc = kq_get_scale_min_k4_just2(
+        (il / 4) * 2, (il & 3) / 2, kq_q4_k_scales12_ptr(block));
+    dl = kq_q4_k_d(block) * float(sc[0]);
+    ml = kq_q4_k_dmin(block) * float(sc[1]);
     const uint4 c = (qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1000,6 +999,10 @@ inline void kq_q4_k_deq_chunk16a(
   }
   const device uint8_t* q =
       kq_q4_k_qs_ptr(block) + (il / 4) * 32 + 16 * (il & 1);
+  const uchar2 sc = kq_get_scale_min_k4_just2(
+      (il / 4) * 2, (il & 3) / 2, kq_q4_k_scales12_ptr(block));
+  dl = kq_q4_k_d(block) * float(sc[0]);
+  ml = kq_q4_k_dmin(block) * float(sc[1]);
   const uint shift = (il & 2) ? 4u : 0u;
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
@@ -1011,6 +1014,20 @@ inline void kq_q4_k_deq_chunk16(
     const device uint8_t* block,
     short il,
     thread float4x4& reg) {
+  if (kq_kquant_word) {
+    const uint4 qs = *(const device uint4*)(kq_q4_k_qs_ptr(block) +
+                                            32 * (il / 4) + 16 * (il & 1));
+    const uchar2 sc = kq_get_scale_min_k4_just2(
+        (il / 4) * 2, (il & 3) / 2, kq_q4_k_scales12_ptr(block));
+    const float dl = kq_q4_k_d(block) * float(sc[0]);
+    const float ml = kq_q4_k_dmin(block) * float(sc[1]);
+    const uint4 c = (qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      reg[i] = dl * float4(as_type<uchar4>(c[i])) - ml;
+    }
+    return;
+  }
   float dl, ml;
   kq_q4_k_deq_chunk16a(block, il, reg, dl, ml);
 #pragma unroll
@@ -2118,16 +2135,15 @@ inline void kq_q5_k_deq_chunk16a(
     thread float4x4& reg,
     thread float& dl,
     thread float& ml) {
-  const half2 dd = *(const device half2*)block;
-  const uchar2 sc = kq_get_scale_min_k4_just2(
-      (il / 4) * 2, (il & 3) / 2, kq_q5_k_scales12_ptr(block));
-  dl = float(dd.x) * float(sc[0]);
-  ml = float(dd.y) * float(sc[1]);
   if (kq_kquant_word) {
     const uint4 qs = *(const device uint4*)(kq_q5_k_qs_ptr(block) +
                                             32 * (il / 4) + 16 * (il & 1));
     const uint4 qh =
         *(const device uint4*)(kq_q5_k_qh_ptr(block) + 16 * (il & 1));
+    const uchar2 sc = kq_get_scale_min_k4_just2(
+        (il / 4) * 2, (il & 3) / 2, kq_q5_k_scales12_ptr(block));
+    dl = kq_q5_k_d(block) * float(sc[0]);
+    ml = kq_q5_k_dmin(block) * float(sc[1]);
     const uint4 c = ((qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu) |
         (((qh >> uint(il / 2)) & 0x01010101u) << 4);
 #pragma unroll
@@ -2139,6 +2155,10 @@ inline void kq_q5_k_deq_chunk16a(
   const device uint8_t* q =
       kq_q5_k_qs_ptr(block) + 32 * (il / 4) + 16 * (il & 1);
   const device uint8_t* qh = kq_q5_k_qh_ptr(block) + 16 * (il & 1);
+  const uchar2 sc = kq_get_scale_min_k4_just2(
+      (il / 4) * 2, (il & 3) / 2, kq_q5_k_scales12_ptr(block));
+  dl = kq_q5_k_d(block) * float(sc[0]);
+  ml = kq_q5_k_dmin(block) * float(sc[1]);
   const uint shift = (il & 2) ? 4u : 0u;
   const uint8_t ul = 1 << (il / 2);
 #pragma unroll
@@ -2152,6 +2172,23 @@ inline void kq_q5_k_deq_chunk16(
     const device uint8_t* block,
     short il,
     thread float4x4& reg) {
+  if (kq_kquant_word) {
+    const uint4 qs = *(const device uint4*)(kq_q5_k_qs_ptr(block) +
+                                            32 * (il / 4) + 16 * (il & 1));
+    const uint4 qh =
+        *(const device uint4*)(kq_q5_k_qh_ptr(block) + 16 * (il & 1));
+    const uchar2 sc = kq_get_scale_min_k4_just2(
+        (il / 4) * 2, (il & 3) / 2, kq_q5_k_scales12_ptr(block));
+    const float dl = kq_q5_k_d(block) * float(sc[0]);
+    const float ml = kq_q5_k_dmin(block) * float(sc[1]);
+    const uint4 c = ((qs >> ((il & 2) ? 4u : 0u)) & 0x0F0F0F0Fu) |
+        (((qh >> uint(il / 2)) & 0x01010101u) << 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      reg[i] = dl * float4(as_type<uchar4>(c[i])) - ml;
+    }
+    return;
+  }
   float dl, ml;
   kq_q5_k_deq_chunk16a(block, il, reg, dl, ml);
 #pragma unroll

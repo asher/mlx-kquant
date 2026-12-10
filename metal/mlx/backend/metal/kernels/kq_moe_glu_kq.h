@@ -1273,39 +1273,6 @@ METAL_FUNC int kq_ext_rows_chunks(
     const threadgroup uint8_t* luts) {
   constexpr short chpb = Codec::superblock / 16;
   const int nx = kq_ext_nx_of<NX>();
-  if (KqExtAffine<Codec>::ok) {
-    for (; 16 * (ich + nx) < K; ich += 2 * nx) {
-      float4x4 lw[2];
-      float dl[2], ml[2];
-#pragma unroll
-      for (short u = 0; u < 2; ++u) {
-        const int c = ich + u * nx;
-        KqExtAffine<Codec>::deq_chunk16a(
-            w_row + (int64_t)(c / chpb) * Codec::block_bytes,
-            short(c % chpb),
-            lw[u],
-            dl[u],
-            ml[u]);
-      }
-#pragma unroll
-      for (short u = 0; u < 2; ++u) {
-#pragma unroll
-        for (short r = 0; r < NR; ++r) {
-          const device T* xp = xs[r] + (ich + u * nx) * 16;
-          const float4 a0 = kq_ld4(xp + 0);
-          const float4 a1 = kq_ld4(xp + 4);
-          const float4 a2 = kq_ld4(xp + 8);
-          const float4 a3 = kq_ld4(xp + 12);
-          const float4 as = a0 + a1 + a2 + a3;
-          acc[r] += dl[u] *
-                  (dot(lw[u][0], a0) + dot(lw[u][1], a1) + dot(lw[u][2], a2) +
-                   dot(lw[u][3], a3)) -
-              ml[u] * (as.x + as.y + as.z + as.w);
-        }
-      }
-    }
-    return ich;
-  }
   for (; 16 * (ich + nx) < K; ich += 2 * nx) {
     float4x4 lw[2];
     float sc[2];
@@ -1438,26 +1405,6 @@ METAL_FUNC float kq_ext_span_partial(
     ich0 = kq_ext_rows_chunks<T, Codec, NX, 1>(w_row, xa, ich0, K, a4, luts);
     acc = a4.x;
   }
-  if (KqExtAffine<Codec>::ok) {
-    for (int ich = ich0; 16 * ich < K; ich += nx) {
-      const device uint8_t* block =
-          w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
-      float4x4 lw;
-      float dl, ml;
-      KqExtAffine<Codec>::deq_chunk16a(block, short(ich % chpb), lw, dl, ml);
-      const device T* xp = x + ich * 16;
-      const float4 a0 = kq_ld4(xp + 0);
-      const float4 a1 = kq_ld4(xp + 4);
-      const float4 a2 = kq_ld4(xp + 8);
-      const float4 a3 = kq_ld4(xp + 12);
-      const float4 as = a0 + a1 + a2 + a3;
-      acc += dl *
-              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
-               dot(lw[3], a3)) -
-          ml * (as.x + as.y + as.z + as.w);
-    }
-    return acc;
-  }
   for (int ich = ich0; 16 * ich < K; ich += nx) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
@@ -1577,7 +1524,7 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
     }
     return acc;
   }
-  if (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
+  if constexpr (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
     for (int ich = tx; 16 * ich < K; ich += nx) {
       const device T* xp = x + ich * 16;
       const float4 a0 = kq_ld4(xp + 0);
@@ -2502,36 +2449,6 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
     ich0 = kq_ext_rows_chunks<T, Codec, NX, 2>(w_row, xa, ich0, K, a4, luts);
     acc = a4.xy;
   }
-  if (KqExtAffine<Codec>::ok) {
-    for (int ich = ich0; 16 * ich < K; ich += nx) {
-      const device uint8_t* block =
-          w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
-      float4x4 lw;
-      float dl, ml;
-      KqExtAffine<Codec>::deq_chunk16a(block, short(ich % chpb), lw, dl, ml);
-      const device T* xp = x0 + ich * 16;
-      const float4 a0 = kq_ld4(xp + 0);
-      const float4 a1 = kq_ld4(xp + 4);
-      const float4 a2 = kq_ld4(xp + 8);
-      const float4 a3 = kq_ld4(xp + 12);
-      const float4 as = a0 + a1 + a2 + a3;
-      acc.x += dl *
-              (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) +
-               dot(lw[3], a3)) -
-          ml * (as.x + as.y + as.z + as.w);
-      xp = x1 + ich * 16;
-      const float4 b0 = kq_ld4(xp + 0);
-      const float4 b1 = kq_ld4(xp + 4);
-      const float4 b2 = kq_ld4(xp + 8);
-      const float4 b3 = kq_ld4(xp + 12);
-      const float4 bs = b0 + b1 + b2 + b3;
-      acc.y += dl *
-              (dot(lw[0], b0) + dot(lw[1], b1) + dot(lw[2], b2) +
-               dot(lw[3], b3)) -
-          ml * (bs.x + bs.y + bs.z + bs.w);
-    }
-    return acc;
-  }
   for (int ich = ich0; 16 * ich < K; ich += nx) {
     const device uint8_t* block =
         w_row + (int64_t)(ich / chpb) * Codec::block_bytes;
@@ -2621,7 +2538,7 @@ METAL_FUNC float4 kq_ext_glu_row_partial_pair(
     }
     return acc;
   }
-  if (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
+  if constexpr (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
     for (int ich = tx; 16 * ich < K; ich += nx) {
       const device T* xp = x0 + ich * 16;
       const float4 a0 = kq_ld4(xp + 0);
@@ -3178,24 +3095,6 @@ METAL_FUNC float4 kq_ext_row_partial_quad(
     const array<const device T*, 4> xa = {x0, x1, x2, x3};
     ich0 = kq_ext_rows_chunks<T, Codec, NX, 4>(w_row, xa, ich0, K, acc, luts);
   }
-  if (KqExtAffine<Codec>::ok) {
-    for (int ich = ich0; 16 * ich < K; ich += nx) {
-      float4x4 lw;
-      float dl, ml;
-      KqExtAffine<Codec>::deq_chunk16a(
-          w_row + (int64_t)(ich / chpb) * Codec::block_bytes,
-          short(ich % chpb),
-          lw,
-          dl,
-          ml);
-      const int o = ich * 16;
-      acc.x += kq_grp_affine16(lw, x0 + o, dl, ml);
-      acc.y += kq_grp_affine16(lw, x1 + o, dl, ml);
-      acc.z += kq_grp_affine16(lw, x2 + o, dl, ml);
-      acc.w += kq_grp_affine16(lw, x3 + o, dl, ml);
-    }
-    return acc;
-  }
   for (int ich = ich0; 16 * ich < K; ich += nx) {
     float4x4 lw;
     float sc;
@@ -3251,7 +3150,7 @@ METAL_FUNC void kq_ext_glu_row_partial_quad(
     }
     return;
   }
-  if (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
+  if constexpr (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
     for (int ich = tx; 16 * ich < K; ich += nx) {
       const int o = ich * 16;
       float4x4 lw;

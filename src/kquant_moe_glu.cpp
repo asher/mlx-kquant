@@ -2144,9 +2144,10 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     return;
   }
 
-  // Tuned 32-lane q8_0 down mix with a half-float shared expert (T <= 4) or
-  // q8_0 shared expert (T <= 8 on >40 cores): avoids the generic mix_sp
-  // barrier at T=1 and the 2-dispatch grouped buffer at small widths.
+  // Tuned 32-lane q8_0 down mix with a half-float shared expert (T <= 4, or
+  // T <= 8 on >40 cores) or q8_0 shared expert (T <= 8 on >40 cores): avoids
+  // the generic mix_sp barrier at T=1 and the 2-dispatch grouped buffer at
+  // small widths.
   auto env_unset = [](const char* name) {
     const char* e = kq_getenv(name);
     return e == nullptr || e[0] == '\0';
@@ -2156,15 +2157,17 @@ void KQuantGatherQMVMixKQ::eval_gpu(
       env_unset("KQ_MOE_MIX_FORM") && env_unset("KQ_MOE_SP") &&
       env_unset("KQ_MOE_DEDUP") && env_unset("KQ_MOE_NX") &&
       env_unset("KQ_MOE_SX_SPLIT");
+  const bool wide_gpu = gpu_core_count() > kq_tuned_cores;
   const bool q8_f16x_tuned = kquant_type_ == "q8_0" &&
       kq_shexp_is_float(shexp_type_) && K % 256 == 0 && out_scale_bits_ == 0 &&
-      T <= 4 && no_mix_overrides;
+      (T <= 4 || (T <= 8 && wide_gpu)) && no_mix_overrides;
   const bool q8_q8_tuned = kquant_type_ == "q8_0" && shexp_type_ == "q8_0" &&
-      K % 256 == 0 && out_scale_bits_ == 0 && T <= 8 &&
-      gpu_core_count() > kq_tuned_cores && no_mix_overrides;
+      K % 256 == 0 && out_scale_bits_ == 0 && T <= 8 && wide_gpu &&
+      no_mix_overrides;
   if (q8_f16x_tuned || q8_q8_tuned) {
     const int64_t coarse_tgs = (int64_t)(N / 8) * T;
-    const bool fine = q8_q8_tuned && env_unset("KQ_GATHER_FINE")
+    const bool fine = (q8_q8_tuned || (q8_f16x_tuned && wide_gpu)) &&
+            env_unset("KQ_GATHER_FINE")
         ? coarse_tgs < 512
         : kq_gather_fine(coarse_tgs);
     const std::string kname = q8_f16x_tuned
