@@ -2218,6 +2218,7 @@ DIRECT_EXCLUDED = {
             "KQuantGatherQMMSeg",
             "KQuantGatherQMVBias",
             "KQuantGatherQMVMixBias",
+            "KQuantGdnChunk",
             "KQuantGluHadamard",
             "KQuantHadamard",
             "KQuantHcExpand",
