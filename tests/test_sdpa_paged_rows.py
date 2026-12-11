@@ -559,3 +559,113 @@ def test_paged_rows_ascending_lists(D, page_rows, tail_listed, pad, splits):
     ref = _ref(_f32(q), _f32(k), _f32(v), scale, once[None], ends[None], pr)
     rel = _rel(_f32(got), ref)
     assert rel < REL_BOUND[mx.bfloat16], f"rel {rel:.3e}"
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("tail_page", [False, True], ids=["no_tail", "tail_page"])
+@pytest.mark.parametrize("splits", [1, 2])
+def test_paged_rows_deep_bitonic_union_matches_bucket_and_ref(dtype, tail_page, splits):
+    """Deep context (nr > 2 * KQ_PR_UNION_MAX = 1024) takes the O(1)-depth
+    bitonic page union for W <= 4 and matches both the real bucket-scan path
+    (L = 5, window = 5 so W = 5 > 4) and the float32 reference."""
+    rng = np.random.default_rng(107 + int(tail_page) * 13 + splits)
+    B, Hq, Hkv, L, D, pr = 1, 16, 2, 5, 256, 4
+    # NP = 2304; at splits=2, nr = 1152 > 1024, triggering bitonic union.
+    base_len = 2290 * pr + 2
+    N = base_len + 13 * pr + 2
+    q, k, v = _make(rng, B, Hq, Hkv, L, N, D, dtype)
+    pages, ends = _verify_pages(rng, L, 36, N - L, pr, shared=10)
+    # Plant unsorted pages, duplicates, and -1 skips across queries.
+    sel = pages[:, :-1].copy()
+    sel[0, 3] = sel[0, 0]
+    sel[1, 5] = -1
+    sel[2, 2] = pages[2, -1]  # tail page also explicitly listed
+    scale = 1.0 / D**0.5
+
+    def run(win):
+        return kq.sdpa_paged_rows(
+            q,
+            k[:, :, :base_len],
+            v[:, :, :base_len],
+            scale,
+            mx.array(sel[None]),
+            mx.array(ends[None]),
+            k[:, :, base_len:],
+            v[:, :, base_len:],
+            base_len,
+            splits=splits,
+            page_rows=pr,
+            tail_page=tail_page,
+            window=win,
+        )
+
+    bitonic = run(4)  # W = 4 <= 4 -> bitonic union (windows [0..3] and [4])
+    bucket = run(5)  # W = 5 > 4 -> bucket-scan union
+    _eval_or_skip(bitonic, bucket)
+    b_f32 = _f32(bitonic)
+    s_f32 = _f32(bucket)
+    assert _rel(b_f32, s_f32) < REL_BOUND[dtype]
+    once = np.array(
+        [
+            _first_only(list(sel[i]) + ([ends[i] // pr] if tail_page else []))
+            for i in range(L)
+        ]
+    )
+    ref = _ref(_f32(q), _f32(k), _f32(v), scale, once[None], ends[None], pr)
+    rel = _rel(b_f32, ref)
+    assert rel < REL_BOUND[dtype], f"rel {rel:.3e}"
+
+
+def test_paged_rows_bitonic_capacity_boundary_and_fallback():
+    """Guard test: 4 * 512 disjoint pages plus 4 distinct tail pages hits
+    ubuf's exact 2052-entry bound; 4 * 513 > 2048 falls back to bucket-scan."""
+    rng = np.random.default_rng(131)
+    B, Hq, Hkv, L, D, pr = 1, 8, 2, 5, 256, 4
+    N = 2100 * pr  # NP = 2100 >= 2052, splits=1 -> nr = 2100 > 1024
+    q, k, v = _make(rng, B, Hq, Hkv, L, N, D, mx.bfloat16)
+    # Four distinct tail pages (2048..2051) for queries 0..3, plus query 4.
+    ends = np.array(
+        [2048 * pr + 1, 2049 * pr + 2, 2050 * pr + 3, 2051 * pr + 1, 2052 * pr + 2],
+        dtype=np.int32,
+    )
+    scale = 1.0 / D**0.5
+    for n_pages in (512, 513):  # 4*512 == 2048 (bitonic), 4*513 > 2048 (fallback)
+        sel = np.zeros((L, n_pages), dtype=np.int32)
+        if n_pages == 512:
+            for l in range(4):
+                sel[l] = np.arange(l * 512, (l + 1) * 512, dtype=np.int32)
+            sel[4] = np.arange(0, 512, dtype=np.int32)
+        else:
+            for l in range(L):
+                sel[l] = rng.choice(2048, size=n_pages, replace=False)
+        got = kq.sdpa_paged_rows(
+            q,
+            k,
+            v,
+            scale,
+            mx.array(sel[None]),
+            mx.array(ends[None]),
+            splits=1,
+            page_rows=pr,
+            tail_page=True,
+            window=4,
+        )
+        bucket = kq.sdpa_paged_rows(
+            q,
+            k,
+            v,
+            scale,
+            mx.array(sel[None]),
+            mx.array(ends[None]),
+            splits=1,
+            page_rows=pr,
+            tail_page=True,
+            window=5,
+        )
+        _eval_or_skip(got, bucket)
+        g_f32 = _f32(got)
+        b_f32 = _f32(bucket)
+        assert _rel(g_f32, b_f32) < REL_BOUND[mx.bfloat16], n_pages
+        once = np.array([_first_only(list(sel[i]) + [ends[i] // pr]) for i in range(L)])
+        ref = _ref(_f32(q), _f32(k), _f32(v), scale, once[None], ends[None], pr)
+        assert _rel(g_f32, ref) < REL_BOUND[mx.bfloat16], n_pages

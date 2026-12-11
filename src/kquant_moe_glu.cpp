@@ -1173,13 +1173,16 @@ inline bool kq_moe_shexp_dense_forced() {
   return e != nullptr && e[0] != '\0';
 }
 
-// The route for an op on expert codec t with shared codec st. The grouped
-// kernels read the shared expert once per eight rows (once per row on the
-// qf loops), and from 7 rows the route's three dispatches cost more than
-// they save beside them (Qwen3.8-Flash-Next verify forward on M5 Max), so
-// the route stands down there unless KQ_MOE_SHEXP_DENSE is set. A
-// score-mixed down (mix) asks about its own grouped kernel: its floor and
-// form levers, and the qf_shape of its call (kq_moe_group_form).
+// The route for an op on expert codec t with shared codec st. On <=40-core
+// GPUs the grouped kernels read the shared expert once per eight rows (once
+// per row on the qf loops), and from 7 rows the route's three dispatches cost
+// more than they save beside them (Qwen3.8-Flash-Next verify forward on M5
+// Max), so the route stands down there unless KQ_MOE_SHEXP_DENSE is set. On
+// >40-core GPUs the fused kernels stay faster below 7 rows and the dense
+// route wins from 7 rows (8 rows for the q5_k half-lane down at K <= 512,
+// which stays on qf_mix_q5 through 7 rows). A score-mixed down (mix) asks
+// about its own grouped kernel: its floor and form levers, and the qf_shape
+// of its call (kq_moe_group_form).
 inline bool kq_moe_shexp_dense(
     int T,
     const std::string& t,
@@ -1193,12 +1196,15 @@ inline bool kq_moe_shexp_dense(
     return false;
   }
   const char* e = kq_getenv("KQ_MOE_SHEXP_DENSE");
-  if ((e == nullptr || e[0] == '\0') && gpu_core_count() > kq_tuned_cores &&
-      T < KQ_GRP_DENSE_OFF_MIN_T) {
-    return false;
+  const bool unset = (e == nullptr || e[0] == '\0');
+  if (unset && gpu_core_count() > kq_tuned_cores) {
+    if (mix && qf_shape && kq_qf_mix_only(t, N, K, T) &&
+        kq_qf_shexp_ok(t, st, K) && kq_qf_half16(t, K, T)) {
+      return false;
+    }
+    return T >= KQ_GRP_DENSE_OFF_MIN_T;
   }
-  if ((e == nullptr || e[0] == '\0') && T >= KQ_GRP_DENSE_OFF_MIN_T &&
-      !kq_moe_c64_grp_off(t) &&
+  if (unset && T >= KQ_GRP_DENSE_OFF_MIN_T && !kq_moe_c64_grp_off(t) &&
       (mix ? kq_moe_group_mix(T) : kq_moe_group_glu(T)) &&
       kq_moe_group_form(t, st, N, K, qf_shape) != KQ_GRP_NONE) {
     return false;

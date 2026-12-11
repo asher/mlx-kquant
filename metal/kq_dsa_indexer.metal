@@ -57,6 +57,18 @@ instantiate_kq_dsa_topk_indices(bfloat16_t, bfloat16_t, 511, 512);
 instantiate_kq_dsa_topk_split_all(float16_t, half)
 instantiate_kq_dsa_topk_split_all(bfloat16_t, bfloat16_t)
 
+// Slab top-k merge for streaming online indexer top-k (dsa_indexer_topk).
+// Operates on raw 16-bit ordered score words, shared by fp16 and bf16.
+#define instantiate_kq_dsa_topk_merge(topk, threads) \
+  instantiate_kernel(                                \
+      "kq_dsa_topk_merge_topk" #topk,                \
+      kq_dsa_topk_merge,                             \
+      topk,                                          \
+      threads)
+
+instantiate_kq_dsa_topk_merge(512, 256);
+instantiate_kq_dsa_topk_merge(2048, 512);
+
 // Decode scorer: heads 4/16/32/64, 16-bit or fp32 head weights.
 #define instantiate_kq_dsa_indexer_score_decode(tname, dtype, ql, h, hs, wt, ws) \
   instantiate_kernel(                                                               \

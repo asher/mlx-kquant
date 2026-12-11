@@ -56,33 +56,39 @@ METAL_FUNC bool causal_tile_prologue(
     device T* O,
     int c_row,
     int c_col,
-    int M,
+    int M_live,
     int N,
     int q_offset,
     int ratio,
     int unused_causal_prefix_topk,
     bool skip_causal_future_store,
-    int thread_idx) {
+    int thread_idx,
+    int col_offset = 0) {
+  if (c_row >= M_live) {
+    return true;
+  }
   if (!kq_dsa_mma_do_causal) {
     return false;
   }
-  const int row_limit = metal::min(c_row + BM, M);
+  const int row_limit = metal::min(c_row + BM, M_live);
   // Columns the tile's last row sees.
-  const int seen = (q_offset + row_limit) / ratio;
-  if (c_col >= seen) {
+  const int qpos = q_offset + row_limit;
+  const int seen = qpos <= 0 ? 0 : qpos / ratio;
+  if (col_offset + c_col >= seen) {
     if (!skip_causal_future_store) {
       device T* Dst = O + size_t(c_row) * N + c_col;
       for (int e = thread_idx; e < BM * BN; e += THREADS) {
         const int row = e / BN;
         const int col = e - row * BN;
-        if (c_row + row < M && c_col + col < N) {
+        if (c_row + row < M_live && c_col + col < N) {
           Dst[size_t(row) * N + col] = static_cast<T>(-INFINITY);
         }
       }
     }
     return true;
   }
-  if (unused_causal_prefix_topk > 0 && seen <= unused_causal_prefix_topk) {
+  if (unused_causal_prefix_topk > 0 && col_offset == 0 &&
+      seen <= unused_causal_prefix_topk) {
     return true;
   }
   return false;
@@ -104,6 +110,11 @@ kq_dsa_indexer_score_mma(
     const constant bool& skip_causal_future_store [[buffer(8)]],
     const constant int& q_offset [[buffer(9)]],
     const constant int& causal_ratio [[buffer(10)]],
+    const constant int& col_offset [[buffer(11)]],
+    const constant int& n_live [[buffer(12)]],
+    const constant int& m_live [[buffer(13)]],
+    const constant int& k_batch_rows [[buffer(14)]],
+    const constant int& k_col_base [[buffer(15)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
   using namespace kq_dsa_mma;
@@ -113,21 +124,22 @@ kq_dsa_indexer_score_mma(
   const int c_col = int(tid.x) * BN;
 
   Q += size_t(tid.z) * H * M * HD;
-  K += size_t(tid.z) * N * HD;
+  K += (size_t(tid.z) * k_batch_rows + size_t(k_col_base)) * HD;
   W += size_t(tid.z) * H * M;
-  O += size_t(tid.z) * M * N;
+  O += size_t(tid.z) * m_live * N;
 
   if (causal_tile_prologue(
           O,
           c_row,
           c_col,
-          M,
+          m_live,
           N,
           q_offset,
           causal_ratio,
           unused_causal_prefix_topk,
           skip_causal_future_store,
-          int(lid.x))) {
+          int(lid.x),
+          col_offset)) {
     return;
   }
 
@@ -174,8 +186,10 @@ kq_dsa_indexer_score_mma(
       colg[i] = 0;
       rowg[i] = 0;
     }
-    future[i] = kq_dsa_mma_do_causal &&
-        colg[i] >= (q_offset + rowg[i] + 1) / causal_ratio;
+    const int qpos = q_offset + rowg[i] + 1;
+    const int rseen = qpos <= 0 ? 0 : qpos / causal_ratio;
+    future[i] = colg[i] >= n_live ||
+        (kq_dsa_mma_do_causal && col_offset + colg[i] >= rseen);
     acc[i] = 0.0f;
   }
 
@@ -203,7 +217,7 @@ kq_dsa_indexer_score_mma(
 
 #pragma unroll
   for (uint16_t i = 0; i < cap; ++i) {
-    if (live[i]) {
+    if (live[i] && rowg[i] < m_live) {
       O[size_t(rowg[i]) * N + colg[i]] =
           future[i] ? static_cast<T>(-INFINITY) : static_cast<T>(acc[i]);
     }

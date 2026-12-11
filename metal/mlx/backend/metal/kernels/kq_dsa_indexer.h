@@ -451,6 +451,11 @@ kq_dsa_indexer_score(
     const constant bool& skip_causal_future_store [[buffer(7)]],
     const constant int& q_offset [[buffer(8)]],
     const constant int& causal_ratio [[buffer(9)]],
+    const constant int& col_offset [[buffer(10)]],
+    const constant int& n_live [[buffer(11)]],
+    const constant int& m_live [[buffer(12)]],
+    const constant int& k_batch_rows [[buffer(13)]],
+    const constant int& k_col_base [[buffer(14)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -474,6 +479,9 @@ kq_dsa_indexer_score(
 
   const int c_row = tid_y * BM;
   const int c_col = tid_x * BN;
+  if (c_row >= m_live) {
+    return;
+  }
 
   const int M = params->M;
   const int N = params->N;
@@ -483,19 +491,20 @@ kq_dsa_indexer_score(
   // A key column stands for causal_ratio positions: row m sees the
   // columns under (q_offset + m + 1) / causal_ratio. `seen` is that
   // count for the tile's last row.
-  const int seen = (q_offset + metal::min(c_row + BM, M)) / causal_ratio;
+  const int qpos_lim = q_offset + metal::min(c_row + BM, m_live);
+  const int seen = qpos_lim <= 0 ? 0 : qpos_lim / causal_ratio;
 
   if (kq_dsa_do_causal) {
-    if (c_col >= seen) {
+    if (col_offset + c_col >= seen) {
       if (skip_causal_future_store) {
         return;
       }
       device T* Dst =
-          O + size_t(tid.z) * M * N + size_t(c_row) * params->ldd + c_col;
+          O + size_t(tid.z) * m_live * N + size_t(c_row) * params->ldd + c_col;
       for (int e = thread_idx; e < BM * BN; e += THREADS) {
         const int row = e / BN;
         const int col = e - row * BN;
-        if (c_row + row < M && c_col + col < N) {
+        if (c_row + row < m_live && c_col + col < N) {
           Dst[size_t(row) * params->ldd + col] = static_cast<T>(-INFINITY);
         }
       }
@@ -503,16 +512,16 @@ kq_dsa_indexer_score(
     }
   }
 
-  if (kq_dsa_do_causal && unused_causal_prefix_topk > 0) {
+  if (kq_dsa_do_causal && unused_causal_prefix_topk > 0 && col_offset == 0) {
     if (seen <= unused_causal_prefix_topk) {
       return;
     }
   }
 
   Q += size_t(tid.z) * H * M * D;
-  K += size_t(tid.z) * N * D;
+  K += (size_t(tid.z) * k_batch_rows + size_t(k_col_base)) * D;
   W += size_t(tid.z) * H * M;
-  O += size_t(tid.z) * M * N + size_t(c_row) * params->ldd + c_col;
+  O += size_t(tid.z) * m_live * N + size_t(c_row) * params->ldd + c_col;
 
   threadgroup T As[gemm_kernel::tgp_mem_size_a];
   threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
@@ -571,7 +580,8 @@ kq_dsa_indexer_score(
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < decltype(mma_op.Ctile)::kTileRows; ++i) {
     const int row = c_row + mma_op.sm + i * mma_t::TM_stride;
-    const int row_seen = (q_offset + row + 1) / causal_ratio;
+    const int qpos = q_offset + row + 1;
+    const int row_seen = qpos <= 0 ? 0 : qpos / causal_ratio;
     STEEL_PRAGMA_UNROLL
     for (short j = 0; j < decltype(mma_op.Ctile)::kTileCols; ++j) {
       const int col_base = c_col + mma_op.sn + j * mma_t::TN_stride;
@@ -581,13 +591,128 @@ kq_dsa_indexer_score(
       STEEL_PRAGMA_UNROLL
       for (short e = 0; e < decltype(mma_op.Ctile)::kElemsPerFrag; ++e) {
         const int col = col_base + e;
-        const bool future = kq_dsa_do_causal && col >= row_seen;
+        const bool future =
+            col >= n_live || (kq_dsa_do_causal && col_offset + col >= row_seen);
         const T value =
             future ? static_cast<T>(-INFINITY) : static_cast<T>(accum[ai]);
-        Dst[out_base + e] = value;
+        if (row < m_live) {
+          Dst[out_base + e] = value;
+        }
         ai++;
       }
     }
+  }
+}
+
+// Copy a ragged key slab [B, n_live, 128] of 16-bit elements from src
+// (batch stride k_batch_rows, starting at col0) into zero-padded
+// dst [B, n_pad, 128]. 16 threads per row (16 bytes / 8 ushorts per thread).
+[[kernel]] void kq_dsa_copy_pad_k(
+    const device ushort* src [[buffer(0)]],
+    device ushort* dst [[buffer(1)]],
+    const constant int& k_batch_rows [[buffer(2)]],
+    const constant int& col0 [[buffer(3)]],
+    const constant int& n_live [[buffer(4)]],
+    const constant int& n_pad [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const int row = int(gid.x) >> 4;
+  const int vec = int(gid.x) & 15;
+  if (row >= n_pad) {
+    return;
+  }
+  const int b = int(gid.y);
+  device uint4* dp =
+      (device uint4*)(dst + (size_t(b) * n_pad + size_t(row)) * 128) + vec;
+  if (row < n_live) {
+    const device uint4* sp =
+        (const device uint4*)(src +
+                              (size_t(b) * k_batch_rows + size_t(col0 + row)) *
+                                  128) +
+        vec;
+    *dp = *sp;
+  } else {
+    *dp = uint4(0);
+  }
+}
+
+// Merge one slab's top-K indices into the running global top-K per row.
+// When init is true (first slab), gathers the slab's ordered keys and global
+// indices into (best_keys, best_idx). Otherwise bitonic-sorts the 2 * TOPK
+// union descending by score (lowest index first on ties) and keeps the top K.
+template <int TOPK, int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void kq_dsa_topk_merge(
+    const device ushort* slab_scores [[buffer(0)]],
+    const device uint* slab_idx [[buffer(1)]],
+    device ushort* best_keys [[buffer(2)]],
+    device uint* best_idx [[buffer(3)]],
+    const constant int& rows [[buffer(4)]],
+    const constant int& s_stride [[buffer(5)]],
+    const constant int& col_offset [[buffer(6)]],
+    const constant int& n_live [[buffer(7)]],
+    const constant bool& init [[buffer(8)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]) {
+  if (int(row) >= rows) {
+    return;
+  }
+  const device ushort* rs = slab_scores + size_t(row) * s_stride;
+  const device uint* si = slab_idx + size_t(row) * TOPK;
+  device ushort* bk = best_keys + size_t(row) * TOPK;
+  device uint* bi = best_idx + size_t(row) * TOPK;
+
+  if (init) {
+    for (int i = int(tid); i < TOPK; i += THREADS) {
+      const uint li = si[i];
+      const uint key =
+          li < uint(n_live) ? max(1u, kq_dsa_ordered_key_16(rs[li])) : 0u;
+      bk[i] = ushort(key);
+      bi[i] = uint(col_offset) + li;
+    }
+    return;
+  }
+
+  constexpr int P2 = 2 * TOPK;
+  threadgroup ushort tkey[P2];
+  threadgroup uint tidx[P2];
+
+  for (int i = int(tid); i < TOPK; i += THREADS) {
+    tkey[i] = bk[i];
+    tidx[i] = bi[i];
+    const uint li = si[i];
+    const uint key =
+        li < uint(n_live) ? max(1u, kq_dsa_ordered_key_16(rs[li])) : 0u;
+    tkey[TOPK + i] = ushort(key);
+    tidx[TOPK + i] = uint(col_offset) + li;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int k = 2; k <= P2; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      for (int pair = int(tid); pair < (P2 >> 1); pair += THREADS) {
+        const int low = pair & (j - 1);
+        const int idx = ((pair - low) << 1) | low;
+        const int ixj = idx | j;
+        const bool wf = (idx & k) == 0;
+        const ushort ka = tkey[idx];
+        const uint ia = tidx[idx];
+        const ushort kb = tkey[ixj];
+        const uint ib = tidx[ixj];
+        const bool swap = wf ? (kb > ka || (kb == ka && ib < ia))
+                             : (ka > kb || (ka == kb && ia < ib));
+        if (swap) {
+          tkey[idx] = kb;
+          tidx[idx] = ib;
+          tkey[ixj] = ka;
+          tidx[ixj] = ia;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  for (int i = int(tid); i < TOPK; i += THREADS) {
+    bk[i] = tkey[i];
+    bi[i] = tidx[i];
   }
 }
 
