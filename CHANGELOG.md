@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.21]
+
 ### Added
 - `kv_append_batch` appends a batch of new K/V rows into per-row cache buffers in one dispatch.
 - `qsa_batch_dense_attend` runs dense attention over per-row segmented base+tail caches in one
