@@ -963,7 +963,8 @@ size_t zero_copy_view_count() {
   return g_zc_ranges.size();
 }
 
-std::tuple<int64_t, int64_t, int64_t> mlx_residency_probe(int64_t set_cap) {
+std::tuple<int64_t, int64_t, int64_t, int64_t> mlx_residency_probe(
+    int64_t set_cap) {
 #ifdef _METAL_
   if (mx::metal::is_available()) {
     auto& rs = mx::metal::device(mx::Device(mx::Device::gpu)).residency_sets();
@@ -975,12 +976,13 @@ std::tuple<int64_t, int64_t, int64_t> mlx_residency_probe(int64_t set_cap) {
       return {
           static_cast<int64_t>(rs.wired_size()),
           static_cast<int64_t>(rs.num_sets()),
-          cap};
+          cap,
+          kq_residency_metal_bytes()};
     }
   }
 #endif
   (void)set_cap;
-  return {-1, 0, 0};
+  return {-1, 0, 0, -1};
 }
 
 std::vector<std::string> verify_zero_copy_views(

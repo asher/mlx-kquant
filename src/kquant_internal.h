@@ -46,6 +46,9 @@ void* kq_queue_behind_probe(void* queue);
 // no-ops without Metal or without residency sets.
 void kq_residency_join(void* mtl_buffer);
 void kq_residency_leave(void* mtl_buffer);
+// Bytes that Metal reports in MLX's residency sets, summed over the sets,
+// or -1 without residency sets. Needs a Metal device on a Metal build.
+int64_t kq_residency_metal_bytes();
 
 // Parameter blocks of recorded graphs (kquant_fused_graph.cpp). A primitive
 // that takes a value from slot `slot` of the block `p` reads it with

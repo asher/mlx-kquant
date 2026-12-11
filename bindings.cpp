@@ -4780,10 +4780,11 @@ NB_MODULE(_ext, m) {
       "_mlx_residency",
       &mlx_kquant::mlx_residency_probe,
       "set_cap"_a = -1,
-      "Test hook: MLX's residency sets as (bytes wired, sets, per-set cap), "
-      "or (-1, 0, 0) when MLX keeps none (no Metal, or a GPU or OS without "
-      "them). A set_cap of 0 or more first sets the per-set cap later "
-      "inserts use; the cap returned is the one before.");
+      "Test hook: MLX's residency sets as (bytes wired by MLX's count, sets, "
+      "per-set cap, bytes Metal reports in the sets), or (-1, 0, 0, -1) when "
+      "MLX keeps none (no Metal, or a GPU or OS without them). A set_cap of 0 "
+      "or more first sets the per-set cap later inserts use; the cap returned "
+      "is the one before.");
 
   m.def(
       "verify_zero_copy_views",

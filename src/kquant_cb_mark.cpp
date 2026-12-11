@@ -362,4 +362,22 @@ void kq_residency_leave(void* mtl_buffer) {
 #endif
 }
 
+int64_t kq_residency_metal_bytes() {
+#ifdef _METAL_
+  auto& rs = mlx_gpu().residency_sets();
+  if (!rs.enabled()) {
+    return -1;
+  }
+  auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+  std::lock_guard<std::mutex> lk(rs.mtx_);
+  int64_t bytes = 0;
+  for (auto& s : rs.sets_) {
+    bytes += static_cast<int64_t>(s.set->allocatedSize());
+  }
+  return bytes;
+#else
+  return -1;
+#endif
+}
+
 } // namespace mlx_kquant

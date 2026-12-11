@@ -800,41 +800,38 @@ def _residency_or_skip():
 
 
 # A zero-copy load in a fresh process under a wired limit with 1 GiB of room,
-# as a server loads a model. Prints MLX's wired bytes and the machine's, as
-# vm_stat reports them: before the load, once it is evaluated, and once it is
-# freed, and the number of MLX's residency sets. The GPU does not read the
-# tensors: a command buffer that reads a no-copy buffer wires its pages too,
-# residency set or not. With "untracked" the tensors are listed there, the
-# machine's wired bytes are read once, right after the load, and a tracked
-# load of the same file follows as a control.
+# as a server loads a model. Prints the bytes in MLX's residency sets by MLX's
+# count and by Metal's, before the load, once it is evaluated, and once it is
+# freed, and the number of MLX's residency sets. Metal counts a buffer once
+# the set it was added to is committed. With "untracked" the tensors are
+# listed there, and a tracked load of the same file follows as a control.
 _WIRED_CHILD = """
-import gc, json, re, subprocess, sys, time
+import gc, json, sys, time
 import mlx.core as mx
 import mlx_kquant as kq
 from mlx_kquant._ext import _mlx_residency
 
-path, nbytes, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-names = sys.argv[4:]
+path, mode = sys.argv[1], sys.argv[2]
+names = sys.argv[3:]
 
 
-def system():
-    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
-    page = int(re.search(r"page size of ([0-9]+) bytes", out).group(1))
-    return page * int(re.search(r"Pages wired down: +([0-9]+)", out).group(1))
+def counts():
+    wired, _, _, metal = _mlx_residency()
+    return wired, metal
 
 
-def system_until(check, timeout):
-    # The kernel wires and unwires the pages of a committed residency set a
-    # moment after the commit.
-    deadline = time.monotonic() + timeout
-    while not check(w := system()) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return w
+def load(untracked):
+    arrays = kq.load_gguf(path, untracked=untracked)[0]
+    mx.eval(*arrays.values())
+    return arrays
 
 
 def free(arrays):
+    # The last reference to a freed view can sit in a stream's completion
+    # callback for a moment after mx.eval returns.
     arrays.clear()
-    while kq.zero_copy_view_count():
+    deadline = time.monotonic() + 10
+    while kq.zero_copy_view_count() and time.monotonic() < deadline:
         gc.collect()
         time.sleep(0.01)
     mx.synchronize()
@@ -843,36 +840,26 @@ def free(arrays):
 
 mx.set_wired_limit(mx.get_active_memory() + (1 << 30))
 mx.eval(mx.add(mx.array(1.0), 1.0, stream=mx.gpu))
-time.sleep(0.2)
-wired, sets, _ = _mlx_residency()
-mlx, sys_ = [wired], [system()]
-half = nbytes // 2
-arrays = kq.load_gguf(path, untracked=names if mode == "untracked" else [])[0]
-mx.eval(*arrays.values())
-mlx.append(_mlx_residency()[0])
-if mode == "untracked":
-    sys_.append(system())
-    free(arrays)
-    mlx.append(_mlx_residency()[0])
-    arrays = kq.load_gguf(path)[0]
-    mx.eval(*arrays.values())
-    mlx.append(_mlx_residency()[0])
-else:
-    sys_.append(system_until(lambda w: w - sys_[0] >= half, 10))
-    free(arrays)
-    mlx.append(_mlx_residency()[0])
-    sys_.append(system_until(lambda w: sys_[1] - w >= half, 10))
+sets = _mlx_residency()[1]
+seen = [counts()]
+arrays = load(names if mode == "untracked" else [])
+seen.append(counts())
 free(arrays)
-print(json.dumps({"mlx": mlx, "system": sys_, "sets": sets}))
+seen.append(counts())
+if mode == "untracked":
+    arrays = load([])
+    seen.append(counts())
+    free(arrays)
+mlx, metal = (list(c) for c in zip(*seen))
+print(json.dumps({"mlx": mlx, "metal": metal, "sets": sets}))
 """
 
 
 @pytest.fixture(scope="module")
 def wired_gguf(tmp_path_factory):
-    """Two 256 MiB tensors, so the change in the machine's wired bytes
-    stands well clear of what other processes wire meanwhile."""
+    """Two 16 MiB tensors."""
     path = str(tmp_path_factory.mktemp("wired") / "w.gguf")
-    names, nbytes = _write_f32(path, 2, 256)
+    names, nbytes = _write_f32(path, 2, 16)
     return path, names, nbytes
 
 
@@ -880,7 +867,7 @@ def _wired_in_child(wired_gguf, mode):
     _residency_or_skip()
     path, names, nbytes = wired_gguf
     r = subprocess.run(
-        [sys.executable, "-c", _WIRED_CHILD, path, str(nbytes), mode, *names],
+        [sys.executable, "-c", _WIRED_CHILD, path, mode, *names],
         capture_output=True,
         text=True,
         timeout=300,
@@ -890,26 +877,25 @@ def _wired_in_child(wired_gguf, mode):
     # MLX keeps set 0 from its start, so a check that a load is in no set
     # means something.
     assert out["sets"] >= 1
-    return out["mlx"], out["system"], nbytes
+    return out["mlx"], out["metal"], nbytes
 
 
-# The tests below wire hundreds of MiB and read the machine's wired bytes, so
-# under xdist they run one after another on one worker.
+# The tests below raise the wired limit and wire what they load, so under
+# xdist they run one after another on one worker.
 _residency_group = pytest.mark.xdist_group("residency")
 
 
 @_residency_group
 def test_zero_copy_views_join_mlx_residency_sets(wired_gguf):
     """Under a raised wired limit a zero-copy load's buffers join MLX's
-    residency sets, as MLX's own buffers do: MLX wires them, and the
-    machine's wired bytes rise by about their size. Freed, they leave the
-    sets, and the wired bytes come back."""
-    mlx, system, nbytes = _wired_in_child(wired_gguf, "tracked")
+    residency sets, as MLX's own buffers do: MLX counts them as wired, and
+    Metal's committed sets hold them. Freed, they leave the sets."""
+    mlx, metal, nbytes = _wired_in_child(wired_gguf, "tracked")
     # Each tensor is its own buffer over a page window.
     assert nbytes <= mlx[1] - mlx[0] < nbytes + _MIB
+    assert nbytes <= metal[1] - metal[0] < nbytes + _MIB
     assert abs(mlx[2] - mlx[0]) < _MIB
-    assert system[1] - system[0] >= nbytes // 2
-    assert system[1] - system[2] >= nbytes // 2
+    assert abs(metal[2] - metal[0]) < _MIB
 
 
 @_residency_group
@@ -917,11 +903,12 @@ def test_untracked_views_join_no_residency_set(wired_gguf):
     """Tensors named in untracked stay out of MLX's residency sets under the
     same raised limit, so nothing of them is wired, where a tracked load of
     the same file after them joins the sets."""
-    mlx, system, nbytes = _wired_in_child(wired_gguf, "untracked")
+    mlx, metal, nbytes = _wired_in_child(wired_gguf, "untracked")
     assert abs(mlx[1] - mlx[0]) < _MIB
-    assert system[1] - system[0] < nbytes // 2
+    assert abs(metal[1] - metal[0]) < _MIB
     assert abs(mlx[2] - mlx[0]) < _MIB
     assert nbytes <= mlx[3] - mlx[0] < nbytes + _MIB
+    assert nbytes <= metal[3] - metal[0] < nbytes + _MIB
 
 
 @_residency_group
@@ -934,14 +921,15 @@ def test_zero_copy_views_fill_new_residency_sets(tmp_path):
     names, nbytes = _write_f32(path, 3, 8)
     views = kq.zero_copy_view_count()
     old = mx.set_wired_limit(limit)
-    _, _, cap = residency(4 * _MIB)  # each 8 MiB window needs its own set
+    cap = residency(4 * _MIB)[2]  # each 8 MiB window needs its own set
     try:
-        w0, sets, _ = residency()
+        w0, sets, _, m0 = residency()
         assert sets >= 1
         arrays = kq.load_gguf(path)[0]
         mx.eval(*arrays.values())
-        wired, sets, _ = residency()
+        wired, sets, _, metal = residency()
         assert nbytes <= wired - w0 < nbytes + _MIB
+        assert nbytes <= metal - m0 < nbytes + _MIB
         # Set 0 and one set for each window, unless at Metal's limit of 32.
         assert sets >= 4 or sets == 32
         for i, name in enumerate(names):
@@ -950,7 +938,9 @@ def test_zero_copy_views_fill_new_residency_sets(tmp_path):
         assert _until(lambda: kq.zero_copy_view_count() == views)
         mx.synchronize()
         mx.clear_cache()
-        assert abs(residency()[0] - w0) < _MIB
+        wired, _, _, metal = residency()
+        assert abs(wired - w0) < _MIB
+        assert abs(metal - m0) < _MIB
     finally:
         residency(cap)
         mx.set_wired_limit(old)

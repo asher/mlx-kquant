@@ -90,11 +90,13 @@ GgufLoadResult load_gguf(
 // Number of live zero-copy tensor views (registered mmap tensor ranges).
 size_t zero_copy_view_count();
 
-// Test hook (bindings: _mlx_residency): MLX's residency sets as (bytes wired,
-// sets, per-set cap), or (-1, 0, 0) when MLX keeps none. A set_cap of 0 or
-// more first sets the per-set cap later inserts use, as MLX's own tests do
-// (0 puts everything in one set); the cap returned is the one before.
-std::tuple<int64_t, int64_t, int64_t> mlx_residency_probe(int64_t set_cap);
+// Test hook (bindings: _mlx_residency): MLX's residency sets as (bytes wired
+// by MLX's count, sets, per-set cap, bytes Metal reports in the sets), or
+// (-1, 0, 0, -1) when MLX keeps none. A set_cap of 0 or more first sets the
+// per-set cap later inserts use, as MLX's own tests do (0 puts everything in
+// one set); the cap returned is the one before.
+std::tuple<int64_t, int64_t, int64_t, int64_t> mlx_residency_probe(
+    int64_t set_cap);
 
 // Post-load integrity check for zero-copy views. For each (name, array) whose
 // data pointer lies inside a live GGUF tensor mapping, report a problem string
