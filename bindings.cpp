@@ -1888,6 +1888,49 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "gdn_chunk",
+      &mlx_kquant::gdn_chunk,
+      "q"_a,
+      "k"_a,
+      "v"_a,
+      "log_g"_a,
+      "beta"_a,
+      "state"_a,
+      "tiled"_a = true,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Chunked GDN prefill: the scalar-decay gated delta rule
+        S_t = g_t S_{t-1} + beta_t (v_t - g_t S_{t-1} k_t) k_t^T, o_t = S_t q_t,
+        over a sequence of arbitrary length T >= 1. q, k are [B, T, Hk, 128],
+        v is [B, T, Hv, 128] (Hv a multiple of Hk, float16/bfloat16/float32),
+        log_g and beta are [B, T, Hv], and state is [B, Hv, 128, 128] fp32.
+        tiled=True pairs value head hv with key head hv % Hk (GGUF layout);
+        tiled=False uses hv // (Hv // Hk). Tensor-op GPUs run 32-token chunks
+        on NAX tiles without host padding; CPU runs the sequential fp32
+        recurrence. Other GPUs raise, so gate on nax_available().
+      )");
+
+  m.def(
+      "gdn_chunk_gates",
+      &mlx_kquant::gdn_chunk_gates,
+      "q"_a,
+      "k"_a,
+      "v"_a,
+      "ba"_a,
+      "a_log"_a,
+      "dt_bias"_a,
+      "state"_a,
+      "tiled"_a = true,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        gdn_chunk with log_g = -exp(a_log[hv]) * softplus(a + dt_bias[hv]) and
+        beta = sigmoid(b) formed inside the kernel from joined ba [B, T, 2 * Hv]
+        (b columns then a columns, matching the q dtype).
+      )");
+
+  m.def(
       "sdpa_decode_gqa_paged",
       &mlx_kquant::sdpa_decode_gqa_paged,
       "q"_a,
@@ -3083,9 +3126,9 @@ NB_MODULE(_ext, m) {
             x (array): activations [T, K], float16/bfloat16. K % 256 == 0.
             gate_w (array): uint8 wire bytes (n_experts, N, bytes_per_row).
             up_w (array): uint8 wire bytes, same shape as gate_w.
-            shexp_gate_w (array): uint8 wire bytes (k * N, bytes_per_row).
-            shexp_up_w (array): uint8 wire bytes, same shape as
-                shexp_gate_w.
+            shexp_gate_w (array): uint8 wire bytes (k * N, bytes_per_row), or
+                bfloat16/float16 (k * N, K) when shexp_kquant_type is bf16/f16.
+            shexp_up_w (array): same shape and dtype as shexp_gate_w.
             kquant_type (str): expert codec with a fused kernel.
             indices (array): expert indices [T, R].
             act (str): 'silu' (default), 'gelu' (tanh approx),
@@ -3094,8 +3137,8 @@ NB_MODULE(_ext, m) {
                 or 'swiglu_oai' (MiniMax-M3 clamped SwiGLU, as for
                 moe_glu_gather_kq; requires limit > 0 and alpha > 0).
             shexp_kquant_type (str): shared-expert codec; '' (default) =
-                kquant_type. Mixed combos must be q5_k, q6_k or q8_0, or
-                pass shexp_glu_combo_has_kernel.
+                kquant_type. Mixed combos must be q5_k, q6_k, q8_0, bf16 or
+                f16, or pass shexp_glu_combo_has_kernel.
             limit (float): the 'silu_limit' and 'swiglu_oai' clamp; must be
                 > 0 for those acts.
             shexp_up_kquant_type (str): codec of shexp_up_w when it differs
@@ -3149,14 +3192,15 @@ NB_MODULE(_ext, m) {
         Args:
             x (array): activations [T, S, K], float16/bfloat16. K % 256 == 0.
             w (array): uint8 wire bytes (n_experts, N, bytes_per_row).
-            shexp_w (array): uint8 wire bytes (N, bytes_per_row(k * K)).
+            shexp_w (array): uint8 wire bytes (N, bytes_per_row(k * K)), or
+                bfloat16/float16 (N, k * K) when shexp_kquant_type is bf16/f16.
             kquant_type (str): expert codec with a fused kernel.
             indices (array): expert indices [T, S - k].
             scores (array): mix weights [T, S], or [T, S - k] with the
                 shared slots at an implicit weight of 1; cast to float32.
             shexp_kquant_type (str): shared-expert codec; '' (default) =
-                kquant_type. Mixed combos must be q5_k, q6_k or q8_0, or
-                pass shexp_mix_combo_has_kernel.
+                kquant_type. Mixed combos must be q5_k, q6_k, q8_0, bf16 or
+                f16, or pass shexp_mix_combo_has_kernel.
             out_scale (array, optional): float32 scale of each routed
                 product, shape (1,), (N,), (n_experts, 1) or
                 (n_experts, N). nvfp4 only (the ``.scale`` of an NVFP4

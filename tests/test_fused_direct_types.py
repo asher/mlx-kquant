@@ -545,6 +545,35 @@ def test_skinny_matmul(M, xt, wt, lever_cache):
     _check(build, inputs_of, "KQuantSkinnyMV")
 
 
+@pytest.mark.parametrize("T", [1, 4, 8])
+def test_moe_shexp_bf16_direct(T, lever_cache):
+    K, N = 512, 256
+    gw = _wire((E, N, K), "q8_0", 71)
+    uw = _wire((E, N, K), "q8_0", 72)
+    dw = _wire((E, K, N), "q8_0", 73)
+    rng = np.random.default_rng(74)
+    sg = _normal(rng, (N, K), mx.bfloat16, 0.1)
+    su = _normal(rng, (N, K), mx.bfloat16, 0.1)
+    sd = _normal(rng, (K, N), mx.bfloat16, 0.1)
+    mx.eval(sg, su, sd)
+
+    def build(x, idx, sc):
+        h = kq.moe_glu_gather_shexp_kq(
+            x, gw, uw, sg, su, "q8_0", idx, shexp_kquant_type="bf16"
+        )
+        y = kq.gather_qmv_mix_kq(h, dw, sd, "q8_0", idx, sc, shexp_kquant_type="bf16")
+        return [h, y]
+
+    def inputs_of(seed):
+        r = np.random.default_rng(seed)
+        x = _normal(r, (T, K), mx.bfloat16, 0.2)
+        idx = mx.array(_routes(r, T), dtype=mx.uint32)
+        sc = mx.array(r.uniform(0.1, 0.9, size=(T, R + 1)).astype(np.float32))
+        return _evaled([x, idx, sc])
+
+    _check(build, inputs_of, "KQuantMoEGLUShexpKQ")
+
+
 @nax_only
 @pytest.mark.parametrize("M", [2, 6, 16])
 def test_quantized_matmul_multi(M, lever_cache):

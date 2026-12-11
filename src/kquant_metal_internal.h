@@ -516,12 +516,20 @@ void kq_skinny_mv_gpu(
 // the constant values.
 constexpr int kq_fc_x_bf16 = 390;
 constexpr int kq_fc_glu_act = 391;
+// Function constant 396 (kq_moe_glu_kq.h): half-float shared-expert weight
+// format for KqF16xExt (true = bfloat16, false = float16).
+constexpr int kq_fc_sw_bf16 = 396;
+// Function constant 397 (kq_moe_glu_kq.h): K-lane count NX (8, 16 or 32)
+// for the generic MoE gather kernels compiled with KQ_EXT_NX_FC.
+constexpr int kq_fc_moe_nx = 397;
 
 struct KqFoundFunction {
   NS::SharedPtr<MTL::Function> fn;
   std::string name;
   int x_bf16 = -1; // -1: the function does not take the constant
   int glu_act = -1;
+  int sw_bf16 = -1;
+  int moe_nx = -1;
 };
 
 inline KqFoundFunction kq_find_function(
@@ -552,9 +560,88 @@ inline KqFoundFunction kq_find_function(
     n = kname.substr(0, kname.size() - 10) + "_kq_x16";
     f.x_bf16 = 0;
   } else {
+    static const std::pair<std::string, int> mv_ext_types[] = {
+        {"_mv_ext_bfloat16_t_", 1}, {"_mv_ext_float16_t_", 0}};
+    for (const auto& [tok, v] : mv_ext_types) {
+      const size_t p = kname.find(tok);
+      if (p != std::string::npos) {
+        f.x_bf16 = v;
+        if (get(kname.substr(0, p) + "_mv_ext_kq_x16_" +
+                kname.substr(p + tok.size()))) {
+          return f;
+        }
+        break;
+      }
+    }
     return {};
   }
-  if (get(n)) {
+  static const std::pair<std::string, int> sx_half[] = {
+      {"_sx_bf16_", 1}, {"_sx_f16_", 0}};
+  for (const auto& [tok, v] : sx_half) {
+    const size_t p = n.find(tok);
+    if (p != std::string::npos) {
+      n = n.substr(0, p) + "_sx_f16x_" + n.substr(p + tok.size());
+      f.sw_bf16 = v;
+      break;
+    }
+  }
+  auto try_direct = [&](const std::string& cand) {
+    if (get(cand)) {
+      return true;
+    }
+    static const std::pair<std::string, int> acts[] = {
+        {"_silu_limit_", 2}, {"_gelu_", 1}, {"_silu_", 0}};
+    for (const auto& [tok, v] : acts) {
+      const size_t p = cand.find(tok);
+      if (p != std::string::npos) {
+        f.glu_act = v;
+        if (get(cand.substr(0, p) + "_act_" + cand.substr(p + tok.size()))) {
+          return true;
+        }
+        f.glu_act = -1;
+        break;
+      }
+    }
+    return false;
+  };
+  if (try_direct(n)) {
+    return f;
+  }
+  const size_t p16 = n.find("_nx16_");
+  if (p16 != std::string::npos) {
+    n = n.substr(0, p16) + "_" + n.substr(p16 + 6);
+    f.moe_nx = 16;
+  } else {
+    const size_t p32 = n.find("_nx32_");
+    if (p32 != std::string::npos) {
+      if (n.find("_grp_") != std::string::npos ||
+          n.find("_sx_q5_k_") != std::string::npos ||
+          n.find("_sx_f16x_") != std::string::npos ||
+          n.find("_c32_") != std::string::npos ||
+          n.find("_h_") != std::string::npos) {
+        return {};
+      }
+      n = n.substr(0, p32) + "_" + n.substr(p32 + 6);
+      f.moe_nx = 32;
+    } else {
+      return {};
+    }
+  }
+  auto finish = [&](const std::string& cand) {
+    if (!get(cand)) {
+      return false;
+    }
+    NS::Dictionary* fcs = f.fn->functionConstantsDictionary();
+    if (fcs == nullptr ||
+        fcs->object(NS::String::string(
+            "kq_moe_nx_fc", NS::UTF8StringEncoding)) == nullptr) {
+      f.fn.reset();
+      f.name.clear();
+      return false;
+    }
+    return true;
+  };
+  if (finish(n)) {
     return f;
   }
   static const std::pair<std::string, int> acts[] = {
@@ -563,7 +650,7 @@ inline KqFoundFunction kq_find_function(
     const size_t p = n.find(tok);
     if (p != std::string::npos) {
       f.glu_act = v;
-      if (get(n.substr(0, p) + "_act_" + n.substr(p + tok.size()))) {
+      if (finish(n.substr(0, p) + "_act_" + n.substr(p + tok.size()))) {
         return f;
       }
       break;
@@ -666,6 +753,8 @@ struct KqFunctionInfo {
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
+  int sw_bf16 = -1;
+  int moe_nx = -1;
   bool shape = false;
 };
 inline KqFunctionInfo kq_function_info(
@@ -681,6 +770,7 @@ inline KqFunctionInfo kq_function_info(
   info.fn = f.name;
   info.x_bf16 = f.x_bf16;
   info.glu_act = f.glu_act;
+  info.sw_bf16 = f.sw_bf16;
   NS::Dictionary* fcs = f.fn->functionConstantsDictionary();
   auto declares = [&](const char* fc) {
     return fcs != nullptr &&
@@ -692,6 +782,9 @@ inline KqFunctionInfo kq_function_info(
   info.hc_epi_fn = declares("kq_hc_epi_fn_fc");
   info.hc_front_norm = declares("kq_hc_front_norm_fc");
   info.shape = declares("kq_shape0_fc");
+  if (declares("kq_moe_nx_fc")) {
+    info.moe_nx = f.moe_nx > 0 ? f.moe_nx : 8;
+  }
   return info;
 }
 
@@ -707,6 +800,8 @@ struct KqPipelines {
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
+  int sw_bf16 = -1;
+  int moe_nx = -1;
   MTL::ComputePipelineState* ps[2] = {nullptr, nullptr};
   bool shape = false;
 };
@@ -773,6 +868,8 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
+    int sw_bf16 = -1;
+    int moe_nx = -1;
     bool shape = false;
     {
       std::unique_lock<std::shared_mutex> lock(mu);
@@ -798,6 +895,8 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                          info.fn,
                          info.x_bf16,
                          info.glu_act,
+                         info.sw_bf16,
+                         info.moe_nx,
                          {nullptr, nullptr}})
                  .first;
         it->second.shape = info.shape;
@@ -810,6 +909,8 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
+      sw_bf16 = it->second.sw_bf16;
+      moe_nx = it->second.moe_nx;
       shape = it->second.shape;
       ps = it->second.ps[word ? on : 1];
     }
@@ -854,13 +955,22 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       }
       static const bool bf16[2] = {false, true};
       static const int acts[3] = {0, 1, 2};
+      static const int nxs[3] = {8, 16, 32};
       if (x_bf16 >= 0) {
         fc.emplace_back(
             &bf16[x_bf16], MTL::DataType::DataTypeBool, kq_fc_x_bf16);
       }
+      if (sw_bf16 >= 0) {
+        fc.emplace_back(
+            &bf16[sw_bf16], MTL::DataType::DataTypeBool, kq_fc_sw_bf16);
+      }
       if (glu_act >= 0) {
         fc.emplace_back(
             &acts[glu_act], MTL::DataType::DataTypeInt, kq_fc_glu_act);
+      }
+      if (moe_nx > 0) {
+        const int ni = moe_nx == 32 ? 2 : (moe_nx == 16 ? 1 : 0);
+        fc.emplace_back(&nxs[ni], MTL::DataType::DataTypeInt, kq_fc_moe_nx);
       }
       MTL::ComputePipelineState* built = nullptr;
       if (word) {

@@ -305,6 +305,12 @@ inline int kq_moe_glu_nx(
     bool shx) {
   const int nx = grp ? kq_moe_group_nx(t, rows, K, wide_ok)
                      : kq_moe_pick_nx(t, rows, K, wide_ok);
+  if (grp && (t == "q5_k" || t == "q6_k" || t == "q8_0") &&
+      kq_moe_nx_env() == 0 && wide_ok && K >= 1536 &&
+      gpu_core_count() > kq_tuned_cores &&
+      kq_moe_nx16_fits(rows, kq_fill_scaled(kq_moe_nx_fill))) {
+    return 16;
+  }
   const bool iq2 = t == "iq2_xxs";
   if ((!iq2 && t != "iq1_m") || kq_moe_nx_env() != 0 || !wide_ok ||
       K / 16 < 32 || gpu_core_count() <= kq_tuned_cores) {
@@ -520,6 +526,18 @@ inline int kq_moe_sp_cap(K kernel) {
 // slot-parallel launch within 16 simdgroup pairs. KQ_MOE_SX_SPLIT=<n>
 // forces n pieces at any row count, within the same bounds (read per
 // call).
+inline bool kq_shexp_is_float(const std::string& t) {
+  return t == "bf16" || t == "f16";
+}
+
+inline int kq_shexp_wpb(const std::string& t) {
+  if (kq_shexp_is_float(t)) {
+    return 32;
+  }
+  const KQuantCodec* sc = codec_by_name(t);
+  return sc != nullptr ? sc->weights_per_block : 0;
+}
+
 inline int kq_moe_sx_split(
     const std::string& t,
     const std::string& st,
@@ -528,11 +546,11 @@ inline int kq_moe_sx_split(
     int NS,
     bool use_half,
     int T) {
-  const KQuantCodec* sc = codec_by_name(st);
-  if (use_half || NS < 1 || sc == nullptr || st == t) {
+  const int wpb = kq_shexp_wpb(st);
+  if (use_half || NS < 1 || wpb <= 0 || st == t) {
     return 1;
   }
-  const int cap = std::min(K / sc->weights_per_block, (16 - n_route) / NS);
+  const int cap = std::min(K / wpb, (16 - n_route) / NS);
   if (cap <= 1) {
     return 1;
   }
@@ -1170,9 +1188,13 @@ inline bool kq_moe_shexp_dense(
     int K,
     bool mix = false,
     bool qf_shape = true) {
+  // Float shared experts (bf16/f16) always stay in the fused kernels.
+  if (kq_shexp_is_float(st)) {
+    return false;
+  }
   const char* e = kq_getenv("KQ_MOE_SHEXP_DENSE");
-  if ((e == nullptr || e[0] == '\0') && mix &&
-      gpu_core_count() > kq_tuned_cores && T < KQ_GRP_DENSE_OFF_MIN_T) {
+  if ((e == nullptr || e[0] == '\0') && gpu_core_count() > kq_tuned_cores &&
+      T < KQ_GRP_DENSE_OFF_MIN_T) {
     return false;
   }
   if ((e == nullptr || e[0] == '\0') && T >= KQ_GRP_DENSE_OFF_MIN_T &&
@@ -1206,8 +1228,8 @@ inline bool kq_moe_tile_ok(
   if (T > KQ_GRP_MAX_T || bits != 0 || K % 32 != 0) {
     return false;
   }
-  if (t == "nvfp4" || st == "nvfp4" || kq_moe_half(t, K) ||
-      kq_moe_c64_grp_off(t)) {
+  if (t == "nvfp4" || st == "nvfp4" || kq_shexp_is_float(st) ||
+      kq_moe_half(t, K) || kq_moe_c64_grp_off(t)) {
     return false;
   }
   const int tile_lever = kq_env_flag("KQ_MOE_TILE", -1);
@@ -1908,7 +1930,7 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
   const bool c64 = kq_moe_c64(kt);
   const bool upcast_pair = shexp_up_type_ == shexp_type_ &&
       (shexp_type_ == kt || shexp_type_ == "q5_k" || shexp_type_ == "q6_k" ||
-       shexp_type_ == "q8_0");
+       shexp_type_ == "q8_0" || kq_shexp_is_float(shexp_type_));
   if (!upcast_pair) {
     // Gate and up of the shared expert each in its own codec: the "_sx2_"
     // instantiations, generic float path, one launch shape for any T.
@@ -1965,11 +1987,19 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
   const bool use_half = !grp && !qf && kq_moe_half(kt, K) &&
       (shexp_type_ == kt || shexp_type_ == "q5_k" || shexp_type_ == "q6_k" ||
        shexp_type_ == "q8_0");
-  const bool dd = !grp && !qf && !use_half && !kq_moe_c64_dd_off(kt) &&
-      kq_moe_dedup(T, KQ_DD_MAX_T);
+  const char* dd_env = kq_getenv("KQ_MOE_DEDUP");
+  const bool dd_unset = dd_env == nullptr || dd_env[0] == '\0';
+  const bool dd_skip_wide = dd_unset && gpu_core_count() > kq_tuned_cores &&
+      T <= 4 && N <= 1024 &&
+      (((kt == "q8_0" || kt == "q6_k" || kt == "q5_k") &&
+        (shexp_type_ == "q8_0" || shexp_type_ == "q6_k")) ||
+       ((kt == "iq3_xxs" || kt == "iq3_s") && shexp_type_ == "q8_0"));
+  const bool dd = !grp && !qf && !use_half && !dd_skip_wide &&
+      !kq_moe_c64_dd_off(kt) && kq_moe_dedup(T, KQ_DD_MAX_T);
   const bool c32 = !grp && !qf && !use_half && !dd &&
-      kq_moe_c32_glu(kquant_type_, up_type_, T);
-  const int nx = qf || use_half ? 8
+      kq_moe_c32_glu(kquant_type_, up_type_, T) &&
+      kq_moe_c32_shexp_ok(kquant_type_, shexp_type_);
+  int nx = qf || use_half ? 8
       : grp
       ? kq_moe_glu_nx(
             kquant_type_, T, (int64_t)N * (R + NS) * T, K, true, true, true)
@@ -1977,6 +2007,13 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
       ? kq_moe_c32_nx()
       : kq_moe_glu_nx(
             kquant_type_, T, (int64_t)N * (R + NS) * T, K, !c64, false, true);
+  if (!grp && !qf && !use_half && !c32 && kq_moe_nx_env() == 0 &&
+      gpu_core_count() > kq_tuned_cores && K >= 1536 && K <= 7168 &&
+      (shexp_type_ == "q8_0" || shexp_type_ == "q6_k") &&
+      ((T == 1 && (kt == "q6_k" || kt == "q8_0")) ||
+       (!dd && T >= 2 && T <= 4 && N <= 1024 && kt == "q5_k"))) {
+    nx = 32;
+  }
   // The qf kernels always carry the shared codec in the name, and so do
   // the grouped ones.
   std::string stem = grp  ? kq_moe_group_stem(gform, kt, shexp_type_)
@@ -1994,8 +2031,16 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
   std::string kname = "kq_" + stem + "_moe_glu_gather_shexp_" +
       (use_half ? "h_" : "") + (dd ? "dd_" : "") + (grp ? "grp_" : "") + act +
       (c32 ? "_c32" : "") + kq_nx_suffix(nx) + "_" + kq_type_string(x.dtype());
-  auto kernel = kq_get_kernel_os(
-      d, kname, out_scale_bits_, qf || grp ? nullptr : kq_moe_nx_setting());
+  const int glu_step = !grp && !qf && !use_half && !c32 && kt == "q8_0" &&
+          kq_shexp_is_float(shexp_type_)
+      ? kq_moe_glu_step("q8_0_ext", T)
+      : 1;
+  auto kernel = kq_get_kernel_step(
+      d,
+      kname,
+      out_scale_bits_,
+      glu_step,
+      qf || grp ? nullptr : kq_moe_nx_setting());
   kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -2099,15 +2144,81 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     return;
   }
 
+  // Tuned 32-lane q8_0 down mix with a half-float shared expert (T <= 4, or
+  // T <= 8 on >40 cores) or q8_0 shared expert (T <= 8 on >40 cores): avoids
+  // the generic mix_sp barrier at T=1 and the 2-dispatch grouped buffer at
+  // small widths.
+  auto env_unset = [](const char* name) {
+    const char* e = kq_getenv(name);
+    return e == nullptr || e[0] == '\0';
+  };
+  const bool no_mix_overrides = env_unset("KQ_MOE_GROUP") &&
+      env_unset("KQ_MOE_GROUP_MIX_M") && env_unset("KQ_MOE_GROUP_MIX_MIN_T") &&
+      env_unset("KQ_MOE_MIX_FORM") && env_unset("KQ_MOE_SP") &&
+      env_unset("KQ_MOE_DEDUP") && env_unset("KQ_MOE_NX") &&
+      env_unset("KQ_MOE_SX_SPLIT");
+  const bool wide_gpu = gpu_core_count() > kq_tuned_cores;
+  const bool q8_f16x_tuned = kquant_type_ == "q8_0" &&
+      kq_shexp_is_float(shexp_type_) && K % 256 == 0 && out_scale_bits_ == 0 &&
+      (T <= 4 || (T <= 8 && wide_gpu)) && no_mix_overrides;
+  const bool q8_q8_tuned = kquant_type_ == "q8_0" && shexp_type_ == "q8_0" &&
+      K % 256 == 0 && out_scale_bits_ == 0 && T <= 8 && wide_gpu &&
+      no_mix_overrides;
+  if (q8_f16x_tuned || q8_q8_tuned) {
+    const int64_t coarse_tgs = (int64_t)(N / 8) * T;
+    const bool fine = (q8_q8_tuned || (q8_f16x_tuned && wide_gpu)) &&
+            env_unset("KQ_GATHER_FINE")
+        ? coarse_tgs < 512
+        : kq_gather_fine(coarse_tgs);
+    const std::string kname = q8_f16x_tuned
+        ? "kq_q8_0_sx_" + shexp_type_ + "_gather_qmv_mix_" +
+            (fine ? "fine_" : "tuned_") + kq_type_string(x.dtype())
+        : "kq_q8_0_gather_qmv_mix_" + std::string(fine ? "fine_" : "") +
+            kq_type_string(x.dtype());
+    auto kernel = kq_get_kernel_os(d, kname, out_scale_bits_, nullptr);
+    kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
+    auto& ce = mx::metal::get_command_encoder(s);
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(w, 0);
+    ce.set_input_array(sw, 1);
+    ce.set_input_array(x, 2);
+    ce.set_input_array(indices, 3);
+    ce.set_input_array(scores, 4);
+    ce.set_output_array(out, 5);
+    ce.set_bytes(K, 6);
+    ce.set_bytes(N, 7);
+    ce.set_bytes(S, 8);
+    const int SC = scores.shape(1);
+    ce.set_bytes(SC, 9);
+    ce.set_bytes(NS, 10);
+    MTL::Size group_dims(32, 2, 1);
+    MTL::Size grid_dims(N / (fine ? 2 : 8), 1, T);
+    kq_log_dispatch(kname, x, out, grid_dims, group_dims);
+    ce.dispatch_threadgroups(grid_dims, group_dims);
+    return;
+  }
+
   // Grouped form: a routed expert is read once per eight pairs on it.
   // For q5_k with one shared slot at 2..7 rows, stay on the qf path only when
   // the half-lane slot-parallel layout actually applies.
+  // On >40 cores with a q8_0 shared expert, skip the 2-dispatch grouped
+  // buffer + sum below KQ_GRP_DENSE_OFF_MIN_T for q6_k, and below
+  // KQ_GRP_MIX_MIN_T (T <= 4) at K <= 512 for iq3_s, iq3_xxs and iq4_xs.
+  const bool wide_nogrp_env = out_scale_bits_ == 0 && shexp_type_ == "q8_0" &&
+      gpu_core_count() > kq_tuned_cores && env_unset("KQ_MOE_GROUP") &&
+      env_unset("KQ_MOE_GROUP_MIX_M") && env_unset("KQ_MOE_GROUP_MIX_MIN_T") &&
+      env_unset("KQ_MOE_MIX_FORM");
+  const bool q6_q8_nogrp =
+      wide_nogrp_env && kquant_type_ == "q6_k" && T < KQ_GRP_DENSE_OFF_MIN_T;
+  const bool iq_q8_nogrp = wide_nogrp_env && K <= 512 && T < KQ_GRP_MIX_MIN_T &&
+      (kquant_type_ == "iq3_s" || kquant_type_ == "iq3_xxs" ||
+       kquant_type_ == "iq4_xs");
   const int qf_pairs = out_scale_bits_ & KQ_MOE_SHEXP_PRE ? S - 1 : S;
   const bool qf_mix_q5 = NS == 1 && kq_qf_mix_only(kquant_type_, N, K, T) &&
       kq_qf_shexp_ok(kquant_type_, shexp_type_, K) &&
       kq_qf_half16(kquant_type_, K, T) && kq_qf_mix_sp(T, N, 2, qf_pairs);
-  const int gform =
-      !kq_moe_c64_grp_off(kquant_type_) && !qf_mix_q5 && kq_moe_group_mix(T)
+  const int gform = !kq_moe_c64_grp_off(kquant_type_) && !qf_mix_q5 &&
+          !q6_q8_nogrp && !iq_q8_nogrp && kq_moe_group_mix(T)
       ? kq_moe_group_form(kquant_type_, shexp_type_, N, K, NS == 1)
       : KQ_GRP_NONE;
   if (gform != KQ_GRP_NONE) {
@@ -2140,6 +2251,11 @@ void KQuantGatherQMVMixKQ::eval_gpu(
     // With the dense route the shared slot has no simdgroup pair.
     const int pairs = out_scale_bits_ & KQ_MOE_SHEXP_PRE ? S - 1 : S;
     bool sp = kq_qf_mix_sp(T, N, rps, pairs);
+    if (!sp && pairs >= 2 && pairs <= 16 && kquant_type_ == "q4_k" &&
+        kq_qf_half16(kquant_type_, K, T) && gpu_core_count() > kq_tuned_cores &&
+        env_unset("KQ_MOE_SP") && env_unset("KQ_MOE_MIX_FORM")) {
+      sp = true;
+    }
     auto qf_name = [&](bool slot_parallel) {
       return "kq_" + kquant_type_ + "_qf_sx_" + shexp_type_ +
           "_gather_qmv_mix" + (slot_parallel ? "_sp_" : "_") +
@@ -2185,6 +2301,7 @@ void KQuantGatherQMVMixKQ::eval_gpu(
       (shexp_type_ == kquant_type_ || shexp_type_ == "q5_k" ||
        shexp_type_ == "q6_k" || shexp_type_ == "q8_0");
   const bool dd_ok = !use_half && !kq_moe_mix_dd_off(kquant_type_) && S <= 16 &&
+      !(q6_q8_nogrp && env_unset("KQ_MOE_DEDUP")) &&
       kq_moe_dedup(T, KQ_DD_MAX_T);
   const int SP =
       kq_moe_sx_split(kquant_type_, shexp_type_, K, S - NS, NS, use_half, T);
@@ -2208,7 +2325,8 @@ void KQuantGatherQMVMixKQ::eval_gpu(
   const bool sp_scaled = kq_moe_sp_scales(kquant_type_) &&
       !(dd_ok && T < 4 && kq_moe_mix_ns_wide(kquant_type_, 2, K));
   const bool sp_ok = !use_half && sp_stem != "q6_k" && sp_stem != "q8_0" &&
-      nx_one == 8 && kq_moe_sp((int64_t)T * (N / 8), S, sp_scaled);
+      nx_one == 8 && !(q6_q8_nogrp && T >= 4 && env_unset("KQ_MOE_SP")) &&
+      kq_moe_sp((int64_t)T * (N / 8), S, sp_scaled);
   const int form = kq_moe_mix_form(sp_ok, dd_ok);
   if (form == KQ_MIX_SP) {
     const std::string kname = "kq_" + sp_stem + "_gather_qmv_mix_sp_" +
@@ -2898,11 +3016,18 @@ bool moe_qf_kernels(const std::string& t) {
 namespace {
 
 // Mixed-codec shared experts with every kernel variant: shexp codec ==
-// expert codec, or the UD-style q5_k / q6_k / q8_0 upcast over anything.
+// expert codec, the UD-style q5_k / q6_k / q8_0 upcast, or half-float
+// bf16 / f16 shared experts over any fused MoE codec.
 bool shexp_upcast_pair(
     const std::string& kquant_type,
     const std::string& shexp_type) {
-  return codec_has_moe_glu(kquant_type) && codec_has_moe_glu(shexp_type) &&
+  if (!codec_has_moe_glu(kquant_type)) {
+    return false;
+  }
+  if (kq_shexp_is_float(shexp_type)) {
+    return true;
+  }
+  return codec_has_moe_glu(shexp_type) &&
       (shexp_type == kquant_type || shexp_type == "q5_k" ||
        shexp_type == "q6_k" || shexp_type == "q8_0");
 }
@@ -2913,8 +3038,8 @@ bool lowbit_shexp_codec(const std::string& t) {
 
 // A shared down slot of `width` weights starts on a whole block of `codec`.
 bool shexp_slot_on_block(const std::string& codec, int64_t width) {
-  const KQuantCodec* c = codec_by_name(codec);
-  return c != nullptr && width > 0 && width % c->weights_per_block == 0;
+  const int wpb = kq_shexp_wpb(codec);
+  return wpb > 0 && width > 0 && width % wpb == 0;
 }
 
 } // namespace
@@ -3004,9 +3129,12 @@ bool shexp_mix_slot_parallel(
     const std::string& shexp_type,
     int shared_slots,
     int slot_width) {
-  // The tuned q6_k and q8_0 kernels keep their fine tier.
-  const bool tuned = shexp_type == kquant_type &&
-      (kquant_type == "q6_k" || kquant_type == "q8_0");
+  // The tuned q6_k and q8_0 kernels (and q8_0 with a half-float shared expert
+  // on 256-aligned slots) keep their tuned tier instead of slot-parallel.
+  const bool tuned = (shexp_type == kquant_type &&
+                      (kquant_type == "q6_k" || kquant_type == "q8_0")) ||
+      (kquant_type == "q8_0" && kq_shexp_is_float(shexp_type) &&
+       (slot_width <= 0 || slot_width % 256 == 0));
   return !tuned &&
       shexp_mix_combo_has_kernel(
           kquant_type, shexp_type, shared_slots, slot_width);
@@ -3114,34 +3242,56 @@ void check_kq_expert_stack(
   }
 }
 
-// The shared expert's gate or up tensor [k N, bytes_per_row(K)]: k shared
-// slots of N rows each. Returns k.
+// The shared expert's gate or up tensor: [k N, bytes_per_row(K)] uint8 for
+// K-quant codecs, or [k N, K] bfloat16/float16 for bf16/f16. Returns k.
 int check_kq_shexp_rows(
     const char* op,
     const mx::array& w,
     const std::string& kquant_type,
     int K,
     int N) {
-  const KQuantCodec* codec = codec_by_name(kquant_type);
-  if (codec == nullptr) {
+  int k = 0;
+  if (K <= 0 || N <= 0) {
     throw std::invalid_argument(
-        std::string(op) + " unknown shared-expert codec '" + kquant_type +
-        "'.");
+        std::string(op) + " shared-expert K and N must be positive.");
   }
-  if (w.ndim() != 2 || w.dtype() != mx::uint8) {
-    throw std::invalid_argument(
-        std::string(op) +
-        " shared-expert weights must be uint8 [k * N, bytes_per_row].");
+  if (kq_shexp_is_float(kquant_type)) {
+    const mx::Dtype want = kquant_type == "bf16" ? mx::bfloat16 : mx::float16;
+    if (w.ndim() != 2 || w.dtype() != want) {
+      throw std::invalid_argument(
+          std::string(op) + " shared-expert weights for '" + kquant_type +
+          "' must be 2-D " + (kquant_type == "bf16" ? "bfloat16" : "float16") +
+          " [k * N, K].");
+    }
+    if (K % 32 != 0 || w.shape(1) != K || w.shape(0) < N ||
+        w.shape(0) % N != 0) {
+      throw std::invalid_argument(
+          std::string(op) + " shared-expert weights for '" + kquant_type +
+          "' must be [k * N, K] with K % 32 == 0 and a whole k.");
+    }
+    k = w.shape(0) / N;
+  } else {
+    const KQuantCodec* codec = codec_by_name(kquant_type);
+    if (codec == nullptr) {
+      throw std::invalid_argument(
+          std::string(op) + " unknown shared-expert codec '" + kquant_type +
+          "'.");
+    }
+    if (w.ndim() != 2 || w.dtype() != mx::uint8) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " shared-expert weights must be uint8 [k * N, bytes_per_row].");
+    }
+    const int64_t bpr =
+        (int64_t)K / codec->weights_per_block * codec->bytes_per_block;
+    if (w.shape(1) != bpr || w.shape(0) < N || w.shape(0) % N != 0) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " shared-expert weights must be [k * N, bytes_per_row(K)] for a "
+          "whole k, N the expert stack width.");
+    }
+    k = w.shape(0) / N;
   }
-  const int64_t bpr =
-      (int64_t)K / codec->weights_per_block * codec->bytes_per_block;
-  if (w.shape(1) != bpr || w.shape(0) < N || w.shape(0) % N != 0) {
-    throw std::invalid_argument(
-        std::string(op) +
-        " shared-expert weights must be [k * N, bytes_per_row(K)] for a "
-        "whole k, N the expert stack width.");
-  }
-  const int k = w.shape(0) / N;
   if (k > 1 && !kq_moe_shexp_multi()) {
     throw std::invalid_argument(
         std::string(op) +
@@ -3154,41 +3304,59 @@ int check_kq_shexp_rows(
   return k;
 }
 
-// The shared expert's down tensor [N, bytes_per_row(k K)]: shared slot j
-// reads columns [j K, (j + 1) K) of each row, so K must be whole blocks of
-// the shared codec. Returns k.
+// The shared expert's down tensor: [N, bytes_per_row(k K)] uint8 for K-quant
+// codecs, or [N, k K] bfloat16/float16 for bf16/f16. Shared slot j reads
+// columns [j K, (j + 1) K) of each row. Returns k.
 int check_kq_shexp_down(
     const char* op,
     const mx::array& w,
     const std::string& kquant_type,
     int K,
     int N) {
-  const KQuantCodec* codec = codec_by_name(kquant_type);
-  if (codec == nullptr) {
-    throw std::invalid_argument(
-        std::string(op) + " unknown shared-expert codec '" + kquant_type +
-        "'.");
+  int k = 0;
+  if (kq_shexp_is_float(kquant_type)) {
+    const mx::Dtype want = kquant_type == "bf16" ? mx::bfloat16 : mx::float16;
+    if (w.ndim() != 2 || w.dtype() != want) {
+      throw std::invalid_argument(
+          std::string(op) + " shared-expert weights for '" + kquant_type +
+          "' must be 2-D " + (kquant_type == "bf16" ? "bfloat16" : "float16") +
+          " [N, k * K].");
+    }
+    if (!shexp_slot_on_block(kquant_type, K) || w.shape(0) != N ||
+        w.shape(1) < K || w.shape(1) % K != 0) {
+      throw std::invalid_argument(
+          std::string(op) + " shared-expert weights for '" + kquant_type +
+          "' must be [N, k * K] with positive K % 32 == 0 and a whole k.");
+    }
+    k = w.shape(1) / K;
+  } else {
+    const KQuantCodec* codec = codec_by_name(kquant_type);
+    if (codec == nullptr) {
+      throw std::invalid_argument(
+          std::string(op) + " unknown shared-expert codec '" + kquant_type +
+          "'.");
+    }
+    if (w.ndim() != 2 || w.dtype() != mx::uint8) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " shared-expert weights must be uint8 [N, bytes_per_row].");
+    }
+    if (!shexp_slot_on_block(kquant_type, K)) {
+      throw std::invalid_argument(
+          std::string(op) + " a shared-expert slot of " + std::to_string(K) +
+          " weights is not a whole number of '" + kquant_type + "' blocks (" +
+          std::to_string(codec->weights_per_block) + " weights).");
+    }
+    const int64_t bpr =
+        (int64_t)K / codec->weights_per_block * codec->bytes_per_block;
+    if (w.shape(0) != N || w.shape(1) < bpr || w.shape(1) % bpr != 0) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " shared-expert weights must be [N, bytes_per_row(k * K)] for a "
+          "whole k, K the expert stack's input width.");
+    }
+    k = int(w.shape(1) / bpr);
   }
-  if (w.ndim() != 2 || w.dtype() != mx::uint8) {
-    throw std::invalid_argument(
-        std::string(op) +
-        " shared-expert weights must be uint8 [N, bytes_per_row].");
-  }
-  if (!shexp_slot_on_block(kquant_type, K)) {
-    throw std::invalid_argument(
-        std::string(op) + " a shared-expert slot of " + std::to_string(K) +
-        " weights is not a whole number of '" + kquant_type + "' blocks (" +
-        std::to_string(codec->weights_per_block) + " weights).");
-  }
-  const int64_t bpr =
-      (int64_t)K / codec->weights_per_block * codec->bytes_per_block;
-  if (w.shape(0) != N || w.shape(1) < bpr || w.shape(1) % bpr != 0) {
-    throw std::invalid_argument(
-        std::string(op) +
-        " shared-expert weights must be [N, bytes_per_row(k * K)] for a "
-        "whole k, K the expert stack's input width.");
-  }
-  const int k = int(w.shape(1) / bpr);
   if (k > 1 && !kq_moe_shexp_multi()) {
     throw std::invalid_argument(
         std::string(op) +

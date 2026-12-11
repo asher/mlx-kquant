@@ -10,14 +10,22 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `kv_append_batch` appends a batch of new K/V rows into per-row cache buffers in one dispatch.
 - `qsa_batch_dense_attend` runs dense attention over per-row segmented base+tail caches in one
   dispatch (decode and causal or non-causal multi-query verify).
+- `moe_glu_gather_shexp_kq` and `gather_qmv_mix_kq` accept `bf16` and `f16` shared-expert weights
+  (`shexp_kquant_type="bf16"` or `"f16"`) over every K-quant MoE codec.
+- `gdn_chunk` and `gdn_chunk_gates` run chunk-parallel NAX gated-delta prefill over 32-token chunks
+  with a CPU fallback.
 
 ### Changed
 - The q4_k and q5_k MoE downs of K 512 or less with a shared expert run faster at 2 to 7 rows,
   same output.
 - On GPUs with more than 40 cores, 8 to 16 row score-mixed MoE down projections default to the
-  grouped path instead of the tiled path, and score-mixed shared experts below 7 rows stay fused
-  with the routed experts.
+  grouped path instead of the tiled path, and fused MoE shared experts stay fused below 7 rows.
+- Fused MoE gathers run faster across decode and verify widths on q8_0, q6_k, q5_k, q4_k,
+  iq4_xs, iq3_s and iq3_xxs with a q8_0 or q6_k shared expert on GPUs with more than 40 cores.
 - Direct Metal fused-graph replay now covers `gather_qmv_kq`.
+
+### Fixed
+- `quantize` now initializes its 1-byte `scales` placeholder to zero on both GPU and CPU.
 
 ## [0.5.20]
 

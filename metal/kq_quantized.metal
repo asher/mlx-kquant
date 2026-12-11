@@ -448,8 +448,7 @@ instantiate_kquant_q6_k_for_type(float16_t)
   instantiate_mv_ext(codec, type, gs, bits, 11)                         \
   instantiate_mv_ext(codec, type, gs, bits, 12)
 #define instantiate_mv_ext_all(codec, gs, bits)                        \
-  instantiate_mv_ext_for_type(codec, gs, bits, bfloat16_t)              \
-  instantiate_mv_ext_for_type(codec, gs, bits, float16_t)
+  instantiate_mv_ext_for_type(codec, gs, bits, kq_x16)
 instantiate_mv_ext_all(q8_0, 32, 8)
 instantiate_mv_ext_all(q2_k, 256, 2)
 instantiate_mv_ext_all(q3_k, 256, 3)

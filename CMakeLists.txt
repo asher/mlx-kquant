@@ -145,6 +145,7 @@ target_sources(
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_matmul.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_sdpa.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_kda.cpp
+         ${CMAKE_CURRENT_LIST_DIR}/src/kquant_gdn.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_moe_mix.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_dsa_sparse_attn.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_sdpa_sparse_decode.cpp
@@ -273,6 +274,7 @@ if(MLX_BUILD_METAL)
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_sdpa.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_sdpa_nax.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_kda_chunk_nax.metal
+    ${CMAKE_CURRENT_LIST_DIR}/metal/kq_gdn_chunk_nax.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_kda_conv.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_moe_mix.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_hc_ext.metal

@@ -1937,6 +1937,65 @@ class KQuantKdaChunk : public mx::Primitive {
   float lb_;
 };
 
+// Chunked GDN (scalar per-head gated delta rule) prefill:
+//   S_t = g_t S_{t-1} + beta_t (v_t - g_t S_{t-1} k_t) k_t^T,  o_t = S_t q_t
+// over q, k [B, T, Hk, 128] and v [B, T, Hv, 128] (Hv a multiple of Hk),
+// log_g [B, T, Hv] (log decay), beta [B, T, Hv] and state [B, Hv, 128, 128]
+// fp32. tiled == true pairs value head hv with key head hv % Hk (GGUF layout);
+// tiled == false uses hv / (Hv / Hk). Tensor-op GPUs run a three-stage
+// chunk-parallel pipeline (128-thread prep and output per 32-token chunk,
+// eight 32-thread state threadgroups per batch-head) without host padding;
+// CPU runs the sequential fp32 recurrence.
+std::vector<mx::array> gdn_chunk(
+    mx::array q,
+    mx::array k,
+    mx::array v,
+    mx::array log_g,
+    mx::array beta,
+    mx::array state,
+    bool tiled = true,
+    mx::StreamOrDevice s = {});
+
+// gdn_chunk with log_g = -exp(a_log[hv]) * softplus(a + dt_bias[hv]) and
+// beta = sigmoid(b) formed inside the kernel from joined ba [B, T, 2 * Hv]
+// (b columns then a columns, in the q dtype).
+std::vector<mx::array> gdn_chunk_gates(
+    mx::array q,
+    mx::array k,
+    mx::array v,
+    mx::array ba,
+    mx::array a_log,
+    mx::array dt_bias,
+    mx::array state,
+    bool tiled = true,
+    mx::StreamOrDevice s = {});
+
+// Chunked GDN prefill primitive (see gdn_chunk, gdn_chunk_gates).
+class KQuantGdnChunk : public mx::Primitive {
+ public:
+  KQuantGdnChunk(mx::Stream stream, bool gated, bool tiled)
+      : mx::Primitive(stream), gated_(gated), tiled_(tiled) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantGdnChunk";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  bool gated_;
+  bool tiled_;
+};
+
 // Expert store of a fused MoE block (kq_moe_store.h): a copy of routed
 // expert stacks in a layout the tile kernels read faster than GGUF blocks.
 // Metal with the tensor-op units only. q5_0, iq4_nl, iq3_xxs and iq4_xs

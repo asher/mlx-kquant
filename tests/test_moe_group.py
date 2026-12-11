@@ -432,6 +432,8 @@ def test_group_default_floors(T, glu, mix, dense, arm, tmp_path):
     _, log = _arm("iq3_xxs", "q6_k", T, arm, tmp_path)
     if arm is None and not NAX:
         glu, mix, dense = False, False, T >= 4
+    if T < 7 and kq.gpu_core_count() > 40:
+        dense = False
     assert ("_moe_glu_gather_shexp_grp_" in log) == glu, log
     assert ("_gather_qmv_mix_grp" in log) == mix, log
     assert ("kq_moe_shexp_glu_pre" in log) == dense, log
@@ -866,7 +868,8 @@ def test_group_qf_default_form(codec, T, arm, tmp_path):
         assert not [n for n in names if "_grp" in n], sorted(names)
         assert f"kq_{codec}_qf_moe_glu_gather_silu_{t}" in names, sorted(names)
     dense = any("kq_moe_shexp_glu_pre" in n for n in names)
-    assert dense == (not grp or T < 7), sorted(names)
+    want_dense = (not grp or T < 7) and not (T < 7 and kq.gpu_core_count() > 40)
+    assert dense == want_dense, sorted(names)
     for key in ("glu", "shexp", "mix_ns"):
         assert np.isfinite(got[key]).all() and np.abs(got[key]).max() > 0, key
     assert np.array_equal(got["glu"], got["glu/rows"])
