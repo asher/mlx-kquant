@@ -152,6 +152,7 @@ target_sources(
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_vsa.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_sdpa_qk8.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_int8_matmul.cpp
+         ${CMAKE_CURRENT_LIST_DIR}/src/kquant_planar_int8.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_dsa_indexer.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_dsa_qat.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_latent_fp4.cpp
@@ -285,6 +286,7 @@ if(MLX_BUILD_METAL)
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_sdpa_qk8_nax.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_int8_gemm_nax.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_int8_quant.metal
+    ${CMAKE_CURRENT_LIST_DIR}/metal/kq_planar_int8.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_dsa_indexer.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_dsa_indexer_mma.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_dsa_qat.metal

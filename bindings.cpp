@@ -843,6 +843,163 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "planar_int8_dequantize",
+      &mlx_kquant::planar_int8_dequantize,
+      "w8"_a,
+      "w_scales"_a,
+      nb::kw_only(),
+      "dtype"_a = mx::bfloat16,
+      "stream"_a = nb::none(),
+      R"(
+        Dequantize planar int8 weights w8 [..., K] using per-channel
+        w_scales [...] or grouped w_scales [..., G] (K divisible by G).
+        Runs on any Metal GPU and the CPU.
+
+        Args:
+            w8 (array): int8 [..., K], K >= 1.
+            w_scales (array): float32, float16 or bfloat16 scales.
+            dtype (Dtype): output dtype (bfloat16, float16 or float32).
+
+        Returns:
+            array: dequantized weights with w8's shape and dtype.
+      )");
+
+  m.def(
+      "planar_int8_matmul",
+      &mlx_kquant::planar_int8_matmul,
+      "x"_a,
+      "w8"_a,
+      "w_scales"_a,
+      nb::kw_only(),
+      "mode"_a = "auto",
+      "stream"_a = nb::none(),
+      R"(
+        Dense matmul y = x @ dequant(w8, w_scales)^T for planar int8
+        weights w8 [N, K] with per-channel [N] or grouped [N, G] scales.
+        On NAX GPUs routes M=1 to split-K mat-vec, M=2..16 to native
+        mixed-dtype NAX rows, M=17..48 to NAX W8A16 GEMM, and larger M
+        to dynamic int8 W8A8 NAX GEMM. Runs on non-NAX GPUs and the CPU.
+
+        Args:
+            x (array): [..., K], bfloat16, float16 or float32.
+            w8 (array): int8 [N, K], K a positive multiple of 32.
+            w_scales (array): float32, float16 or bfloat16, shape [N] or
+                [N, G] where K / G is a multiple of 32.
+            mode (str): "auto", "w8a8", "w8a16" or "qmv".
+
+        Returns:
+            array: [..., N] in x.dtype.
+      )");
+
+  m.def(
+      "planar_int8_moe_glu_gather",
+      &mlx_kquant::planar_int8_moe_glu_gather,
+      "x"_a,
+      "w_gate"_a,
+      "s_gate"_a,
+      "w_up"_a,
+      "s_up"_a,
+      "indices"_a,
+      nb::kw_only(),
+      "activation"_a = "silu",
+      "sw_gate"_a = nb::none(),
+      "ss_gate"_a = nb::none(),
+      "sw_up"_a = nb::none(),
+      "ss_up"_a = nb::none(),
+      "stream"_a = nb::none(),
+      R"(
+        Fused MoE gate+up+activation gather for planar int8 experts,
+        with optional shared expert appended as slot k. Runs on any
+        Metal GPU and the CPU.
+
+        Args:
+            x (array): [T, K], bfloat16, float16 or float32.
+            w_gate (array): int8 [E, N, K], K a positive multiple of 32.
+            s_gate (array): [E, N] or [E, N, G] float32/float16/bfloat16.
+            w_up (array): int8 [E, N, K].
+            s_up (array): matching s_gate shape and dtype.
+            indices (array): uint32 or int32 [T, k] expert ids.
+            activation (str): "silu" or "gelu_tanh".
+            sw_gate, ss_gate, sw_up, ss_up (array, optional): shared
+                expert weights [N, K] and scales [N] or [N, G_s].
+
+        Returns:
+            array: [T, k, N] (or [T, k + 1, N] with shared expert) in
+            x.dtype.
+      )");
+
+  m.def(
+      "planar_int8_gather_qmv_mix",
+      &mlx_kquant::planar_int8_gather_qmv_mix,
+      "h"_a,
+      "w_down"_a,
+      "s_down"_a,
+      "indices"_a,
+      "scores"_a,
+      nb::kw_only(),
+      "sw_down"_a = nb::none(),
+      "ss_down"_a = nb::none(),
+      "shexp_pre"_a = nb::none(),
+      "stream"_a = nb::none(),
+      R"(
+        Fused MoE down projection and routing score mix for planar int8
+        experts, with optional shared expert or pre-computed shared
+        expert residual. Runs on any Metal GPU and the CPU.
+
+        Args:
+            h (array): [T, S, K], bfloat16, float16 or float32.
+            w_down (array): int8 [E, N, K], K a positive multiple of 32.
+            s_down (array): [E, N] or [E, N, G] float32/float16/bfloat16.
+            indices (array): uint32 or int32 [T, k] expert ids.
+            scores (array): [T, k] (or [T, k + 1] with sw_down) weights.
+            sw_down, ss_down (array, optional): shared expert down [N, K]
+                and scales [N] or [N, G_s].
+            shexp_pre (array, optional): pre-computed [T, N] shared
+                expert output added in float32 before final rounding.
+
+        Returns:
+            array: [T, N] in h.dtype.
+      )");
+
+  m.def(
+      "planar_int8_gather_seg",
+      &mlx_kquant::planar_int8_gather_seg,
+      "x"_a,
+      "w8"_a,
+      "w_scales"_a,
+      "map"_a,
+      "counts"_a,
+      nb::kw_only(),
+      "tile_rows"_a = 64,
+      "x_rows"_a = nb::none(),
+      "x8"_a = nb::none(),
+      "x_scales"_a = nb::none(),
+      "mode"_a = "auto",
+      "stream"_a = nb::none(),
+      R"(
+        Segmented MoE prefill matmul for planar int8 experts using
+        expert_tile_map outputs (map, counts). Supports tile_rows 32
+        and 64, optional x_rows gather, and optional pre-quantized
+        (x8, x_scales) shared across gate and up projections. Runs on
+        NAX GPUs (W8A8 and W8A16), non-NAX GPUs (ALU), and the CPU.
+
+        Args:
+            x (array): [rows_x, K], bfloat16, float16 or float32.
+            w8 (array): int8 [E, N, K], K a positive multiple of 32.
+            w_scales (array): [E, N] or [E, N, G] float32/float16/bfloat16.
+            map (array): uint32 [n_tiles, 3] from expert_tile_map.
+            counts (array): uint32 [1] active tile count.
+            tile_rows (int): 32 or 64, matching expert_tile_map.
+            x_rows (array, optional): uint32/int32 [rows] row index map.
+            x8 (array, optional): pre-quantized int8 activations.
+            x_scales (array, optional): float32 scales for x8.
+            mode (str): "auto", "w8a8" or "w8a16".
+
+        Returns:
+            array: [rows, N] in x.dtype.
+      )");
+
+  m.def(
       "_vsa_fixed_shapes",
       &mlx_kquant::vsa_fixed_shapes,
       "x"_a,
@@ -3783,19 +3940,24 @@ NB_MODULE(_ext, m) {
       "inject_type"_a = "",
       "up_type"_a = "",
       "mixed_dtype"_a = nb::none(),
+      "combine_out"_a = nb::none(),
+      "combine_inj"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         The low-rank hyper-connection mixer (qwen4exp) as one op:
         hc_lowrank_norm, hc_lowrank_front and hc_lowrank_epilogue, with a
         row's bits those of the three ops at any row count. On float32
-        streams with q8_0 down and up wire and a float32 inject, where the
-        epilogue runs its simdgroup kernel (KQ_HC_EPI_LPR, by default on
-        GPUs with the tensor-op units), the norm folds into the front:
-        two dispatches, whose bits differ from the three ops' at rounding
-        level and at one row from those at more rows. KQ_HC_MIX_FN=0
-        keeps the three ops. Each weight may also be wire of any kquant
-        type of hc_lowrank_mix_codecs() or a float32, float16 or bfloat16
-        array.
+        streams with q8_0 or half-float down and up weights and a float32
+        or half-float inject, where the epilogue runs its simdgroup kernel
+        (KQ_HC_EPI_LPR, by default on GPUs with the tensor-op units), the
+        norm folds into the front: two dispatches, whose bits differ from
+        the three ops' at rounding level and at one row from those at more
+        rows. KQ_HC_MIX_FN=0 keeps the three ops. Each weight may also be
+        wire of any kquant type of hc_lowrank_mix_codecs() or a float32,
+        float16 or bfloat16 array. When combine_out and combine_inj are
+        passed on float32 streams, the preceding residual combine
+        h + combine_out * combine_inj folds into the front/norm and the
+        combined streams are returned as a third element.
 
         Args:
             h (array): [..., 4, D] residual streams, float32 or the gamma
@@ -3813,10 +3975,16 @@ NB_MODULE(_ext, m) {
                 float32 streams the gamma dtype makes the epilogue write
                 the row in it: the bits of mixed.astype(gamma.dtype), with
                 no dispatch added. Default: the h dtype.
+            combine_out (array, optional): [..., D] previous block output
+                (float32 or gamma dtype) to combine with h before mixing.
+            combine_inj (array, optional): [..., 4] float32 inject weights
+                for combine_out.
 
         Returns:
             tuple: (mixed [..., D] in mixed_dtype, inj [..., 4] in the
-            dtype of h @ w_inject.T: the h dtype for wire).
+            dtype of h @ w_inject.T: the h dtype for wire), plus combined
+            streams hn [..., 4, D] in float32 when combine_out/combine_inj
+            are provided.
       )");
 
   m.def(
@@ -4615,14 +4783,13 @@ NB_MODULE(_ext, m) {
       "tile_rows"_a = 64,
       "stream"_a = nb::none(),
       R"(
-        Build the gather_qmm_seg tile map from expert-sorted routing indices,
-        entirely on GPU (no host sync).
+        Build the gather_qmm_seg tile map from expert-sorted routing indices.
 
         Args:
             indices (array): 1-D uint32 expert ids, sorted ascending.
             n_experts (int): total expert count (sizes the map bound).
-            tile_rows (int): tile height, 64 or 128. Pass the same value
-                to gather_qmm_seg.
+            tile_rows (int): tile height, 32, 64, or 128. Pass the same value
+                to gather_qmm_seg or planar_int8_gather_seg.
 
         Returns:
             tuple: (map, counts) -- uint32 [cap, 3] tile table of
@@ -4630,7 +4797,7 @@ NB_MODULE(_ext, m) {
             tile_rows-row tiles where only the last tile of a segment can be
             partial, plus
             uint32 [1] valid-tile count. Slots past the count are
-            uninitialized; tile order is unspecified. Metal-only.
+            uninitialized; tile order is unspecified.
       )");
 
   m.def(

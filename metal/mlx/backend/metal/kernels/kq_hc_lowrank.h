@@ -32,6 +32,37 @@ METAL_FUNC float kq_hclr_sigmoid(float x) {
   return 1.0f / (1.0f + metal::precise::exp(-x));
 }
 
+// Residual combine matching MLX's separate multiply + add rounding (no FMA
+// contraction) so fused combine + mix keeps the exact bits of unfused combine.
+#pragma clang fp contract(off)
+METAL_FUNC float kq_hclr_comb(float h, float o, float c) {
+  return h + o * c;
+}
+METAL_FUNC float4 kq_hclr_comb4(float4 h, float4 o, float c) {
+  return h + o * c;
+}
+#pragma clang fp contract(on)
+
+// Function constant 420: fold residual combine hn = h + prev_out * prev_inj
+// into norm / front. Mode 0: off, mode 1: prev_out in H, mode 2: prev_out in
+// float32.
+constant int kq_hc_combine_fc [[function_constant(420)]];
+constant int kq_hc_combine_mode =
+    is_function_constant_defined(kq_hc_combine_fc) ? kq_hc_combine_fc : 0;
+constant bool kq_hc_combine = kq_hc_combine_mode != 0;
+
+// Function constants 421 to 423: read half-float (H) up/down/inject weights
+// in epilogue_mma and front_fn instead of q8_0 / float32.
+constant bool kq_hc_up_half_fc [[function_constant(421)]];
+constant bool kq_hc_up_half =
+    is_function_constant_defined(kq_hc_up_half_fc) && kq_hc_up_half_fc;
+constant bool kq_hc_down_half_fc [[function_constant(422)]];
+constant bool kq_hc_down_half =
+    is_function_constant_defined(kq_hc_down_half_fc) && kq_hc_down_half_fc;
+constant bool kq_hc_inj_half_fc [[function_constant(423)]];
+constant bool kq_hc_inj_half =
+    is_function_constant_defined(kq_hc_inj_half_fc) && kq_hc_inj_half_fc;
+
 // Function constant 392: an epilogue of float32 streams writes the mixed
 // row in the half dtype H, the bits of a cast of the float32 row. A
 // pipeline built without a value writes the float32 row.
@@ -58,6 +89,11 @@ template <typename T, typename H>
     device T* xn [[buffer(2)]],
     const constant int& D [[buffer(3)]],
     const constant float& eps [[buffer(4)]],
+    const device uint8_t* prev_out
+    [[buffer(5), function_constant(kq_hc_combine)]],
+    const device float* prev_inj
+    [[buffer(6), function_constant(kq_hc_combine)]],
+    device T* hn_out [[buffer(7), function_constant(kq_hc_combine)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]) {
   const uint tid = tid3.x;
@@ -67,10 +103,24 @@ template <typename T, typename H>
   const device T* hs = h + int64_t(tg.y) * KQ_HCLR * D + s * D;
   const device H* gs = gamma + s * D;
   device T* xs = xn + int64_t(tg.y) * KQ_HCLR * D + s * D;
+  const float inj_s =
+      kq_hc_combine ? prev_inj[int64_t(tg.y) * KQ_HCLR + s] : 0.0f;
+  const device H* poh =
+      kq_hc_combine ? ((const device H*)prev_out) + int64_t(tg.y) * D : nullptr;
+  const device float* pof = kq_hc_combine
+      ? ((const device float*)prev_out) + int64_t(tg.y) * D
+      : nullptr;
+  device T* hns =
+      kq_hc_combine ? hn_out + int64_t(tg.y) * KQ_HCLR * D + s * D : nullptr;
 
   float acc = 0.0f;
   for (int k = int(tid); k < D; k += 256) {
     float v = float(hs[k]);
+    if (kq_hc_combine) {
+      const float ov = kq_hc_combine_mode == 1 ? float(poh[k]) : pof[k];
+      v = kq_hclr_comb(v, ov, inj_s);
+      hns[k] = T(v);
+    }
     acc = metal::fma(v, v, acc);
   }
   threadgroup float part[8];
@@ -87,10 +137,11 @@ template <typename T, typename H>
   }
   const float inv = metal::precise::rsqrt(ssq / float(D) + eps);
   for (int k = int(tid); k < D; k += 256) {
+    const float v = kq_hc_combine ? float(hns[k]) : float(hs[k]);
     if (sizeof(T) == 4) { // float32 residual
-      xs[k] = T(float(hs[k]) * inv * float(gs[k]));
+      xs[k] = T(v * inv * float(gs[k]));
     } else { // eager double rounding at half
-      H t = H(float(hs[k]) * inv);
+      H t = H(v * inv);
       xs[k] = T(H(float(t) * float(gs[k])));
     }
   }
@@ -134,6 +185,11 @@ template <typename T, typename H, int RB>
     const constant float& eps
     [[buffer(9), function_constant(kq_hc_front_norm)]],
     device float* inv_out [[buffer(10), function_constant(kq_hc_front_norm)]],
+    const device uint8_t* prev_out
+    [[buffer(11), function_constant(kq_hc_combine)]],
+    const device float* prev_inj
+    [[buffer(12), function_constant(kq_hc_combine)]],
+    device T* hn_out [[buffer(13), function_constant(kq_hc_combine)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]) {
   constexpr int U = KqHclrFrontSteps<RB>::u;
@@ -154,6 +210,20 @@ template <typename T, typename H, int RB>
     // Thread t runs kq_hc_lowrank_norm's sums of its thread t (k = t,
     // t + 256, ... in order), the loads of the four streams first.
     for (int v = 0; v < RB; v++) {
+      const int rv = min(r0 + v, R - 1);
+      float cinj[KQ_HCLR];
+      const device H* poh = kq_hc_combine
+          ? ((const device H*)prev_out) + int64_t(rv) * D
+          : nullptr;
+      const device float* pof = kq_hc_combine
+          ? ((const device float*)prev_out) + int64_t(rv) * D
+          : nullptr;
+      if (kq_hc_combine) {
+#pragma unroll
+        for (int s = 0; s < KQ_HCLR; s++) {
+          cinj[s] = prev_inj[int64_t(rv) * KQ_HCLR + s];
+        }
+      }
       float acc[KQ_HCLR] = {0.0f, 0.0f, 0.0f, 0.0f};
       for (int k0 = 0; k0 < D; k0 += 2048) {
         float x[KQ_HCLR][8];
@@ -162,7 +232,15 @@ template <typename T, typename H, int RB>
 #pragma unroll
           for (int j = 0; j < 8; j++) {
             const int k = k0 + 256 * j + int(tid);
-            x[s][j] = k < D ? float(xr[v][s * D + k]) : 0.0f;
+            float hv = k < D ? float(xr[v][s * D + k]) : 0.0f;
+            if (kq_hc_combine && k < D) {
+              const float ov = kq_hc_combine_mode == 1 ? float(poh[k]) : pof[k];
+              hv = kq_hclr_comb(hv, ov, cinj[s]);
+              if (tg.x == 0 && v < cnt) {
+                hn_out[int64_t(r0 + v) * K + s * D + k] = T(hv);
+              }
+            }
+            x[s][j] = hv;
           }
         }
 #pragma unroll
@@ -218,11 +296,27 @@ template <typename T, typename H, int RB>
         const int kg = k0 + 256 * u + int(lane) * 8;
         if (kg < K) {
           const int xs = kg / D;
+          const int xd0 = kg - xs * D;
 #pragma unroll
           for (int v = 0; v < RB; v++) {
+            const int rv = min(r0 + v, R - 1);
+            const float cinj =
+                kq_hc_combine ? prev_inj[int64_t(rv) * KQ_HCLR + xs] : 0.0f;
+            const device H* poh = kq_hc_combine
+                ? ((const device H*)prev_out) + int64_t(rv) * D + xd0
+                : nullptr;
+            const device float* pof = kq_hc_combine
+                ? ((const device float*)prev_out) + int64_t(rv) * D + xd0
+                : nullptr;
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-              x_thread[u][v][i] = float(xr[v][kg + i]);
+              float hv = float(xr[v][kg + i]);
+              if (kq_hc_combine) {
+                const float ov =
+                    kq_hc_combine_mode == 1 ? float(poh[i]) : pof[i];
+                hv = kq_hclr_comb(hv, ov, cinj);
+              }
+              x_thread[u][v][i] = hv;
               if (kq_hc_front_norm) {
                 x_thread[u][v][i] = float(
                     T(x_thread[u][v][i] * inv[v][xs] * float(gamma[kg + i])));
@@ -283,11 +377,27 @@ template <typename T, typename H, int RB>
         const int kg = k0 + 256 * u + int(lane) * 8;
         if (kg < K) {
           const int xs = kg / D;
+          const int xd0 = kg - xs * D;
 #pragma unroll
           for (int v = 0; v < RB; v++) {
+            const int rv = min(r0 + v, R - 1);
+            const float cinj =
+                kq_hc_combine ? prev_inj[int64_t(rv) * KQ_HCLR + xs] : 0.0f;
+            const device H* poh = kq_hc_combine
+                ? ((const device H*)prev_out) + int64_t(rv) * D + xd0
+                : nullptr;
+            const device float* pof = kq_hc_combine
+                ? ((const device float*)prev_out) + int64_t(rv) * D + xd0
+                : nullptr;
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-              x_thread[u][v][i] = float(xr[v][kg + i]);
+              float hv = float(xr[v][kg + i]);
+              if (kq_hc_combine) {
+                const float ov =
+                    kq_hc_combine_mode == 1 ? float(poh[i]) : pof[i];
+                hv = kq_hclr_comb(hv, ov, cinj);
+              }
+              x_thread[u][v][i] = hv;
               if (kq_hc_front_norm) {
                 x_thread[u][v][i] = float(
                     T(x_thread[u][v][i] * inv[v][xs] * float(gamma[kg + i])));
@@ -523,6 +633,11 @@ template <typename H, int RB, int NO, int SPS = 1>
     const constant int& LR [[buffer(8)]],
     const constant int& R [[buffer(9)]],
     const constant float& eps [[buffer(10)]],
+    const device uint8_t* prev_out
+    [[buffer(11), function_constant(kq_hc_combine)]],
+    const device float* prev_inj
+    [[buffer(12), function_constant(kq_hc_combine)]],
+    device float* hn_out [[buffer(13), function_constant(kq_hc_combine)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -534,12 +649,17 @@ template <typename H, int RB, int NO, int SPS = 1>
   const bool down = int(tg.x) < LR / NO;
   const int out0 = int(tg.x) * NO;
   const int row_bytes = K / KQ_Q8_0_GROUP * KQ_Q8_0_BLOCK_BYTES;
-  const device float* xr[RB];
-#pragma unroll
-  for (int v = 0; v < RB; v++) {
-    xr[v] = h + int64_t(min(r0 + v, R - 1)) * K + s * D;
-  }
+  const device float* hs = h + s * D;
+  device float* hns = kq_hc_combine ? hn_out + s * D : nullptr;
   const device H* gs = gamma + s * D;
+  float cinj[RB];
+  if (kq_hc_combine) {
+#pragma unroll
+    for (int v = 0; v < RB; v++) {
+      const int rv = min(r0 + v, R - 1);
+      cinj[v] = prev_inj[int64_t(rv) * KQ_HCLR + s];
+    }
+  }
 
   float ssq[RB];
   float result[RB][NO];
@@ -552,57 +672,183 @@ template <typename H, int RB, int NO, int SPS = 1>
     }
   }
   for (int kk = sp * 256 + int(simd_lid) * 8; kk < D; kk += 256 * SPS) {
-    float g[8];
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-      g[i] = float(gs[kk + i]);
-    }
-    float x[RB][8];
+    float4 g0, g1;
+    g0 = float4(
+        float(gs[kk + 0]),
+        float(gs[kk + 1]),
+        float(gs[kk + 2]),
+        float(gs[kk + 3]));
+    g1 = float4(
+        float(gs[kk + 4]),
+        float(gs[kk + 5]),
+        float(gs[kk + 6]),
+        float(gs[kk + 7]));
+    float4 x0[RB], x1[RB];
 #pragma unroll
     for (int v = 0; v < RB; v++) {
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        const float hv = xr[v][kk + i];
-        ssq[v] = metal::fma(hv, hv, ssq[v]);
-        x[v][i] = hv * g[i];
+      const int rv = min(r0 + v, R - 1);
+      const device float* hr = hs + int64_t(rv) * K + kk;
+      float4 h0 = float4(*(const device packed_float4*)(hr));
+      float4 h1 = float4(*(const device packed_float4*)(hr + 4));
+      if (kq_hc_combine) {
+        float4 o0, o1;
+        if (kq_hc_combine_mode == 1) {
+          const device H* poh =
+              ((const device H*)prev_out) + int64_t(rv) * D + kk;
+          o0 = float4(
+              float(poh[0]), float(poh[1]), float(poh[2]), float(poh[3]));
+          o1 = float4(
+              float(poh[4]), float(poh[5]), float(poh[6]), float(poh[7]));
+        } else {
+          const device float* pof =
+              ((const device float*)prev_out) + int64_t(rv) * D + kk;
+          o0 = float4(*(const device packed_float4*)(pof));
+          o1 = float4(*(const device packed_float4*)(pof + 4));
+        }
+        h0 = kq_hclr_comb4(h0, o0, cinj[v]);
+        h1 = kq_hclr_comb4(h1, o1, cinj[v]);
+        if (!down && v < cnt) {
+          device float* hnr = hns + int64_t(r0 + v) * K + kk;
+          *(device packed_float4*)(hnr) = packed_float4(h0);
+          *(device packed_float4*)(hnr + 4) = packed_float4(h1);
+        }
       }
+      ssq[v] = metal::fma(
+          h1.w,
+          h1.w,
+          metal::fma(
+              h1.z,
+              h1.z,
+              metal::fma(
+                  h1.y,
+                  h1.y,
+                  metal::fma(
+                      h1.x,
+                      h1.x,
+                      metal::fma(
+                          h0.w,
+                          h0.w,
+                          metal::fma(
+                              h0.z,
+                              h0.z,
+                              metal::fma(
+                                  h0.y,
+                                  h0.y,
+                                  metal::fma(h0.x, h0.x, ssq[v]))))))));
+      x0[v] = h0 * g0;
+      x1[v] = h1 * g1;
     }
     const int kg = s * D + kk;
     if (down) {
-      const int block_id = kg / KQ_Q8_0_GROUP;
-      const int within = kg - block_id * KQ_Q8_0_GROUP;
+      if (kq_hc_down_half) {
 #pragma unroll
-      for (int r = 0; r < NO; r++) {
-        const device uint8_t* ba = w_down + int64_t(out0 + r) * row_bytes +
-            block_id * KQ_Q8_0_BLOCK_BYTES;
-        const float dq = kq_q8_0_d(ba);
-        const device int8_t* qp = kq_q8_0_q_ptr(ba) + within;
-        float q[8];
+        for (int r = 0; r < NO; r++) {
+          const device H* wd =
+              ((const device H*)w_down) + int64_t(out0 + r) * K + kg;
+          const float4 w0 = float4(*(const device vec<H, 4>*)(wd));
+          const float4 w1 = float4(*(const device vec<H, 4>*)(wd + 4));
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          q[i] = float(qp[i]);
-        }
-#pragma unroll
-        for (int v = 0; v < RB; v++) {
-          float partial = 0.0f;
-#pragma unroll
-          for (int i = 0; i < 8; i++) {
-            partial = metal::fma(x[v][i], q[i], partial);
+          for (int v = 0; v < RB; v++) {
+            const float partial = metal::fma(
+                x1[v].w,
+                w1.w,
+                metal::fma(
+                    x1[v].z,
+                    w1.z,
+                    metal::fma(
+                        x1[v].y,
+                        w1.y,
+                        metal::fma(
+                            x1[v].x,
+                            w1.x,
+                            metal::fma(
+                                x0[v].w,
+                                w0.w,
+                                metal::fma(
+                                    x0[v].z,
+                                    w0.z,
+                                    metal::fma(
+                                        x0[v].y, w0.y, x0[v].x * w0.x)))))));
+            result[v][r] += partial;
           }
-          result[v][r] = metal::fma(dq, partial, result[v][r]);
+        }
+      } else {
+        const int block_id = kg / KQ_Q8_0_GROUP;
+        const int within = kg - block_id * KQ_Q8_0_GROUP;
+#pragma unroll
+        for (int r = 0; r < NO; r++) {
+          const device uint8_t* ba = w_down + int64_t(out0 + r) * row_bytes +
+              block_id * KQ_Q8_0_BLOCK_BYTES;
+          const float dq = kq_q8_0_d(ba);
+          const device int8_t* qp = kq_q8_0_q_ptr(ba) + within;
+          const packed_char4 c0 = *(const device packed_char4*)(qp);
+          const packed_char4 c1 = *(const device packed_char4*)(qp + 4);
+          const float4 q0 =
+              float4(float(c0.x), float(c0.y), float(c0.z), float(c0.w));
+          const float4 q1 =
+              float4(float(c1.x), float(c1.y), float(c1.z), float(c1.w));
+#pragma unroll
+          for (int v = 0; v < RB; v++) {
+            const float partial = metal::fma(
+                x1[v].w,
+                q1.w,
+                metal::fma(
+                    x1[v].z,
+                    q1.z,
+                    metal::fma(
+                        x1[v].y,
+                        q1.y,
+                        metal::fma(
+                            x1[v].x,
+                            q1.x,
+                            metal::fma(
+                                x0[v].w,
+                                q0.w,
+                                metal::fma(
+                                    x0[v].z,
+                                    q0.z,
+                                    metal::fma(
+                                        x0[v].y, q0.y, x0[v].x * q0.x)))))));
+            result[v][r] = metal::fma(dq, partial, result[v][r]);
+          }
         }
       }
     } else {
 #pragma unroll
       for (int r = 0; r < 4; r++) {
-        const device float* wr = w_inject + int64_t(r) * K + kg;
+        float4 w0, w1;
+        if (kq_hc_inj_half) {
+          const device H* wr_h =
+              ((const device H*)w_inject) + int64_t(r) * K + kg;
+          w0 = float4(*(const device vec<H, 4>*)(wr_h));
+          w1 = float4(*(const device vec<H, 4>*)(wr_h + 4));
+        } else {
+          const device float* wr = w_inject + int64_t(r) * K + kg;
+          w0 = float4(*(const device packed_float4*)(wr));
+          w1 = float4(*(const device packed_float4*)(wr + 4));
+        }
 #pragma unroll
         for (int v = 0; v < RB; v++) {
-          float partial = 0.0f;
-#pragma unroll
-          for (int i = 0; i < 8; i++) {
-            partial = metal::fma(x[v][i], wr[i], partial);
-          }
+          const float partial = metal::fma(
+              x1[v].w,
+              w1.w,
+              metal::fma(
+                  x1[v].z,
+                  w1.z,
+                  metal::fma(
+                      x1[v].y,
+                      w1.y,
+                      metal::fma(
+                          x1[v].x,
+                          w1.x,
+                          metal::fma(
+                              x0[v].w,
+                              w0.w,
+                              metal::fma(
+                                  x0[v].z,
+                                  w0.z,
+                                  metal::fma(
+                                      x0[v].y, w0.y, x0[v].x * w0.x)))))));
           result[v][r] += partial;
         }
       }
@@ -867,8 +1113,11 @@ template <typename H, int F>
   const int st = fn / 2;
   const int d0 = (int(tg.x) * 4 + int(simd_gid)) * 2;
   const int row_bytes = LR / KQ_Q8_0_GROUP * KQ_Q8_0_BLOCK_BYTES;
-  const device uint8_t* w0 = w_up + int64_t(st * D + d0) * row_bytes;
+  const int r_up = st * D + d0;
+  const device uint8_t* w0 = w_up + int64_t(r_up) * row_bytes;
   const device uint8_t* w1 = w0 + row_bytes;
+  const device H* wh0 = ((const device H*)w_up) + int64_t(r_up) * LR;
+  const device H* wh1 = wh0 + LR;
   const int steps = LR / 64;
 
   simdgroup_float8x8 acc[F][2];
@@ -877,14 +1126,17 @@ template <typename H, int F>
     acc[f][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     acc[f][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
-  KqHcRun8 nb0 = kq_hc_q8_run8(w0, fm);
-  KqHcRun8 nb1 = kq_hc_q8_run8(w1, fm);
+  KqHcRun8 nb0 =
+      kq_hc_up_half ? kq_hc_run8(wh0 + fm * 8) : kq_hc_q8_run8(w0, fm);
+  KqHcRun8 nb1 =
+      kq_hc_up_half ? kq_hc_run8(wh1 + fm * 8) : kq_hc_q8_run8(w1, fm);
   for (int step = 0; step < steps; ++step) {
     const KqHcRun8 b0 = nb0;
     const KqHcRun8 b1 = nb1;
     if (step + 1 < steps) {
-      nb0 = kq_hc_q8_run8(w0, (step + 1) * 8 + fm);
-      nb1 = kq_hc_q8_run8(w1, (step + 1) * 8 + fm);
+      const int run = (step + 1) * 8 + fm;
+      nb0 = kq_hc_up_half ? kq_hc_run8(wh0 + run * 8) : kq_hc_q8_run8(w0, run);
+      nb1 = kq_hc_up_half ? kq_hc_run8(wh1 + run * 8) : kq_hc_q8_run8(w1, run);
     }
     const int k = (step * 8 + fn) * 8;
 #pragma unroll

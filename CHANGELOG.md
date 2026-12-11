@@ -6,6 +6,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Planar INT8 ops (`planar_int8_*`) run row-major `int8` weights with separate
+  float scales across decode, MoE and NAX prefill, with ALU and CPU fallbacks.
+- `mlx_kquant.convert_int8` streams single or multi-shard GGUFs into zero-copy planar INT8 GGUFs
+  in bounded memory.
+- `hc_lowrank_mix` now supports folding a preceding hyper-connection combine (`combine_out` and
+  `combine_inj`) and half-float `up`, `down` and `inject` weights.
+
+### Changed
+- `qsa_batch_sparse_select` runs multi-chunk split top-k passes concurrently across batch rows
+  at deep contexts, improving wide-batch deep-context indexing throughput.
+- `expert_tile_map` now accepts `tile_rows=32` and includes a CPU fallback.
+- `int8_quantize_rows` uses a single-pass register-cached path for group sizes up to 256.
+
 ## [0.5.21]
 
 ### Added

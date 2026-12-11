@@ -2242,6 +2242,8 @@ DIRECT_EXCLUDED = {
             "KQuantMoEGLU",
             "KQuantMoeStorePack",
             "KQuantMoeStoreSeg",
+            "KQuantPlanarInt8Dequant",
+            "KQuantPlanarInt8GatherSeg",
             "KQuantQkNormRope",
             "KQuantQmvBias",
             "KQuantQSABatchDenseAttend",

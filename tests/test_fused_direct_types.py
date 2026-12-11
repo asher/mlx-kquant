@@ -12,6 +12,8 @@ scores, slot tables, key ends); weights, stores and tables are held.
 
 from __future__ import annotations
 
+import os
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -944,3 +946,116 @@ def test_a_failed_commit_refuses_its_bindings(lever_cache):
         for b, _ in binds:
             kq.fused_unbind(b)
         kq.fuse_release(handle)
+
+
+def _pi8_weights(shape, seed, group_size=0):
+    rng = np.random.default_rng(seed)
+    w = mx.array(rng.integers(-127, 128, size=shape, dtype=np.int8))
+    if group_size > 0:
+        s_shape = (*shape[:-1], shape[-1] // group_size)
+        s = mx.array(rng.uniform(0.01, 0.05, size=s_shape).astype(np.float16))
+    else:
+        s = mx.array(rng.uniform(0.01, 0.05, size=shape[:-1]).astype(np.float32))
+    mx.eval(w, s)
+    return w, s
+
+
+@pytest.mark.parametrize(
+    "M,group_size",
+    [(1, 0), (4, 0), (4, 128), (16, 0), (32, 0), (64, 0), (64, 128)],
+)
+def test_planar_int8_matmul_direct(M, group_size, lever_cache):
+    N, K = 256, 512
+    w, s = _pi8_weights((N, K), 700 + M + group_size, group_size=group_size)
+    # On non-NAX GPUs, mode="auto" lowers M > 4 through KQuantPlanarInt8Dequant;
+    # gate NAX-only tiles (M=32 W8A16, M=64 W8A8) on NAX and exercise
+    # KQuantPlanarInt8Matmul's qmv path at M=16 when NAX is disabled.
+    use_nax = NAX and os.environ.get("KQ_DISABLE_NAX") != "1"
+    if M > 16 and not use_nax:
+        pytest.skip("NAX W8A16/W8A8 matmul routes require NAX")
+    mode = "qmv" if (not use_nax and M > 4) else "auto"
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        x = mx.array(rng.standard_normal((M, K)).astype(np.float32)).astype(mx.bfloat16)
+        mx.eval(x)
+        return [x]
+
+    _check(
+        lambda x: (kq.planar_int8_matmul(x, w, s, mode=mode),),
+        inputs_of,
+        "KQuantPlanarInt8Matmul",
+    )
+
+
+@pytest.mark.parametrize(
+    "T,shexp_mode,group_size",
+    [
+        (1, "none", 0),
+        (4, "fused", 0),
+        (4, "fused", 128),
+        (16, "none", 0),
+        (16, "fused", 0),
+        (16, "pre", 0),
+    ],
+)
+def test_planar_int8_moe_glu_and_mix_direct(T, shexp_mode, group_size, lever_cache):
+    E_loc, N_int, K_hid, K_top = 8, 256, 1024, 4
+    wg, sg = _pi8_weights((E_loc, N_int, K_hid), 710, group_size=group_size)
+    wu, su = _pi8_weights((E_loc, N_int, K_hid), 711, group_size=group_size)
+    wd, sd = _pi8_weights((E_loc, K_hid, N_int), 712, group_size=group_size)
+    swg, ssg = _pi8_weights((N_int, K_hid), 713, group_size=group_size)
+    swu, ssu = _pi8_weights((N_int, K_hid), 714, group_size=group_size)
+    swd, ssd = _pi8_weights((K_hid, N_int), 715, group_size=group_size)
+    sc_cols = K_top + (1 if shexp_mode == "fused" else 0)
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        x = mx.array(rng.standard_normal((T, K_hid)).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        idx = mx.array(rng.integers(0, E_loc, size=(T, K_top), dtype=np.uint32))
+        sc = mx.array(rng.uniform(0.1, 0.5, size=(T, sc_cols)).astype(np.float32))
+        if shexp_mode == "pre":
+            sh_pre = mx.array(
+                rng.standard_normal((T, K_hid)).astype(np.float32)
+            ).astype(mx.bfloat16)
+            mx.eval(x, idx, sc, sh_pre)
+            return [x, idx, sc, sh_pre]
+        mx.eval(x, idx, sc)
+        return [x, idx, sc]
+
+    def build(*args):
+        x, idx, sc = args[0], args[1], args[2]
+        if shexp_mode == "fused":
+            h = kq.planar_int8_moe_glu_gather(
+                x,
+                wg,
+                sg,
+                wu,
+                su,
+                idx,
+                activation="silu",
+                sw_gate=swg,
+                ss_gate=ssg,
+                sw_up=swu,
+                ss_up=ssu,
+            )
+            y = kq.planar_int8_gather_qmv_mix(
+                h, wd, sd, idx, sc, sw_down=swd, ss_down=ssd
+            )
+        elif shexp_mode == "pre":
+            h = kq.planar_int8_moe_glu_gather(x, wg, sg, wu, su, idx, activation="silu")
+            y = kq.planar_int8_gather_qmv_mix(h, wd, sd, idx, sc, shexp_pre=args[3])
+        else:
+            h = kq.planar_int8_moe_glu_gather(x, wg, sg, wu, su, idx, activation="silu")
+            y = kq.planar_int8_gather_qmv_mix(h, wd, sd, idx, sc)
+        return (h, y)
+
+    _check(build, inputs_of, "KQuantPlanarInt8MoeGlu")
+    ins = inputs_of(0)
+    h_chk = kq.fuse_graph(ins, list(build(*ins)), direct=True)
+    try:
+        assert "KQuantPlanarInt8GatherMix" in kq.fused_info(h_chk)[0]
+    finally:
+        kq.fuse_release(h_chk)

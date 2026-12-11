@@ -808,7 +808,10 @@ Class direct_proxy_class() {
 //     the copy's arguments its shape and strides), KQuantQmvNorm and
 //     KQuantQmvNormPair (route by shape, levers and the alignment of x and
 //     w as KQuantMatmul; the arrival counter is a counter of the pool,
-//     kq_direct_counter, which the kernels return to zero).
+//     kq_direct_counter, which the kernels return to zero),
+//     KQuantPlanarInt8Matmul, KQuantPlanarInt8MoeGlu and
+//     KQuantPlanarInt8GatherMix (route by shape, scale layout, alignment and
+//     levers; expert ids stay on the GPU).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -865,7 +868,10 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantSDPAGQA",
       "KQuantMatrixDense",
       "KQuantQmvNorm",
-      "KQuantQmvNormPair"};
+      "KQuantQmvNormPair",
+      "KQuantPlanarInt8Matmul",
+      "KQuantPlanarInt8MoeGlu",
+      "KQuantPlanarInt8GatherMix"};
   // mlx names a View with its dtype ("View int32").
   return listed.count(name) != 0 || name.rfind("Compiled", 0) == 0 ||
       name.rfind("View ", 0) == 0;

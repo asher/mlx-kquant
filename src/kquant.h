@@ -652,6 +652,59 @@ mx::array int8_matmul(
     mx::Dtype out_dtype = mx::bfloat16,
     mx::StreamOrDevice s = {});
 
+// Planar INT8 ops: row-major int8 weights [..., K] with separate per-channel
+// ([...]) or grouped ([..., G]) float32/float16/bfloat16 scales.
+mx::array planar_int8_dequantize(
+    mx::array w8,
+    mx::array w_scales,
+    mx::Dtype dtype = mx::bfloat16,
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_matmul(
+    mx::array x,
+    mx::array w8,
+    mx::array w_scales,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_moe_glu_gather(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    mx::array indices,
+    const std::string& activation = "silu",
+    const std::optional<mx::array>& sw_gate = std::nullopt,
+    const std::optional<mx::array>& ss_gate = std::nullopt,
+    const std::optional<mx::array>& sw_up = std::nullopt,
+    const std::optional<mx::array>& ss_up = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_gather_qmv_mix(
+    mx::array h,
+    mx::array w_down,
+    mx::array s_down,
+    mx::array indices,
+    mx::array scores,
+    const std::optional<mx::array>& sw_down = std::nullopt,
+    const std::optional<mx::array>& ss_down = std::nullopt,
+    const std::optional<mx::array>& shexp_pre = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_gather_seg(
+    mx::array x,
+    mx::array w8,
+    mx::array w_scales,
+    mx::array map,
+    mx::array counts,
+    int tile_rows = 64,
+    const std::optional<mx::array>& x_rows = std::nullopt,
+    const std::optional<mx::array>& x8 = std::nullopt,
+    const std::optional<mx::array>& x_scales = std::nullopt,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
 // sdpa_fa_verify returning {out, lse}: lse [B, Hkv, n_rows] float32 is the
 // natural-log softmax normalizer per folded row (cascade merge weight).
 std::vector<mx::array> sdpa_fa_verify_lse(
@@ -1376,6 +1429,8 @@ std::vector<mx::array> hc_lowrank_mix(
     const std::string& inject_type = "",
     const std::string& up_type = "",
     const std::optional<mx::Dtype>& mixed_dtype = std::nullopt,
+    const std::optional<mx::array>& combine_out = std::nullopt,
+    const std::optional<mx::array>& combine_inj = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // The weight codecs hc_lowrank_mix reads: kquant types and f32, f16, bf16.
@@ -3084,6 +3139,168 @@ class KQuantInt8Matmul : public mx::Primitive {
   mx::Dtype out_dtype_;
 };
 
+// Planar INT8 dequantize primitive (see planar_int8_dequantize).
+class KQuantPlanarInt8Dequant : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8Dequant(mx::Stream stream, mx::Dtype out_dtype)
+      : mx::Primitive(stream), out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8Dequant";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return out_dtype_ ==
+        static_cast<const KQuantPlanarInt8Dequant&>(other).out_dtype_;
+  }
+
+ private:
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 dense matmul primitive (see planar_int8_matmul).
+class KQuantPlanarInt8Matmul : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8Matmul(mx::Stream stream, int mode)
+      : mx::Primitive(stream), mode_(mode) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8Matmul";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return mode_ == static_cast<const KQuantPlanarInt8Matmul&>(other).mode_;
+  }
+
+ private:
+  int mode_;
+};
+
+// Planar INT8 MoE GLU gather primitive (see planar_int8_moe_glu_gather).
+class KQuantPlanarInt8MoeGlu : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8MoeGlu(
+      mx::Stream stream,
+      int activation,
+      bool has_shexp)
+      : mx::Primitive(stream), activation_(activation), has_shexp_(has_shexp) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8MoeGlu";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8MoeGlu&>(other);
+    return activation_ == o.activation_ && has_shexp_ == o.has_shexp_;
+  }
+
+ private:
+  int activation_;
+  bool has_shexp_;
+};
+
+// Planar INT8 MoE down + score mix primitive (see planar_int8_gather_qmv_mix).
+class KQuantPlanarInt8GatherMix : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GatherMix(
+      mx::Stream stream,
+      bool has_shexp,
+      bool has_shexp_pre)
+      : mx::Primitive(stream),
+        has_shexp_(has_shexp),
+        has_shexp_pre_(has_shexp_pre) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GatherMix";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GatherMix&>(other);
+    return has_shexp_ == o.has_shexp_ && has_shexp_pre_ == o.has_shexp_pre_;
+  }
+
+ private:
+  bool has_shexp_;
+  bool has_shexp_pre_;
+};
+
+// Planar INT8 segmented MoE prefill primitive (see planar_int8_gather_seg).
+class KQuantPlanarInt8GatherSeg : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GatherSeg(
+      mx::Stream stream,
+      int tile_rows,
+      int mode,
+      bool has_x8,
+      mx::Dtype out_dtype)
+      : mx::Primitive(stream),
+        tile_rows_(tile_rows),
+        mode_(mode),
+        has_x8_(has_x8),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GatherSeg";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GatherSeg&>(other);
+    return tile_rows_ == o.tile_rows_ && mode_ == o.mode_ &&
+        has_x8_ == o.has_x8_ && out_dtype_ == o.out_dtype_;
+  }
+
+ private:
+  int tile_rows_;
+  int mode_;
+  bool has_x8_;
+  mx::Dtype out_dtype_;
+};
+
 // Fused shared-prefix cascade attention (see sdpa_decode_gqa_cascade).
 // Inference-only.
 class KQuantSDPACascade : public mx::Primitive {
@@ -4352,13 +4569,15 @@ class KQuantHcLowrankMix : public mx::Primitive {
       std::string down_type,
       std::string inject_type,
       std::string up_type,
-      bool mixed_half = false)
+      bool mixed_half = false,
+      int combine_mode = 0)
       : mx::Primitive(stream),
         eps_(eps),
         down_type_(std::move(down_type)),
         inject_type_(std::move(inject_type)),
         up_type_(std::move(up_type)),
-        mixed_half_(mixed_half) {}
+        mixed_half_(mixed_half),
+        combine_mode_(combine_mode) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -4378,6 +4597,7 @@ class KQuantHcLowrankMix : public mx::Primitive {
   std::string inject_type_;
   std::string up_type_;
   bool mixed_half_; // float32 streams, mixed row in the gamma dtype
+  int combine_mode_; // 0: off, 1: prev_out in gamma dtype, 2: prev_out float32
 };
 
 // Skinny matmul y = x @ w.T at token widths 1..16 (see skinny_matmul).
