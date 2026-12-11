@@ -935,9 +935,21 @@ PINS = {
         ],
         "80": [
             [
-                "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_grp_silu_nx16_bfloat16_t",
+                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 64x1x1 by 256x1x1",
+            ],
+            [
+                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8",
+                "groups 64x1x1 by 256x1x1",
+            ],
+            [
+                "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_grp_silu_nx16_bfloat16_t_os32",
                 "groups 512x9x8 by 32x2x1",
-            ]
+            ],
+            [
+                "kq_moe_shexp_glu_pre_silu_bfloat16_t",
+                "threads 2048x1x8 by 256x1x1",
+            ],
         ],
     },
     "sglu_iq2_xxs_sx2_q6_k_iq4_xs_t8": {

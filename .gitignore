@@ -24,3 +24,6 @@ venv/
 
 # Local scratch / benchmarks (not part of the package)
 bench/
+
+# Personal agent settings
+.agents/

@@ -901,6 +901,25 @@ mx::array dsa_topk_indices(
     bool causal_valid_prefix = false,
     mx::StreamOrDevice s = {});
 
+// Streaming slab-wise indexer top-k: computes the top-k key block indices
+// for queries [B, H, M, 128] (H in {4, 16, 32, 64}, any M >= 1) over keys
+// [B, 1, N, 128] (any N >= topk) and weights [B, M, H] or [B, H, M, 1]
+// without materializing the full [B, 1, M, N] score matrix. Keys are walked
+// in bounded slabs of at most slab_cols columns (default: sized to keep
+// transient score memory <= 128 MiB), scoring each slab with the MMA or
+// steel indexer kernel, selecting slab top-k, and bitonic-merging into the
+// global top-k. Returns [B, 1, M, topk] uint32. Metal-only.
+mx::array dsa_indexer_topk(
+    mx::array queries,
+    mx::array keys,
+    mx::array weights,
+    int topk = 512,
+    bool causal = true,
+    int causal_q_offset = -1,
+    int causal_ratio = 1,
+    int slab_cols = 0,
+    mx::StreamOrDevice s = {});
+
 // Decode-width lightning-indexer scores, fused: sum_h relu(q_h . k_p) * w_h
 // for qL <= 8 query rows over every pooled row without materializing the
 // [H, P] per-head scores. queries [B, H, qL, 128] with H 4, 16, 32 or 64,
@@ -1431,6 +1450,35 @@ mx::array qsa_batch_dense_attend(
     bool causal = false,
     mx::StreamOrDevice s = {});
 
+// Batched sparse segmented attention over B independent (kb, kt, vb, vt)
+// caches using per-(batch, query) selected page lists [B, L, n_pages].
+mx::array qsa_batch_sparse_attend(
+    mx::array q,
+    std::vector<mx::array> kbs,
+    std::vector<mx::array> kts,
+    std::vector<mx::array> vbs,
+    std::vector<mx::array> vts,
+    std::vector<int> bls,
+    std::vector<int> lens,
+    mx::array pages,
+    float scale,
+    int page_rows = 4,
+    bool tail_page = true,
+    bool causal = false,
+    mx::StreamOrDevice s = {});
+
+// Batched sparse indexer scoring and top-k selection over B independent
+// segmented (base, tail) pooled block caches, returning int32 [B, L, topk].
+mx::array qsa_batch_sparse_select(
+    mx::array queries,
+    std::vector<mx::array> bbs,
+    std::vector<mx::array> bts,
+    mx::array weights,
+    std::vector<int> q_offsets,
+    int ratio,
+    int topk,
+    mx::StreamOrDevice s = {});
+
 // Rows ids of a table stored in a file as rows of row_bytes bytes from byte
 // offset: uint8 [*ids.shape, row_bytes], read with parallel preads on a CPU
 // stream (the default CPU stream when s is unset). The read is a graph
@@ -1935,6 +1983,65 @@ class KQuantKdaChunk : public mx::Primitive {
   int t_real_;
   bool gated_;
   float lb_;
+};
+
+// Chunked GDN (scalar per-head gated delta rule) prefill:
+//   S_t = g_t S_{t-1} + beta_t (v_t - g_t S_{t-1} k_t) k_t^T,  o_t = S_t q_t
+// over q, k [B, T, Hk, 128] and v [B, T, Hv, 128] (Hv a multiple of Hk),
+// log_g [B, T, Hv] (log decay), beta [B, T, Hv] and state [B, Hv, 128, 128]
+// fp32. tiled == true pairs value head hv with key head hv % Hk (GGUF layout);
+// tiled == false uses hv / (Hv / Hk). Tensor-op GPUs run a three-stage
+// chunk-parallel pipeline (128-thread prep and output per 32-token chunk,
+// eight 32-thread state threadgroups per batch-head) without host padding;
+// CPU runs the sequential fp32 recurrence.
+std::vector<mx::array> gdn_chunk(
+    mx::array q,
+    mx::array k,
+    mx::array v,
+    mx::array log_g,
+    mx::array beta,
+    mx::array state,
+    bool tiled = true,
+    mx::StreamOrDevice s = {});
+
+// gdn_chunk with log_g = -exp(a_log[hv]) * softplus(a + dt_bias[hv]) and
+// beta = sigmoid(b) formed inside the kernel from joined ba [B, T, 2 * Hv]
+// (b columns then a columns, in the q dtype).
+std::vector<mx::array> gdn_chunk_gates(
+    mx::array q,
+    mx::array k,
+    mx::array v,
+    mx::array ba,
+    mx::array a_log,
+    mx::array dt_bias,
+    mx::array state,
+    bool tiled = true,
+    mx::StreamOrDevice s = {});
+
+// Chunked GDN prefill primitive (see gdn_chunk, gdn_chunk_gates).
+class KQuantGdnChunk : public mx::Primitive {
+ public:
+  KQuantGdnChunk(mx::Stream stream, bool gated, bool tiled)
+      : mx::Primitive(stream), gated_(gated), tiled_(tiled) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantGdnChunk";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  bool gated_;
+  bool tiled_;
 };
 
 // Expert store of a fused MoE block (kq_moe_store.h): a copy of routed
@@ -3211,6 +3318,88 @@ class KQDsaTopKIndices : public mx::Primitive {
   bool causal_valid_prefix_;
 };
 
+// Streaming slab-wise indexer top-k (see dsa_indexer_topk).
+// Inference-only, Metal-only.
+class KQDsaIndexerTopK : public mx::Primitive {
+ public:
+  explicit KQDsaIndexerTopK(
+      mx::Stream stream,
+      int m_live,
+      int topk,
+      bool causal,
+      bool weights_lh,
+      int causal_q_offset,
+      int causal_ratio,
+      int slab_cols)
+      : mx::Primitive(stream),
+        m_live_(m_live),
+        topk_(topk),
+        causal_(causal),
+        weights_lh_(weights_lh),
+        causal_q_offset_(causal_q_offset),
+        causal_ratio_(causal_ratio),
+        slab_cols_(slab_cols) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQDsaIndexerTopK";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  int m_live_;
+  int topk_;
+  bool causal_;
+  bool weights_lh_;
+  int causal_q_offset_;
+  int causal_ratio_;
+  int slab_cols_;
+};
+
+// Batched sparse indexer score + top-k over B independent segmented block
+// caches (see qsa_batch_sparse_select). Inference-only, Metal-only.
+class KQQsaBatchSparseSelect : public mx::Primitive {
+ public:
+  KQQsaBatchSparseSelect(
+      mx::Stream stream,
+      std::vector<int> q_offsets,
+      int ratio,
+      int topk)
+      : mx::Primitive(stream),
+        q_offsets_(std::move(q_offsets)),
+        ratio_(ratio),
+        topk_(topk) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQQsaBatchSparseSelect";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int> q_offsets_;
+  int ratio_;
+  int topk_;
+};
+
 // DeepSeek-V4-Flash decode-width indexer scores (see
 // dsa_indexer_score_decode). Inference-only, Metal-only.
 class KQDsaIndexerScoreDecode : public mx::Primitive {
@@ -4303,6 +4492,56 @@ class KQuantQSABatchDenseAttend : public mx::Primitive {
   std::vector<int> bls_;
   std::vector<int> lens_;
   float scale_;
+  bool causal_;
+};
+
+// Batched sparse segmented attention over B independent QSA caches.
+class KQuantQSABatchSparseAttend : public mx::Primitive {
+ public:
+  KQuantQSABatchSparseAttend(
+      mx::Stream stream,
+      std::vector<int> bls,
+      std::vector<int> lens,
+      float scale,
+      int page_rows,
+      bool tail_page,
+      bool causal)
+      : mx::Primitive(stream),
+        bls_(std::move(bls)),
+        lens_(std::move(lens)),
+        scale_(scale),
+        page_rows_(page_rows),
+        tail_page_(tail_page),
+        causal_(causal) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  const char* name() const override {
+    return "KQuantQSABatchSparseAttend";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantQSABatchSparseAttend&>(other);
+    return scale_ == o.scale_ && page_rows_ == o.page_rows_ &&
+        tail_page_ == o.tail_page_ && causal_ == o.causal_ && bls_ == o.bls_ &&
+        lens_ == o.lens_;
+  }
+
+ private:
+  std::vector<int> bls_;
+  std::vector<int> lens_;
+  float scale_;
+  int page_rows_;
+  bool tail_page_;
   bool causal_;
 };
 

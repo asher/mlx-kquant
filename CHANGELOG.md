@@ -13,9 +13,6 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `clear_thread_cb_caps` drops them.
 - `cb_probe` and `cb_probe_log` count the command buffers a thread commits between its probes, so a
   test can count the commits of an eval.
-- `kv_append_batch` appends a batch of new K/V rows into per-row cache buffers in one dispatch.
-- `qsa_batch_dense_attend` runs dense attention over per-row segmented base+tail caches in one
-  dispatch (decode and causal or non-causal multi-query verify).
 
 ### Changed
 - Requires mlx 0.32.5 (was 0.32.3) and builds against nanobind 3.1.0 (was 3.0.1). Environments
@@ -28,12 +25,6 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A CMake configure with no build type builds Release, as a pip build does.
 - `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, builds the activation as
   mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
-- The q4_k and q5_k MoE downs of K 512 or less with a shared expert run faster at 2 to 7 rows,
-  same output.
-- On GPUs with more than 40 cores, 8 to 16 row score-mixed MoE down projections default to the
-  grouped path instead of the tiled path, and score-mixed shared experts below 7 rows stay fused
-  with the routed experts.
-- Direct Metal fused-graph replay now covers `gather_qmv_kq`.
 
 ### Fixed
 - A direct replay no longer gives the bits of an earlier mlx config after `mx.config` changes
@@ -44,8 +35,38 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counters held in the pool until the pool closes.
 - A direct record called in one bound session after another no longer keeps an entry for each
   closed session for its whole life.
-- `quantize` returns a scales placeholder of 0, as `load_gguf` does, where it held whatever byte
-  a reused buffer had, so two encodes of one weight could differ in it.
+
+## [0.5.21]
+
+### Added
+- `kv_append_batch` appends a batch of new K/V rows into per-row cache buffers in one dispatch.
+- `qsa_batch_dense_attend` runs dense attention over per-row segmented base+tail caches in one
+  dispatch (decode and causal or non-causal multi-query verify).
+- `moe_glu_gather_shexp_kq` and `gather_qmv_mix_kq` accept `bf16` and `f16` shared-expert weights
+  (`shexp_kquant_type="bf16"` or `"f16"`) over every K-quant MoE codec.
+- `gdn_chunk` and `gdn_chunk_gates` run chunk-parallel NAX gated-delta prefill over 32-token chunks
+  with a CPU fallback.
+- `dsa_indexer_topk` streams slab-wise lightning-indexer scoring and online top-k selection in
+  bounded score memory (4, 16, 32 or 64 heads, top-k 512 or 2048), and `dsa_indexer_scores`
+  now accepts 4-head inputs.
+- `qsa_batch_sparse_select` and `qsa_batch_sparse_attend` run concurrent batched sparse
+  indexing and segmented paged attention over independent per-row QSA caches.
+
+### Changed
+- `sdpa_paged_rows` uses an O(1)-depth in-threadgroup bitonic page union at long contexts for
+  windows up to 4 queries, matching within floating-point rounding.
+- The q4_k and q5_k MoE downs of K 512 or less with a shared expert run faster at 2 to 7 rows,
+  same output.
+- On GPUs with more than 40 cores, 8 to 16 row score-mixed MoE down projections default to the
+  grouped path instead of the tiled path.
+- On GPUs with more than 40 cores, fused MoE quantized shared experts stay fused below 7 rows and
+  take the dense matmul route from 7 rows (8 rows for q5_k half-lane downs of K 512 or less).
+- Fused MoE gathers run faster across decode and verify widths on q8_0, q6_k, q5_k, q4_k,
+  iq4_xs, iq3_s and iq3_xxs with a q8_0 or q6_k shared expert on GPUs with more than 40 cores.
+- Direct Metal fused-graph replay now covers `gather_qmv_kq`.
+
+### Fixed
+- `quantize` now initializes its 1-byte `scales` placeholder to zero on both GPU and CPU.
 
 ## [0.5.20]
 

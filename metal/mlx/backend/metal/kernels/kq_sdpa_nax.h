@@ -967,8 +967,14 @@ kq_sdpa_paged_rows_u_nax(
 
   threadgroup float s_xchg[WN > 1 ? WM_MAX : 1][TK * kEPF * 32];
   threadgroup atomic_uint marks[KQ_PR_UNION_MAX];
-  threadgroup int ulist[KQ_PR_UNION_MAX];
-  threadgroup uint umask[KQ_PR_UNION_MAX];
+  // Bucket-scan mode stores ulist[0..KQ_PR_UNION_MAX-1] and
+  // umask[KQ_PR_UNION_MAX..2*KQ_PR_UNION_MAX-1]. Deep-context bitonic union
+  // packs (pg << 4) | mask into ubuf[0..2051] in one O(1)-depth pass.
+  constexpr int kBitonicMax = 2048;
+  static_assert(
+      kBitonicMax + 4 >= 2 * KQ_PR_UNION_MAX,
+      "ubuf must fit both bucket-scan and bitonic union layouts");
+  threadgroup uint ubuf[kBitonicMax + 4];
   threadgroup int ucount[1];
 
   const int nq = pm.q_len;
@@ -1067,50 +1073,141 @@ kq_sdpa_paged_rows_u_nax(
   const device T* vtail = values_tail + batch_idx * pm.vt_batch +
       (size_t)kv_head_idx * pm.vt_head + col0;
 
+  const bool use_bitonic = nr > 2 * KQ_PR_UNION_MAX && W <= 4 &&
+      wl * n_pages <= kBitonicMax && NP < (1 << 27);
+
   for (int r0 = 0; r0 < nr; r0 += KQ_PR_UNION_MAX) {
-    const int rn = min(nr - r0, KQ_PR_UNION_MAX);
-    // Mark, per page of the round, which of the window's queries listed it.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = flat; i < rn; i += NT) {
-      atomic_store_explicit(&marks[i], 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = flat; i < wl * n_all; i += NT) {
-      const int mq = i / n_all;
-      const int pi = i - mq * n_all;
-      const int ml = l0 + mq;
-      const int pg =
-          pi < n_pages ? plist[(size_t)ml * n_pages + pi] : wends[ml] / PR;
-      if (pg >= 0 && pg < NP && (pg / PPT) % gqa_splits == split_idx) {
-        const int slot = (pg / stride) * PPT + pg % PPT - r0;
-        if (slot >= 0 && slot < rn) {
-          atomic_fetch_or_explicit(
-              &marks[slot], 1u << mq, memory_order_relaxed);
+    if (use_bitonic) {
+      // O(1)-depth page union: filter this split's pages once, bitonic-sort
+      // in threadgroup memory, compact duplicates, and fold tail pages.
+      if (flat == 0) {
+        atomic_store_explicit(&marks[0], 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int i = flat; i < wl * n_pages; i += NT) {
+        const int mq = i / n_pages;
+        const int pi = i - mq * n_pages;
+        const int pg = plist[(size_t)(l0 + mq) * n_pages + pi];
+        if (pg >= 0 && pg < NP && (pg / PPT) % gqa_splits == split_idx) {
+          const uint pos =
+              atomic_fetch_add_explicit(&marks[0], 1u, memory_order_relaxed);
+          ubuf[pos] = (uint(pg) << 4) | (1u << mq);
         }
       }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Compact the marked pages, in key order.
-    if (simd_group_id == 0) {
-      int base = 0;
-      for (int j0 = 0; j0 < rn; j0 += 32) {
-        const int i = j0 + int(simd_lane_id);
-        const uint m =
-            i < rn ? atomic_load_explicit(&marks[i], memory_order_relaxed) : 0u;
-        const int hit = m != 0u ? 1 : 0;
-        const int at = base + simd_prefix_exclusive_sum(hit);
-        if (hit) {
-          const int si = r0 + i;
-          ulist[at] = (si / PPT) * stride + split_idx * PPT + si % PPT;
-          umask[at] = m;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int m = int(atomic_load_explicit(&marks[0], memory_order_relaxed));
+      int p2 = m > 0 ? 1 : 0;
+      while (p2 < m) {
+        p2 <<= 1;
+      }
+      for (int i = m + flat; i < p2; i += NT) {
+        ubuf[i] = 0xFFFFFFFFu;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int k = 2; k <= p2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+          for (int pair = flat; pair < (p2 >> 1); pair += NT) {
+            const int low = pair & (j - 1);
+            const int idx = ((pair - low) << 1) | low;
+            const int ixj = idx | j;
+            const bool asc = (idx & k) == 0;
+            const uint a = ubuf[idx];
+            const uint b = ubuf[ixj];
+            if ((a > b) == asc) {
+              ubuf[idx] = b;
+              ubuf[ixj] = a;
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        base += simd_sum(hit);
       }
-      if (simd_lane_id == 0) {
-        ucount[0] = base;
+      if (flat == 0) {
+        int out_n = 0;
+        for (int i = 0; i < m; ++i) {
+          const uint v = ubuf[i];
+          const uint pg = v >> 4;
+          if (out_n > 0 && (ubuf[out_n - 1] >> 4) == pg) {
+            ubuf[out_n - 1] |= (v & 0xFu);
+          } else {
+            ubuf[out_n++] = v;
+          }
+        }
+        if (pm.tail_page) {
+          for (int mq = 0; mq < wl; ++mq) {
+            const int pg = wends[l0 + mq] / PR;
+            if (pg >= 0 && pg < NP && (pg / PPT) % gqa_splits == split_idx) {
+              const uint bit = 1u << mq;
+              int lo = 0;
+              int hi = out_n;
+              while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if ((ubuf[mid] >> 4) < uint(pg)) {
+                  lo = mid + 1;
+                } else {
+                  hi = mid;
+                }
+              }
+              if (lo < out_n && (ubuf[lo] >> 4) == uint(pg)) {
+                ubuf[lo] |= bit;
+              } else {
+                for (int s = out_n; s > lo; --s) {
+                  ubuf[s] = ubuf[s - 1];
+                }
+                ubuf[lo] = (uint(pg) << 4) | bit;
+                out_n++;
+              }
+            }
+          }
+        }
+        ucount[0] = out_n;
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      const int rn = min(nr - r0, KQ_PR_UNION_MAX);
+      // Mark, per page of the round, which of the window's queries listed it.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int i = flat; i < rn; i += NT) {
+        atomic_store_explicit(&marks[i], 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int i = flat; i < wl * n_all; i += NT) {
+        const int mq = i / n_all;
+        const int pi = i - mq * n_all;
+        const int ml = l0 + mq;
+        const int pg =
+            pi < n_pages ? plist[(size_t)ml * n_pages + pi] : wends[ml] / PR;
+        if (pg >= 0 && pg < NP && (pg / PPT) % gqa_splits == split_idx) {
+          const int slot = (pg / stride) * PPT + pg % PPT - r0;
+          if (slot >= 0 && slot < rn) {
+            atomic_fetch_or_explicit(
+                &marks[slot], 1u << mq, memory_order_relaxed);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      // Compact the marked pages, in key order.
+      if (simd_group_id == 0) {
+        int base = 0;
+        for (int j0 = 0; j0 < rn; j0 += 32) {
+          const int i = j0 + int(simd_lane_id);
+          const uint m = i < rn
+              ? atomic_load_explicit(&marks[i], memory_order_relaxed)
+              : 0u;
+          const int hit = m != 0u ? 1 : 0;
+          const int at = base + simd_prefix_exclusive_sum(hit);
+          if (hit) {
+            const int si = r0 + i;
+            ubuf[at] = uint((si / PPT) * stride + split_idx * PPT + si % PPT);
+            ubuf[KQ_PR_UNION_MAX + at] = m;
+          }
+          base += simd_sum(hit);
+        }
+        if (simd_lane_id == 0) {
+          ucount[0] = base;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const int cnt = ucount[0];
 
     for (int t0 = 0; t0 < cnt; t0 += PPT) {
@@ -1126,7 +1223,9 @@ kq_sdpa_paged_rows_u_nax(
         for (short i = 0; i < 2; i++) {
           const int j = kf * kU + sm + i * 8;
           const int pi = t0 + j / PR;
-          const int pg = pi < cnt ? ulist[pi] : -1;
+          const int pg = pi < cnt
+              ? (use_bitonic ? int(ubuf[pi] >> 4) : int(ubuf[pi]))
+              : -1;
           const int kg = pg * PR + j % PR;
           kok[kf][i] = pg >= 0 && kg < row_end;
           const int kc = kok[kf][i] ? kg : 0;
@@ -1145,9 +1244,12 @@ kq_sdpa_paged_rows_u_nax(
       for (short kf = 0; kf < TK; kf++) {
         const int j = kf * kU + sn;
         const int pi = t0 + j / PR;
-        const int pg = pi < cnt ? ulist[pi] : -1;
+        const int pg =
+            pi < cnt ? (use_bitonic ? int(ubuf[pi] >> 4) : int(ubuf[pi])) : -1;
         ckg[kf] = pg >= 0 ? pg * PR + j % PR : -1;
-        cmask[kf] = pi < cnt ? umask[pi] : 0u;
+        cmask[kf] = pi < cnt
+            ? (use_bitonic ? (ubuf[pi] & 0xFu) : ubuf[KQ_PR_UNION_MAX + pi])
+            : 0u;
       }
 
       // Partial S = Q K^T over this simdgroup's columns: 16 rows x 32 keys.
@@ -1285,6 +1387,9 @@ kq_sdpa_paged_rows_u_nax(
               metal::false_type{});
         }
       }
+    }
+    if (use_bitonic) {
+      break;
     }
   }
 

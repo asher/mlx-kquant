@@ -327,13 +327,16 @@ All optional; the defaults are right for normal use.
   on each codec's matrix-vector loop, which give each row's routed experts the same output at
   every call width. A forced `KQ_MOE_NX` also keeps the generic kernels, and a forced `KQ_MOE_SG`
   does not apply to the qf kernels. Read live once set. A/B lever.
-- `KQ_MOE_SHEXP_DENSE=<t>` - on Metal, the fewest tokens (default 4) at which
-  `moe_glu_gather_shexp_kq` and `gather_qmv_mix_kq` compute the shared expert with
-  `quantized_matmul_multi`, reading its weights once per call; `0` keeps it in the fused kernels at
+- `KQ_MOE_SHEXP_DENSE=<t>` - on Metal, the fewest tokens (default 4 on GPUs of 40 cores or fewer)
+  at which `moe_glu_gather_shexp_kq` and `gather_qmv_mix_kq` compute a quantized shared expert with
+  `quantized_matmul_multi`, reading its weights once per call. `0` keeps it in the fused kernels at
   every width. The GLU takes this route when the shared gate and up use one codec that is the
-  routed codec, q5_k, q6_k or q8_0, the mix when it has one shared slot or no scores for its shared
-  slots. Unset, the route stands down from 7 rows where the grouped GLU runs, and wherever the
-  tiled down runs; set, it holds there too. Read per call. A/B lever.
+  routed codec, q5_k, q6_k or q8_0, and the mix takes it when it has one shared slot or no scores
+  for its shared slots. Half-float (`bf16`, `f16`) shared experts stay fused. Unset on GPUs of 40
+  cores or fewer, the route stands down from 7 rows where the grouped gather runs and wherever the
+  tiled down runs. Unset on GPUs with more than 40 cores, the fused kernels keep the shared expert
+  below 7 rows and the dense route runs from 7 rows (8 rows for q5_k half-lane downs of K 512 or
+  less). Set explicitly, the lever overrides those defaults. Read per call. A/B lever.
 - `KQ_MOE_MIX_FORM=loop|sp|dd` - on Metal, force the kernel form of the score-mixed MoE down
   gathers (`gather_qmv_mix_kq`, `gather_qmv_mix_ns_kq`) where it applies: `loop` runs every expert
   slot in one thread, `sp` gives each slot its own simdgroup pair, `dd` is the dedupe row-pair

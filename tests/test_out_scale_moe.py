@@ -377,7 +377,7 @@ ARMS = {
     "t3": (3, {}, ("_moe_glu_gather_dd_silu", "_moe_glu_gather_shexp_dd_silu")),
     "t4": (
         4,
-        {},
+        {"KQ_MOE_SHEXP_DENSE": "4"},
         (
             "_moe_glu_gather_dd_silu",
             "_moe_glu_gather_shexp_dd_silu",
@@ -442,7 +442,7 @@ ARMS = {
     ),
     "grp5": (
         5,
-        {"KQ_MOE_GROUP": "1"},
+        {"KQ_MOE_GROUP": "1", "KQ_MOE_SHEXP_DENSE": "4"},
         (
             "nvfp4_sx_nvfp4_moe_glu_gather_shexp_grp_silu",
             "nvfp4_sx_q8_0_moe_glu_gather_shexp_grp_silu",
@@ -475,7 +475,12 @@ ARMS = {
     ),
     "qf_grp5": (
         5,
-        {"KQ_MOE_QF": "1", "KQ_MOE_GROUP": "1", "KQ_MOE_GROUP_QF": "1"},
+        {
+            "KQ_MOE_QF": "1",
+            "KQ_MOE_GROUP": "1",
+            "KQ_MOE_GROUP_QF": "1",
+            "KQ_MOE_SHEXP_DENSE": "4",
+        },
         (
             "_qf_sx_nvfp4_moe_glu_gather_shexp_grp_silu",
             "_qf_sx_q8_0_moe_glu_gather_shexp_grp_silu",
