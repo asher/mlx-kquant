@@ -13,6 +13,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `clear_thread_cb_caps` drops them.
 - `cb_probe` and `cb_probe_log` count the command buffers a thread commits between its probes, so a
   test can count the commits of an eval.
+- `kv_append_batch` appends a batch of new K/V rows into per-row cache buffers in one dispatch.
+- `qsa_batch_dense_attend` runs dense attention over per-row segmented base+tail caches in one
+  dispatch (decode and causal or non-causal multi-query verify).
 
 ### Changed
 - Requires mlx 0.32.5 (was 0.32.3) and builds against nanobind 3.1.0 (was 3.0.1). Environments
@@ -25,8 +28,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A CMake configure with no build type builds Release, as a pip build does.
 - `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, builds the activation as
   mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
-- The q4_k MoE down of K 512 or less with a shared expert runs faster at 2 to 7 rows, same
-  output: DFlash2 on Qwen4-35B-A3B Q4_K_S decodes 1.4 to 2.0% faster (M5 Ultra).
+- The q4_k and q5_k MoE downs of K 512 or less with a shared expert run faster at 2 to 7 rows,
+  same output.
+- On GPUs with more than 40 cores, 8 to 16 row score-mixed MoE down projections default to the
+  grouped path instead of the tiled path, and score-mixed shared experts below 7 rows stay fused
+  with the routed experts.
+- Direct Metal fused-graph replay now covers `gather_qmv_kq`.
 
 ### Fixed
 - A direct replay no longer gives the bits of an earlier mlx config after `mx.config` changes

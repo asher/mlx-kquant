@@ -872,7 +872,7 @@ def test_group_qf_default_form(codec, T, arm, tmp_path):
     assert np.array_equal(got["glu"], got["glu/rows"])
     routed = np.s_[:, :_QF_R]
     assert np.array_equal(got["shexp"][routed], got["shexp/rows"][routed])
-    tiled = NAX and T >= 8
+    tiled = NAX and T >= 8 and kq.gpu_core_count() <= 40
     assert any("_gather_qmv_mix_tl_" in n for n in names) == tiled, sorted(names)
     if tiled:
         assert _close(got, "mix_ns")
@@ -925,6 +925,13 @@ def test_group_shared_down_route(T, ns, levers, grouped, routed, tmp_path):
     A down that is handed the route's product has a key ending in "_os32"."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
     env.update(KQ_MOE_GROUP="1", KQ_MOE_TILE="0", **levers)
+    if (
+        T < 7
+        and "KQ_MOE_SHEXP_DENSE" not in levers
+        and "KQ_GPU_CORES" not in levers
+        and kq.gpu_core_count() > 40
+    ):
+        routed = False
     r = subprocess.run(
         [sys.executable, "-c", _WIDE_SNIPPET, str(T), str(ns)],
         capture_output=True,

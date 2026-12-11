@@ -223,4 +223,213 @@ std::optional<uintptr_t> buffer_id(const mx::array& a) {
   return reinterpret_cast<uintptr_t>(ptr);
 }
 
+#ifdef _METAL_
+
+void KQuantKVAppendBatch::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  const int B = static_cast<int>(outputs.size());
+  const auto& x = inputs[B];
+  for (int i = 0; i < B; i++) {
+    const auto& buf = inputs[i];
+    auto& out = outputs[i];
+    if (buf.size() == 0 || buf.flags().row_contiguous) {
+      out.copy_shared_buffer(buf);
+    } else {
+      kq_dense_copy_into_gpu(buf, out, s);
+    }
+  }
+  if (x.size() == 0) {
+    return;
+  }
+  struct {
+    int B_chunk;
+    int b0;
+    int H;
+    int n;
+    int D;
+    int64_t strides[4];
+    int64_t cap[16];
+    int64_t offset[16];
+    int64_t size;
+  } args{};
+  args.H = x.shape(1);
+  args.n = x.shape(2);
+  args.D = x.shape(3);
+  for (int i = 0; i < 4; i++) {
+    args.strides[i] = x.strides()[i];
+  }
+  auto& d = mx::metal::device(s.device);
+  auto kernel =
+      kq_get_kernel(d, "kq_kv_append_batch_" + std::to_string(x.itemsize()));
+  auto& ce = mx::metal::get_command_encoder(s);
+  auto cc = ce.start_concurrent();
+  for (int b0 = 0; b0 < B; b0 += 16) {
+    const int chunk = std::min(16, B - b0);
+    args.B_chunk = chunk;
+    args.b0 = b0;
+    args.size = int64_t(chunk) * args.H * args.n * args.D;
+    for (int j = 0; j < 16; j++) {
+      const int bi = b0 + std::min(j, chunk - 1);
+      args.cap[j] = outputs[bi].shape(2);
+      args.offset[j] = offsets_[bi];
+    }
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(x, 0);
+    ce.set_bytes(args, 1);
+    for (int j = 0; j < 16; j++) {
+      const int bi = b0 + std::min(j, chunk - 1);
+      ce.set_output_array(outputs[bi], 2 + j);
+    }
+    const size_t max_tg =
+        std::max<size_t>(1, kernel->maxTotalThreadsPerThreadgroup());
+    const size_t tg =
+        std::min<size_t>(args.size < 256 ? size_t(args.size) : 256, max_tg);
+    ce.dispatch_threads(
+        MTL::Size(size_t(args.size), 1, 1), MTL::Size(tg, 1, 1));
+  }
+}
+
+#else // !_METAL_
+
+void KQuantKVAppendBatch::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.kv_append_batch] GPU eval requires a Metal build.");
+}
+
+#endif // _METAL_
+
+void KQuantKVAppendBatch::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  const int B = static_cast<int>(outputs.size());
+  std::vector<bool> shared(B);
+  for (int i = 0; i < B; i++) {
+    shared[i] = inputs[i].flags().row_contiguous;
+    if (shared[i]) {
+      outputs[i].copy_shared_buffer(inputs[i]);
+    } else {
+      outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
+    }
+  }
+  auto& encoder = mx::cpu::get_command_encoder(stream());
+  for (int i = 0; i <= B; i++) {
+    encoder.set_input_array(inputs[i]);
+  }
+  for (int i = 0; i < B; i++) {
+    encoder.set_output_array(outputs[i]);
+  }
+  std::vector<mx::array> bufs_w;
+  std::vector<mx::array> outs_w;
+  bufs_w.reserve(B);
+  outs_w.reserve(B);
+  for (int i = 0; i < B; i++) {
+    bufs_w.push_back(mx::array::unsafe_weak_copy(inputs[i]));
+    outs_w.push_back(mx::array::unsafe_weak_copy(outputs[i]));
+  }
+  auto x_w = mx::array::unsafe_weak_copy(inputs[B]);
+  auto offsets = offsets_;
+  encoder.dispatch([bufs_w = std::move(bufs_w),
+                    outs_w = std::move(outs_w),
+                    x = std::move(x_w),
+                    shared = std::move(shared),
+                    offsets = std::move(offsets),
+                    B]() mutable {
+    const int64_t item = static_cast<int64_t>(x.itemsize());
+    const int64_t H = x.shape(1);
+    const int64_t n = x.shape(2);
+    const int64_t D = x.shape(3);
+    const char* xp = x.data<char>();
+    for (int b = 0; b < B; b++) {
+      char* op = outs_w[b].data<char>();
+      if (!shared[b]) {
+        const char* bp = bufs_w[b].data<char>();
+        const int64_t bn = static_cast<int64_t>(bufs_w[b].size());
+        for (int64_t i = 0; i < bn; i++) {
+          const int64_t loc =
+              elem_to_loc64(i, bufs_w[b].shape(), bufs_w[b].strides());
+          std::memcpy(
+              op + i * item, bp + loc * item, static_cast<size_t>(item));
+        }
+      }
+      const int64_t cap = outs_w[b].shape(2);
+      const int64_t off = offsets[b];
+      for (int64_t h = 0; h < H; h++) {
+        for (int64_t t = 0; t < n; t++) {
+          for (int64_t d = 0; d < D; d++) {
+            const int64_t flat = ((b * H + h) * n + t) * D + d;
+            const int64_t dst = (h * cap + off + t) * D + d;
+            std::memcpy(
+                op + dst * item,
+                xp + elem_to_loc64(flat, x.shape(), x.strides()) * item,
+                static_cast<size_t>(item));
+          }
+        }
+      }
+    }
+  });
+}
+
+std::vector<mx::array> kv_append_batch(
+    std::vector<mx::array> bufs,
+    mx::array x,
+    std::vector<int64_t> offsets,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.kv_append_batch]";
+  const int B = static_cast<int>(bufs.size());
+  if (B == 0) {
+    throw std::invalid_argument(op + " bufs must be non-empty.");
+  }
+  if (static_cast<int>(offsets.size()) != B) {
+    throw std::invalid_argument(op + " offsets length must match bufs length.");
+  }
+  if (x.ndim() != 4 || x.shape(0) != B) {
+    throw std::invalid_argument(op + " x must be [B, H, n, D] matching bufs.");
+  }
+  if (x.itemsize() != 1 && x.itemsize() != 2 && x.itemsize() != 4) {
+    throw std::invalid_argument(op + " dtype must be 1, 2 or 4 bytes wide.");
+  }
+  if (x.size() > UINT32_MAX) {
+    throw std::invalid_argument(
+        op + " x must have at most 4294967295 elements.");
+  }
+  std::vector<mx::Shape> out_shapes;
+  std::vector<mx::Dtype> out_dtypes;
+  out_shapes.reserve(B);
+  out_dtypes.reserve(B);
+  for (int i = 0; i < B; i++) {
+    const auto& b = bufs[i];
+    if (b.ndim() != 4 || b.shape(0) != 1 || b.shape(1) != x.shape(1) ||
+        b.shape(3) != x.shape(3)) {
+      throw std::invalid_argument(
+          op + " each buf must be [1, H, cap, D] matching x.");
+    }
+    if (b.dtype() != x.dtype()) {
+      throw std::invalid_argument(op + " each buf must match x dtype.");
+    }
+    if (offsets[i] < 0 || x.shape(2) > b.shape(2) ||
+        offsets[i] > b.shape(2) - x.shape(2)) {
+      throw std::invalid_argument(
+          op + " rows [offset, offset + n) must lie within buf.");
+    }
+    out_shapes.push_back(b.shape());
+    out_dtypes.push_back(b.dtype());
+  }
+  std::vector<mx::array> inputs;
+  inputs.reserve(B + 1);
+  for (auto& b : bufs) {
+    inputs.push_back(std::move(b));
+  }
+  inputs.push_back(std::move(x));
+  return mx::array::make_arrays(
+      std::move(out_shapes),
+      std::move(out_dtypes),
+      std::make_shared<KQuantKVAppendBatch>(s, std::move(offsets)),
+      std::move(inputs));
+}
+
 } // namespace mlx_kquant

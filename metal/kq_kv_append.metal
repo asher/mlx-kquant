@@ -6,4 +6,7 @@
 instantiate_kernel("kq_kv_append_1", kq_kv_append, uint8_t)
 instantiate_kernel("kq_kv_append_2", kq_kv_append, uint16_t)
 instantiate_kernel("kq_kv_append_4", kq_kv_append, uint32_t)
+instantiate_kernel("kq_kv_append_batch_1", kq_kv_append_batch, uint8_t)
+instantiate_kernel("kq_kv_append_batch_2", kq_kv_append_batch, uint16_t)
+instantiate_kernel("kq_kv_append_batch_4", kq_kv_append_batch, uint32_t)
     // clang-format on

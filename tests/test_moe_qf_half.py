@@ -114,8 +114,11 @@ def test_half_lane_layout_gives_the_pair_layout_s_bytes(k, sx, dtype):
     t = "bfloat16_t" if dtype == "bfloat16" else "float16_t"
     sp = f"kq_q4_k_qf_sx_{sx}_gather_qmv_mix_sp_{t}"
     rows = (1, 2, 3, 4, 7)
-    half = {(sp, m, 10 if m < 4 else 8) for m in rows}
-    pair = {(sp, m, 18 if m < 4 else 16) for m in rows}
+    import mlx_kquant as kq
+
+    dense_min = 7 if kq.gpu_core_count() > 40 else 4
+    half = {(sp, m, 10 if m < dense_min else 8) for m in rows}
+    pair = {(sp, m, 18 if m < dense_min else 16) for m in rows}
     assert got["half"][1] == half, sorted(got["half"][1])
     assert got["pair"][1] == pair, sorted(got["pair"][1])
     default = {g for g in half if g[1] > 1} | {(sp, 1, 18)}
@@ -148,3 +151,91 @@ def test_a_thread_cap_the_half_lane_layout_fits_keeps_it():
         (3, 10),
     }, hg
     assert not [n for n, m, g in pg if "_sp_" in n and m in (1, 2, 3)], pg
+
+
+_Q5_SNIPPET = r"""
+import json
+import sys
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+sx, K, dtype = sys.argv[1], int(sys.argv[2]), getattr(mx, sys.argv[3])
+rng = np.random.default_rng(73)
+E, N, R = 16, 2048, 8
+
+def wire(lead, n, k, c):
+    w = mx.array((rng.standard_normal((*lead, n, k)) * 0.02).astype(np.float32))
+    wq, _ = kq.quantize(w, c)
+    mx.eval(wq)
+    return wq
+
+dw = wire((E,), N, K, "q5_k")
+sd = wire((), N, K, sx)
+st = "" if sx == "q5_k" else sx
+out = {}
+for T in (1, 2, 4, 7, 8):
+    h_f = (rng.standard_normal((T, R + 1, K)) * 0.1).astype(np.float32)
+    h = mx.array(h_f).astype(dtype)
+    idx_np = np.stack([rng.choice(E, R, False) for _ in range(T)])
+    ids = mx.array(idx_np.astype(np.uint32))
+    sc = mx.array(rng.uniform(0.02, 0.4, size=(T, R + 1)).astype(np.float32))
+    y = kq.gather_qmv_mix_kq(h, dw, sd, "q5_k", ids, sc, shexp_kquant_type=st)
+    mx.eval(y)
+    out[str(T)] = np.array(y.astype(mx.float32)).tolist()
+print("RESULT " + json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize("sx", ["q8_0", "q5_k", "q6_k"])
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_q5_k_half_lane_routes_only_2_to_7_and_matches_ext(sx, dtype):
+    """At K 512, q5_k score-mixed down routes 2 to 7 rows to KqQfHalf, keeps
+    T 1 on Ext and T 8 on grouped/tiled, and matches KQ_MOE_QF=0."""
+    import numpy as np
+
+    def run(extra):
+        r = subprocess.run(
+            [sys.executable, "-c", _Q5_SNIPPET, sx, "512", dtype],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "KQ_QMM_LOG": "1", **extra},
+        )
+        assert r.returncode == 0, r.stderr
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")][-1]
+        kernels = {}
+        for ln in r.stderr.splitlines():
+            m = re.match(r"\[kq qmm\] (\S+) M=(\d+) .* tg=32,(\d+),1", ln)
+            if m and "gather_qmv_mix" in m[1]:
+                kernels.setdefault(int(m[2]), set()).add((m[1], int(m[3])))
+        return json.loads(line[len("RESULT ") :]), kernels
+
+    got, gk = run({"KQ_GPU_CORES": "80"})
+    ref, _ = run({"KQ_GPU_CORES": "80", "KQ_MOE_QF": "0"})
+    t = "bfloat16_t" if dtype == "bfloat16" else "float16_t"
+    qf_sp = f"kq_q5_k_qf_sx_{sx}_gather_qmv_mix_sp_{t}"
+    for T in ("1", "2", "4", "7", "8"):
+        a = np.asarray(got[T], dtype=np.float32)
+        b = np.asarray(ref[T], dtype=np.float32)
+        np.testing.assert_allclose(a, b, rtol=1e-2, atol=2e-2)
+    # T=1 and T=8 must not hit qf_sp; T=2, 4, 7 must hit half-lane qf_sp at 80 cores.
+    assert all("_qf_" not in name for name, _ in gk.get(1, set())), gk.get(1)
+    assert all("_qf_" not in name for name, _ in gk.get(8, set())), gk.get(8)
+    for m in (2, 4, 7):
+        assert any(name == qf_sp and sg in (8, 10) for name, sg in gk.get(m, set())), (
+            m,
+            gk.get(m),
+        )
+    # At 40 cores, T=2 takes half-lane qf_sp while T=4 stays on grouped Ext.
+    if sx == "q8_0" and dtype == "bfloat16":
+        got40, gk40 = run({"KQ_GPU_CORES": "40"})
+        assert any(
+            name == qf_sp and sg in (8, 10) for name, sg in gk40.get(2, set())
+        ), gk40.get(2)
+        assert all("_qf_" not in name for name, _ in gk40.get(4, set())), gk40.get(4)
+        np.testing.assert_allclose(
+            np.asarray(got40["4"], dtype=np.float32),
+            np.asarray(ref["4"], dtype=np.float32),
+            rtol=1e-2,
+            atol=2e-2,
+        )

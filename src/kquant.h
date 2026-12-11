@@ -1409,6 +1409,28 @@ mx::array kv_append(
     const std::optional<mx::array>& params = std::nullopt,
     int offset_slot = 0);
 
+// Batched KV append: writes each row b of x [B, H, n, D] into
+// bufs[b] [1, H, cap_b, D] at offsets[b] without copying bufs.
+std::vector<mx::array> kv_append_batch(
+    std::vector<mx::array> bufs,
+    mx::array x,
+    std::vector<int64_t> offsets,
+    mx::StreamOrDevice s = {});
+
+// Batched dense segmented attention over B independent (kb, kt, vb, vt)
+// caches for q [B, H, L, D], with causal or non-causal masking.
+mx::array qsa_batch_dense_attend(
+    mx::array q,
+    std::vector<mx::array> kbs,
+    std::vector<mx::array> kts,
+    std::vector<mx::array> vbs,
+    std::vector<mx::array> vts,
+    std::vector<int> bls,
+    std::vector<int> lens,
+    float scale,
+    bool causal = false,
+    mx::StreamOrDevice s = {});
+
 // Rows ids of a table stored in a file as rows of row_bytes bytes from byte
 // offset: uint8 [*ids.shape, row_bytes], read with parallel preads on a CPU
 // stream (the default CPU stream when s is unset). The read is a graph
@@ -4220,6 +4242,68 @@ class KQuantKVAppend : public mx::Primitive {
   int64_t offset_;
   // The offset comes from this slot of input 2 (a parameter block).
   int param_slot_;
+};
+
+// Batched KV cache append across B independent per-row buffers.
+class KQuantKVAppendBatch : public mx::Primitive {
+ public:
+  KQuantKVAppendBatch(mx::Stream stream, std::vector<int64_t> offsets)
+      : mx::Primitive(stream), offsets_(std::move(offsets)) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVAppendBatch";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  std::vector<int64_t> offsets_;
+};
+
+// Batched dense segmented attention over B independent QSA caches.
+class KQuantQSABatchDenseAttend : public mx::Primitive {
+ public:
+  KQuantQSABatchDenseAttend(
+      mx::Stream stream,
+      std::vector<int> bls,
+      std::vector<int> lens,
+      float scale,
+      bool causal)
+      : mx::Primitive(stream),
+        bls_(std::move(bls)),
+        lens_(std::move(lens)),
+        scale_(scale),
+        causal_(causal) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantQSABatchDenseAttend";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantQSABatchDenseAttend&>(other);
+    return scale_ == o.scale_ && causal_ == o.causal_ && bls_ == o.bls_ &&
+        lens_ == o.lens_;
+  }
+
+ private:
+  std::vector<int> bls_;
+  std::vector<int> lens_;
+  float scale_;
+  bool causal_;
 };
 
 // Table rows read from a file (see file_rows). CPU streams only. Holds the

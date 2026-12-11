@@ -1043,7 +1043,7 @@ inline bool kq_moe_shexp_dense(int T) {
 }
 
 // The half-lane routed slots (KqQfHalf, kq_moe_qf.h) of the slot-parallel
-// score-mixed down with a shared expert: q4_k rows of at most two
+// score-mixed down with a shared expert: q4_k and q5_k rows of at most two
 // superblocks, where lanes 16 to 31 of the loop take no superblock, run one
 // simdgroup a slot for the pair's rows, with the same bits. It runs from
 // two rows of x by default. On Qwen4-35B-A3B Q4_K_S (K 512, 8 routed slots
@@ -1054,11 +1054,23 @@ inline bool kq_moe_shexp_dense(int T) {
 // 2 to 7 rows, ran 1.4 to 2.0% faster in paired requests. KQ_MOE_QF_HALF=1
 // runs the half-lane layout at every row count, 0 at none. Read per call.
 inline bool kq_qf_half16(const std::string& t, int K, int T) {
-  if (t != "q4_k" || K > 2 * 256) {
+  if ((t != "q4_k" && t != "q5_k") || K > 2 * 256) {
     return false;
   }
   const int lever = kq_env_flag("KQ_MOE_QF_HALF", -1);
   return lever == -1 ? T >= 2 : lever != 0;
+}
+
+// q5_k score-mixed down at K <= 512 (two superblocks) and 2 to 7 rows runs on
+// KqQfQ5_K's half-lane form, without changing T = 1 (Ext), T >= 8 (grouped),
+// q5_k GLU or wider K.
+inline bool kq_qf_mix_only(const std::string& t, int N, int K, int T) {
+  if (t != "q5_k" || K > 2 * 256 || N % 4 != 0 || K % 256 != 0 || T < 2 ||
+      T > 7 || kq_moe_nx_env() != 0) {
+    return false;
+  }
+  static const bool has_env = kq_getenv("KQ_MOE_QF") != nullptr;
+  return !has_env || kq_env_flag("KQ_MOE_QF", 1) != 0;
 }
 
 // A shared expert the qf kernels take: the routed codec, or a q5_k, q6_k
@@ -1159,6 +1171,10 @@ inline bool kq_moe_shexp_dense(
     bool mix = false,
     bool qf_shape = true) {
   const char* e = kq_getenv("KQ_MOE_SHEXP_DENSE");
+  if ((e == nullptr || e[0] == '\0') && mix &&
+      gpu_core_count() > kq_tuned_cores && T < KQ_GRP_DENSE_OFF_MIN_T) {
+    return false;
+  }
   if ((e == nullptr || e[0] == '\0') && T >= KQ_GRP_DENSE_OFF_MIN_T &&
       !kq_moe_c64_grp_off(t) &&
       (mix ? kq_moe_group_mix(T) : kq_moe_group_glu(T)) &&
@@ -1168,17 +1184,17 @@ inline bool kq_moe_shexp_dense(
   return kq_moe_shexp_dense(T);
 }
 
-// Tiled score-mixed down (kq_moe_tile.h, KQ_MOE_TILE, default on; 0 keeps
-// the grouped kernels, read per call): at KQ_MOE_TILE_MIN_T to 16 rows on a
-// GPU with the tensor-op units the pairs are sorted by expert into tiles of
-// up to eight, and a tile reads its expert once, a lane an output column.
-// The shared slots run as tiles too, so the dense route stands down. Every
-// codec pair of the grouped Ext kernels has the kernel but nvfp4; a call
-// with output scales, the half-dot kernels, a forced KQ_MOE_MIX_FORM and
-// KQ_MOE_GROUP=0 keep their kernels. A row's bits depend on the call's
-// width. On M5 Max (Qwen3.8-Flash-Next, K 640, N 2560) the tiled down took
-// 146 to 149 us a layer against 154 to 165 for the grouped one at 8 rows
-// and 261 against 338 at 16; with the floor at 4 the MoE block tied.
+// Tiled score-mixed down (kq_moe_tile.h, KQ_MOE_TILE, default on at 40 cores
+// or fewer and off above 40 cores; 0 keeps the grouped kernels, read per call):
+// at KQ_MOE_TILE_MIN_T to 16 rows on a GPU with the tensor-op units the pairs
+// are sorted by expert into tiles of up to eight, and a tile reads its expert
+// once, a lane an output column. The shared slots run as tiles too, so the
+// dense route stands down. Every codec pair of the grouped Ext kernels has the
+// kernel but nvfp4; a call with output scales, the half-dot kernels, a forced
+// KQ_MOE_MIX_FORM and KQ_MOE_GROUP=0 keep their kernels. A row's bits depend on
+// the call's width. On M5 Max (Qwen3.8-Flash-Next, K 640, N 2560) the tiled
+// down took 146 to 149 us a layer against 154 to 165 for the grouped one at 8
+// rows and 261 against 338 at 16; with the floor at 4 the MoE block tied.
 constexpr int KQ_TL_MIX_MIN_T = 8;
 inline bool kq_moe_tile_ok(
     int T,
@@ -1194,8 +1210,10 @@ inline bool kq_moe_tile_ok(
       kq_moe_c64_grp_off(t)) {
     return false;
   }
-  return kq_moe_group(T) && kq_env_flag("KQ_MOE_TILE", 1) != 0 &&
-      kq_is_nax_available();
+  const int tile_lever = kq_env_flag("KQ_MOE_TILE", -1);
+  const bool tile_on =
+      tile_lever != -1 ? tile_lever != 0 : gpu_core_count() <= kq_tuned_cores;
+  return kq_moe_group(T) && tile_on && kq_is_nax_available();
 #else
   (void)T;
   (void)t;
@@ -2082,7 +2100,14 @@ void KQuantGatherQMVMixKQ::eval_gpu(
   }
 
   // Grouped form: a routed expert is read once per eight pairs on it.
-  const int gform = !kq_moe_c64_grp_off(kquant_type_) && kq_moe_group_mix(T)
+  // For q5_k with one shared slot at 2..7 rows, stay on the qf path only when
+  // the half-lane slot-parallel layout actually applies.
+  const int qf_pairs = out_scale_bits_ & KQ_MOE_SHEXP_PRE ? S - 1 : S;
+  const bool qf_mix_q5 = NS == 1 && kq_qf_mix_only(kquant_type_, N, K, T) &&
+      kq_qf_shexp_ok(kquant_type_, shexp_type_, K) &&
+      kq_qf_half16(kquant_type_, K, T) && kq_qf_mix_sp(T, N, 2, qf_pairs);
+  const int gform =
+      !kq_moe_c64_grp_off(kquant_type_) && !qf_mix_q5 && kq_moe_group_mix(T)
       ? kq_moe_group_form(kquant_type_, shexp_type_, N, K, NS == 1)
       : KQ_GRP_NONE;
   if (gform != KQ_GRP_NONE) {
@@ -2109,9 +2134,9 @@ void KQuantGatherQMVMixKQ::eval_gpu(
   }
 
   // The qf kernels take one shared slot; wider shared experts keep Ext.
-  if (NS == 1 && kq_moe_qf(kquant_type_, N, K) &&
+  if (NS == 1 && (kq_moe_qf(kquant_type_, N, K) || qf_mix_q5) &&
       kq_qf_shexp_ok(kquant_type_, shexp_type_, K)) {
-    const int rps = kq_qf_rps(kquant_type_);
+    const int rps = qf_mix_q5 ? 2 : kq_qf_rps(kquant_type_);
     // With the dense route the shared slot has no simdgroup pair.
     const int pairs = out_scale_bits_ & KQ_MOE_SHEXP_PRE ? S - 1 : S;
     bool sp = kq_qf_mix_sp(T, N, rps, pairs);
