@@ -38,10 +38,18 @@ def test_import_refuses_another_mlx():
     major, minor, patch = kq._ext._mlx_build_version()
     built = f"{major}.{minor}.{patch}"
     kq._check_mlx_version(mx.__version__)
-    for other in (f"{major}.{minor}.{patch + 1}", f"{major}.{minor + 1}.0"):
+    for other in (
+        f"{major}.{minor}.{patch + 1}",
+        f"{major}.{minor + 1}.0",
+        f"{built}.dev20261201+g0123abc",
+        f"{built}rc1",
+        f"{built}+local",
+    ):
         with pytest.raises(ImportError) as e:
             kq._check_mlx_version(other)
         assert built in str(e.value) and other in str(e.value)
+        # A build with a suffix is never one to rebuild against.
+        assert ("rebuild" in str(e.value)) == other.replace(".", "").isdigit()
 
 
 @pytest.mark.parametrize(

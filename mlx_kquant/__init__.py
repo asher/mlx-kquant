@@ -27,19 +27,22 @@ from . import _ext as _ext_mod
 
 
 def _check_mlx_version(running: str) -> None:
-    """Raise ImportError unless ``running`` is the mlx this was built against.
+    """Raise ImportError unless ``running`` is the mlx release this was built
+    against, with no dev, rc or local suffix.
 
-    The extension compiles mlx's struct layouts in, so another mlx release
+    The extension compiles mlx's struct layouts in, so another mlx build
     would be misread instead of failing.
     """
     built = ".".join(str(v) for v in _ext_mod._mlx_build_version())
-    m = _re.match(r"(\d+)\.(\d+)\.(\d+)", running)
-    if m is None or ".".join(m.groups()) != built:
-        raise ImportError(
-            f"mlx_kquant was built against mlx {built}, but mlx {running} is "
-            f"installed. Install mlx=={built}, or rebuild mlx-kquant against "
-            f"mlx {running}."
-        )
+    if running == built:
+        return
+    fix = f"Install mlx=={built}"
+    if _re.fullmatch(r"\d+\.\d+\.\d+", running):
+        fix += f", or rebuild mlx-kquant against mlx {running}"
+    raise ImportError(
+        f"mlx_kquant was built against mlx {built}, but mlx {running} is "
+        f"installed. {fix}."
+    )
 
 
 _check_mlx_version(_mx.__version__)

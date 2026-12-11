@@ -19,8 +19,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pinned to mlx 0.32.3 stay on mlx-kquant 0.5.x.
 - `set_cb_caps` sets mlx's global caps, and `get_cb_caps` returns the caps the calling thread
   encodes with. `cb_commit_mark` reads the same caps.
-- Importing mlx_kquant beside an mlx other than the one it was built against raises ImportError
-  naming both versions. A source build without NDEBUG fails to compile.
+- Importing mlx_kquant beside an mlx other than the release it was built against, a dev, rc or
+  local build of that release included, raises ImportError naming both versions. A source build
+  without NDEBUG fails to compile.
 - A CMake configure with no build type builds Release, as a pip build does.
 - `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, builds the activation as
   mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
