@@ -248,11 +248,29 @@ def test_encode_cpu_matches_gpu_kquant(codec):
     )
 
 
+_NO_GPU = (
+    not kq.metallib_loads()
+    or not mx.metal.is_available()
+    or bool(os.environ.get("KQUANT_FORCE_CPU"))
+)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "gpu", marks=pytest.mark.skipif(_NO_GPU, reason="needs the Metal GPU")
+        ),
+    ],
+)
 @pytest.mark.parametrize("codec", ["q4_k", "q8_0"])
-def test_scales_placeholder_is_zero_after_dirty_buffers(codec):
+def test_scales_placeholder_is_zero_after_dirty_buffers(codec, device):
     """The scales output is a [1] uint8 placeholder that reads 0, as the GGUF
     loader and KQuantLinear build it, even when the allocator hands quantize a
-    reused buffer that held other bytes."""
+    reused buffer that held other bytes. Each encoder writes it, so each
+    stream is checked."""
+    stream = mx.cpu if device == "cpu" else mx.gpu
     rng = np.random.default_rng(3)
     w = mx.array((rng.standard_normal((32, 256)) * 0.1).astype(np.float32))
     mx.eval(w)
@@ -260,11 +278,11 @@ def test_scales_placeholder_is_zero_after_dirty_buffers(codec):
         junk = [mx.full((n,), fill, dtype=mx.uint8) for n in (1, 2, 4, 8, 16) * 8]
         mx.eval(*junk)
         del junk
-        _, scales = kq.quantize(w, codec)
+        _, scales = kq.quantize(w, codec, stream=stream)
         mx.eval(scales)
         assert scales.dtype == mx.uint8 and scales.shape == (1,)
         got = scales.tolist()
-        assert got == [0], f"{codec}: placeholder {got} after {fill:#x}"
+        assert got == [0], f"{codec} {device}: placeholder {got} after {fill:#x}"
 
 
 if __name__ == "__main__":
