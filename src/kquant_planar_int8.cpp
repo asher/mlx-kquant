@@ -1,11 +1,13 @@
 // Planar INT8 ops: row-major int8 weights with separate per-channel or
 // grouped float32/float16/bfloat16 scales.
-//   planar_int8_dequantize    - int8 + scales -> float array
-//   planar_int8_matmul        - dense linear (M=1 split-K, M=2..16 NAX W8A16,
-//                               M>16 NAX W8A16/W8A8, non-NAX GPU & CPU)
+//   planar_int8_dequantize     - int8 + scales -> float array
+//   planar_int8_matmul         - dense linear (M=1 split-K, M=2..16 NAX W8A16,
+//                                M>16 NAX W8A16/W8A8, non-NAX GPU & CPU)
+//   planar_int8_glu_matmul     - dense gate+up+GLU (per-channel NAX W8A8 fast)
 //   planar_int8_moe_glu_gather - fused MoE gate+up+act (+ optional shared exp)
 //   planar_int8_gather_qmv_mix - fused MoE down+score mix (+ optional shexp)
-//   planar_int8_gather_seg    - prefill segmented MoE (NAX W8A8/W8A16 + ALU)
+//   planar_int8_gather_seg     - prefill segmented MoE (NAX W8A8/W8A16 + ALU)
+//   planar_int8_gather_seg_glu - fused prefill segmented gate+up+GLU (+ gather)
 
 #include <algorithm>
 #include <cmath>
@@ -271,6 +273,7 @@ struct Pi8MoeGluParams {
   int gs;
   int sw_G;
   int sw_gs;
+  int nt;
 };
 
 struct Pi8MixParams {
@@ -363,6 +366,456 @@ void dispatch_pi8_qmv_splitk(
   ce.dispatch_threadgroups(
       MTL::Size(static_cast<size_t>((N + 1) / 2), static_cast<size_t>(M), 1),
       MTL::Size(32, static_cast<size_t>(nsg), 1));
+}
+
+// Coalesced 16-byte gather of quantized rows into encoder temporaries.
+std::pair<mx::array, mx::array> encode_gather_qrows_tmp(
+    const mx::array& x8_in,
+    const mx::array& xs_in,
+    const mx::array& x_rows,
+    int in_rows,
+    int out_rows,
+    int K,
+    int G,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  mx::array x8_out({out_rows, K}, mx::int8, nullptr, {});
+  mx::array xs_out({out_rows, G}, mx::float32, nullptr, {});
+  x8_out.set_data(mx::allocator::malloc(x8_out.nbytes()));
+  xs_out.set_data(mx::allocator::malloc(xs_out.nbytes()));
+  ce.add_temporary(x8_out);
+  ce.add_temporary(xs_out);
+
+  auto kernel = kq_get_kernel(d, "kq_pi8_gather_rows");
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x8_in, 0);
+  ce.set_input_array(xs_in, 1);
+  ce.set_input_array(x_rows, 2);
+  ce.set_output_array(x8_out, 3);
+  ce.set_output_array(xs_out, 4);
+  ce.set_bytes(K, 5);
+  ce.set_bytes(G, 6);
+  ce.set_bytes(in_rows, 7);
+  ce.set_bytes(out_rows, 8);
+  ce.dispatch_threadgroups(
+      MTL::Size(static_cast<size_t>(out_rows), 1, 1), MTL::Size(128, 1, 1));
+  return {x8_out, xs_out};
+}
+
+// Dequantize (q8 [rows, K], float32 qs [rows, G]) into temporary float buffer.
+mx::array encode_dequant_q8_tmp(
+    const mx::array& q8,
+    const mx::array& qs,
+    int rows,
+    int K,
+    const ScaleGeom& sg,
+    mx::Dtype out_dtype,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  mx::array x({rows, K}, out_dtype, nullptr, {});
+  x.set_data(mx::allocator::malloc(x.nbytes()));
+  ce.add_temporary(x);
+  int q_ws_dt = 0; // float32 x_scales
+  bool q_grouped = sg.grouped;
+  const std::string qkname = "kq_pi8_dequant_" + kq_type_string(out_dtype);
+  mx::metal::MTLFCList qfc = {
+      {&q_ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+      {&q_grouped, MTL::DataType::DataTypeBool, kFcGrouped}};
+  const std::string qhname = qkname + "_wd0" + (q_grouped ? "_g1" : "_g0");
+  ce.set_compute_pipeline_state(kq_get_kernel(d, qkname, qhname, qfc));
+  ce.set_input_array(q8, 0);
+  ce.set_input_array(qs, 1);
+  ce.set_output_array(x, 2);
+  ce.set_bytes(K, 3);
+  ce.set_bytes(sg.G, 4);
+  ce.set_bytes(sg.gs, 5);
+  const int64_t r64 = rows;
+  ce.set_bytes(r64, 6);
+  ce.dispatch_threadgroups(
+      MTL::Size(
+          static_cast<size_t>((K + 255) / 256), static_cast<size_t>(rows), 1),
+      MTL::Size(64, 1, 1));
+  return x;
+}
+
+// Elementwise out = act_glu(g, u) fallback kernel.
+void encode_act_glu_elem(
+    const mx::array& g,
+    const mx::array& u,
+    mx::array& out,
+    int act,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  const int64_t total = static_cast<int64_t>(out.size());
+  if (total <= 0) {
+    return;
+  }
+  const std::string kname =
+      "kq_pi8_act_glu_elem_" + kq_type_string(out.dtype());
+  mx::metal::MTLFCList fc = {{&act, MTL::DataType::DataTypeInt, kFcAct}};
+  const std::string hname = kname + "_a" + std::to_string(act);
+  auto kernel = kq_get_kernel(d, kname, hname, fc);
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(g, 0);
+  ce.set_input_array(u, 1);
+  ce.set_output_array(out, 2);
+  ce.set_bytes(total, 3);
+  const int64_t n4 = (total + 3) / 4;
+  const int max_t =
+      std::min(256, static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()));
+  ce.dispatch_threads(
+      MTL::Size(static_cast<size_t>(n4), 1, 1),
+      MTL::Size(static_cast<size_t>(std::min<int64_t>(n4, max_t)), 1, 1));
+}
+
+void dispatch_pi8_gemm_w8a8(
+    const mx::array& x8,
+    const mx::array& xs,
+    const mx::array& w8,
+    const mx::array& ws,
+    mx::array& out,
+    int M,
+    int N,
+    int K,
+    const ScaleGeom& sg,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  int bm = 64;
+  int bn = 128;
+  int nsg = 8;
+  std::string tile = "64x128";
+  const int64_t min_128_tiles = std::max(40, gpu_core_count());
+  if (!sg.grouped && M >= 128 && N >= 1024 &&
+      static_cast<int64_t>((M + 127) / 128) *
+              static_cast<int64_t>((N + 127) / 128) >=
+          min_128_tiles) {
+    bm = 128;
+    bn = 128;
+    nsg = 8;
+    tile = "128x128";
+  } else if (N <= 1024 && M <= 1024) {
+    bm = 64;
+    bn = 64;
+    nsg = 4;
+    tile = "64x64";
+  }
+
+  const std::string kname =
+      "kq_pi8_gemm_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
+  int ws_dt = sg.dtype_id;
+  bool grouped = sg.grouped;
+  int fc_k = K;
+  int fc_gs = sg.gs;
+  bool align_n = N % bn == 0;
+  const size_t scale_bytes =
+      grouped ? static_cast<size_t>(bm + bn) * sg.G * sizeof(float) : 0;
+  bool tg_s = grouped && scale_bytes <= kScaleStageBytes;
+
+  mx::metal::MTLFCList fc = {
+      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+      {&fc_k, MTL::DataType::DataTypeInt, kFcK},
+      {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
+  std::string hname = kname + "_wd" + std::to_string(ws_dt) + "_k" +
+      std::to_string(fc_k) + (align_n ? "_an1" : "_an0");
+  if (tile != "128x128") {
+    fc.push_back({&grouped, MTL::DataType::DataTypeBool, kFcGrouped});
+    fc.push_back({&fc_gs, MTL::DataType::DataTypeInt, kFcGs});
+    fc.push_back({&tg_s, MTL::DataType::DataTypeBool, kFcTgScales});
+    hname += (grouped ? "_g" + std::to_string(fc_gs) : "_g0") +
+        (tg_s ? "_tg1" : "_tg0");
+  }
+  auto kernel = kq_get_kernel(d, kname, hname, fc);
+
+  const int tiles_m = (M + bm - 1) / bm;
+  const int tiles_n = (N + bn - 1) / bn;
+  Pi8MMParams p{M, N, K, sg.G, sg.gs, tiles_m};
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x8, 0);
+  ce.set_input_array(w8, 1);
+  ce.set_input_array(xs, 2);
+  ce.set_input_array(ws, 3);
+  ce.set_output_array(out, 4);
+  ce.set_bytes(p, 5);
+  ce.set_threadgroup_memory_length(
+      tg_s ? ((scale_bytes + 15) / 16 * 16) : 16, 0);
+  const int gy = (tiles_m + (1 << kSwizzle) - 1) >> kSwizzle;
+  ce.dispatch_threadgroups(
+      MTL::Size(
+          static_cast<size_t>(tiles_n << kSwizzle), static_cast<size_t>(gy), 1),
+      MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+}
+
+void dispatch_pi8_dense_non_w8a8(
+    const mx::array& x,
+    const mx::array& w8,
+    const mx::array& ws,
+    mx::array& out,
+    int M,
+    int N,
+    int K,
+    const ScaleGeom& sg,
+    int mode,
+    bool use_nax,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
+  if (!use_nax || mode == 3 || (mode == 0 && M == 1) ||
+      (mode == 0 && M <= 16 && !half_x) || (mode == 2 && !half_x) ||
+      (!half_x && !sg.grouped && K > kMaxGroupLen)) {
+    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
+    return;
+  }
+  if (half_x && M <= 16 && (mode == 0 || mode == 2)) {
+    const std::string kname = "kq_pi8_rows_nax_" + kq_type_string(x.dtype());
+    int ws_dt = sg.dtype_id;
+    bool grouped = sg.grouped;
+    bool rows16 = M > 8;
+    const int tiles_n = (N + 31) / 32;
+    const int target_sgs = std::max(40, gpu_core_count()) * 12;
+    int nsg = 4;
+    while (nsg < 16 && tiles_n * nsg < target_sgs &&
+           (grouped ? (sg.G >= nsg * 2) : (K / 32 >= nsg * 2))) {
+      nsg *= 2;
+    }
+    auto get_rows_kernel = [&](int n_sg) {
+      mx::metal::MTLFCList fc = {
+          {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+          {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+          {&n_sg, MTL::DataType::DataTypeInt, kFcRowsNsg},
+          {&rows16, MTL::DataType::DataTypeBool, kFcRows16}};
+      const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+          (grouped ? "_g1" : "_g0") + "_s" + std::to_string(n_sg) +
+          (rows16 ? "_r16" : "_r8");
+      return kq_get_kernel(d, kname, hname, fc);
+    };
+    auto kernel = get_rows_kernel(nsg);
+    const int max_nsg = std::max(
+        1, static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) / 32);
+    if (nsg > max_nsg) {
+      int clamped = 1;
+      while (clamped * 2 <= max_nsg) {
+        clamped *= 2;
+      }
+      nsg = clamped;
+      kernel = get_rows_kernel(nsg);
+    }
+    Pi8MMParams p{M, N, K, sg.G, sg.gs, 1};
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(x, 0);
+    ce.set_input_array(w8, 1);
+    ce.set_input_array(ws, 2);
+    ce.set_output_array(out, 3);
+    ce.set_bytes(p, 4);
+    ce.set_threadgroup_memory_length(
+        static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
+    ce.dispatch_threadgroups(
+        MTL::Size(static_cast<size_t>(tiles_n), 1, 1),
+        MTL::Size(32, static_cast<size_t>(nsg), 1));
+    return;
+  }
+  if (!half_x) {
+    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
+    return;
+  }
+  // NAX W8A16 GEMM (64x64 NSG=4).
+  constexpr int kBM = 64;
+  constexpr int kBN = 64;
+  const std::string kname =
+      "kq_pi8_gemm_w8a16_nax_" + kq_type_string(x.dtype());
+  int ws_dt = sg.dtype_id;
+  bool grouped = sg.grouped;
+  int fc_k = K;
+  int fc_gs = sg.gs;
+  bool align_n = N % kBN == 0;
+  const size_t sb_bytes =
+      grouped ? static_cast<size_t>(kBN) * sg.G * sizeof(float) : 0;
+  bool tg_s = grouped && sb_bytes <= kScaleStageBytes;
+  mx::metal::MTLFCList fc = {
+      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+      {&fc_k, MTL::DataType::DataTypeInt, kFcK},
+      {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
+      {&tg_s, MTL::DataType::DataTypeBool, kFcTgScales},
+      {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
+  const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+      (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
+      std::to_string(fc_k) + (tg_s ? "_tg1" : "_tg0") +
+      (align_n ? "_an1" : "_an0");
+  auto kernel = kq_get_kernel(d, kname, hname, fc);
+
+  const int tiles_m = (M + kBM - 1) / kBM;
+  const int tiles_n = (N + kBN - 1) / kBN;
+  Pi8MMParams p{M, N, K, sg.G, sg.gs, tiles_m};
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x, 0);
+  ce.set_input_array(w8, 1);
+  ce.set_input_array(ws, 2);
+  ce.set_output_array(out, 3);
+  ce.set_bytes(p, 4);
+  ce.set_threadgroup_memory_length(tg_s ? ((sb_bytes + 15) / 16 * 16) : 16, 0);
+  const int gy = (tiles_m + (1 << kSwizzle) - 1) >> kSwizzle;
+  ce.dispatch_threadgroups(
+      MTL::Size(
+          static_cast<size_t>(tiles_n << kSwizzle), static_cast<size_t>(gy), 1),
+      MTL::Size(128, 1, 1));
+}
+
+void dispatch_pi8_seg_w8a8(
+    const mx::array& x8,
+    const mx::array& xs,
+    const mx::array& w8,
+    const mx::array& ws,
+    const mx::array& map,
+    const mx::array& counts,
+    mx::array& out,
+    int N,
+    int K,
+    int max_tiles,
+    int tile_rows,
+    const ScaleGeom& sg,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  const int bm = tile_rows;
+  constexpr int bn = 128;
+  const int nsg = bm == 32 ? 4 : 8;
+  const std::string tile = bm == 32 ? "32x128" : "64x128";
+  const std::string kname =
+      "kq_pi8_seg_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
+  int ws_dt = sg.dtype_id;
+  bool grouped = sg.grouped;
+  int fc_k = K;
+  int fc_gs = sg.gs;
+  bool align_n = N % bn == 0;
+  const size_t scale_bytes =
+      grouped ? static_cast<size_t>(bm + bn) * sg.G * sizeof(float) : 0;
+  bool tg_s = grouped && scale_bytes <= kScaleStageBytes;
+  mx::metal::MTLFCList fc = {
+      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+      {&fc_k, MTL::DataType::DataTypeInt, kFcK},
+      {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
+      {&tg_s, MTL::DataType::DataTypeBool, kFcTgScales},
+      {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
+  const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+      (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
+      std::to_string(fc_k) + (tg_s ? "_tg1" : "_tg0") +
+      (align_n ? "_an1" : "_an0");
+  auto kernel = kq_get_kernel(d, kname, hname, fc);
+
+  Pi8SegParams p{N, K, sg.G, sg.gs};
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x8, 0);
+  ce.set_input_array(w8, 1);
+  ce.set_input_array(xs, 2);
+  ce.set_input_array(ws, 3);
+  ce.set_input_array(map, 4);
+  ce.set_input_array(counts, 5);
+  ce.set_output_array(out, 6);
+  ce.set_bytes(p, 7);
+  ce.set_threadgroup_memory_length(
+      tg_s ? ((scale_bytes + 15) / 16 * 16) : 16, 0);
+  ce.dispatch_threadgroups(
+      MTL::Size(
+          static_cast<size_t>((N + bn - 1) / bn),
+          static_cast<size_t>(max_tiles),
+          1),
+      MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+}
+
+void dispatch_pi8_seg_w8a16(
+    const mx::array& x,
+    const mx::array& w8,
+    const mx::array& ws,
+    const mx::array& map,
+    const mx::array& counts,
+    mx::array& out,
+    int N,
+    int K,
+    int max_tiles,
+    int tile_rows,
+    const ScaleGeom& sg,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  const int bm = tile_rows;
+  constexpr int bn = 128;
+  const int nsg = bm == 32 ? 4 : 8;
+  const std::string tile = bm == 32 ? "32x128" : "64x128";
+  const std::string kname =
+      "kq_pi8_seg_w8a16_nax_" + tile + "_" + kq_type_string(x.dtype());
+  int ws_dt = sg.dtype_id;
+  bool grouped = sg.grouped;
+  int fc_k = K;
+  int fc_gs = sg.gs;
+  bool align_n = N % bn == 0;
+  const size_t sb_bytes =
+      grouped ? static_cast<size_t>(bn) * sg.G * sizeof(float) : 0;
+  bool tg_s = grouped && sb_bytes <= kScaleStageBytes;
+  mx::metal::MTLFCList fc = {
+      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+      {&fc_k, MTL::DataType::DataTypeInt, kFcK},
+      {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
+      {&tg_s, MTL::DataType::DataTypeBool, kFcTgScales},
+      {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
+  const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+      (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
+      std::to_string(fc_k) + (tg_s ? "_tg1" : "_tg0") +
+      (align_n ? "_an1" : "_an0");
+  auto kernel = kq_get_kernel(d, kname, hname, fc);
+
+  Pi8SegParams p{N, K, sg.G, sg.gs};
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x, 0);
+  ce.set_input_array(w8, 1);
+  ce.set_input_array(ws, 2);
+  ce.set_input_array(map, 3);
+  ce.set_input_array(counts, 4);
+  ce.set_output_array(out, 5);
+  ce.set_bytes(p, 6);
+  ce.set_threadgroup_memory_length(tg_s ? ((sb_bytes + 15) / 16 * 16) : 16, 0);
+  ce.dispatch_threadgroups(
+      MTL::Size(
+          static_cast<size_t>((N + bn - 1) / bn),
+          static_cast<size_t>(max_tiles),
+          1),
+      MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+}
+
+void dispatch_pi8_seg_alu(
+    const mx::array& x,
+    const mx::array& w8,
+    const mx::array& ws,
+    const mx::array& map,
+    const mx::array& counts,
+    mx::array& out,
+    int N,
+    int K,
+    int max_tiles,
+    const ScaleGeom& sg,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  const std::string kname = "kq_pi8_seg_alu_" + kq_type_string(x.dtype());
+  int ws_dt = sg.dtype_id;
+  bool grouped = sg.grouped;
+  mx::metal::MTLFCList fc = {
+      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped}};
+  const std::string hname =
+      kname + "_wd" + std::to_string(ws_dt) + (grouped ? "_g1" : "_g0");
+  auto kernel = kq_get_kernel(d, kname, hname, fc);
+  Pi8SegParams p{N, K, sg.G, sg.gs};
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x, 0);
+  ce.set_input_array(w8, 1);
+  ce.set_input_array(ws, 2);
+  ce.set_input_array(map, 3);
+  ce.set_input_array(counts, 4);
+  ce.set_output_array(out, 5);
+  ce.set_bytes(p, 6);
+  ce.dispatch_threadgroups(
+      MTL::Size(
+          static_cast<size_t>((N + 3) / 4), static_cast<size_t>(max_tiles), 1),
+      MTL::Size(32, 2, 1));
 }
 
 #endif // _METAL_
@@ -561,188 +1014,17 @@ void KQuantPlanarInt8Matmul::eval_gpu(
 
   const bool use_nax = kq_pi8_use_nax();
   const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
+  const bool can_w8a8 = sg.grouped || K <= kMaxGroupLen;
+  const bool want_w8a8 = use_nax && can_w8a8 &&
+      (mode_ == 1 || (mode_ == 0 && (M > 48 || (!half_x && M > 16))));
 
-  // Non-NAX or explicit qmv or M=1 or float32 small-M -> split-K mat-vec.
-  if (!use_nax || mode_ == 3 || (mode_ == 0 && M == 1) ||
-      (mode_ == 0 && M <= 16 && !half_x) || (mode_ == 2 && !half_x)) {
-    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
-    return;
-  }
-
-  // M = 2..16 native NAX W8A16 rows kernel (16x32x32 single-SG, 4 SGs split K).
-  if (half_x && M <= 16 && (mode_ == 0 || mode_ == 2)) {
-    const std::string kname = "kq_pi8_rows_nax_" + kq_type_string(x.dtype());
-    int ws_dt = sg.dtype_id;
-    bool grouped = sg.grouped;
-    bool rows16 = M > 8;
-    const int tiles_n = (N + 31) / 32;
-    const int target_sgs = std::max(40, gpu_core_count()) * 12;
-    int nsg = 4;
-    while (nsg < 16 && tiles_n * nsg < target_sgs &&
-           (grouped ? (sg.G >= nsg * 2) : (K / 32 >= nsg * 2))) {
-      nsg *= 2;
-    }
-    auto get_rows_kernel = [&](int n_sg) {
-      mx::metal::MTLFCList fc = {
-          {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-          {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
-          {&n_sg, MTL::DataType::DataTypeInt, kFcRowsNsg},
-          {&rows16, MTL::DataType::DataTypeBool, kFcRows16}};
-      const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
-          (grouped ? "_g1" : "_g0") + "_s" + std::to_string(n_sg) +
-          (rows16 ? "_r16" : "_r8");
-      return kq_get_kernel(d, kname, hname, fc);
-    };
-    auto kernel = get_rows_kernel(nsg);
-    const int max_nsg = std::max(
-        1, static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) / 32);
-    if (nsg > max_nsg) {
-      int clamped = 1;
-      while (clamped * 2 <= max_nsg) {
-        clamped *= 2;
-      }
-      nsg = clamped;
-      kernel = get_rows_kernel(nsg);
-    }
-
-    Pi8MMParams p{M, N, K, sg.G, sg.gs, 1};
-    ce.set_compute_pipeline_state(kernel);
-    ce.set_input_array(x, 0);
-    ce.set_input_array(w8, 1);
-    ce.set_input_array(ws, 2);
-    ce.set_output_array(out, 3);
-    ce.set_bytes(p, 4);
-    ce.set_threadgroup_memory_length(
-        static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
-    ce.dispatch_threadgroups(
-        MTL::Size(static_cast<size_t>(tiles_n), 1, 1),
-        MTL::Size(32, static_cast<size_t>(nsg), 1));
-    return;
-  }
-
-  // W8A16 GEMM (64x64 NSG=4): explicit mode="w8a16", or auto M=17..48,
-  // or per-channel K > kMaxGroupLen (avoids int32 wrap).
-  const bool want_w8a16 = half_x &&
-      (mode_ == 2 || (mode_ == 0 && M <= 48) ||
-       (!sg.grouped && K > kMaxGroupLen));
-  if (want_w8a16) {
-    constexpr int kBM = 64;
-    constexpr int kBN = 64;
-    const std::string kname =
-        "kq_pi8_gemm_w8a16_nax_" + kq_type_string(x.dtype());
-    int ws_dt = sg.dtype_id;
-    bool grouped = sg.grouped;
-    int fc_k = K;
-    int fc_gs = sg.gs;
-    bool align_n = N % kBN == 0;
-    const size_t sb_bytes =
-        grouped ? static_cast<size_t>(kBN) * sg.G * sizeof(float) : 0;
-    bool tg_s = grouped && sb_bytes <= kScaleStageBytes;
-    mx::metal::MTLFCList fc = {
-        {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-        {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
-        {&fc_k, MTL::DataType::DataTypeInt, kFcK},
-        {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
-        {&tg_s, MTL::DataType::DataTypeBool, kFcTgScales},
-        {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
-    const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
-        (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
-        std::to_string(fc_k) + (tg_s ? "_tg1" : "_tg0") +
-        (align_n ? "_an1" : "_an0");
-    auto kernel = kq_get_kernel(d, kname, hname, fc);
-
-    const int tiles_m = (M + kBM - 1) / kBM;
-    const int tiles_n = (N + kBN - 1) / kBN;
-    Pi8MMParams p{M, N, K, sg.G, sg.gs, tiles_m};
-    ce.set_compute_pipeline_state(kernel);
-    ce.set_input_array(x, 0);
-    ce.set_input_array(w8, 1);
-    ce.set_input_array(ws, 2);
-    ce.set_output_array(out, 3);
-    ce.set_bytes(p, 4);
-    ce.set_threadgroup_memory_length(
-        tg_s ? ((sb_bytes + 15) / 16 * 16) : 16, 0);
-    const int gy = (tiles_m + (1 << kSwizzle) - 1) >> kSwizzle;
-    ce.dispatch_threadgroups(
-        MTL::Size(
-            static_cast<size_t>(tiles_n << kSwizzle),
-            static_cast<size_t>(gy),
-            1),
-        MTL::Size(128, 1, 1));
-    return;
-  }
-
-  // NAX W8A8 GEMM: quantize x into encoder temporaries, then run W8A8 tile.
-  if (!sg.grouped && K > kMaxGroupLen) {
-    // Float32 x with huge ungrouped K: fall back safely to split-K.
-    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
+  if (!want_w8a8) {
+    dispatch_pi8_dense_non_w8a8(
+        x, w8, ws, out, M, N, K, sg, mode_, use_nax, d, ce);
     return;
   }
   auto [x8, xs] = encode_quantize_rows_tmp(x, M, K, sg.G, sg.gs, d, ce);
-
-  int bm = 64;
-  int bn = 128;
-  int nsg = 8;
-  std::string tile = "64x128";
-  const int64_t min_128_tiles = std::max(40, gpu_core_count());
-  if (!sg.grouped && M >= 128 && N >= 1024 &&
-      static_cast<int64_t>((M + 127) / 128) *
-              static_cast<int64_t>((N + 127) / 128) >=
-          min_128_tiles) {
-    bm = 128;
-    bn = 128;
-    nsg = 8;
-    tile = "128x128";
-  } else if (N <= 1024 && M <= 1024) {
-    bm = 64;
-    bn = 64;
-    nsg = 4;
-    tile = "64x64";
-  }
-
-  const std::string kname =
-      "kq_pi8_gemm_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
-  int ws_dt = sg.dtype_id;
-  bool grouped = sg.grouped;
-  int fc_k = K;
-  int fc_gs = sg.gs;
-  bool align_n = N % bn == 0;
-  const size_t scale_bytes =
-      grouped ? static_cast<size_t>(bm + bn) * sg.G * sizeof(float) : 0;
-  bool tg_s = grouped && scale_bytes <= kScaleStageBytes;
-
-  mx::metal::MTLFCList fc = {
-      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-      {&fc_k, MTL::DataType::DataTypeInt, kFcK},
-      {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
-  std::string hname = kname + "_wd" + std::to_string(ws_dt) + "_k" +
-      std::to_string(fc_k) + (align_n ? "_an1" : "_an0");
-  if (tile != "128x128") {
-    fc.push_back({&grouped, MTL::DataType::DataTypeBool, kFcGrouped});
-    fc.push_back({&fc_gs, MTL::DataType::DataTypeInt, kFcGs});
-    fc.push_back({&tg_s, MTL::DataType::DataTypeBool, kFcTgScales});
-    hname += (grouped ? "_g" + std::to_string(fc_gs) : "_g0") +
-        (tg_s ? "_tg1" : "_tg0");
-  }
-  auto kernel = kq_get_kernel(d, kname, hname, fc);
-
-  const int tiles_m = (M + bm - 1) / bm;
-  const int tiles_n = (N + bn - 1) / bn;
-  Pi8MMParams p{M, N, K, sg.G, sg.gs, tiles_m};
-  ce.set_compute_pipeline_state(kernel);
-  ce.set_input_array(x8, 0);
-  ce.set_input_array(w8, 1);
-  ce.set_input_array(xs, 2);
-  ce.set_input_array(ws, 3);
-  ce.set_output_array(out, 4);
-  ce.set_bytes(p, 5);
-  ce.set_threadgroup_memory_length(
-      tg_s ? ((scale_bytes + 15) / 16 * 16) : 16, 0);
-  const int gy = (tiles_m + (1 << kSwizzle) - 1) >> kSwizzle;
-  ce.dispatch_threadgroups(
-      MTL::Size(
-          static_cast<size_t>(tiles_n << kSwizzle), static_cast<size_t>(gy), 1),
-      MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+  dispatch_pi8_gemm_w8a8(x8, xs, w8, ws, out, M, N, K, sg, d, ce);
 }
 #else
 void KQuantPlanarInt8Matmul::eval_gpu(
@@ -966,7 +1248,12 @@ void KQuantPlanarInt8MoeGlu::eval_gpu(
   const int64_t nx16_fill = std::max<int64_t>(
       8192, static_cast<int64_t>(gpu_core_count()) * 8192 / 40);
   int nx = T == 1 ? 32 : ((K >= 1536 && (out_rows / 8) < nx16_fill) ? 16 : 8);
+  const int nx_env = kq_env_lever_from("KQ_PI8_GLU_NX", 0, 0);
+  if (nx_env == 4 || nx_env == 8 || nx_env == 16 || nx_env == 32) {
+    nx = nx_env;
+  }
   bool glu_grp = T >= 5 && T <= 16;
+  const int nt = std::max(1, kq_env_lever_from("KQ_PI8_GLU_NT", 1, 1));
   const std::string kname = "kq_pi8_moe_glu_" + kq_type_string(x.dtype());
   mx::metal::MTLFCList fc = {
       {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
@@ -984,7 +1271,7 @@ void KQuantPlanarInt8MoeGlu::eval_gpu(
       (glu_grp ? "_gr1" : "_gr0");
   auto kernel = kq_get_kernel(d, kname, hname, fc);
 
-  Pi8MoeGluParams p{T, N, K, k_slots, sgeom.G, sgeom.gs, sw_G, sw_gs};
+  Pi8MoeGluParams p{T, N, K, k_slots, sgeom.G, sgeom.gs, sw_G, sw_gs, nt};
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(x, 0);
@@ -1002,9 +1289,10 @@ void KQuantPlanarInt8MoeGlu::eval_gpu(
     ce.set_input_array(*ssu, 11);
   }
   const int rows_per_tg = 64 / nx;
+  const int total_tiles = (N + rows_per_tg - 1) / rows_per_tg;
   ce.dispatch_threadgroups(
       MTL::Size(
-          static_cast<size_t>((N + rows_per_tg - 1) / rows_per_tg),
+          static_cast<size_t>((total_tiles + nt - 1) / nt),
           static_cast<size_t>(total_slots),
           static_cast<size_t>(T)),
       MTL::Size(32, 2, 1));
@@ -1224,7 +1512,7 @@ void KQuantPlanarInt8GatherMix::eval_gpu(
     sp = kq_row_major_gpu(inputs[next++], s);
   }
 
-  const int nt = (N >= 1024) ? 2 : 1;
+  const int nt = std::max(1, kq_env_lever_from("KQ_PI8_DN_NT", 1, 1));
   Pi8MixParams p{
       T,
       N,
@@ -1239,9 +1527,9 @@ void KQuantPlanarInt8GatherMix::eval_gpu(
       nt};
   auto& ce = mx::metal::get_command_encoder(s);
 
-  // Grouped 8-way expert-deduped down for wide concurrent batches (T = 9..16
-  // on >40 cores, T = 5..16 on <=40 cores).
-  const int grp_min_t = gpu_core_count() > kq_tuned_cores ? 9 : 5;
+  // Grouped expert-deduped down for T = 5..16 shares each active expert weight
+  // load across tokens hitting the same expert (up to 16-way dedup).
+  const int grp_min_t = kq_env_lever_from("KQ_PI8_GRP_MIN_T", 5, 2);
   if (T >= grp_min_t && T <= 16) {
     const int part_slots = k_slots + (has_shexp ? 1 : 0);
     mx::array part({T, part_slots, N}, mx::float32, nullptr, {});
@@ -1249,6 +1537,10 @@ void KQuantPlanarInt8GatherMix::eval_gpu(
     ce.add_temporary(part);
 
     int nx = 8;
+    const int nx_env = kq_env_lever_from("KQ_PI8_DN_NX", 0, 0);
+    if (nx_env == 4 || nx_env == 8 || nx_env == 16 || nx_env == 32) {
+      nx = nx_env;
+    }
     const std::string gkname =
         "kq_pi8_gather_qmv_grp_" + kq_type_string(h.dtype());
     mx::metal::MTLFCList gfc = {
@@ -1301,11 +1593,12 @@ void KQuantPlanarInt8GatherMix::eval_gpu(
     if (has_shexp_pre) {
       ce.set_input_array(*sp, 4);
     }
+    const int n4 = (N + 3) / 4;
     const int max_t = std::min(
         256, static_cast<int>(skernel->maxTotalThreadsPerThreadgroup()));
     ce.dispatch_threads(
-        MTL::Size(static_cast<size_t>(N), 1, static_cast<size_t>(T)),
-        MTL::Size(static_cast<size_t>(std::min(N, max_t)), 1, 1));
+        MTL::Size(static_cast<size_t>(n4), 1, static_cast<size_t>(T)),
+        MTL::Size(static_cast<size_t>(std::min(n4, max_t)), 1, 1));
     return;
   }
 
@@ -1463,11 +1756,11 @@ void KQuantPlanarInt8GatherSeg::eval_cpu(
             const int64_t w_row = int64_t(e) * N + n;
             float acc = 0.0f;
             if (G == 1) {
-              int32_t isum = 0;
+              int64_t isum = 0;
               for (int k = 0; k < K; ++k) {
-                isum += static_cast<int32_t>(
+                isum += static_cast<int64_t>(
                             read_i8_elem(x, int64_t(row) * K + k)) *
-                    static_cast<int32_t>(read_i8_elem(w8, w_row * K + k));
+                    static_cast<int64_t>(read_i8_elem(w8, w_row * K + k));
               }
               acc = static_cast<float>(isum) * read_float_elem(xs, row) *
                   read_float_elem(ws, w_row);
@@ -1538,66 +1831,14 @@ void KQuantPlanarInt8GatherSeg::eval_gpu(
       const mx::array q8 =
           kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg x8", 4);
       const mx::array qs = kq_row_major_gpu(inputs[1], s);
-      x = mx::array({rows, K}, out.dtype(), nullptr, {});
-      x.set_data(mx::allocator::malloc(x.nbytes()));
-      ce.add_temporary(x);
-      int q_ws_dt = 0; // float32 x_scales
-      bool q_grouped = sg.grouped;
-      const std::string qkname =
-          "kq_pi8_dequant_" + kq_type_string(out.dtype());
-      mx::metal::MTLFCList qfc = {
-          {&q_ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-          {&q_grouped, MTL::DataType::DataTypeBool, kFcGrouped}};
-      const std::string qhname = qkname + "_wd0" + (q_grouped ? "_g1" : "_g0");
-      ce.set_compute_pipeline_state(kq_get_kernel(d, qkname, qhname, qfc));
-      ce.set_input_array(q8, 0);
-      ce.set_input_array(qs, 1);
-      ce.set_output_array(x, 2);
-      ce.set_bytes(K, 3);
-      ce.set_bytes(sg.G, 4);
-      ce.set_bytes(sg.gs, 5);
-      const int64_t r64 = rows;
-      ce.set_bytes(r64, 6);
-      ce.dispatch_threadgroups(
-          MTL::Size(
-              static_cast<size_t>((K + 255) / 256),
-              static_cast<size_t>(rows),
-              1),
-          MTL::Size(64, 1, 1));
+      x = encode_dequant_q8_tmp(q8, qs, rows, K, sg, out.dtype(), d, ce);
     } else {
       x = kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg x", 16);
     }
-    const std::string kname = "kq_pi8_seg_alu_" + kq_type_string(x.dtype());
-    int ws_dt = sg.dtype_id;
-    bool grouped = sg.grouped;
-    mx::metal::MTLFCList fc = {
-        {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-        {&grouped, MTL::DataType::DataTypeBool, kFcGrouped}};
-    const std::string hname =
-        kname + "_wd" + std::to_string(ws_dt) + (grouped ? "_g1" : "_g0");
-    auto kernel = kq_get_kernel(d, kname, hname, fc);
-    Pi8SegParams p{N, K, sg.G, sg.gs};
-    ce.set_compute_pipeline_state(kernel);
-    ce.set_input_array(x, 0);
-    ce.set_input_array(w8, 1);
-    ce.set_input_array(ws, 2);
-    ce.set_input_array(map, 3);
-    ce.set_input_array(counts, 4);
-    ce.set_output_array(out, 5);
-    ce.set_bytes(p, 6);
-    ce.dispatch_threadgroups(
-        MTL::Size(
-            static_cast<size_t>((N + 3) / 4),
-            static_cast<size_t>(max_tiles),
-            1),
-        MTL::Size(32, 2, 1));
+    dispatch_pi8_seg_alu(
+        x, w8, ws, map, counts, out, N, K, max_tiles, sg, d, ce);
     return;
   }
-
-  const int bm = tile_rows_;
-  constexpr int bn = 128;
-  const int nsg = bm == 32 ? 4 : 8;
-  const std::string tile = bm == 32 ? "32x128" : "64x128";
 
   if (want_w8a8) {
     mx::array x8 = inputs[0];
@@ -1612,42 +1853,568 @@ void KQuantPlanarInt8GatherSeg::eval_gpu(
       x8 = qpair.first;
       xs = qpair.second;
     }
+    dispatch_pi8_seg_w8a8(
+        x8,
+        xs,
+        w8,
+        ws,
+        map,
+        counts,
+        out,
+        N,
+        K,
+        max_tiles,
+        tile_rows_,
+        sg,
+        d,
+        ce);
+    return;
+  }
 
+  // NAX W8A16 segmented MoE.
+  const mx::array x =
+      kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg x", 16);
+  dispatch_pi8_seg_w8a16(
+      x, w8, ws, map, counts, out, N, K, max_tiles, tile_rows_, sg, d, ce);
+}
+#else
+void KQuantPlanarInt8GatherSeg::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.planar_int8_gather_seg] requires a Metal build.");
+}
+#endif
+
+// ===========================================================================
+// 6. KQuantPlanarInt8GluMatmul
+// ===========================================================================
+
+std::vector<mx::Shape> KQuantPlanarInt8GluMatmul::output_shapes(
+    const std::vector<mx::array>& inputs) {
+  const int w_idx = has_x8_ ? 2 : 1;
+  return {replace_last_dim(inputs[0].shape(), inputs[w_idx].shape(0))};
+}
+
+void KQuantPlanarInt8GluMatmul::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  const bool has_x8 = has_x8_;
+  const int act = activation_;
+  const auto& x = inputs[0];
+  const mx::array xs = has_x8 ? inputs[1] : inputs[0];
+  const auto& wg = inputs[has_x8 ? 2 : 1];
+  const auto& sg = inputs[has_x8 ? 3 : 2];
+  const auto& wu = inputs[has_x8 ? 4 : 3];
+  const auto& su = inputs[has_x8 ? 5 : 4];
+  const int N = wg.shape(0);
+  const int K = wg.shape(1);
+  const int64_t M = static_cast<int64_t>(x.size()) / K;
+  const int G = sg.ndim() == 2 ? sg.shape(1) : 1;
+  const int gs = K / G;
+
+  auto& enc = mx::cpu::get_command_encoder(stream());
+  for (const auto& inp : inputs) {
+    enc.set_input_array(inp);
+  }
+  enc.set_output_array(out);
+  enc.dispatch(
+      [x, xs, wg, sg, wu, su, out, M, N, K, G, gs, has_x8, act]() mutable {
+        std::vector<float> xv(K);
+        for (int64_t m = 0; m < M; ++m) {
+          if (!has_x8) {
+            for (int k = 0; k < K; ++k) {
+              xv[k] = read_float_elem(x, m * K + k);
+            }
+          }
+          for (int n = 0; n < N; ++n) {
+            float gv = 0.0f;
+            float uv = 0.0f;
+            if (!has_x8) {
+              if (G == 1) {
+                for (int k = 0; k < K; ++k) {
+                  const int64_t off = int64_t(n) * K + k;
+                  gv += xv[k] * static_cast<float>(read_i8_elem(wg, off));
+                  uv += xv[k] * static_cast<float>(read_i8_elem(wu, off));
+                }
+                gv *= read_float_elem(sg, n);
+                uv *= read_float_elem(su, n);
+              } else {
+                for (int g = 0; g < G; ++g) {
+                  float dg = 0.0f;
+                  float du = 0.0f;
+                  const int k0 = g * gs;
+                  for (int k = 0; k < gs; ++k) {
+                    const int64_t off = int64_t(n) * K + k0 + k;
+                    dg +=
+                        xv[k0 + k] * static_cast<float>(read_i8_elem(wg, off));
+                    du +=
+                        xv[k0 + k] * static_cast<float>(read_i8_elem(wu, off));
+                  }
+                  gv += dg * read_float_elem(sg, int64_t(n) * G + g);
+                  uv += du * read_float_elem(su, int64_t(n) * G + g);
+                }
+              }
+            } else if (G == 1) {
+              int64_t ig = 0;
+              int64_t iu = 0;
+              for (int k = 0; k < K; ++k) {
+                const int64_t xq =
+                    static_cast<int64_t>(read_i8_elem(x, m * K + k));
+                const int64_t off = int64_t(n) * K + k;
+                ig += xq * static_cast<int64_t>(read_i8_elem(wg, off));
+                iu += xq * static_cast<int64_t>(read_i8_elem(wu, off));
+              }
+              const float sx = read_float_elem(xs, m);
+              gv = static_cast<float>(ig) * sx * read_float_elem(sg, n);
+              uv = static_cast<float>(iu) * sx * read_float_elem(su, n);
+            } else {
+              for (int g = 0; g < G; ++g) {
+                int32_t ig = 0;
+                int32_t iu = 0;
+                const int k0 = g * gs;
+                for (int k = 0; k < gs; ++k) {
+                  const int32_t xq =
+                      static_cast<int32_t>(read_i8_elem(x, m * K + k0 + k));
+                  const int64_t off = int64_t(n) * K + k0 + k;
+                  ig += xq * static_cast<int32_t>(read_i8_elem(wg, off));
+                  iu += xq * static_cast<int32_t>(read_i8_elem(wu, off));
+                }
+                const float sx = read_float_elem(xs, m * G + g);
+                gv += static_cast<float>(ig) * sx *
+                    read_float_elem(sg, int64_t(n) * G + g);
+                uv += static_cast<float>(iu) * sx *
+                    read_float_elem(su, int64_t(n) * G + g);
+              }
+            }
+            write_float_elem(out, m * N + n, cpu_act_glu(gv, uv, act));
+          }
+        }
+      });
+}
+
+#ifdef _METAL_
+void KQuantPlanarInt8GluMatmul::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  const int w_idx = has_x8_ ? 2 : 1;
+  const mx::array wg =
+      kq_x_aligned_gpu(inputs[w_idx], s, "planar_int8_glu_matmul w_gate", 16);
+  const mx::array sg_arr = kq_row_major_gpu(inputs[w_idx + 1], s);
+  const mx::array wu =
+      kq_x_aligned_gpu(inputs[w_idx + 2], s, "planar_int8_glu_matmul w_up", 16);
+  const mx::array su_arr = kq_row_major_gpu(inputs[w_idx + 3], s);
+
+  const int N = wg.shape(0);
+  const int K = wg.shape(1);
+  const int M = static_cast<int>(inputs[0].size() / K);
+  const ScaleGeom sgeom = check_scale_geom(
+      wg, sg_arr, true, "[mlx_kquant.planar_int8_glu_matmul] ", "s_gate");
+  auto& ce = mx::metal::get_command_encoder(s);
+
+  const bool use_nax = kq_pi8_use_nax();
+  const bool half_out =
+      out.dtype() == mx::bfloat16 || out.dtype() == mx::float16;
+  const bool can_w8a8 = sgeom.grouped || K <= kMaxGroupLen;
+  const bool want_w8a8 = use_nax && can_w8a8 &&
+      ((has_x8_ && (mode_ == 0 || mode_ == 1)) || mode_ == 1 ||
+       (mode_ == 0 && (M > 48 || (!half_out && M > 16))));
+
+  // Fast path: per-channel (G == 1) fused NAX W8A8 gate + up + GLU.
+  if (want_w8a8 && !sgeom.grouped) {
+    mx::array q8 = inputs[0];
+    mx::array qs = has_x8_ ? inputs[1] : inputs[0];
+    if (has_x8_) {
+      q8 = kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x8", 16);
+      qs = kq_row_major_gpu(inputs[1], s);
+    } else {
+      const mx::array x =
+          kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x", 16);
+      auto qpair = encode_quantize_rows_tmp(x, M, K, 1, K, d, ce);
+      q8 = qpair.first;
+      qs = qpair.second;
+    }
+    const bool use_64 = N <= 512 || (N <= 1024 && M <= 1024);
+    const int bm = 64;
+    const int bn = use_64 ? 64 : 128;
+    const int nsg = use_64 ? 4 : 8;
+    const std::string tile = use_64 ? "64x64" : "64x128";
     const std::string kname =
-        "kq_pi8_seg_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
-    int ws_dt = sg.dtype_id;
-    bool grouped = sg.grouped;
+        "kq_pi8_gemm_glu_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
+    int ws_dt = sgeom.dtype_id;
     int fc_k = K;
-    int fc_gs = sg.gs;
     bool align_n = N % bn == 0;
-    const size_t scale_bytes =
-        grouped ? static_cast<size_t>(bm + bn) * sg.G * sizeof(float) : 0;
-    bool tg_s = grouped && scale_bytes <= kScaleStageBytes;
+    int act = activation_;
     mx::metal::MTLFCList fc = {
         {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-        {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
         {&fc_k, MTL::DataType::DataTypeInt, kFcK},
-        {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
-        {&tg_s, MTL::DataType::DataTypeBool, kFcTgScales},
-        {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
-    const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
-        (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
-        std::to_string(fc_k) + (tg_s ? "_tg1" : "_tg0") +
-        (align_n ? "_an1" : "_an0");
+        {&align_n, MTL::DataType::DataTypeBool, kFcAlignN},
+        {&act, MTL::DataType::DataTypeInt, kFcAct}};
+    const std::string hname = kname + "_wd" + std::to_string(ws_dt) + "_k" +
+        std::to_string(fc_k) + (align_n ? "_an1" : "_an0") + "_a" +
+        std::to_string(act);
     auto kernel = kq_get_kernel(d, kname, hname, fc);
 
-    Pi8SegParams p{N, K, sg.G, sg.gs};
+    const int tiles_m = (M + bm - 1) / bm;
+    const int tiles_n = (N + bn - 1) / bn;
+    Pi8MMParams p{M, N, K, 1, K, tiles_m};
     ce.set_compute_pipeline_state(kernel);
-    ce.set_input_array(x8, 0);
-    ce.set_input_array(w8, 1);
-    ce.set_input_array(xs, 2);
-    ce.set_input_array(ws, 3);
-    ce.set_input_array(map, 4);
-    ce.set_input_array(counts, 5);
+    ce.set_input_array(q8, 0);
+    ce.set_input_array(wg, 1);
+    ce.set_input_array(wu, 2);
+    ce.set_input_array(qs, 3);
+    ce.set_input_array(sg_arr, 4);
+    ce.set_input_array(su_arr, 5);
     ce.set_output_array(out, 6);
     ce.set_bytes(p, 7);
-    ce.set_threadgroup_memory_length(
-        tg_s ? ((scale_bytes + 15) / 16 * 16) : 16, 0);
+    const int gy = (tiles_m + (1 << kSwizzle) - 1) >> kSwizzle;
+    ce.dispatch_threadgroups(
+        MTL::Size(
+            static_cast<size_t>(tiles_n << kSwizzle),
+            static_cast<size_t>(gy),
+            1),
+        MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+    return;
+  }
+
+  // Fallback: compute gate and up into temporaries, then fuse GLU elementwise.
+  mx::array g_tmp(out.shape(), out.dtype(), nullptr, {});
+  mx::array u_tmp(out.shape(), out.dtype(), nullptr, {});
+  g_tmp.set_data(mx::allocator::malloc(g_tmp.nbytes()));
+  u_tmp.set_data(mx::allocator::malloc(u_tmp.nbytes()));
+  ce.add_temporary(g_tmp);
+  ce.add_temporary(u_tmp);
+
+  if (want_w8a8) {
+    mx::array q8 = inputs[0];
+    mx::array qs = has_x8_ ? inputs[1] : inputs[0];
+    if (has_x8_) {
+      q8 = kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x8", 16);
+      qs = kq_row_major_gpu(inputs[1], s);
+    } else {
+      const mx::array x =
+          kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x", 16);
+      auto qpair = encode_quantize_rows_tmp(x, M, K, sgeom.G, sgeom.gs, d, ce);
+      q8 = qpair.first;
+      qs = qpair.second;
+    }
+    dispatch_pi8_gemm_w8a8(q8, qs, wg, sg_arr, g_tmp, M, N, K, sgeom, d, ce);
+    dispatch_pi8_gemm_w8a8(q8, qs, wu, su_arr, u_tmp, M, N, K, sgeom, d, ce);
+  } else {
+    mx::array xf = inputs[0];
+    if (has_x8_) {
+      const mx::array q8 =
+          kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x8", 4);
+      const mx::array qs = kq_row_major_gpu(inputs[1], s);
+      xf = encode_dequant_q8_tmp(q8, qs, M, K, sgeom, out.dtype(), d, ce);
+    } else {
+      xf = kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x", 16);
+    }
+    dispatch_pi8_dense_non_w8a8(
+        xf, wg, sg_arr, g_tmp, M, N, K, sgeom, mode_, use_nax, d, ce);
+    dispatch_pi8_dense_non_w8a8(
+        xf, wu, su_arr, u_tmp, M, N, K, sgeom, mode_, use_nax, d, ce);
+  }
+  encode_act_glu_elem(g_tmp, u_tmp, out, activation_, d, ce);
+}
+#else
+void KQuantPlanarInt8GluMatmul::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.planar_int8_glu_matmul] requires a Metal build.");
+}
+#endif
+
+// ===========================================================================
+// 7. KQuantPlanarInt8GatherSegGlu
+// ===========================================================================
+
+std::vector<mx::Shape> KQuantPlanarInt8GatherSegGlu::output_shapes(
+    const std::vector<mx::array>& inputs) {
+  const int rows = has_x_rows_ ? inputs.back().shape(0) : inputs[0].shape(0);
+  const int w_idx = has_x8_ ? 2 : 1;
+  return {{rows, inputs[w_idx].shape(1)}};
+}
+
+void KQuantPlanarInt8GatherSegGlu::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  const bool has_x8 = has_x8_;
+  const bool has_x_rows = has_x_rows_;
+  const int act = activation_;
+  const auto& x = inputs[0];
+  const mx::array xs = has_x8 ? inputs[1] : inputs[0];
+  const int w_idx = has_x8 ? 2 : 1;
+  const auto& wg = inputs[w_idx];
+  const auto& sg = inputs[w_idx + 1];
+  const auto& wu = inputs[w_idx + 2];
+  const auto& su = inputs[w_idx + 3];
+  const auto& map = inputs[w_idx + 4];
+  const auto& counts = inputs[w_idx + 5];
+  const mx::array x_rows = has_x_rows ? inputs[w_idx + 6] : counts;
+
+  const int E = wg.shape(0);
+  const int N = wg.shape(1);
+  const int K = wg.shape(2);
+  const int G = sg.ndim() == 3 ? sg.shape(2) : 1;
+  const int gs = K / G;
+  const int in_rows = x.shape(0);
+  const int out_rows = out.shape(0);
+  if (has_x_rows && in_rows <= 0) {
+    throw std::invalid_argument(
+        "[mlx_kquant.planar_int8_gather_seg_glu] x_rows is non-empty but "
+        "source rows are empty.");
+  }
+  const int max_tiles = map.shape(0);
+
+  auto& enc = mx::cpu::get_command_encoder(stream());
+  for (const auto& inp : inputs) {
+    enc.set_input_array(inp);
+  }
+  enc.set_output_array(out);
+  enc.dispatch([x,
+                xs,
+                wg,
+                sg,
+                wu,
+                su,
+                map,
+                counts,
+                x_rows,
+                out,
+                in_rows,
+                out_rows,
+                E,
+                max_tiles,
+                N,
+                K,
+                G,
+                gs,
+                has_x8,
+                has_x_rows,
+                act]() mutable {
+    const uint32_t n_tiles =
+        std::min(read_u32_elem(counts, 0), static_cast<uint32_t>(max_tiles));
+    std::vector<float> xv(K);
+    for (uint32_t ti = 0; ti < n_tiles; ++ti) {
+      const uint32_t e = read_u32_elem(map, int64_t(ti) * 3);
+      const int row0 =
+          static_cast<int>(read_u32_elem(map, int64_t(ti) * 3 + 1));
+      const int raw_rows =
+          static_cast<int>(read_u32_elem(map, int64_t(ti) * 3 + 2));
+      if (e >= static_cast<uint32_t>(E) || row0 < 0 || row0 >= out_rows ||
+          raw_rows <= 0) {
+        continue;
+      }
+      const int num_rows = std::min(raw_rows, out_rows - row0);
+      for (int r = 0; r < num_rows; ++r) {
+        const int row = row0 + r;
+        const int src = has_x_rows ? static_cast<int>(std::min(
+                                         read_u32_elem(x_rows, row),
+                                         static_cast<uint32_t>(in_rows - 1)))
+                                   : row;
+        if (!has_x8) {
+          for (int k = 0; k < K; ++k) {
+            xv[k] = read_float_elem(x, int64_t(src) * K + k);
+          }
+          for (int n = 0; n < N; ++n) {
+            const int64_t w_row = int64_t(e) * N + n;
+            float gv = 0.0f;
+            float uv = 0.0f;
+            if (G == 1) {
+              for (int k = 0; k < K; ++k) {
+                const int64_t off = w_row * K + k;
+                gv += xv[k] * static_cast<float>(read_i8_elem(wg, off));
+                uv += xv[k] * static_cast<float>(read_i8_elem(wu, off));
+              }
+              gv *= read_float_elem(sg, w_row);
+              uv *= read_float_elem(su, w_row);
+            } else {
+              for (int g = 0; g < G; ++g) {
+                float dg = 0.0f;
+                float du = 0.0f;
+                const int k0 = g * gs;
+                for (int k = 0; k < gs; ++k) {
+                  const int64_t off = w_row * K + k0 + k;
+                  dg += xv[k0 + k] * static_cast<float>(read_i8_elem(wg, off));
+                  du += xv[k0 + k] * static_cast<float>(read_i8_elem(wu, off));
+                }
+                gv += dg * read_float_elem(sg, w_row * G + g);
+                uv += du * read_float_elem(su, w_row * G + g);
+              }
+            }
+            write_float_elem(
+                out, int64_t(row) * N + n, cpu_act_glu(gv, uv, act));
+          }
+        } else {
+          for (int n = 0; n < N; ++n) {
+            const int64_t w_row = int64_t(e) * N + n;
+            float gv = 0.0f;
+            float uv = 0.0f;
+            if (G == 1) {
+              int64_t ig = 0;
+              int64_t iu = 0;
+              for (int k = 0; k < K; ++k) {
+                const int64_t xq =
+                    static_cast<int64_t>(read_i8_elem(x, int64_t(src) * K + k));
+                const int64_t off = w_row * K + k;
+                ig += xq * static_cast<int64_t>(read_i8_elem(wg, off));
+                iu += xq * static_cast<int64_t>(read_i8_elem(wu, off));
+              }
+              const float sx = read_float_elem(xs, src);
+              gv = static_cast<float>(ig) * sx * read_float_elem(sg, w_row);
+              uv = static_cast<float>(iu) * sx * read_float_elem(su, w_row);
+            } else {
+              for (int g = 0; g < G; ++g) {
+                int32_t ig = 0;
+                int32_t iu = 0;
+                const int k0 = g * gs;
+                for (int k = 0; k < gs; ++k) {
+                  const int32_t xq = static_cast<int32_t>(
+                      read_i8_elem(x, int64_t(src) * K + k0 + k));
+                  const int64_t off = w_row * K + k0 + k;
+                  ig += xq * static_cast<int32_t>(read_i8_elem(wg, off));
+                  iu += xq * static_cast<int32_t>(read_i8_elem(wu, off));
+                }
+                const float sx = read_float_elem(xs, int64_t(src) * G + g);
+                gv += static_cast<float>(ig) * sx *
+                    read_float_elem(sg, w_row * G + g);
+                uv += static_cast<float>(iu) * sx *
+                    read_float_elem(su, w_row * G + g);
+              }
+            }
+            write_float_elem(
+                out, int64_t(row) * N + n, cpu_act_glu(gv, uv, act));
+          }
+        }
+      }
+    }
+  });
+}
+
+#ifdef _METAL_
+void KQuantPlanarInt8GatherSegGlu::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  const int w_idx = has_x8_ ? 2 : 1;
+  const mx::array wg = kq_x_aligned_gpu(
+      inputs[w_idx], s, "planar_int8_gather_seg_glu w_gate", 16);
+  const mx::array sg_arr = kq_row_major_gpu(inputs[w_idx + 1], s);
+  const mx::array wu = kq_x_aligned_gpu(
+      inputs[w_idx + 2], s, "planar_int8_gather_seg_glu w_up", 16);
+  const mx::array su_arr = kq_row_major_gpu(inputs[w_idx + 3], s);
+  const mx::array map = kq_row_major_gpu(inputs[w_idx + 4], s);
+  const mx::array counts = kq_row_major_gpu(inputs[w_idx + 5], s);
+  std::optional<mx::array> x_rows_arr;
+  if (has_x_rows_) {
+    x_rows_arr.emplace(kq_row_major_gpu(inputs[w_idx + 6], s));
+  }
+
+  const int in_rows = inputs[0].shape(0);
+  const int rows = out.shape(0);
+  if (has_x_rows_ && in_rows <= 0) {
+    throw std::invalid_argument(
+        "[mlx_kquant.planar_int8_gather_seg_glu] x_rows is non-empty but "
+        "source rows are empty.");
+  }
+  const int N = wg.shape(1);
+  const int K = wg.shape(2);
+  const int max_tiles = map.shape(0);
+  const ScaleGeom sgeom = check_scale_geom(
+      wg, sg_arr, true, "[mlx_kquant.planar_int8_gather_seg_glu] ", "s_gate");
+  auto& ce = mx::metal::get_command_encoder(s);
+
+  const bool use_nax = kq_pi8_use_nax();
+  const bool half_out =
+      out.dtype() == mx::bfloat16 || out.dtype() == mx::float16;
+  const bool can_w8a8 = sgeom.grouped || K <= kMaxGroupLen;
+  const bool want_w8a8 = can_w8a8 &&
+      (has_x8_ || mode_ == 1 ||
+       (mode_ == 0 &&
+        (!half_out || (rows >= 4096 && (rows >= 8192 || K >= 1024)))));
+
+  auto prepare_q8 = [&]() -> std::pair<mx::array, mx::array> {
+    if (has_x8_) {
+      const mx::array q8_src =
+          kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg_glu x8", 16);
+      const mx::array qs_src = kq_row_major_gpu(inputs[1], s);
+      if (has_x_rows_) {
+        return encode_gather_qrows_tmp(
+            q8_src, qs_src, *x_rows_arr, in_rows, rows, K, sgeom.G, d, ce);
+      }
+      return {q8_src, qs_src};
+    }
+    const mx::array x_src =
+        kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg_glu x", 16);
+    auto [q8_src, qs_src] =
+        encode_quantize_rows_tmp(x_src, in_rows, K, sgeom.G, sgeom.gs, d, ce);
+    if (has_x_rows_) {
+      return encode_gather_qrows_tmp(
+          q8_src, qs_src, *x_rows_arr, in_rows, rows, K, sgeom.G, d, ce);
+    }
+    return {q8_src, qs_src};
+  };
+
+  // Fast path: per-channel (G == 1) fused NAX W8A8 segmented gate+up+GLU.
+  if (use_nax && want_w8a8 && !sgeom.grouped) {
+    auto [q8, qs] = prepare_q8();
+    const int bm = tile_rows_;
+    constexpr int bn = 64;
+    constexpr int nsg = 4;
+    const std::string tile = bm == 32 ? "32x64" : "64x64";
+    const std::string kname =
+        "kq_pi8_seg_glu_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
+    int ws_dt = sgeom.dtype_id;
+    int fc_k = K;
+    bool align_n = N % bn == 0;
+    int act = activation_;
+    mx::metal::MTLFCList fc = {
+        {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+        {&fc_k, MTL::DataType::DataTypeInt, kFcK},
+        {&align_n, MTL::DataType::DataTypeBool, kFcAlignN},
+        {&act, MTL::DataType::DataTypeInt, kFcAct}};
+    const std::string hname = kname + "_wd" + std::to_string(ws_dt) + "_k" +
+        std::to_string(fc_k) + (align_n ? "_an1" : "_an0") + "_a" +
+        std::to_string(act);
+    auto kernel = kq_get_kernel(d, kname, hname, fc);
+
+    Pi8SegParams p{N, K, 1, K};
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(q8, 0);
+    ce.set_input_array(wg, 1);
+    ce.set_input_array(wu, 2);
+    ce.set_input_array(qs, 3);
+    ce.set_input_array(sg_arr, 4);
+    ce.set_input_array(su_arr, 5);
+    ce.set_input_array(map, 6);
+    ce.set_input_array(counts, 7);
+    ce.set_output_array(out, 8);
+    ce.set_bytes(p, 9);
     ce.dispatch_threadgroups(
         MTL::Size(
             static_cast<size_t>((N + bn - 1) / bn),
@@ -1657,55 +2424,98 @@ void KQuantPlanarInt8GatherSeg::eval_gpu(
     return;
   }
 
-  // NAX W8A16 segmented MoE.
-  const mx::array x =
-      kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg x", 16);
-  const std::string kname =
-      "kq_pi8_seg_w8a16_nax_" + tile + "_" + kq_type_string(x.dtype());
-  int ws_dt = sg.dtype_id;
-  bool grouped = sg.grouped;
-  int fc_k = K;
-  int fc_gs = sg.gs;
-  bool align_n = N % bn == 0;
-  const size_t sb_bytes =
-      grouped ? static_cast<size_t>(bn) * sg.G * sizeof(float) : 0;
-  bool tg_s = grouped && sb_bytes <= kScaleStageBytes;
-  mx::metal::MTLFCList fc = {
-      {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
-      {&fc_k, MTL::DataType::DataTypeInt, kFcK},
-      {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
-      {&tg_s, MTL::DataType::DataTypeBool, kFcTgScales},
-      {&align_n, MTL::DataType::DataTypeBool, kFcAlignN}};
-  const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
-      (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
-      std::to_string(fc_k) + (tg_s ? "_tg1" : "_tg0") +
-      (align_n ? "_an1" : "_an0");
-  auto kernel = kq_get_kernel(d, kname, hname, fc);
+  // Fallback: compute gate and up into temporaries, then fuse GLU elementwise.
+  mx::array g_tmp({rows, N}, out.dtype(), nullptr, {});
+  mx::array u_tmp({rows, N}, out.dtype(), nullptr, {});
+  g_tmp.set_data(mx::allocator::malloc(g_tmp.nbytes()));
+  u_tmp.set_data(mx::allocator::malloc(u_tmp.nbytes()));
+  ce.add_temporary(g_tmp);
+  ce.add_temporary(u_tmp);
 
-  Pi8SegParams p{N, K, sg.G, sg.gs};
-  ce.set_compute_pipeline_state(kernel);
-  ce.set_input_array(x, 0);
-  ce.set_input_array(w8, 1);
-  ce.set_input_array(ws, 2);
-  ce.set_input_array(map, 3);
-  ce.set_input_array(counts, 4);
-  ce.set_output_array(out, 5);
-  ce.set_bytes(p, 6);
-  ce.set_threadgroup_memory_length(tg_s ? ((sb_bytes + 15) / 16 * 16) : 16, 0);
-  ce.dispatch_threadgroups(
-      MTL::Size(
-          static_cast<size_t>((N + bn - 1) / bn),
-          static_cast<size_t>(max_tiles),
-          1),
-      MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+  if (use_nax && want_w8a8) {
+    auto [q8, qs] = prepare_q8();
+    dispatch_pi8_seg_w8a8(
+        q8,
+        qs,
+        wg,
+        sg_arr,
+        map,
+        counts,
+        g_tmp,
+        N,
+        K,
+        max_tiles,
+        tile_rows_,
+        sgeom,
+        d,
+        ce);
+    dispatch_pi8_seg_w8a8(
+        q8,
+        qs,
+        wu,
+        su_arr,
+        map,
+        counts,
+        u_tmp,
+        N,
+        K,
+        max_tiles,
+        tile_rows_,
+        sgeom,
+        d,
+        ce);
+  } else {
+    mx::array xf = inputs[0];
+    if (has_x8_ || has_x_rows_) {
+      auto [q8, qs] = prepare_q8();
+      xf = encode_dequant_q8_tmp(q8, qs, rows, K, sgeom, out.dtype(), d, ce);
+    } else {
+      xf = kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg_glu x", 16);
+    }
+    if (!use_nax || !half_out || has_x8_ || has_x_rows_) {
+      dispatch_pi8_seg_alu(
+          xf, wg, sg_arr, map, counts, g_tmp, N, K, max_tiles, sgeom, d, ce);
+      dispatch_pi8_seg_alu(
+          xf, wu, su_arr, map, counts, u_tmp, N, K, max_tiles, sgeom, d, ce);
+    } else {
+      dispatch_pi8_seg_w8a16(
+          xf,
+          wg,
+          sg_arr,
+          map,
+          counts,
+          g_tmp,
+          N,
+          K,
+          max_tiles,
+          tile_rows_,
+          sgeom,
+          d,
+          ce);
+      dispatch_pi8_seg_w8a16(
+          xf,
+          wu,
+          su_arr,
+          map,
+          counts,
+          u_tmp,
+          N,
+          K,
+          max_tiles,
+          tile_rows_,
+          sgeom,
+          d,
+          ce);
+    }
+  }
+  encode_act_glu_elem(g_tmp, u_tmp, out, activation_, d, ce);
 }
 #else
-void KQuantPlanarInt8GatherSeg::eval_gpu(
+void KQuantPlanarInt8GatherSegGlu::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
   throw std::runtime_error(
-      "[mlx_kquant.planar_int8_gather_seg] requires a Metal build.");
+      "[mlx_kquant.planar_int8_gather_seg_glu] requires a Metal build.");
 }
 #endif
 
@@ -2119,6 +2929,278 @@ mx::array planar_int8_gather_seg(
       {std::move(x),
        std::move(w8),
        std::move(w_scales),
+       std::move(map),
+       std::move(counts)});
+}
+
+mx::array planar_int8_glu_matmul(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    const std::string& activation,
+    const std::optional<mx::array>& x8,
+    const std::optional<mx::array>& x_scales,
+    const std::string& mode,
+    mx::StreamOrDevice s_) {
+  const std::string op = "[mlx_kquant.planar_int8_glu_matmul] ";
+  auto s = mx::to_stream(s_);
+  if (x.ndim() < 1) {
+    throw std::invalid_argument(op + "x must have at least 1 dim.");
+  }
+  check_act_dtype(x.dtype(), op, "x");
+  if (w_gate.ndim() != 2 || w_gate.dtype() != mx::int8 || w_up.ndim() != 2 ||
+      w_up.dtype() != mx::int8) {
+    throw std::invalid_argument(op + "w_gate and w_up must be int8 [N, K].");
+  }
+  if (w_gate.shape() != w_up.shape()) {
+    throw std::invalid_argument(op + "w_gate and w_up shapes must match.");
+  }
+  const int N = w_gate.shape(0);
+  const int K = w_gate.shape(1);
+  if (K < kKStep || K % kKStep != 0 || x.shape(-1) != K) {
+    throw std::invalid_argument(
+        op + "K must be a positive multiple of 32 matching x's last dim.");
+  }
+  const ScaleGeom sg_g = check_scale_geom(w_gate, s_gate, true, op, "s_gate");
+  const ScaleGeom sg_u = check_scale_geom(w_up, s_up, true, op, "s_up");
+  if (sg_g.G != sg_u.G || sg_g.dtype_id != sg_u.dtype_id) {
+    throw std::invalid_argument(
+        op + "s_gate and s_up must have the same group count and dtype.");
+  }
+  const int act = parse_activation(activation, op);
+  const int mode_id = parse_matmul_mode(mode, op);
+  if (x8.has_value() != x_scales.has_value()) {
+    throw std::invalid_argument(
+        op + "x8 and x_scales must both be provided or both be None.");
+  }
+  const bool has_x8_in = x8.has_value();
+  if (has_x8_in) {
+    if (x8->dtype() != mx::int8 || x8->shape() != x.shape()) {
+      throw std::invalid_argument(
+          op + "x8 must be int8 with the same shape as x.");
+    }
+    if (x_scales->dtype() != mx::float32 ||
+        x_scales->shape() != replace_last_dim(x.shape(), sg_g.G)) {
+      throw std::invalid_argument(
+          op + "x_scales must be float32 matching x's leading shape and G.");
+    }
+  }
+
+  const mx::Dtype out_dtype = x.dtype();
+  const int64_t M = static_cast<int64_t>(x.size()) / K;
+  if (s.device == mx::Device::gpu && !kq_pi8_use_nax() && mode_id != 3 &&
+      M > 4) {
+    mx::array xf =
+        has_x8_in ? planar_int8_dequantize(*x8, *x_scales, out_dtype, s) : x;
+    auto wg_d = planar_int8_dequantize(w_gate, s_gate, out_dtype, s);
+    auto wu_d = planar_int8_dequantize(w_up, s_up, out_dtype, s);
+    auto g = mx::matmul(xf, mx::swapaxes(wg_d, -1, -2, s), s);
+    auto u = mx::matmul(xf, mx::swapaxes(wu_d, -1, -2, s), s);
+    auto gf = mx::astype(g, mx::float32, s);
+    auto uf = mx::astype(u, mx::float32, s);
+    mx::array y = act == 1
+        ? mx::multiply(
+              mx::multiply(
+                  mx::multiply(mx::array(0.5f), gf, s),
+                  mx::add(
+                      mx::array(1.0f),
+                      mx::tanh(
+                          mx::multiply(
+                              mx::array(0.7978845608028654f),
+                              mx::add(
+                                  gf,
+                                  mx::multiply(
+                                      mx::array(0.044715f),
+                                      mx::multiply(
+                                          mx::multiply(gf, gf, s), gf, s),
+                                      s),
+                                  s),
+                              s),
+                          s),
+                      s),
+                  s),
+              uf,
+              s)
+        : mx::multiply(mx::multiply(gf, mx::sigmoid(gf, s), s), uf, s);
+    return mx::astype(y, out_dtype, s);
+  }
+
+  auto shape = replace_last_dim(x.shape(), N);
+  if (has_x8_in) {
+    return mx::array(
+        std::move(shape),
+        out_dtype,
+        std::make_shared<KQuantPlanarInt8GluMatmul>(
+            s, act, mode_id, true, out_dtype),
+        {*x8,
+         *x_scales,
+         std::move(w_gate),
+         std::move(s_gate),
+         std::move(w_up),
+         std::move(s_up)});
+  }
+  return mx::array(
+      std::move(shape),
+      out_dtype,
+      std::make_shared<KQuantPlanarInt8GluMatmul>(
+          s, act, mode_id, false, out_dtype),
+      {std::move(x),
+       std::move(w_gate),
+       std::move(s_gate),
+       std::move(w_up),
+       std::move(s_up)});
+}
+
+mx::array planar_int8_gather_seg_glu(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    mx::array map,
+    mx::array counts,
+    int tile_rows,
+    const std::string& activation,
+    const std::optional<mx::array>& x_rows,
+    const std::optional<mx::array>& x8,
+    const std::optional<mx::array>& x_scales,
+    const std::string& mode,
+    mx::StreamOrDevice s_) {
+  const std::string op = "[mlx_kquant.planar_int8_gather_seg_glu] ";
+  auto s = mx::to_stream(s_);
+  if (x.ndim() != 2) {
+    throw std::invalid_argument(op + "x must be 2-D [rows, K].");
+  }
+  check_act_dtype(x.dtype(), op, "x");
+  if (w_gate.ndim() != 3 || w_gate.dtype() != mx::int8 || w_up.ndim() != 3 ||
+      w_up.dtype() != mx::int8) {
+    throw std::invalid_argument(op + "w_gate and w_up must be int8 [E, N, K].");
+  }
+  if (w_gate.shape() != w_up.shape()) {
+    throw std::invalid_argument(op + "w_gate and w_up shapes must match.");
+  }
+  const int N = w_gate.shape(1);
+  const int K = w_gate.shape(2);
+  if (K < kKStep || K % kKStep != 0 || x.shape(1) != K) {
+    throw std::invalid_argument(
+        op + "K must be a positive multiple of 32 matching x.shape(1).");
+  }
+  const ScaleGeom sg_g = check_scale_geom(w_gate, s_gate, true, op, "s_gate");
+  const ScaleGeom sg_u = check_scale_geom(w_up, s_up, true, op, "s_up");
+  if (sg_g.G != sg_u.G || sg_g.dtype_id != sg_u.dtype_id) {
+    throw std::invalid_argument(
+        op + "s_gate and s_up must have the same group count and dtype.");
+  }
+  if (map.ndim() != 2 || map.shape(1) != 3 || map.dtype() != mx::uint32 ||
+      map.shape(0) < 1) {
+    throw std::invalid_argument(op + "map must be uint32 [n_tiles >= 1, 3].");
+  }
+  if (counts.ndim() != 1 || counts.shape(0) < 1 ||
+      counts.dtype() != mx::uint32) {
+    throw std::invalid_argument(op + "counts must be uint32 [>= 1].");
+  }
+  if (tile_rows != 32 && tile_rows != 64) {
+    throw std::invalid_argument(op + "tile_rows must be 32 or 64.");
+  }
+  const int act = parse_activation(activation, op);
+  const int mode_id = parse_seg_mode(mode, op);
+  if (x8.has_value() != x_scales.has_value()) {
+    throw std::invalid_argument(
+        op + "x8 and x_scales must both be provided or both be None.");
+  }
+  const bool has_x8_in = x8.has_value();
+  if (has_x8_in) {
+    if (x8->ndim() != 2 || x8->dtype() != mx::int8 || x8->shape(1) != K) {
+      throw std::invalid_argument(op + "x8 must be int8 [rows, K].");
+    }
+    if (x_scales->ndim() != 2 || x_scales->dtype() != mx::float32 ||
+        x_scales->shape(0) != x8->shape(0) || x_scales->shape(1) != sg_g.G) {
+      throw std::invalid_argument(
+          op + "x_scales must be float32 [x8.shape(0), G].");
+    }
+  }
+  const bool has_x_rows_in = x_rows.has_value();
+  if (has_x_rows_in) {
+    if (x_rows->ndim() != 1 ||
+        (x_rows->dtype() != mx::uint32 && x_rows->dtype() != mx::int32)) {
+      throw std::invalid_argument(op + "x_rows must be 1-D uint32 or int32.");
+    }
+    const int src_rows = has_x8_in ? x8->shape(0) : x.shape(0);
+    if (x_rows->shape(0) > 0 && src_rows == 0) {
+      throw std::invalid_argument(
+          op + "x_rows is non-empty but source rows are empty.");
+    }
+  }
+
+  const mx::Dtype out_dtype = x.dtype();
+  const int rows = has_x_rows_in ? x_rows->shape(0)
+                                 : (has_x8_in ? x8->shape(0) : x.shape(0));
+  const bool use_nax = s.device == mx::Device::gpu && kq_pi8_use_nax();
+  const bool half_out = out_dtype == mx::bfloat16 || out_dtype == mx::float16;
+
+  if (has_x8_in) {
+    std::vector<mx::array> inps = {
+        *x8,
+        *x_scales,
+        std::move(w_gate),
+        std::move(s_gate),
+        std::move(w_up),
+        std::move(s_up),
+        std::move(map),
+        std::move(counts)};
+    if (has_x_rows_in) {
+      mx::array xr = x_rows->dtype() == mx::uint32
+          ? *x_rows
+          : mx::astype(*x_rows, mx::uint32, s);
+      inps.push_back(std::move(xr));
+    }
+    return mx::array(
+        {rows, N},
+        out_dtype,
+        std::make_shared<KQuantPlanarInt8GatherSegGlu>(
+            s, tile_rows, act, 1, true, has_x_rows_in, out_dtype),
+        std::move(inps));
+  }
+
+  const bool want_w8a8 = use_nax && (sg_g.grouped || K <= kMaxGroupLen) &&
+      (mode_id == 1 ||
+       (mode_id == 0 &&
+        (!half_out || (rows >= 4096 && (rows >= 8192 || K >= 1024)))));
+
+  if (has_x_rows_in) {
+    if (want_w8a8 && x.shape(0) <= rows) {
+      mx::array xr = x_rows->dtype() == mx::uint32
+          ? *x_rows
+          : mx::astype(*x_rows, mx::uint32, s);
+      return mx::array(
+          {rows, N},
+          out_dtype,
+          std::make_shared<KQuantPlanarInt8GatherSegGlu>(
+              s, tile_rows, act, 1, false, true, out_dtype),
+          {std::move(x),
+           std::move(w_gate),
+           std::move(s_gate),
+           std::move(w_up),
+           std::move(s_up),
+           std::move(map),
+           std::move(counts),
+           std::move(xr)});
+    }
+    x = mx::take(x, *x_rows, 0, s);
+  }
+
+  return mx::array(
+      {x.shape(0), N},
+      out_dtype,
+      std::make_shared<KQuantPlanarInt8GatherSegGlu>(
+          s, tile_rows, act, mode_id, false, false, out_dtype),
+      {std::move(x),
+       std::move(w_gate),
+       std::move(s_gate),
+       std::move(w_up),
+       std::move(s_up),
        std::move(map),
        std::move(counts)});
 }

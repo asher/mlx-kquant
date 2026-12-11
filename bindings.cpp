@@ -1000,6 +1000,87 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "planar_int8_glu_matmul",
+      &mlx_kquant::planar_int8_glu_matmul,
+      "x"_a,
+      "w_gate"_a,
+      "s_gate"_a,
+      "w_up"_a,
+      "s_up"_a,
+      nb::kw_only(),
+      "activation"_a = "silu",
+      "x8"_a = nb::none(),
+      "x_scales"_a = nb::none(),
+      "mode"_a = "auto",
+      "stream"_a = nb::none(),
+      R"(
+        Fused dense gate+up+activation matmul for planar int8 weights
+        w_gate, w_up [N, K] with per-channel [N] or grouped [N, G] scales.
+        On NAX GPUs, per-channel W8A8 fuses gate, up and GLU activation in
+        one dispatch without materializing gate or up tensors, and accepts
+        optional pre-quantized (x8, x_scales). Runs on non-NAX GPUs and
+        the CPU.
+
+        Args:
+            x (array): [..., K], bfloat16, float16 or float32.
+            w_gate (array): int8 [N, K], K a positive multiple of 32.
+            s_gate (array): [N] or [N, G] float32/float16/bfloat16.
+            w_up (array): int8 [N, K].
+            s_up (array): matching s_gate shape and dtype.
+            activation (str): "silu" or "gelu_tanh".
+            x8 (array, optional): pre-quantized int8 activations matching x.
+            x_scales (array, optional): float32 scales for x8.
+            mode (str): "auto", "w8a8", "w8a16" or "qmv".
+
+        Returns:
+            array: [..., N] in x.dtype.
+      )");
+
+  m.def(
+      "planar_int8_gather_seg_glu",
+      &mlx_kquant::planar_int8_gather_seg_glu,
+      "x"_a,
+      "w_gate"_a,
+      "s_gate"_a,
+      "w_up"_a,
+      "s_up"_a,
+      "map"_a,
+      "counts"_a,
+      nb::kw_only(),
+      "tile_rows"_a = 64,
+      "activation"_a = "silu",
+      "x_rows"_a = nb::none(),
+      "x8"_a = nb::none(),
+      "x_scales"_a = nb::none(),
+      "mode"_a = "auto",
+      "stream"_a = nb::none(),
+      R"(
+        Fused segmented MoE prefill gate+up+activation for planar int8
+        experts using expert_tile_map outputs (map, counts). On NAX GPUs,
+        per-channel W8A8 fuses gate, up and GLU activation in one pass and
+        gathers pre-quantized (x8, x_scales) by x_rows in 16-byte chunks.
+        Runs on non-NAX GPUs and the CPU.
+
+        Args:
+            x (array): [rows_x, K], bfloat16, float16 or float32.
+            w_gate (array): int8 [E, N, K], K a positive multiple of 32.
+            s_gate (array): [E, N] or [E, N, G] float32/float16/bfloat16.
+            w_up (array): int8 [E, N, K].
+            s_up (array): matching s_gate shape and dtype.
+            map (array): uint32 [n_tiles, 3] from expert_tile_map.
+            counts (array): uint32 [1] active tile count.
+            tile_rows (int): 32 or 64, matching expert_tile_map.
+            activation (str): "silu" or "gelu_tanh".
+            x_rows (array, optional): uint32/int32 [rows] row index map.
+            x8 (array, optional): pre-quantized int8 activations.
+            x_scales (array, optional): float32 scales for x8.
+            mode (str): "auto", "w8a8" or "w8a16".
+
+        Returns:
+            array: [rows, N] in x.dtype.
+      )");
+
+  m.def(
       "_vsa_fixed_shapes",
       &mlx_kquant::vsa_fixed_shapes,
       "x"_a,
@@ -3912,8 +3993,9 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Fused low-rank hyper-connection epilogue (qwen4exp): the q8_0 up
-        qmv of lo, sigmoid gate against xn, mean over the 4 streams. One
-        dispatch.
+        projection of lo, sigmoid gate against xn, mean over the 4 streams.
+        Uses a fused NAX prefill kernel for half-float streams above 16 rows
+        on NAX GPUs. One dispatch.
 
         Args:
             lo (array): [..., LR] float16/bfloat16 (hc_lowrank_front
@@ -3946,18 +4028,18 @@ NB_MODULE(_ext, m) {
       R"(
         The low-rank hyper-connection mixer (qwen4exp) as one op:
         hc_lowrank_norm, hc_lowrank_front and hc_lowrank_epilogue, with a
-        row's bits those of the three ops at any row count. On float32
-        streams with q8_0 or half-float down and up weights and a float32
-        or half-float inject, where the epilogue runs its simdgroup kernel
-        (KQ_HC_EPI_LPR, by default on GPUs with the tensor-op units), the
-        norm folds into the front: two dispatches, whose bits differ from
+        row's bits those of the three ops at any row count. On float32 or
+        half-float streams with q8_0 or half-float down and up weights and a
+        float32 or half-float inject, where the epilogue runs its simdgroup
+        kernel (KQ_HC_EPI_LPR, by default on GPUs with the tensor-op units),
+        the norm folds into the front: two dispatches, whose bits differ from
         the three ops' at rounding level and at one row from those at more
         rows. KQ_HC_MIX_FN=0 keeps the three ops. Each weight may also be
         wire of any kquant type of hc_lowrank_mix_codecs() or a float32,
         float16 or bfloat16 array. When combine_out and combine_inj are
-        passed on float32 streams, the preceding residual combine
-        h + combine_out * combine_inj folds into the front/norm and the
-        combined streams are returned as a third element.
+        passed on float32 or half-float streams, the preceding residual
+        combine h + combine_out * combine_inj folds into the front/norm and
+        the combined streams are returned as a third element in the h dtype.
 
         Args:
             h (array): [..., 4, D] residual streams, float32 or the gamma
@@ -3983,7 +4065,7 @@ NB_MODULE(_ext, m) {
         Returns:
             tuple: (mixed [..., D] in mixed_dtype, inj [..., 4] in the
             dtype of h @ w_inject.T: the h dtype for wire), plus combined
-            streams hn [..., 4, D] in float32 when combine_out/combine_inj
+            streams hn [..., 4, D] in the h dtype when combine_out/combine_inj
             are provided.
       )");
 

@@ -319,6 +319,49 @@ void hclr_epilogue_gpu(
   int D = xn.shape(-1);
   int rows = int(xn.size() / (int64_t(HC) * D));
   int LR = lo_in.shape(-1);
+  if (rows <= 0) {
+    return;
+  }
+  // Prefill NAX epilogue: half-float streams and q8_0 up, rows > 16.
+  // Stages q8_0 tiles into threadgroup memory for NAX matmul and fuses
+  // sigmoid(up) * xn mean over the 4 streams without materializing [R, 4*D].
+  const char* dis_nax = kq_getenv("KQ_DISABLE_NAX");
+  const bool nax_ok =
+      kq_is_nax_available() && !(dis_nax != nullptr && dis_nax[0] == '1');
+  const bool half_lo =
+      lo_in.dtype() == mx::float16 || lo_in.dtype() == mx::bfloat16;
+  if (inv == nullptr && !mixed_half && nax_ok && half_lo && rows > 16 &&
+      xn.dtype() == lo_in.dtype() && D % 64 == 0 && LR % 64 == 0 &&
+      kq_env_lever_from("KQ_HC_EPI_NAX", 1, 0) != 0) {
+    const mx::array lo =
+        kq_x_aligned_gpu(lo_in, s, "hc_lowrank_epilogue lo", 16);
+    const mx::array wu = kq_row_major_gpu(w_up, s);
+    const mx::array x = kq_x_aligned_gpu(xn, s, "hc_lowrank_epilogue xn", 16);
+    const int bm =
+        kq_env_lever_from("KQ_HC_EPI_BM", rows >= 128 ? 128 : 64, 64) >= 128
+        ? 128
+        : 64;
+    auto kernel = kq_get_kernel(
+        d,
+        "kq_hc_up_epi_q8_nax_bm" + std::to_string(bm) + "_" +
+            kq_type_string(lo.dtype()));
+    auto& ce = mx::metal::get_command_encoder(s);
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(lo, 0);
+    ce.set_input_array(wu, 1);
+    ce.set_input_array(x, 2);
+    ce.set_output_array(mixed, 3);
+    ce.set_bytes(D, 4);
+    ce.set_bytes(LR, 5);
+    ce.set_bytes(rows, 6);
+    const int n_tiles = D / 64;
+    const int m_tiles = (rows + bm - 1) / bm;
+    const int log_swz = m_tiles >= 4 ? 2 : (m_tiles >= 2 ? 1 : 0);
+    const int gx = n_tiles << log_swz;
+    const int gy = (m_tiles + (1 << log_swz) - 1) >> log_swz;
+    ce.dispatch_threadgroups(MTL::Size(gx, gy, 1), MTL::Size(32, 2, 2));
+    return;
+  }
   // The simdgroup kernel reads lo four values a load.
   const mx::array lo = kq_x_aligned_gpu(lo_in, s, "hc_lowrank_epilogue lo", 8);
   const int lpr = hc_epi_lpr();
@@ -328,14 +371,25 @@ void hclr_epilogue_gpu(
   while (rb > 1 && (rb / 2 >= rows || rb * LR * lo_bytes > 16384)) {
     rb /= 2;
   }
+  const bool fn_h_half = inv != nullptr && xn.dtype() != mx::float32;
   const std::string types =
-      kq_type_string(xn.dtype()) + "_" + kq_type_string(lo.dtype());
+      (fn_h_half ? std::string("float") : kq_type_string(xn.dtype())) + "_" +
+      kq_type_string(lo.dtype());
   std::string kname = "kq_hc_lowrank_epilogue_" + types;
   if (lpr != 0) {
     kname = std::string("kq_hc_lowrank_epilogue_") + (inv ? "fn_" : "") + "mr" +
         std::to_string(lpr) + "_r" + std::to_string(rb) + "_" + types;
   }
-  auto kernel = hclr_epilogue_kernel(d, kname, mixed_half);
+  MTL::ComputePipelineState* kernel;
+  if (fn_h_half) {
+    static const bool on = true;
+    const mx::metal::MTLFCList fc = {
+        {&on, MTL::DataType::DataTypeBool, kq_fc_hc_mixed_half},
+        {&on, MTL::DataType::DataTypeBool, kq_fc_hc_h_half}};
+    kernel = kq_get_kernel(d, kname, kname + "_mh_hh", fc);
+  } else {
+    kernel = hclr_epilogue_kernel(d, kname, mixed_half);
+  }
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(lo, 0);
@@ -413,10 +467,11 @@ void hclr_front_fn_gpu(
   // form at 8 rows and loses below, so it is off. The two give different
   // bits. Its vector loads need h, gamma and the inject on 16-byte
   // boundaries; a view that starts off one takes the lane form.
+  const bool h_half = h.dtype() != mx::float32;
   const bool aligned = h.offset() % 16 == 0 && gamma.offset() % 16 == 0 &&
       w_inject.offset() % 16 == 0;
-  if (!down_half && !inj_half && combine_mode == 0 && rows <= 16 && aligned &&
-      kq_env_lever_from("KQ_HC_FRONT_MMA", 0, 0) != 0) {
+  if (!h_half && !down_half && !inj_half && combine_mode == 0 && rows <= 16 &&
+      aligned && kq_env_lever_from("KQ_HC_FRONT_MMA", 0, 0) != 0) {
     auto kernel = kq_get_kernel(
         d,
         std::string("kq_hc_lowrank_front_mma_f") + (rows <= 8 ? "1" : "2") +
@@ -443,13 +498,17 @@ void hclr_front_fn_gpu(
       "_o" + std::to_string(no) + (sps > 1 ? "_s" + std::to_string(sps) : "") +
       "_" + kq_type_string(gamma.dtype());
   MTL::ComputePipelineState* kernel;
-  if (!down_half && !inj_half && combine_mode == 0) {
+  if (!h_half && !down_half && !inj_half && combine_mode == 0) {
     kernel = kq_get_kernel(d, base);
   } else {
     static const bool on = true;
     static const int modes[3] = {0, 1, 2};
     mx::metal::MTLFCList fc;
     std::string key = base;
+    if (h_half) {
+      fc.emplace_back(&on, MTL::DataType::DataTypeBool, kq_fc_hc_h_half);
+      key += "_hh";
+    }
     if (down_half) {
       fc.emplace_back(&on, MTL::DataType::DataTypeBool, kq_fc_hc_down_half);
       key += "_dh";
@@ -673,8 +732,10 @@ void KQuantHcLowrankMix::eval_gpu(
   const bool up_q8 = up_type_ == "q8_0";
   const bool up_half = (up_type_ == "bf16" && gamma.dtype() == mx::bfloat16) ||
       (up_type_ == "f16" && gamma.dtype() == mx::float16);
+  const bool h_half = h.dtype() != mx::float32;
   const int mix_fn = kq_env_lever_from("KQ_HC_MIX_FN", 1, 0);
-  const bool front_fn_ok = h.dtype() == mx::float32 &&
+  const bool front_fn_ok = (!h_half || h.offset() % 8 == 0) &&
+      (!has_combine || combine_mode_ != 1 || pout->offset() % 8 == 0) &&
       (down_q8 || (down_half && wd.offset() % 8 == 0)) &&
       (inj_f32 || (inj_half && wi.offset() % 8 == 0));
   const bool fast_up = up_q8 || up_half;
@@ -711,19 +772,31 @@ void KQuantHcLowrankMix::eval_gpu(
         LR % 64 == 0 && D % 8 == 0) {
       const std::string base = std::string("kq_hc_lowrank_epilogue_mma_f") +
           (rows <= 8 ? "1" : "2") + "_" + kq_type_string(gamma.dtype());
+      const bool epi_mh = mixed_half_ || h_half;
       MTL::ComputePipelineState* kernel;
-      if (!up_half) {
-        kernel = hclr_epilogue_kernel(d, base, mixed_half_);
+      if (!up_half && !h_half) {
+        kernel = hclr_epilogue_kernel(d, base, epi_mh);
       } else {
         static const bool on = true;
         static const bool off = false;
-        const mx::metal::MTLFCList fc = {
-            {mixed_half_ ? &on : &off,
-             MTL::DataType::DataTypeBool,
-             kq_fc_hc_mixed_half},
-            {&on, MTL::DataType::DataTypeBool, kq_fc_hc_up_half}};
-        kernel =
-            kq_get_kernel(d, base, base + (mixed_half_ ? "_mh_uh" : "_uh"), fc);
+        mx::metal::MTLFCList fc;
+        std::string key = base;
+        fc.emplace_back(
+            epi_mh ? &on : &off,
+            MTL::DataType::DataTypeBool,
+            kq_fc_hc_mixed_half);
+        if (epi_mh) {
+          key += "_mh";
+        }
+        if (up_half) {
+          fc.emplace_back(&on, MTL::DataType::DataTypeBool, kq_fc_hc_up_half);
+          key += "_uh";
+        }
+        if (h_half) {
+          fc.emplace_back(&on, MTL::DataType::DataTypeBool, kq_fc_hc_h_half);
+          key += "_hh";
+        }
+        kernel = kq_get_kernel(d, base, key, fc);
       }
       auto& ce = mx::metal::get_command_encoder(s);
       ce.set_compute_pipeline_state(kernel);
@@ -1034,10 +1107,6 @@ std::vector<mx::array> hc_lowrank_mix(
         " combine_out and combine_inj must be passed together.");
   }
   if (combine_out.has_value()) {
-    if (h.dtype() != mx::float32) {
-      throw std::invalid_argument(
-          std::string(op) + " combine requires float32 streams h.");
-    }
     const auto& co = *combine_out;
     const auto& ci_arr = *combine_inj;
     if (co.shape() != mixed_shape) {
@@ -1057,7 +1126,7 @@ std::vector<mx::array> hc_lowrank_mix(
     auto hn_shape = h.shape();
     return mx::array::make_arrays(
         {std::move(mixed_shape), std::move(inj_shape), std::move(hn_shape)},
-        {mixed_dt, inj_dtype, mx::float32},
+        {mixed_dt, inj_dtype, h.dtype()},
         std::make_shared<KQuantHcLowrankMix>(
             s, eps, cd, ci, cu, mixed_dt != h.dtype(), cm),
         {std::move(h),

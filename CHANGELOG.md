@@ -8,13 +8,20 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - Planar INT8 ops (`planar_int8_*`) run row-major `int8` weights with separate
-  float scales across decode, MoE and NAX prefill, with ALU and CPU fallbacks.
+  float scales across decode, MoE and NAX prefill, with ALU and CPU fallbacks,
+  including fused dense GLU (`planar_int8_glu_matmul`) and fused segmented MoE
+  GLU (`planar_int8_gather_seg_glu`).
 - `mlx_kquant.convert_int8` streams single or multi-shard GGUFs into zero-copy planar INT8 GGUFs
   in bounded memory.
 - `hc_lowrank_mix` now supports folding a preceding hyper-connection combine (`combine_out` and
-  `combine_inj`) and half-float `up`, `down` and `inject` weights.
+  `combine_inj`) on both float32 and half-float streams, and half-float `up`, `down` and
+  `inject` weights.
 
 ### Changed
+- `hc_lowrank_epilogue` runs a fused NAX prefill kernel for half-float streams above 16 rows
+  without materializing the `[R, 4 * D]` up projection.
+- `planar_int8_moe_glu_gather` and `planar_int8_gather_qmv_mix` deduplicate up to 16 tokens per
+  active expert in register-only passes with vectorized `float4` partial reduction.
 - `qsa_batch_sparse_select` runs multi-chunk split top-k passes concurrently across batch rows
   at deep contexts, improving wide-batch deep-context indexing throughput.
 - `expert_tile_map` now accepts `tile_rows=32` and includes a CPU fallback.

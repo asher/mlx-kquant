@@ -73,10 +73,12 @@ METAL_FUNC float reduce_nx(float v) {
   if (kq_pi8_nx == 32) {
     return metal::simd_sum(v);
   }
-  if (kq_pi8_nx == 16) {
+  if (kq_pi8_nx >= 16) {
     v += metal::simd_shuffle_xor(v, 8);
   }
-  v += metal::simd_shuffle_xor(v, 4);
+  if (kq_pi8_nx >= 8) {
+    v += metal::simd_shuffle_xor(v, 4);
+  }
   v += metal::simd_shuffle_xor(v, 2);
   v += metal::simd_shuffle_xor(v, 1);
   return v;
@@ -101,15 +103,15 @@ METAL_FUNC float dot16_row(const device T* xr, const device int8_t* wr) {
   return dot8_row(xr, wr) + dot8_row(xr + 8, wr + 8);
 }
 
-// Simd-parallel 8-way expert run finder (matching kq_grp_run). Must be called
-// with all 32 lanes of each simdgroup active before any per-row bounds exit.
+// Simd-parallel 16-way expert run finder. Must be called with all 32 lanes of
+// each simdgroup active before any per-row bounds exit.
 METAL_FUNC int pi8_grp_run(
     const device uint32_t* indices,
     int P,
     int p,
     uint lane,
     thread int* m) {
-  constexpr int kMax = 8;
+  constexpr int kMax = 16;
   const uint e = indices[p];
   int rank = 0;
   for (int q0 = 0; q0 < p; q0 += 32) {
@@ -162,6 +164,7 @@ struct KqPi8MoeGluParams {
   int gs;
   int sw_G;
   int sw_gs;
+  int nt;
 };
 
 struct KqPi8MixParams {
@@ -1127,7 +1130,7 @@ template <typename T>
 }
 
 // ---------------------------------------------------------------------------
-// 6. Decode MoE GLU Gather (simd-ballot 8-way dedupe, 4/pass, 16B/lane)
+// 6. Decode MoE GLU Gather (simd-ballot 16-way dedup, <=8/pass, 16B/lane)
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -1163,14 +1166,14 @@ template <typename T>
 
   // Group finder runs before any per-row exit so simd_ballot sees all 32 lanes.
   int cnt = 1;
-  int mem[8];
+  int mem[16];
   mem[0] = t * k_slots + slot;
   if (do_grp) {
     if (shared_slot) {
-      if ((t & 7) != 0) {
+      if (t != 0) {
         return;
       }
-      cnt = metal::min(8, p.T - t);
+      cnt = p.T;
     } else {
       const int pair = t * k_slots + slot;
       cnt = kq_pi8::pi8_grp_run(indices, p.T * k_slots, pair, lane, mem);
@@ -1183,124 +1186,38 @@ template <typename T>
   const int nx = kq_pi8_nx;
   const int rows_per_sg = 32 / nx;
   const int rows_per_tg = 2 * rows_per_sg;
-  const int n =
-      int(tid.x) * rows_per_tg + int(sg) * rows_per_sg + int(lane / uint(nx));
-  if (n >= N) {
-    return;
-  }
   const int lk = int(lane & uint(nx - 1));
   const int k_stride = nx * 16;
+  const int total_tiles = (N + rows_per_tg - 1) / rows_per_tg;
+  const int tile0 = int(tid.x) * p.nt;
+  const int tile_end = metal::min(total_tiles, tile0 + p.nt);
 
-  const device int8_t* wg;
-  const device int8_t* wu;
-  const device uint8_t* sg_ptr;
-  const device uint8_t* su_ptr;
-  size_t s_row;
-  int G, gs, wdt;
-  bool is_grp;
-  if (shared_slot) {
-    s_row = size_t(n);
-    wg = sw_gate + s_row * size_t(K);
-    wu = sw_up + s_row * size_t(K);
-    sg_ptr = ss_gate;
-    su_ptr = ss_up;
-    G = p.sw_G;
-    gs = p.sw_gs;
-    wdt = kq_pi8_sw_dtype;
-    is_grp = kq_pi8_sw_grouped;
-  } else {
-    const uint my_e = indices[t * k_slots + slot];
-    s_row = size_t(my_e) * size_t(N) + size_t(n);
-    wg = w_gate + s_row * size_t(K);
-    wu = w_up + s_row * size_t(K);
-    sg_ptr = s_gate;
-    su_ptr = s_up;
-    G = p.G;
-    gs = p.gs;
-    wdt = kq_pi8_ws_dtype;
-    is_grp = kq_pi8_grouped;
-  }
-  const float sg_ch = !is_grp ? kq_pi8::ld_scale(sg_ptr, s_row, wdt) : 1.f;
-  const float su_ch = !is_grp ? kq_pi8::ld_scale(su_ptr, s_row, wdt) : 1.f;
+  const uint my_e = shared_slot ? 0u : indices[t * k_slots + slot];
+  const device uint8_t* sg_ptr = shared_slot ? ss_gate : s_gate;
+  const device uint8_t* su_ptr = shared_slot ? ss_up : s_up;
+  const int G = shared_slot ? p.sw_G : p.G;
+  const int gs = shared_slot ? p.sw_gs : p.gs;
+  const int wdt = shared_slot ? kq_pi8_sw_dtype : kq_pi8_ws_dtype;
+  const bool is_grp = shared_slot ? kq_pi8_sw_grouped : kq_pi8_grouped;
 
-  // Fast 1-token path when kq_pi8_glu_grp is false (T=1..4): dead-code
-  // eliminates all multi-row grouping state so register count stays minimal.
-  if (!kq_pi8_glu_grp) {
-    const device T* x0 = x + size_t(t) * size_t(K);
-    float ag = 0.f, au = 0.f;
-    for (int col = lk * 16; col < K; col += k_stride) {
-      const float4 xv0 = kq_ld4(x0 + col);
-      const float4 xv1 = kq_ld4(x0 + col + 4);
-      const float4 xv2 = kq_ld4(x0 + col + 8);
-      const float4 xv3 = kq_ld4(x0 + col + 12);
-      float dg = metal::dot(xv0, float4(*(const device char4*)(wg + col))) +
-          metal::dot(xv1, float4(*(const device char4*)(wg + col + 4))) +
-          metal::dot(xv2, float4(*(const device char4*)(wg + col + 8))) +
-          metal::dot(xv3, float4(*(const device char4*)(wg + col + 12)));
-      float du = metal::dot(xv0, float4(*(const device char4*)(wu + col))) +
-          metal::dot(xv1, float4(*(const device char4*)(wu + col + 4))) +
-          metal::dot(xv2, float4(*(const device char4*)(wu + col + 8))) +
-          metal::dot(xv3, float4(*(const device char4*)(wu + col + 12)));
-      if (is_grp) {
-        const size_t si = s_row * size_t(G) + size_t(col / gs);
-        dg *= kq_pi8::ld_scale(sg_ptr, si, wdt);
-        du *= kq_pi8::ld_scale(su_ptr, si, wdt);
-      }
-      ag += dg;
-      au += du;
+  for (int tile = tile0; tile < tile_end; ++tile) {
+    const int n =
+        tile * rows_per_tg + int(sg) * rows_per_sg + int(lane / uint(nx));
+    if (n >= N) {
+      continue;
     }
-    ag = kq_pi8::reduce_nx(ag) * sg_ch;
-    au = kq_pi8::reduce_nx(au) * su_ch;
-    if (lk == 0) {
-      out[(size_t(t) * size_t(out_slots) + size_t(slot)) * size_t(N) +
-          size_t(n)] = T(kq_pi8::act_glu(ag, au));
-    }
-    return;
-  }
+    const size_t s_row =
+        shared_slot ? size_t(n) : (size_t(my_e) * size_t(N) + size_t(n));
+    const device int8_t* wg =
+        (shared_slot ? sw_gate : w_gate) + s_row * size_t(K);
+    const device int8_t* wu = (shared_slot ? sw_up : w_up) + s_row * size_t(K);
+    const float sg_ch = !is_grp ? kq_pi8::ld_scale(sg_ptr, s_row, wdt) : 1.f;
+    const float su_ch = !is_grp ? kq_pi8::ld_scale(su_ptr, s_row, wdt) : 1.f;
 
-  // Process up to 4 members per pass to stay register-lean (~24 regs).
-  for (int q0 = 0; q0 < cnt; q0 += 4) {
-    const int qc = metal::min(4, cnt - q0);
-    int r0, r1, r2, r3;
-    size_t o0, o1, o2, o3;
-    if (shared_slot) {
-      r0 = t + q0;
-      r1 = qc > 1 ? r0 + 1 : r0;
-      r2 = qc > 2 ? r0 + 2 : r0;
-      r3 = qc > 3 ? r0 + 3 : r0;
-      o0 = (size_t(r0) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
-          size_t(n);
-      o1 = (size_t(r1) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
-          size_t(n);
-      o2 = (size_t(r2) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
-          size_t(n);
-      o3 = (size_t(r3) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
-          size_t(n);
-    } else {
-      const int m0 = mem[q0];
-      const int m1 = qc > 1 ? mem[q0 + 1] : m0;
-      const int m2 = qc > 2 ? mem[q0 + 2] : m0;
-      const int m3 = qc > 3 ? mem[q0 + 3] : m0;
-      r0 = m0 / k_slots;
-      r1 = m1 / k_slots;
-      r2 = m2 / k_slots;
-      r3 = m3 / k_slots;
-      o0 = (size_t(r0) * size_t(out_slots) + size_t(m0 - r0 * k_slots)) *
-              size_t(N) +
-          size_t(n);
-      o1 = (size_t(r1) * size_t(out_slots) + size_t(m1 - r1 * k_slots)) *
-              size_t(N) +
-          size_t(n);
-      o2 = (size_t(r2) * size_t(out_slots) + size_t(m2 - r2 * k_slots)) *
-              size_t(N) +
-          size_t(n);
-      o3 = (size_t(r3) * size_t(out_slots) + size_t(m3 - r3 * k_slots)) *
-              size_t(N) +
-          size_t(n);
-    }
-
-    const device T* x0 = x + size_t(r0) * size_t(K);
-    if (qc == 1) {
+    // Fast 1-token path when kq_pi8_glu_grp is false (T=1..4): dead-code
+    // eliminates all multi-row grouping state so register count stays minimal.
+    if (!kq_pi8_glu_grp) {
+      const device T* x0 = x + size_t(t) * size_t(K);
       float ag = 0.f, au = 0.f;
       for (int col = lk * 16; col < K; col += k_stride) {
         const float4 xv0 = kq_ld4(x0 + col);
@@ -1326,111 +1243,260 @@ template <typename T>
       ag = kq_pi8::reduce_nx(ag) * sg_ch;
       au = kq_pi8::reduce_nx(au) * su_ch;
       if (lk == 0) {
-        out[o0] = T(kq_pi8::act_glu(ag, au));
+        out[(size_t(t) * size_t(out_slots) + size_t(slot)) * size_t(N) +
+            size_t(n)] = T(kq_pi8::act_glu(ag, au));
       }
       continue;
     }
 
-    const device T* x1 = x + size_t(r1) * size_t(K);
-    if (qc == 2) {
-      float2 ag = float2(0.f);
-      float2 au = float2(0.f);
-      for (int col = lk * 16; col < K; col += k_stride) {
-        const char4 wg0 = *(const device char4*)(wg + col);
-        const char4 wg1 = *(const device char4*)(wg + col + 4);
-        const char4 wg2 = *(const device char4*)(wg + col + 8);
-        const char4 wg3 = *(const device char4*)(wg + col + 12);
-        const char4 wu0 = *(const device char4*)(wu + col);
-        const char4 wu1 = *(const device char4*)(wu + col + 4);
-        const char4 wu2 = *(const device char4*)(wu + col + 8);
-        const char4 wu3 = *(const device char4*)(wu + col + 12);
-        float scg = 1.f, scu = 1.f;
-        if (is_grp) {
-          const size_t si = s_row * size_t(G) + size_t(col / gs);
-          scg = kq_pi8::ld_scale(sg_ptr, si, wdt);
-          scu = kq_pi8::ld_scale(su_ptr, si, wdt);
-        }
-        auto step = [&](const device T* xr) -> float2 {
-          const float4 xv0 = kq_ld4(xr + col);
-          const float4 xv1 = kq_ld4(xr + col + 4);
-          const float4 xv2 = kq_ld4(xr + col + 8);
-          const float4 xv3 = kq_ld4(xr + col + 12);
-          return float2(
-              (metal::dot(xv0, float4(wg0)) + metal::dot(xv1, float4(wg1)) +
-               metal::dot(xv2, float4(wg2)) + metal::dot(xv3, float4(wg3))) *
-                  scg,
-              (metal::dot(xv0, float4(wu0)) + metal::dot(xv1, float4(wu1)) +
-               metal::dot(xv2, float4(wu2)) + metal::dot(xv3, float4(wu3))) *
-                  scu);
-        };
-        const float2 s0 = step(x0);
-        const float2 s1 = step(x1);
-        ag += float2(s0.x, s1.x);
-        au += float2(s0.y, s1.y);
-      }
-      auto store2 = [&](size_t o, float gv, float uv) {
-        gv = kq_pi8::reduce_nx(gv) * sg_ch;
-        uv = kq_pi8::reduce_nx(uv) * su_ch;
-        if (lk == 0) {
-          out[o] = T(kq_pi8::act_glu(gv, uv));
-        }
-      };
-      store2(o0, ag.x, au.x);
-      store2(o1, ag.y, au.y);
-      continue;
-    }
-
-    const device T* x2 = x + size_t(r2) * size_t(K);
-    const device T* x3 = x + size_t(r3) * size_t(K);
-    float4 ag = float4(0.f);
-    float4 au = float4(0.f);
-    for (int col = lk * 16; col < K; col += k_stride) {
-      const char4 wg0 = *(const device char4*)(wg + col);
-      const char4 wg1 = *(const device char4*)(wg + col + 4);
-      const char4 wg2 = *(const device char4*)(wg + col + 8);
-      const char4 wg3 = *(const device char4*)(wg + col + 12);
-      const char4 wu0 = *(const device char4*)(wu + col);
-      const char4 wu1 = *(const device char4*)(wu + col + 4);
-      const char4 wu2 = *(const device char4*)(wu + col + 8);
-      const char4 wu3 = *(const device char4*)(wu + col + 12);
-      float scg = 1.f, scu = 1.f;
-      if (is_grp) {
-        const size_t si = s_row * size_t(G) + size_t(col / gs);
-        scg = kq_pi8::ld_scale(sg_ptr, si, wdt);
-        scu = kq_pi8::ld_scale(su_ptr, si, wdt);
-      }
-      auto step = [&](const device T* xr) -> float2 {
-        const float4 xv0 = kq_ld4(xr + col);
-        const float4 xv1 = kq_ld4(xr + col + 4);
-        const float4 xv2 = kq_ld4(xr + col + 8);
-        const float4 xv3 = kq_ld4(xr + col + 12);
-        return float2(
-            (metal::dot(xv0, float4(wg0)) + metal::dot(xv1, float4(wg1)) +
-             metal::dot(xv2, float4(wg2)) + metal::dot(xv3, float4(wg3))) *
-                scg,
-            (metal::dot(xv0, float4(wu0)) + metal::dot(xv1, float4(wu1)) +
-             metal::dot(xv2, float4(wu2)) + metal::dot(xv3, float4(wu3))) *
-                scu);
-      };
-      const float2 s0 = step(x0);
-      const float2 s1 = step(x1);
-      const float2 s2 = step(x2);
-      const float2 s3 = step(x3);
-      ag += float4(s0.x, s1.x, s2.x, s3.x);
-      au += float4(s0.y, s1.y, s2.y, s3.y);
-    }
-    auto store = [&](size_t o, float gv, float uv) {
+    auto store_glu = [&](size_t o, float gv, float uv) {
       gv = kq_pi8::reduce_nx(gv) * sg_ch;
       uv = kq_pi8::reduce_nx(uv) * su_ch;
       if (lk == 0) {
         out[o] = T(kq_pi8::act_glu(gv, uv));
       }
     };
-    store(o0, ag.x, au.x);
-    store(o1, ag.y, au.y);
-    store(o2, ag.z, au.z);
-    if (qc > 3)
-      store(o3, ag.w, au.w);
+
+    // Process up to 4 members per pass (or 8 for hot experts) with
+    // register-only paths for qc <= 4 so Metal never spills thread-private
+    // arrays.
+    for (int q0 = 0; q0 < cnt;) {
+      const int rem = cnt - q0;
+      if (rem <= 4) {
+        const int qc = rem;
+        int r0, r1, r2, r3;
+        size_t o0, o1, o2, o3;
+        if (shared_slot) {
+          r0 = t + q0;
+          r1 = qc > 1 ? r0 + 1 : r0;
+          r2 = qc > 2 ? r0 + 2 : r0;
+          r3 = qc > 3 ? r0 + 3 : r0;
+          o0 = (size_t(r0) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
+              size_t(n);
+          o1 = (size_t(r1) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
+              size_t(n);
+          o2 = (size_t(r2) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
+              size_t(n);
+          o3 = (size_t(r3) * size_t(out_slots) + size_t(k_slots)) * size_t(N) +
+              size_t(n);
+        } else {
+          const int m0 = mem[q0];
+          const int m1 = qc > 1 ? mem[q0 + 1] : m0;
+          const int m2 = qc > 2 ? mem[q0 + 2] : m0;
+          const int m3 = qc > 3 ? mem[q0 + 3] : m0;
+          r0 = m0 / k_slots;
+          r1 = m1 / k_slots;
+          r2 = m2 / k_slots;
+          r3 = m3 / k_slots;
+          o0 = (size_t(r0) * size_t(out_slots) + size_t(m0 - r0 * k_slots)) *
+                  size_t(N) +
+              size_t(n);
+          o1 = (size_t(r1) * size_t(out_slots) + size_t(m1 - r1 * k_slots)) *
+                  size_t(N) +
+              size_t(n);
+          o2 = (size_t(r2) * size_t(out_slots) + size_t(m2 - r2 * k_slots)) *
+                  size_t(N) +
+              size_t(n);
+          o3 = (size_t(r3) * size_t(out_slots) + size_t(m3 - r3 * k_slots)) *
+                  size_t(N) +
+              size_t(n);
+        }
+        const device T* x0 = x + size_t(r0) * size_t(K);
+        if (qc == 1) {
+          float ag = 0.f, au = 0.f;
+          for (int col = lk * 16; col < K; col += k_stride) {
+            const float4 xv0 = kq_ld4(x0 + col);
+            const float4 xv1 = kq_ld4(x0 + col + 4);
+            const float4 xv2 = kq_ld4(x0 + col + 8);
+            const float4 xv3 = kq_ld4(x0 + col + 12);
+            float dg =
+                metal::dot(xv0, float4(*(const device char4*)(wg + col))) +
+                metal::dot(xv1, float4(*(const device char4*)(wg + col + 4))) +
+                metal::dot(xv2, float4(*(const device char4*)(wg + col + 8))) +
+                metal::dot(xv3, float4(*(const device char4*)(wg + col + 12)));
+            float du =
+                metal::dot(xv0, float4(*(const device char4*)(wu + col))) +
+                metal::dot(xv1, float4(*(const device char4*)(wu + col + 4))) +
+                metal::dot(xv2, float4(*(const device char4*)(wu + col + 8))) +
+                metal::dot(xv3, float4(*(const device char4*)(wu + col + 12)));
+            if (is_grp) {
+              const size_t si = s_row * size_t(G) + size_t(col / gs);
+              dg *= kq_pi8::ld_scale(sg_ptr, si, wdt);
+              du *= kq_pi8::ld_scale(su_ptr, si, wdt);
+            }
+            ag += dg;
+            au += du;
+          }
+          store_glu(o0, ag, au);
+          q0 += qc;
+          continue;
+        }
+        const device T* x1 = x + size_t(r1) * size_t(K);
+        if (qc == 2) {
+          float2 ag = float2(0.f);
+          float2 au = float2(0.f);
+          for (int col = lk * 16; col < K; col += k_stride) {
+            const float4 wg0 = float4(*(const device char4*)(wg + col));
+            const float4 wg1 = float4(*(const device char4*)(wg + col + 4));
+            const float4 wg2 = float4(*(const device char4*)(wg + col + 8));
+            const float4 wg3 = float4(*(const device char4*)(wg + col + 12));
+            const float4 wu0 = float4(*(const device char4*)(wu + col));
+            const float4 wu1 = float4(*(const device char4*)(wu + col + 4));
+            const float4 wu2 = float4(*(const device char4*)(wu + col + 8));
+            const float4 wu3 = float4(*(const device char4*)(wu + col + 12));
+            float scg = 1.f, scu = 1.f;
+            if (is_grp) {
+              const size_t si = s_row * size_t(G) + size_t(col / gs);
+              scg = kq_pi8::ld_scale(sg_ptr, si, wdt);
+              scu = kq_pi8::ld_scale(su_ptr, si, wdt);
+            }
+            auto step = [&](const device T* xr) -> float2 {
+              const float4 xv0 = kq_ld4(xr + col);
+              const float4 xv1 = kq_ld4(xr + col + 4);
+              const float4 xv2 = kq_ld4(xr + col + 8);
+              const float4 xv3 = kq_ld4(xr + col + 12);
+              return float2(
+                  (metal::dot(xv0, wg0) + metal::dot(xv1, wg1) +
+                   metal::dot(xv2, wg2) + metal::dot(xv3, wg3)) *
+                      scg,
+                  (metal::dot(xv0, wu0) + metal::dot(xv1, wu1) +
+                   metal::dot(xv2, wu2) + metal::dot(xv3, wu3)) *
+                      scu);
+            };
+            const float2 s0 = step(x0);
+            const float2 s1 = step(x1);
+            ag += float2(s0.x, s1.x);
+            au += float2(s0.y, s1.y);
+          }
+          store_glu(o0, ag.x, au.x);
+          store_glu(o1, ag.y, au.y);
+          q0 += qc;
+          continue;
+        }
+        const device T* x2 = x + size_t(r2) * size_t(K);
+        const device T* x3 = x + size_t(r3) * size_t(K);
+        float4 ag = float4(0.f);
+        float4 au = float4(0.f);
+        for (int col = lk * 16; col < K; col += k_stride) {
+          const float4 wg0 = float4(*(const device char4*)(wg + col));
+          const float4 wg1 = float4(*(const device char4*)(wg + col + 4));
+          const float4 wg2 = float4(*(const device char4*)(wg + col + 8));
+          const float4 wg3 = float4(*(const device char4*)(wg + col + 12));
+          const float4 wu0 = float4(*(const device char4*)(wu + col));
+          const float4 wu1 = float4(*(const device char4*)(wu + col + 4));
+          const float4 wu2 = float4(*(const device char4*)(wu + col + 8));
+          const float4 wu3 = float4(*(const device char4*)(wu + col + 12));
+          float scg = 1.f, scu = 1.f;
+          if (is_grp) {
+            const size_t si = s_row * size_t(G) + size_t(col / gs);
+            scg = kq_pi8::ld_scale(sg_ptr, si, wdt);
+            scu = kq_pi8::ld_scale(su_ptr, si, wdt);
+          }
+          auto step = [&](const device T* xr) -> float2 {
+            const float4 xv0 = kq_ld4(xr + col);
+            const float4 xv1 = kq_ld4(xr + col + 4);
+            const float4 xv2 = kq_ld4(xr + col + 8);
+            const float4 xv3 = kq_ld4(xr + col + 12);
+            return float2(
+                (metal::dot(xv0, wg0) + metal::dot(xv1, wg1) +
+                 metal::dot(xv2, wg2) + metal::dot(xv3, wg3)) *
+                    scg,
+                (metal::dot(xv0, wu0) + metal::dot(xv1, wu1) +
+                 metal::dot(xv2, wu2) + metal::dot(xv3, wu3)) *
+                    scu);
+          };
+          const float2 s0 = step(x0);
+          const float2 s1 = step(x1);
+          const float2 s2 = step(x2);
+          const float2 s3 = step(x3);
+          ag += float4(s0.x, s1.x, s2.x, s3.x);
+          au += float4(s0.y, s1.y, s2.y, s3.y);
+        }
+        store_glu(o0, ag.x, au.x);
+        store_glu(o1, ag.y, au.y);
+        store_glu(o2, ag.z, au.z);
+        if (qc > 3) {
+          store_glu(o3, ag.w, au.w);
+        }
+        q0 += qc;
+        continue;
+      }
+
+      const int qc = metal::min(8, rem);
+      float4 ag0 = float4(0.f), ag1 = float4(0.f);
+      float4 au0 = float4(0.f), au1 = float4(0.f);
+      const int r0 = shared_slot ? (t + q0 + 0) : (mem[q0 + 0] / k_slots);
+      const int r1 = shared_slot ? (t + q0 + 1) : (mem[q0 + 1] / k_slots);
+      const int r2 = shared_slot ? (t + q0 + 2) : (mem[q0 + 2] / k_slots);
+      const int r3 = shared_slot ? (t + q0 + 3) : (mem[q0 + 3] / k_slots);
+      const int r4 = shared_slot ? (t + q0 + 4) : (mem[q0 + 4] / k_slots);
+      const int r5 =
+          qc > 5 ? (shared_slot ? (t + q0 + 5) : (mem[q0 + 5] / k_slots)) : r0;
+      const int r6 =
+          qc > 6 ? (shared_slot ? (t + q0 + 6) : (mem[q0 + 6] / k_slots)) : r0;
+      const int r7 =
+          qc > 7 ? (shared_slot ? (t + q0 + 7) : (mem[q0 + 7] / k_slots)) : r0;
+      for (int col = lk * 16; col < K; col += k_stride) {
+        const float4 wg0 = float4(*(const device char4*)(wg + col));
+        const float4 wg1 = float4(*(const device char4*)(wg + col + 4));
+        const float4 wg2 = float4(*(const device char4*)(wg + col + 8));
+        const float4 wg3 = float4(*(const device char4*)(wg + col + 12));
+        const float4 wu0 = float4(*(const device char4*)(wu + col));
+        const float4 wu1 = float4(*(const device char4*)(wu + col + 4));
+        const float4 wu2 = float4(*(const device char4*)(wu + col + 8));
+        const float4 wu3 = float4(*(const device char4*)(wu + col + 12));
+        float scg = 1.f, scu = 1.f;
+        if (is_grp) {
+          const size_t si = s_row * size_t(G) + size_t(col / gs);
+          scg = kq_pi8::ld_scale(sg_ptr, si, wdt);
+          scu = kq_pi8::ld_scale(su_ptr, si, wdt);
+        }
+        auto step = [&](int rr) -> float2 {
+          const device T* xr = x + size_t(rr) * size_t(K) + col;
+          const float4 xv0 = kq_ld4(xr);
+          const float4 xv1 = kq_ld4(xr + 4);
+          const float4 xv2 = kq_ld4(xr + 8);
+          const float4 xv3 = kq_ld4(xr + 12);
+          return float2(
+              (metal::dot(xv0, wg0) + metal::dot(xv1, wg1) +
+               metal::dot(xv2, wg2) + metal::dot(xv3, wg3)) *
+                  scg,
+              (metal::dot(xv0, wu0) + metal::dot(xv1, wu1) +
+               metal::dot(xv2, wu2) + metal::dot(xv3, wu3)) *
+                  scu);
+        };
+        const float2 s0 = step(r0), s1 = step(r1), s2 = step(r2), s3 = step(r3);
+        const float2 s4 = step(r4), s5 = step(r5), s6 = step(r6), s7 = step(r7);
+        ag0 += float4(s0.x, s1.x, s2.x, s3.x);
+        au0 += float4(s0.y, s1.y, s2.y, s3.y);
+        ag1 += float4(s4.x, s5.x, s6.x, s7.x);
+        au1 += float4(s4.y, s5.y, s6.y, s7.y);
+      }
+      auto out_off = [&](int idx) -> size_t {
+        if (shared_slot) {
+          return (size_t(t + q0 + idx) * size_t(out_slots) + size_t(k_slots)) *
+              size_t(N) +
+              size_t(n);
+        }
+        const int m = mem[q0 + idx];
+        const int r = m / k_slots;
+        return (size_t(r) * size_t(out_slots) + size_t(m - r * k_slots)) *
+            size_t(N) +
+            size_t(n);
+      };
+      store_glu(out_off(0), ag0.x, au0.x);
+      store_glu(out_off(1), ag0.y, au0.y);
+      store_glu(out_off(2), ag0.z, au0.z);
+      store_glu(out_off(3), ag0.w, au0.w);
+      store_glu(out_off(4), ag1.x, au1.x);
+      if (qc > 5)
+        store_glu(out_off(5), ag1.y, au1.y);
+      if (qc > 6)
+        store_glu(out_off(6), ag1.z, au1.z);
+      if (qc > 7)
+        store_glu(out_off(7), ag1.w, au1.w);
+      q0 += qc;
+    }
   }
 }
 
@@ -1758,7 +1824,8 @@ template <typename T>
 }
 
 // ---------------------------------------------------------------------------
-// 8. Grouped 8-way MoE Down Gather (simd-ballot, NT tiles/TG, 4/pass, 16B/lane)
+// 8. Grouped 16-way MoE Down Gather (simd-ballot, NT tiles/TG, <=8/pass,
+// 16B/lane)
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -1786,14 +1853,14 @@ template <typename T>
   const bool shared_slot = kq_pi8_has_shexp && slot == k_slots;
 
   int cnt = 1;
-  int mem[8];
+  int mem[16];
   mem[0] = t * k_slots + slot;
   if (shared_slot) {
     if (p.T >= 2 && p.T <= 16) {
-      if ((t & 7) != 0) {
+      if (t != 0) {
         return;
       }
-      cnt = metal::min(8, p.T - t);
+      cnt = p.T;
     }
   } else {
     const int pair = t * k_slots + slot;
@@ -1835,43 +1902,42 @@ template <typename T>
         (shared_slot ? sw_down : w_down) + w_row * size_t(K);
     const float sc_ch = !is_grp ? kq_pi8::ld_scale(sd_ptr, w_row, wdt) : 1.f;
 
-    for (int q0 = 0; q0 < cnt; q0 += 4) {
-      const int qc = metal::min(4, cnt - q0);
-      size_t hb0, hb1, hb2, hb3;
-      size_t pb0, pb1, pb2, pb3;
-      if (shared_slot) {
-        const int r0 = t + q0;
-        const int r1 = qc > 1 ? r0 + 1 : r0;
-        const int r2 = qc > 2 ? r0 + 2 : r0;
-        const int r3 = qc > 3 ? r0 + 3 : r0;
-        hb0 = (size_t(r0) * size_t(h_slots) + size_t(k_slots)) * size_t(K);
-        hb1 = (size_t(r1) * size_t(h_slots) + size_t(k_slots)) * size_t(K);
-        hb2 = (size_t(r2) * size_t(h_slots) + size_t(k_slots)) * size_t(K);
-        hb3 = (size_t(r3) * size_t(h_slots) + size_t(k_slots)) * size_t(K);
-        pb0 = (size_t(r0) * size_t(part_slots) + size_t(k_slots)) * size_t(N) +
-            size_t(n);
-        pb1 = (size_t(r1) * size_t(part_slots) + size_t(k_slots)) * size_t(N) +
-            size_t(n);
-        pb2 = (size_t(r2) * size_t(part_slots) + size_t(k_slots)) * size_t(N) +
-            size_t(n);
-        pb3 = (size_t(r3) * size_t(part_slots) + size_t(k_slots)) * size_t(N) +
-            size_t(n);
-      } else {
-        auto pair_offs = [&](int m, thread size_t& hb, thread size_t& pb) {
-          const int pt = m / k_slots;
-          const int ps = m - pt * k_slots;
-          hb = (size_t(pt) * size_t(h_slots) + size_t(ps)) * size_t(K);
-          pb = (size_t(pt) * size_t(part_slots) + size_t(ps)) * size_t(N) +
-              size_t(n);
-        };
-        pair_offs(mem[q0], hb0, pb0);
-        pair_offs(qc > 1 ? mem[q0 + 1] : mem[q0], hb1, pb1);
-        pair_offs(qc > 2 ? mem[q0 + 2] : mem[q0], hb2, pb2);
-        pair_offs(qc > 3 ? mem[q0 + 3] : mem[q0], hb3, pb3);
+    auto store_dn = [&](size_t pb, float v) {
+      v = kq_pi8::reduce_nx(v) * sc_ch;
+      if (lk == 0) {
+        part[pb] = v;
       }
+    };
 
-      const device T* h0 = h + hb0;
-      if (qc == 1) {
+    auto pair_hb = [&](int q_idx) -> size_t {
+      if (shared_slot) {
+        return (size_t(t + q_idx) * size_t(h_slots) + size_t(k_slots)) *
+            size_t(K);
+      }
+      const int m = mem[q_idx];
+      const int pt = m / k_slots;
+      return (size_t(pt) * size_t(h_slots) + size_t(m - pt * k_slots)) *
+          size_t(K);
+    };
+    auto pair_pb = [&](int q_idx) -> size_t {
+      if (shared_slot) {
+        return (size_t(t + q_idx) * size_t(part_slots) + size_t(k_slots)) *
+            size_t(N) +
+            size_t(n);
+      }
+      const int m = mem[q_idx];
+      const int pt = m / k_slots;
+      return (size_t(pt) * size_t(part_slots) + size_t(m - pt * k_slots)) *
+          size_t(N) +
+          size_t(n);
+    };
+
+    // Register-only passes (no thread-private array spills): 1, 2, 3..4,
+    // or 5..8.
+    for (int q0 = 0; q0 < cnt;) {
+      const int rem = cnt - q0;
+      if (rem == 1) {
+        const device T* h0 = h + pair_hb(q0);
         float acc = 0.f;
         for (int col = lk * 16; col < K; col += k_stride) {
           float d = kq_pi8::dot16_row(h0 + col, wd + col);
@@ -1881,77 +1947,115 @@ template <typename T>
           }
           acc += d;
         }
-        acc = kq_pi8::reduce_nx(acc) * sc_ch;
-        if (lk == 0) {
-          part[pb0] = acc;
-        }
+        store_dn(pair_pb(q0), acc);
+        q0 += 1;
         continue;
       }
 
-      const device T* h1 = h + hb1;
-      if (qc == 2) {
+      if (rem == 2) {
+        const device T* h0 = h + pair_hb(q0);
+        const device T* h1 = h + pair_hb(q0 + 1);
         float2 acc = float2(0.f);
         for (int col = lk * 16; col < K; col += k_stride) {
-          const char4 w0 = *(const device char4*)(wd + col);
-          const char4 w1 = *(const device char4*)(wd + col + 4);
-          const char4 w2 = *(const device char4*)(wd + col + 8);
-          const char4 w3 = *(const device char4*)(wd + col + 12);
+          const float4 w0 = float4(*(const device char4*)(wd + col));
+          const float4 w1 = float4(*(const device char4*)(wd + col + 4));
+          const float4 w2 = float4(*(const device char4*)(wd + col + 8));
+          const float4 w3 = float4(*(const device char4*)(wd + col + 12));
           const float sc = is_grp
               ? kq_pi8::ld_scale(
                     sd_ptr, w_row * size_t(G) + size_t(col / gs), wdt)
               : 1.f;
           auto dotw = [&](const device T* hr) {
-            return (metal::dot(kq_ld4(hr + col), float4(w0)) +
-                    metal::dot(kq_ld4(hr + col + 4), float4(w1)) +
-                    metal::dot(kq_ld4(hr + col + 8), float4(w2)) +
-                    metal::dot(kq_ld4(hr + col + 12), float4(w3))) *
+            return (metal::dot(kq_ld4(hr + col), w0) +
+                    metal::dot(kq_ld4(hr + col + 4), w1) +
+                    metal::dot(kq_ld4(hr + col + 8), w2) +
+                    metal::dot(kq_ld4(hr + col + 12), w3)) *
                 sc;
           };
           acc += float2(dotw(h0), dotw(h1));
         }
-        auto store2 = [&](size_t pb, float v) {
-          v = kq_pi8::reduce_nx(v) * sc_ch;
-          if (lk == 0) {
-            part[pb] = v;
-          }
-        };
-        store2(pb0, acc.x);
-        store2(pb1, acc.y);
+        store_dn(pair_pb(q0), acc.x);
+        store_dn(pair_pb(q0 + 1), acc.y);
+        q0 += 2;
         continue;
       }
 
-      const device T* h2 = h + hb2;
-      const device T* h3 = h + hb3;
-      float4 acc = float4(0.f);
+      if (rem <= 4) {
+        const device T* h0 = h + pair_hb(q0);
+        const device T* h1 = h + pair_hb(q0 + 1);
+        const device T* h2 = h + pair_hb(q0 + 2);
+        const device T* h3 = h + pair_hb(rem > 3 ? q0 + 3 : q0);
+        float4 acc = float4(0.f);
+        for (int col = lk * 16; col < K; col += k_stride) {
+          const float4 w0 = float4(*(const device char4*)(wd + col));
+          const float4 w1 = float4(*(const device char4*)(wd + col + 4));
+          const float4 w2 = float4(*(const device char4*)(wd + col + 8));
+          const float4 w3 = float4(*(const device char4*)(wd + col + 12));
+          const float sc = is_grp
+              ? kq_pi8::ld_scale(
+                    sd_ptr, w_row * size_t(G) + size_t(col / gs), wdt)
+              : 1.f;
+          auto dotw = [&](const device T* hr) {
+            return (metal::dot(kq_ld4(hr + col), w0) +
+                    metal::dot(kq_ld4(hr + col + 4), w1) +
+                    metal::dot(kq_ld4(hr + col + 8), w2) +
+                    metal::dot(kq_ld4(hr + col + 12), w3)) *
+                sc;
+          };
+          acc += float4(dotw(h0), dotw(h1), dotw(h2), dotw(h3));
+        }
+        store_dn(pair_pb(q0), acc.x);
+        store_dn(pair_pb(q0 + 1), acc.y);
+        store_dn(pair_pb(q0 + 2), acc.z);
+        if (rem > 3) {
+          store_dn(pair_pb(q0 + 3), acc.w);
+        }
+        q0 += rem;
+        continue;
+      }
+
+      const int qc = metal::min(8, rem);
+      const device T* h0 = h + pair_hb(q0);
+      const device T* h1 = h + pair_hb(q0 + 1);
+      const device T* h2 = h + pair_hb(q0 + 2);
+      const device T* h3 = h + pair_hb(q0 + 3);
+      const device T* h4 = h + pair_hb(q0 + 4);
+      const device T* h5 = h + pair_hb(qc > 5 ? q0 + 5 : q0);
+      const device T* h6 = h + pair_hb(qc > 6 ? q0 + 6 : q0);
+      const device T* h7 = h + pair_hb(qc > 7 ? q0 + 7 : q0);
+      float4 acc0 = float4(0.f);
+      float4 acc1 = float4(0.f);
       for (int col = lk * 16; col < K; col += k_stride) {
-        const char4 w0 = *(const device char4*)(wd + col);
-        const char4 w1 = *(const device char4*)(wd + col + 4);
-        const char4 w2 = *(const device char4*)(wd + col + 8);
-        const char4 w3 = *(const device char4*)(wd + col + 12);
+        const float4 w0 = float4(*(const device char4*)(wd + col));
+        const float4 w1 = float4(*(const device char4*)(wd + col + 4));
+        const float4 w2 = float4(*(const device char4*)(wd + col + 8));
+        const float4 w3 = float4(*(const device char4*)(wd + col + 12));
         const float sc = is_grp
             ? kq_pi8::ld_scale(
                   sd_ptr, w_row * size_t(G) + size_t(col / gs), wdt)
             : 1.f;
         auto dotw = [&](const device T* hr) {
-          return (metal::dot(kq_ld4(hr + col), float4(w0)) +
-                  metal::dot(kq_ld4(hr + col + 4), float4(w1)) +
-                  metal::dot(kq_ld4(hr + col + 8), float4(w2)) +
-                  metal::dot(kq_ld4(hr + col + 12), float4(w3))) *
+          return (metal::dot(kq_ld4(hr + col), w0) +
+                  metal::dot(kq_ld4(hr + col + 4), w1) +
+                  metal::dot(kq_ld4(hr + col + 8), w2) +
+                  metal::dot(kq_ld4(hr + col + 12), w3)) *
               sc;
         };
-        acc += float4(dotw(h0), dotw(h1), dotw(h2), dotw(h3));
+        acc0 += float4(dotw(h0), dotw(h1), dotw(h2), dotw(h3));
+        acc1 += float4(dotw(h4), dotw(h5), dotw(h6), dotw(h7));
       }
-      auto store = [&](size_t pb, float v) {
-        v = kq_pi8::reduce_nx(v) * sc_ch;
-        if (lk == 0) {
-          part[pb] = v;
-        }
-      };
-      store(pb0, acc.x);
-      store(pb1, acc.y);
-      store(pb2, acc.z);
-      if (qc > 3)
-        store(pb3, acc.w);
+      store_dn(pair_pb(q0), acc0.x);
+      store_dn(pair_pb(q0 + 1), acc0.y);
+      store_dn(pair_pb(q0 + 2), acc0.z);
+      store_dn(pair_pb(q0 + 3), acc0.w);
+      store_dn(pair_pb(q0 + 4), acc1.x);
+      if (qc > 5)
+        store_dn(pair_pb(q0 + 5), acc1.y);
+      if (qc > 6)
+        store_dn(pair_pb(q0 + 6), acc1.z);
+      if (qc > 7)
+        store_dn(pair_pb(q0 + 7), acc1.w);
+      q0 += qc;
     }
   }
 }
@@ -1965,25 +2069,326 @@ template <typename T>
     const device T* shexp_pre
     [[buffer(4), function_constant(kq_pi8_has_shexp_pre)]],
     uint3 tid [[thread_position_in_grid]]) {
-  const int n = int(tid.x);
+  const int n0 = int(tid.x) * 4;
   const int t = int(tid.z);
-  if (n >= p.N || t >= p.T) {
+  if (n0 >= p.N || t >= p.T) {
     return;
   }
   const int k_slots = p.k_slots;
   const int part_slots = k_slots + (kq_pi8_has_shexp ? 1 : 0);
-  const size_t base = size_t(t) * size_t(part_slots) * size_t(p.N) + size_t(n);
+  const size_t t_base = size_t(t) * size_t(part_slots) * size_t(p.N);
   const device float* sr = scores + size_t(t) * size_t(p.score_stride);
-  float total = 0.f;
-  for (int s = 0; s < k_slots; ++s) {
-    total += part[base + size_t(s) * size_t(p.N)] * sr[s];
+  if ((p.N & 3) == 0) {
+    const size_t base = t_base + size_t(n0);
+    float4 total = float4(0.f);
+    for (int s = 0; s < k_slots; ++s) {
+      const float4 pv =
+          *(const device packed_float4*)(part + base + size_t(s) * size_t(p.N));
+      total = metal::fma(pv, sr[s], total);
+    }
+    if (kq_pi8_has_shexp) {
+      const float sc = p.score_stride > k_slots ? sr[k_slots] : 1.f;
+      const float4 pv =
+          *(const device packed_float4*)(part + base +
+                                         size_t(k_slots) * size_t(p.N));
+      total = metal::fma(pv, sc, total);
+    }
+    const size_t ob = size_t(t) * size_t(p.N) + size_t(n0);
+    if (kq_pi8_has_shexp_pre) {
+      total += float4(
+          float(shexp_pre[ob]),
+          float(shexp_pre[ob + 1]),
+          float(shexp_pre[ob + 2]),
+          float(shexp_pre[ob + 3]));
+    }
+    out[ob] = T(total.x);
+    out[ob + 1] = T(total.y);
+    out[ob + 2] = T(total.z);
+    out[ob + 3] = T(total.w);
+    return;
   }
-  if (kq_pi8_has_shexp) {
-    const float sc = p.score_stride > k_slots ? sr[k_slots] : 1.f;
-    total += part[base + size_t(k_slots) * size_t(p.N)] * sc;
+  for (int n = n0; n < metal::min(n0 + 4, p.N); ++n) {
+    const size_t base = t_base + size_t(n);
+    float total = 0.f;
+    for (int s = 0; s < k_slots; ++s) {
+      total += part[base + size_t(s) * size_t(p.N)] * sr[s];
+    }
+    if (kq_pi8_has_shexp) {
+      const float sc = p.score_stride > k_slots ? sr[k_slots] : 1.f;
+      total += part[base + size_t(k_slots) * size_t(p.N)] * sc;
+    }
+    if (kq_pi8_has_shexp_pre) {
+      total += float(shexp_pre[size_t(t) * size_t(p.N) + size_t(n)]);
+    }
+    out[size_t(t) * size_t(p.N) + size_t(n)] = T(total);
   }
-  if (kq_pi8_has_shexp_pre) {
-    total += float(shexp_pre[size_t(t) * size_t(p.N) + size_t(n)]);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Prefill Fused GLU (W8A8 NAX dense & segmented) + 16B Quantized Row Gather
+// ---------------------------------------------------------------------------
+
+// Coalesced 16-byte gather of quantized rows (x8 [in_rows, K], xs [in_rows, G])
+// by row index list x_rows [out_rows]. Requires K % 16 == 0, x8 16B-aligned.
+[[kernel, max_total_threads_per_threadgroup(128)]] void kq_pi8_gather_rows(
+    const device int8_t* x8_in [[buffer(0)]],
+    const device float* xs_in [[buffer(1)]],
+    const device uint32_t* x_rows [[buffer(2)]],
+    device int8_t* x8_out [[buffer(3)]],
+    device float* xs_out [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& G [[buffer(6)]],
+    const constant int& in_rows [[buffer(7)]],
+    const constant int& out_rows [[buffer(8)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  if (int(tg) >= out_rows) {
+    return;
   }
-  out[size_t(t) * size_t(p.N) + size_t(n)] = T(total);
+  const uint src = metal::min(x_rows[tg], uint(in_rows - 1));
+  const int k16 = K >> 4;
+  const device int4* s8 =
+      ((const device int4*)x8_in) + size_t(src) * size_t(k16);
+  device int4* d8 = ((device int4*)x8_out) + size_t(tg) * size_t(k16);
+  for (int i = int(lid); i < k16; i += 128) {
+    d8[i] = s8[i];
+  }
+  const size_t sb = size_t(src) * size_t(G);
+  const size_t db = size_t(tg) * size_t(G);
+  for (int g = int(lid); g < G; g += 128) {
+    xs_out[db + size_t(g)] = xs_in[sb + size_t(g)];
+  }
+}
+
+// Elementwise GLU epilogue fallback: out[i] = T(act_glu(g[i], u[i])).
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(256)]] void kq_pi8_act_glu_elem(
+    const device T* g [[buffer(0)]],
+    const device T* u [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant int64_t& total [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+  const int64_t base = int64_t(gid) * 4;
+  if (base >= total) {
+    return;
+  }
+  const int64_t end = metal::min(base + 4, total);
+  for (int64_t i = base; i < end; ++i) {
+    out[i] = T(kq_pi8::act_glu(float(g[i]), float(u[i])));
+  }
+}
+
+namespace kq_pi8 {
+
+// Per-channel (G == 1) fused W8A8 NAX gate + up + GLU activation body.
+// Reads each A tile once for both BG and BU and keeps cG, cU in registers
+// without materializing gate or up tensors.
+template <int BM, int BN, int NSG, typename OutT>
+METAL_FUNC void gemm_glu_w8a8_body(
+    const device int8_t* A,
+    const device int8_t* BG,
+    const device int8_t* BU,
+    const device float* sar,
+    const device uint8_t* sbg,
+    const device uint8_t* sbu,
+    device OutT* D,
+    int row0,
+    int col0,
+    int live_m,
+    int live_n,
+    int N,
+    int K,
+    size_t sb_row_base) {
+  using Op = to::matmul2d<
+      to::matmul2d_descriptor(
+          BM,
+          BN,
+          SK,
+          false,
+          true,
+          false,
+          to::matmul2d_descriptor::mode::multiply_accumulate),
+      metal::execution_simdgroups<NSG>>;
+  using Tensor = metal::
+      tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+
+  const bool full_m = live_m == BM;
+  Tensor tA((device int8_t*)A, metal::dextents<int32_t, 2>(K, live_m));
+  Tensor tBG((device int8_t*)BG, metal::dextents<int32_t, 2>(K, live_n));
+  Tensor tBU((device int8_t*)BU, metal::dextents<int32_t, 2>(K, live_n));
+  Op op;
+
+  auto a0 = tA.template slice<SK, BM>(0, 0);
+  auto b0 = tBG.template slice<SK, BN>(0, 0);
+  auto cG = op.template get_destination_cooperative_tensor<
+      decltype(a0),
+      decltype(b0),
+      int>();
+  auto cU = op.template get_destination_cooperative_tensor<
+      decltype(a0),
+      decltype(b0),
+      int>();
+
+  STEEL_PRAGMA_UNROLL
+  for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+    cG[i] = 0;
+    cU[i] = 0;
+  }
+
+  if (full_m) {
+    if (kq_pi8_align_n) {
+      for (int k = 0; k < K; k += SK) {
+        auto a = tA.template slice<SK, BM>(k, 0);
+        auto bg = tBG.template slice<SK, BN>(k, 0);
+        auto bu = tBU.template slice<SK, BN>(k, 0);
+        op.run(a, bg, cG);
+        op.run(a, bu, cU);
+      }
+    } else {
+      for (int k = 0; k < K; k += SK) {
+        auto a = tA.template slice<SK, BM>(k, 0);
+        auto bg = tBG.slice(k, 0);
+        auto bu = tBU.slice(k, 0);
+        op.run(a, bg, cG);
+        op.run(a, bu, cU);
+      }
+    }
+  } else {
+    if (kq_pi8_align_n) {
+      for (int k = 0; k < K; k += SK) {
+        auto a = tA.slice(k, 0);
+        auto bg = tBG.template slice<SK, BN>(k, 0);
+        auto bu = tBU.template slice<SK, BN>(k, 0);
+        op.run(a, bg, cG);
+        op.run(a, bu, cU);
+      }
+    } else {
+      for (int k = 0; k < K; k += SK) {
+        auto a = tA.slice(k, 0);
+        auto bg = tBG.slice(k, 0);
+        auto bu = tBU.slice(k, 0);
+        op.run(a, bg, cG);
+        op.run(a, bu, cU);
+      }
+    }
+  }
+
+  STEEL_PRAGMA_UNROLL
+  for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+    if (cG.is_valid_element(i)) {
+      auto idx = cG.get_multidimensional_index(i);
+      const int c = int(idx[0]);
+      const int r = int(idx[1]);
+      if ((full_m || r < live_m) && (kq_pi8_align_n || c < live_n)) {
+        const float sa_v = sar[size_t(r)];
+        const float sg_v =
+            ld_scale(sbg, sb_row_base + size_t(c), kq_pi8_ws_dtype);
+        const float su_v =
+            ld_scale(sbu, sb_row_base + size_t(c), kq_pi8_ws_dtype);
+        const float gv = float(cG[i]) * sa_v * sg_v;
+        const float uv = float(cU[i]) * sa_v * su_v;
+        D[size_t(row0 + r) * size_t(N) + size_t(col0 + c)] =
+            OutT(act_glu(gv, uv));
+      }
+    }
+  }
+}
+
+} // namespace kq_pi8
+
+template <int BM, int BN, int NSG, typename OutT>
+[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void
+kq_pi8_gemm_glu_w8a8_nax(
+    const device int8_t* A [[buffer(0)]],
+    const device int8_t* BG [[buffer(1)]],
+    const device int8_t* BU [[buffer(2)]],
+    const device float* sa [[buffer(3)]],
+    const device uint8_t* sbg [[buffer(4)]],
+    const device uint8_t* sbu [[buffer(5)]],
+    device OutT* D [[buffer(6)]],
+    const constant KqPi8MMParams& p [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]]) {
+  const int2 blk = kq_pi8::block_of(tid);
+  if (blk.y >= p.tiles_m) {
+    return;
+  }
+  const int row0 = blk.y * BM;
+  const int col0 = blk.x * BN;
+  if (col0 >= p.N) {
+    return;
+  }
+  const int K = kq_pi8_k > 0 ? kq_pi8_k : p.K;
+  const int live_m = metal::min(BM, p.M - row0);
+  const int live_n = metal::min(BN, p.N - col0);
+  const device int8_t* Ap = A + size_t(row0) * size_t(K);
+  const device int8_t* BGp = BG + size_t(col0) * size_t(K);
+  const device int8_t* BUp = BU + size_t(col0) * size_t(K);
+  const device float* sar = sa + size_t(row0);
+  kq_pi8::gemm_glu_w8a8_body<BM, BN, NSG, OutT>(
+      Ap,
+      BGp,
+      BUp,
+      sar,
+      sbg,
+      sbu,
+      D,
+      row0,
+      col0,
+      live_m,
+      live_n,
+      p.N,
+      K,
+      size_t(col0));
+}
+
+template <int BM, int BN, int NSG, typename OutT>
+[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void
+kq_pi8_seg_glu_w8a8_nax(
+    const device int8_t* A [[buffer(0)]],
+    const device int8_t* BG [[buffer(1)]],
+    const device int8_t* BU [[buffer(2)]],
+    const device float* sa [[buffer(3)]],
+    const device uint8_t* sbg [[buffer(4)]],
+    const device uint8_t* sbu [[buffer(5)]],
+    const device uint32_t* map [[buffer(6)]],
+    const device uint32_t* counts [[buffer(7)]],
+    device OutT* D [[buffer(8)]],
+    const constant KqPi8SegParams& p [[buffer(9)]],
+    uint2 tid [[threadgroup_position_in_grid]]) {
+  const uint tile_idx = tid.y;
+  if (tile_idx >= counts[0]) {
+    return;
+  }
+  const int col0 = int(tid.x) * BN;
+  if (col0 >= p.N) {
+    return;
+  }
+  const uint e = map[3u * tile_idx];
+  const int row0 = int(map[3u * tile_idx + 1u]);
+  const int live_m = metal::min(BM, int(map[3u * tile_idx + 2u]));
+  if (live_m <= 0) {
+    return;
+  }
+  const int live_n = metal::min(BN, p.N - col0);
+  const int K = kq_pi8_k > 0 ? kq_pi8_k : p.K;
+  const size_t sb_row_base = size_t(e) * size_t(p.N) + size_t(col0);
+  const device int8_t* Ap = A + size_t(row0) * size_t(K);
+  const device int8_t* BGp = BG + sb_row_base * size_t(K);
+  const device int8_t* BUp = BU + sb_row_base * size_t(K);
+  const device float* sar = sa + size_t(row0);
+  kq_pi8::gemm_glu_w8a8_body<BM, BN, NSG, OutT>(
+      Ap,
+      BGp,
+      BUp,
+      sar,
+      sbg,
+      sbu,
+      D,
+      row0,
+      col0,
+      live_m,
+      live_n,
+      p.N,
+      K,
+      sb_row_base);
 }

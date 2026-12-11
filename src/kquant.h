@@ -705,6 +705,34 @@ mx::array planar_int8_gather_seg(
     const std::string& mode = "auto",
     mx::StreamOrDevice s = {});
 
+mx::array planar_int8_glu_matmul(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    const std::string& activation = "silu",
+    const std::optional<mx::array>& x8 = std::nullopt,
+    const std::optional<mx::array>& x_scales = std::nullopt,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_gather_seg_glu(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    mx::array map,
+    mx::array counts,
+    int tile_rows = 64,
+    const std::string& activation = "silu",
+    const std::optional<mx::array>& x_rows = std::nullopt,
+    const std::optional<mx::array>& x8 = std::nullopt,
+    const std::optional<mx::array>& x_scales = std::nullopt,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
 // sdpa_fa_verify returning {out, lse}: lse [B, Hkv, n_rows] float32 is the
 // natural-log softmax normalizer per folded row (cascade merge weight).
 std::vector<mx::array> sdpa_fa_verify_lse(
@@ -3298,6 +3326,96 @@ class KQuantPlanarInt8GatherSeg : public mx::Primitive {
   int tile_rows_;
   int mode_;
   bool has_x8_;
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 dense fused GLU matmul primitive (see planar_int8_glu_matmul).
+class KQuantPlanarInt8GluMatmul : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GluMatmul(
+      mx::Stream stream,
+      int activation,
+      int mode,
+      bool has_x8,
+      mx::Dtype out_dtype)
+      : mx::Primitive(stream),
+        activation_(activation),
+        mode_(mode),
+        has_x8_(has_x8),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GluMatmul";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GluMatmul&>(other);
+    return activation_ == o.activation_ && mode_ == o.mode_ &&
+        has_x8_ == o.has_x8_ && out_dtype_ == o.out_dtype_;
+  }
+
+ private:
+  int activation_;
+  int mode_;
+  bool has_x8_;
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 segmented MoE prefill fused GLU primitive (see
+// planar_int8_gather_seg_glu).
+class KQuantPlanarInt8GatherSegGlu : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GatherSegGlu(
+      mx::Stream stream,
+      int tile_rows,
+      int activation,
+      int mode,
+      bool has_x8,
+      bool has_x_rows,
+      mx::Dtype out_dtype)
+      : mx::Primitive(stream),
+        tile_rows_(tile_rows),
+        activation_(activation),
+        mode_(mode),
+        has_x8_(has_x8),
+        has_x_rows_(has_x_rows),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GatherSegGlu";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GatherSegGlu&>(other);
+    return tile_rows_ == o.tile_rows_ && activation_ == o.activation_ &&
+        mode_ == o.mode_ && has_x8_ == o.has_x8_ &&
+        has_x_rows_ == o.has_x_rows_ && out_dtype_ == o.out_dtype_;
+  }
+
+ private:
+  int tile_rows_;
+  int activation_;
+  int mode_;
+  bool has_x8_;
+  bool has_x_rows_;
   mx::Dtype out_dtype_;
 };
 

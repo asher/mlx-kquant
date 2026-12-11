@@ -37,4 +37,14 @@ instantiate_kernel("kq_pi8_seg_w8a16_nax_32x128_bfloat16_t", kq_pi8_seg_w8a16_na
 instantiate_kernel("kq_pi8_seg_w8a16_nax_32x128_float16_t", kq_pi8_seg_w8a16_nax, 32, 128, 4, float16_t)
 instantiate_kernel("kq_pi8_seg_w8a16_nax_64x128_bfloat16_t", kq_pi8_seg_w8a16_nax, 64, 128, 8, bfloat16_t)
 instantiate_kernel("kq_pi8_seg_w8a16_nax_64x128_float16_t", kq_pi8_seg_w8a16_nax, 64, 128, 8, float16_t)
+
+instantiate_pi8_x16_f32(kq_pi8_act_glu_elem, kq_pi8_act_glu_elem)
+instantiate_kernel("kq_pi8_gemm_glu_w8a8_nax_64x64_kq_x16", kq_pi8_gemm_glu_w8a8_nax, 64, 64, 4, kq_x16)
+instantiate_kernel("kq_pi8_gemm_glu_w8a8_nax_64x64_float", kq_pi8_gemm_glu_w8a8_nax, 64, 64, 4, float)
+instantiate_kernel("kq_pi8_gemm_glu_w8a8_nax_64x128_kq_x16", kq_pi8_gemm_glu_w8a8_nax, 64, 128, 8, kq_x16)
+instantiate_kernel("kq_pi8_gemm_glu_w8a8_nax_64x128_float", kq_pi8_gemm_glu_w8a8_nax, 64, 128, 8, float)
+instantiate_kernel("kq_pi8_seg_glu_w8a8_nax_32x64_kq_x16", kq_pi8_seg_glu_w8a8_nax, 32, 64, 4, kq_x16)
+instantiate_kernel("kq_pi8_seg_glu_w8a8_nax_32x64_float", kq_pi8_seg_glu_w8a8_nax, 32, 64, 4, float)
+instantiate_kernel("kq_pi8_seg_glu_w8a8_nax_64x64_kq_x16", kq_pi8_seg_glu_w8a8_nax, 64, 64, 4, kq_x16)
+instantiate_kernel("kq_pi8_seg_glu_w8a8_nax_64x64_float", kq_pi8_seg_glu_w8a8_nax, 64, 64, 4, float)
     // clang-format on

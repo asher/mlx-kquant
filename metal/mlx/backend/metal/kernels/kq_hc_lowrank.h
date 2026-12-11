@@ -62,6 +62,11 @@ constant bool kq_hc_down_half =
 constant bool kq_hc_inj_half_fc [[function_constant(423)]];
 constant bool kq_hc_inj_half =
     is_function_constant_defined(kq_hc_inj_half_fc) && kq_hc_inj_half_fc;
+// Function constant 424: front_fn, epilogue_mma and fn epilogue_mr read
+// half-float (H) streams h and write hn_out in H when kq_hc_combine is set.
+constant bool kq_hc_h_half_fc [[function_constant(424)]];
+constant bool kq_hc_h_half =
+    is_function_constant_defined(kq_hc_h_half_fc) && kq_hc_h_half_fc;
 
 // Function constant 392: an epilogue of float32 streams writes the mixed
 // row in the half dtype H, the bits of a cast of the float32 row. A
@@ -120,6 +125,9 @@ template <typename T, typename H>
       const float ov = kq_hc_combine_mode == 1 ? float(poh[k]) : pof[k];
       v = kq_hclr_comb(v, ov, inj_s);
       hns[k] = T(v);
+      if (sizeof(T) == 2) {
+        v = float(hns[k]);
+      }
     }
     acc = metal::fma(v, v, acc);
   }
@@ -598,9 +606,15 @@ template <typename T, typename H, int L, int RB, bool FN = false>
 #pragma unroll
         for (int s = 0; s < KQ_HCLR; s++) {
           const float g = float(H(kq_hclr_sigmoid(float(H(acc[v][s])))));
-          float x = float(xn[int64_t(r) * K + s * D + d]);
+          float x = (FN && kq_hc_h_half)
+              ? float(((const device H*)xn)[int64_t(r) * K + s * D + d])
+              : float(xn[int64_t(r) * K + s * D + d]);
           if (FN) {
-            x = float(T(x * inv[r * KQ_HCLR + s] * float(gamma[s * D + d])));
+            x = kq_hc_h_half
+                ? float(
+                      H(float(H(x * inv[r * KQ_HCLR + s])) *
+                        float(gamma[s * D + d])))
+                : float(T(x * inv[r * KQ_HCLR + s] * float(gamma[s * D + d])));
           }
           m = metal::fma(g, x, m);
         }
@@ -687,18 +701,24 @@ template <typename H, int RB, int NO, int SPS = 1>
 #pragma unroll
     for (int v = 0; v < RB; v++) {
       const int rv = min(r0 + v, R - 1);
-      const device float* hr = hs + int64_t(rv) * K + kk;
-      float4 h0 = float4(*(const device packed_float4*)(hr));
-      float4 h1 = float4(*(const device packed_float4*)(hr + 4));
+      float4 h0, h1;
+      if (kq_hc_h_half) {
+        const device H* hrh =
+            ((const device H*)h) + int64_t(rv) * K + s * D + kk;
+        h0 = float4(*(const device vec<H, 4>*)(hrh));
+        h1 = float4(*(const device vec<H, 4>*)(hrh + 4));
+      } else {
+        const device float* hr = hs + int64_t(rv) * K + kk;
+        h0 = float4(*(const device packed_float4*)(hr));
+        h1 = float4(*(const device packed_float4*)(hr + 4));
+      }
       if (kq_hc_combine) {
         float4 o0, o1;
         if (kq_hc_combine_mode == 1) {
           const device H* poh =
               ((const device H*)prev_out) + int64_t(rv) * D + kk;
-          o0 = float4(
-              float(poh[0]), float(poh[1]), float(poh[2]), float(poh[3]));
-          o1 = float4(
-              float(poh[4]), float(poh[5]), float(poh[6]), float(poh[7]));
+          o0 = float4(*(const device vec<H, 4>*)(poh));
+          o1 = float4(*(const device vec<H, 4>*)(poh + 4));
         } else {
           const device float* pof =
               ((const device float*)prev_out) + int64_t(rv) * D + kk;
@@ -707,7 +727,18 @@ template <typename H, int RB, int NO, int SPS = 1>
         }
         h0 = kq_hclr_comb4(h0, o0, cinj[v]);
         h1 = kq_hclr_comb4(h1, o1, cinj[v]);
-        if (!down && v < cnt) {
+        if (kq_hc_h_half) {
+          const vec<H, 4> y0 = vec<H, 4>(h0);
+          const vec<H, 4> y1 = vec<H, 4>(h1);
+          if (!down && v < cnt) {
+            device H* hnrh =
+                ((device H*)hn_out) + int64_t(r0 + v) * K + s * D + kk;
+            *(device vec<H, 4>*)(hnrh) = y0;
+            *(device vec<H, 4>*)(hnrh + 4) = y1;
+          }
+          h0 = float4(y0);
+          h1 = float4(y1);
+        } else if (!down && v < cnt) {
           device float* hnr = hns + int64_t(r0 + v) * K + kk;
           *(device packed_float4*)(hnr) = packed_float4(h0);
           *(device packed_float4*)(hnr + 4) = packed_float4(h1);
@@ -903,7 +934,12 @@ template <typename H, int RB, int NO, int SPS = 1>
       const float sig = float(H(kq_hclr_sigmoid(t)));
       lo[int64_t(r0 + v) * LR + out0 + r] = H(t * sig);
     } else {
-      inj[(r0 + v) * KQ_HCLR + r] = 2.0f * kq_hclr_sigmoid(tot * 0.25f);
+      const float iv_inj = 2.0f * kq_hclr_sigmoid(tot * 0.25f);
+      if (kq_hc_h_half && kq_hc_inj_half) {
+        ((device H*)inj)[(r0 + v) * KQ_HCLR + r] = H(iv_inj);
+      } else {
+        inj[(r0 + v) * KQ_HCLR + r] = iv_inj;
+      }
     }
   }
 }
@@ -1172,7 +1208,13 @@ template <typename H, int F>
           acc[f][0].thread_elements()[c] + acc[f][1].thread_elements()[c];
       const float g = float(H(kq_hclr_sigmoid(float(H(up)))));
       const int kk = st * D + d0 + c;
-      m[c] = g * (h[int64_t(row) * K + kk] * iv * float(gamma[kk]));
+      const float x = kq_hc_h_half
+          ? float(H(
+                float(H(
+                    float(((const device H*)h)[int64_t(row) * K + kk]) * iv)) *
+                float(gamma[kk])))
+          : h[int64_t(row) * K + kk] * iv * float(gamma[kk]);
+      m[c] = g * x;
     }
     m += simd_shuffle_xor(m, ushort(1));
     m += simd_shuffle_xor(m, ushort(8));

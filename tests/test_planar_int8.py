@@ -779,3 +779,552 @@ def test_convert_gguf_sharded_and_skips_stale_meta(tmp_path):
     r0 = gguf.GGUFReader(str(shards[0]))
     assert r0.get_field("general.file_type") is None
     assert r0.get_field("general.quantization_version") is None
+
+
+# ---------------------------------------------------------------------------
+# 8. Fused Dense GLU Matmul + Fused Segmented MoE GLU + 16-way Dedup Stress
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("act", ["silu", "gelu_tanh"])
+@pytest.mark.parametrize("group_size", [None, 128])
+@pytest.mark.parametrize("m,n", [(1, 64), (8, 67), (70, 135), (70, 1093), (70, 1152)])
+def test_planar_int8_glu_matmul(act, group_size, m, n):
+    """Covers qmv (M=1), rows_nax (M=8), fused NAX W8A8 64x64 (N<=1024) and
+    64x128 (N>1024, aligned and unaligned tail), grouped fallback, and
+    pre-quantized x8."""
+    rng = np.random.default_rng(1401 + m + n + (group_size or 0))
+    k = 256
+    sdtype = mx.float16 if group_size else mx.float32
+    wg, sg = _make_weights(rng, (n, k), group_size, sdtype)
+    wu, su = _make_weights(rng, (n, k), group_size, sdtype)
+    x = mx.array(rng.standard_normal((m, k)).astype(np.float32) * 0.4).astype(
+        mx.bfloat16
+    )
+    mx.eval(x)
+
+    got = kq.planar_int8_glu_matmul(x, wg, sg, wu, su, activation=act)
+    mx.eval(got)
+    assert got.shape == (m, n) and got.dtype == mx.bfloat16
+
+    x_f = np.array(x.astype(mx.float32))
+    ref = _ref_act_glu(x_f @ _ref_dequant(wg, sg).T, x_f @ _ref_dequant(wu, su).T, act)
+    assert _rel_err(got, ref) < 3.5e-2
+
+    # Pre-quantized (x8, x_scales) input (both GPU and CPU).
+    if mx.default_device() == mx.gpu and not os.environ.get("KQUANT_FORCE_CPU"):
+        x8, xs = kq.int8_quantize_rows(x, group_size=group_size)
+    else:
+        g_cnt = 1 if group_size is None else k // group_size
+        gs = k // g_cnt
+        xr = x_f.reshape(m, g_cnt, gs)
+        sc = np.maximum(np.max(np.abs(xr), axis=-1) / 127.0, 1e-7).astype(np.float32)
+        q_np = np.clip(np.rint(xr / sc[..., None]), -127.0, 127.0).astype(np.int8)
+        x8 = mx.array(q_np.reshape(m, k))
+        xs = mx.array(sc)
+    mx.eval(x8, xs)
+    got_q = kq.planar_int8_glu_matmul(
+        x, wg, sg, wu, su, activation=act, x8=x8, x_scales=xs
+    )
+    mx.eval(got_q)
+    assert _rel_err(got_q, ref) < 4e-2
+
+
+def test_planar_int8_glu_matmul_dtypes_nd_views_and_cache_zero():
+    """3-D shape, float16/float32 dtypes, explicit modes, unaligned views,
+    cache_limit=0 eager + compiled, and validation errors."""
+    rng = np.random.default_rng(1450)
+    k, n = 256, 135
+    wg, sg = _make_weights(rng, (n, k), None, mx.float32)
+    wu, su = _make_weights(rng, (n, k), None, mx.float32)
+    wg_f, wu_f = _ref_dequant(wg, sg), _ref_dequant(wu, su)
+
+    for n_case in (n, 1152):
+        wg_c, sg_c = (
+            (wg, sg)
+            if n_case == n
+            else _make_weights(rng, (n_case, k), None, mx.float32)
+        )
+        wu_c, su_c = (
+            (wu, su)
+            if n_case == n
+            else _make_weights(rng, (n_case, k), None, mx.float32)
+        )
+        wg_cf, wu_cf = (
+            (wg_f, wu_f)
+            if n_case == n
+            else (_ref_dequant(wg_c, sg_c), _ref_dequant(wu_c, su_c))
+        )
+        for dt in (mx.float16, mx.float32):
+            x3 = mx.array(
+                rng.standard_normal((2, 35, k)).astype(np.float32) * 0.3
+            ).astype(dt)
+            mx.eval(x3)
+            y3 = kq.planar_int8_glu_matmul(
+                x3, wg_c, sg_c, wu_c, su_c, activation="silu"
+            )
+            mx.eval(y3)
+            assert y3.shape == (2, 35, n_case) and y3.dtype == dt
+            xf = np.array(x3.astype(mx.float32))
+            ref = _ref_act_glu(xf @ wg_cf.T, xf @ wu_cf.T, "silu")
+            assert _rel_err(y3, ref) < 3.5e-2
+
+    # Explicit non-w8a8 mode with pre-quantized (x8, x_scales) honors mode.
+    xb_m = mx.array(rng.standard_normal((70, k)).astype(np.float32) * 0.3).astype(
+        mx.bfloat16
+    )
+    mx.eval(xb_m)
+    if mx.default_device() == mx.gpu and not os.environ.get("KQUANT_FORCE_CPU"):
+        x8_m, xs_m = kq.int8_quantize_rows(xb_m)
+    else:
+        xf_m = np.array(xb_m.astype(mx.float32))
+        sc_m = np.maximum(np.max(np.abs(xf_m), axis=-1, keepdims=True) / 127.0, 1e-7)
+        sc_m = sc_m.astype(np.float32)
+        q_m = np.clip(np.rint(xf_m / sc_m), -127.0, 127.0).astype(np.int8)
+        x8_m, xs_m = mx.array(q_m), mx.array(sc_m)
+    mx.eval(x8_m, xs_m)
+    ref_m = _ref_act_glu(
+        np.array(xb_m.astype(mx.float32)) @ wg_f.T,
+        np.array(xb_m.astype(mx.float32)) @ wu_f.T,
+        "silu",
+    )
+    for explicit_mode in ("w8a16", "qmv"):
+        ym = kq.planar_int8_glu_matmul(
+            xb_m,
+            wg,
+            sg,
+            wu,
+            su,
+            activation="silu",
+            mode=explicit_mode,
+            x8=x8_m,
+            x_scales=xs_m,
+        )
+        mx.eval(ym)
+        assert _rel_err(ym, ref_m) < 3.5e-2, explicit_mode
+
+    # Unaligned buffer offsets (host alignment guard).
+    m = 70
+    x_buf = mx.array(rng.standard_normal((m * k + 5,)).astype(np.float32) * 0.3).astype(
+        mx.bfloat16
+    )
+    x_off = x_buf[1 : 1 + m * k].reshape(m, k)
+    wg_buf = mx.array(rng.integers(-127, 128, size=(n * k + 7,), dtype=np.int8))
+    wg_off = wg_buf[3 : 3 + n * k].reshape(n, k)
+    mx.eval(x_off, wg_off)
+    ref_off = _ref_act_glu(
+        np.array(x_off.astype(mx.float32)) @ _ref_dequant(wg_off, sg).T,
+        np.array(x_off.astype(mx.float32)) @ wu_f.T,
+        "silu",
+    )
+    for mode in ("w8a8", "w8a16", "qmv"):
+        got_off = kq.planar_int8_glu_matmul(
+            x_off, wg_off, sg, wu, su, activation="silu", mode=mode
+        )
+        mx.eval(got_off)
+        assert _rel_err(got_off, ref_off) < 3.5e-2
+
+    # cache_limit=0 eager + compiled.
+    prev = mx.set_cache_limit(0)
+    try:
+        fn = mx.compile(
+            lambda a: kq.planar_int8_glu_matmul(a, wg, sg, wu, su, activation="silu"),
+            shapeless=True,
+        )
+        for _ in range(3):
+            e = kq.planar_int8_glu_matmul(x_off, wg, sg, wu, su, activation="silu")
+            c = fn(x_off)
+            mx.eval(e, c)
+            ref_c = _ref_act_glu(
+                np.array(x_off.astype(mx.float32)) @ wg_f.T,
+                np.array(x_off.astype(mx.float32)) @ wu_f.T,
+                "silu",
+            )
+            assert _rel_err(e, ref_c) < 3.5e-2
+            assert _rel_err(c, ref_c) < 3.5e-2
+    finally:
+        mx.set_cache_limit(prev)
+
+    # Validation errors.
+    x2 = mx.zeros((4, k), dtype=mx.bfloat16)
+    with pytest.raises(ValueError):
+        kq.planar_int8_glu_matmul(x2, wg, sg, wu, su, activation="relu")
+    with pytest.raises(ValueError):
+        kq.planar_int8_glu_matmul(x2, wg, sg, wu[:64], su[:64])
+    with pytest.raises(ValueError):
+        kq.planar_int8_glu_matmul(
+            x2, wg, sg, wu, su, x8=mx.zeros((4, k), dtype=mx.int8)
+        )
+
+
+@pytest.mark.parametrize("tile_rows", [32, 64])
+@pytest.mark.parametrize("group_size", [None, 128])
+@pytest.mark.parametrize("act", ["silu", "gelu_tanh"])
+@pytest.mark.parametrize("use_x_rows", [False, True])
+def test_planar_int8_gather_seg_glu(tile_rows, group_size, act, use_x_rows):
+    """Covers fused NAX W8A8 segmented GLU (32x64 and 64x64), grouped fallback,
+    coalesced 16B x_rows gather (uint32 and int32), and pre-quantized x8."""
+    rng = np.random.default_rng(1501 + tile_rows + (group_size or 0))
+    e, n_out, k_in = 8, 135, 256
+    t_tokens, top_k = 45, 3
+    rows = t_tokens * top_k
+    sdtype = mx.float16 if group_size else mx.float32
+
+    wg, sg = _make_weights(rng, (e, n_out, k_in), group_size, sdtype)
+    wu, su = _make_weights(rng, (e, n_out, k_in), group_size, sdtype)
+    expert_ids = rng.integers(0, e, size=(rows,), dtype=np.uint32)
+    order = np.argsort(expert_ids, kind="stable")
+    sorted_e = mx.array(expert_ids[order].astype(np.uint32))
+    tmap, counts = kq.expert_tile_map(sorted_e, e, tile_rows=tile_rows)
+    mx.eval(tmap, counts)
+
+    x_unique = mx.array(
+        rng.standard_normal((t_tokens, k_in)).astype(np.float32) * 0.4
+    ).astype(mx.bfloat16)
+    x_rows_np = (order // top_k).astype(np.uint32)
+    x_rows = mx.array(x_rows_np if tile_rows == 64 else x_rows_np.astype(np.int32))
+    x_sorted = mx.take(x_unique, mx.array(x_rows_np), axis=0)
+    mx.eval(x_unique, x_rows, x_sorted)
+
+    wg_f, wu_f = _ref_dequant(wg, sg), _ref_dequant(wu, su)
+    xs_f = np.array(x_sorted.astype(mx.float32))
+    se_np = expert_ids[order]
+    ref = np.zeros((rows, n_out), dtype=np.float32)
+    for r in range(rows):
+        ei = int(se_np[r])
+        ref[r] = _ref_act_glu(xs_f[r] @ wg_f[ei].T, xs_f[r] @ wu_f[ei].T, act)
+
+    for mode in ("w8a8", "w8a16"):
+        if use_x_rows:
+            got = kq.planar_int8_gather_seg_glu(
+                x_unique,
+                wg,
+                sg,
+                wu,
+                su,
+                tmap,
+                counts,
+                tile_rows=tile_rows,
+                activation=act,
+                x_rows=x_rows,
+                mode=mode,
+            )
+        else:
+            got = kq.planar_int8_gather_seg_glu(
+                x_sorted,
+                wg,
+                sg,
+                wu,
+                su,
+                tmap,
+                counts,
+                tile_rows=tile_rows,
+                activation=act,
+                mode=mode,
+            )
+        mx.eval(got)
+        assert got.shape == (rows, n_out) and got.dtype == mx.bfloat16
+        assert _rel_err(got, ref) < 4e-2, f"mode={mode}"
+
+    # Pre-quantized (x8, x_scales) + x_rows path (GPU and CPU).
+    if mx.default_device() == mx.gpu and not os.environ.get("KQUANT_FORCE_CPU"):
+        x8_u, xs_u = kq.int8_quantize_rows(x_unique, group_size=group_size)
+    else:
+        xu_f = np.array(x_unique.astype(mx.float32))
+        g_cnt = 1 if group_size is None else k_in // group_size
+        gs = k_in // g_cnt
+        xr = xu_f.reshape(t_tokens, g_cnt, gs)
+        sc = np.maximum(np.max(np.abs(xr), axis=-1) / 127.0, 1e-7).astype(np.float32)
+        q_np = np.clip(np.rint(xr / sc[..., None]), -127.0, 127.0).astype(np.int8)
+        x8_u = mx.array(q_np.reshape(t_tokens, k_in))
+        xs_u = mx.array(sc)
+    mx.eval(x8_u, xs_u)
+    got_pq = kq.planar_int8_gather_seg_glu(
+        x_unique,
+        wg,
+        sg,
+        wu,
+        su,
+        tmap,
+        counts,
+        tile_rows=tile_rows,
+        activation=act,
+        x_rows=x_rows if use_x_rows else None,
+        x8=x8_u if use_x_rows else mx.take(x8_u, mx.array(x_rows_np), axis=0),
+        x_scales=xs_u if use_x_rows else mx.take(xs_u, mx.array(x_rows_np), axis=0),
+    )
+    mx.eval(got_pq)
+    assert _rel_err(got_pq, ref) < 4e-2
+
+
+def test_planar_int8_gather_seg_glu_f32_cache_zero_and_errors():
+    """float32 ALU fallback, empty rows, cache_limit=0 eager/compiled, and errors."""
+    rng = np.random.default_rng(1555)
+    e, n, k, rows = 4, 128, 128, 72
+    wg, sg = _make_weights(rng, (e, n, k), None, mx.float32)
+    wu, su = _make_weights(rng, (e, n, k), None, mx.float32)
+    idx = np.sort(rng.integers(0, e, size=(rows,), dtype=np.uint32))
+    x = mx.array(rng.standard_normal((rows, k)).astype(np.float32) * 0.3)
+    tmap, counts = kq.expert_tile_map(mx.array(idx), e, tile_rows=32)
+    mx.eval(x, tmap, counts)
+
+    got = kq.planar_int8_gather_seg_glu(
+        x, wg, sg, wu, su, tmap, counts, tile_rows=32, mode="w8a16"
+    )
+    mx.eval(got)
+    assert got.dtype == mx.float32
+    wg_f, wu_f = _ref_dequant(wg, sg), _ref_dequant(wu, su)
+    x_np = np.array(x)
+    ref = np.stack(
+        [
+            _ref_act_glu(x_np[r] @ wg_f[idx[r]].T, x_np[r] @ wu_f[idx[r]].T, "silu")
+            for r in range(rows)
+        ],
+        axis=0,
+    )
+    assert _rel_err(got, ref) < 1e-4
+
+    # cache_limit=0 eager + compiled on bf16 fused NAX path.
+    xb = x.astype(mx.bfloat16)
+    mx.eval(xb)
+    prev = mx.set_cache_limit(0)
+    try:
+        fn = mx.compile(
+            lambda a: kq.planar_int8_gather_seg_glu(
+                a, wg, sg, wu, su, tmap, counts, tile_rows=32, mode="w8a8"
+            )
+        )
+        for _ in range(3):
+            e_out = kq.planar_int8_gather_seg_glu(
+                xb, wg, sg, wu, su, tmap, counts, tile_rows=32, mode="w8a8"
+            )
+            c_out = fn(xb)
+            mx.eval(e_out, c_out)
+            assert _rel_err(e_out, ref) < 4e-2
+            assert _rel_err(c_out, ref) < 4e-2
+    finally:
+        mx.set_cache_limit(prev)
+
+    # Validation errors.
+    with pytest.raises(ValueError):
+        kq.planar_int8_gather_seg_glu(x, wg, sg, wu, su, tmap, counts, tile_rows=96)
+    with pytest.raises(ValueError):
+        kq.planar_int8_gather_seg_glu(
+            x, wg, sg, wu, su, tmap, counts, activation="relu"
+        )
+    with pytest.raises(ValueError):
+        kq.planar_int8_gather_seg_glu(
+            mx.zeros((0, k), dtype=mx.bfloat16),
+            wg,
+            sg,
+            wu,
+            su,
+            tmap,
+            counts,
+            x_rows=mx.array([0], dtype=mx.uint32),
+        )
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="Non-NAX Metal fallback test requires Metal GPU.",
+)
+def test_planar_int8_glu_non_nax_gpu_fallback():
+    """Child process with KQ_DISABLE_NAX=1 exercises non-NAX GPU paths for
+    planar_int8_glu_matmul and planar_int8_gather_seg_glu."""
+    code = """
+import math, mlx.core as mx, mlx_kquant as kq, numpy as np
+rng = np.random.default_rng(1601)
+def act_glu(g, u, act):
+    if act == "silu":
+        return (g / (1.0 + np.exp(np.clip(-g, -80.0, 80.0)))) * u
+    c = math.sqrt(2.0 / math.pi)
+    return 0.5 * g * (1.0 + np.tanh(c * (g + 0.044715 * g ** 3))) * u
+
+wg = mx.array(rng.integers(-127, 128, size=(67, 256), dtype=np.int8))
+sg = mx.array(rng.uniform(0.01, 0.05, size=(67,)).astype(np.float32))
+wu = mx.array(rng.integers(-127, 128, size=(67, 256), dtype=np.int8))
+su = mx.array(rng.uniform(0.01, 0.05, size=(67,)).astype(np.float32))
+wg_f = np.array(kq.planar_int8_dequantize(wg, sg, dtype=mx.float32))
+wu_f = np.array(kq.planar_int8_dequantize(wu, su, dtype=mx.float32))
+for act in ("silu", "gelu_tanh"):
+    for m in (1, 4, 70):
+        x = mx.array((rng.standard_normal((m, 256)) * 0.3).astype(np.float32))
+        x = x.astype(mx.bfloat16)
+        y = kq.planar_int8_glu_matmul(x, wg, sg, wu, su, activation=act)
+        x8, xs = kq.int8_quantize_rows(x)
+        yq = kq.planar_int8_glu_matmul(
+            x, wg, sg, wu, su, activation=act, x8=x8, x_scales=xs
+        )
+        mx.eval(y, yq)
+        xf = np.array(x.astype(mx.float32))
+        ref = act_glu(xf @ wg_f.T, xf @ wu_f.T, act)
+        for tag, arr in (("f", y), ("q8", yq)):
+            g = np.array(arr.astype(mx.float32))
+            err = np.linalg.norm(g - ref) / (np.linalg.norm(ref) + 1e-6)
+            assert err < 3.5e-2, (act, m, tag, err)
+
+ewg = mx.array(rng.integers(-127, 128, size=(4, 65, 256), dtype=np.int8))
+esg = mx.array(rng.uniform(0.01, 0.05, size=(4, 65)).astype(np.float32))
+ewu = mx.array(rng.integers(-127, 128, size=(4, 65, 256), dtype=np.int8))
+esu = mx.array(rng.uniform(0.01, 0.05, size=(4, 65)).astype(np.float32))
+idx = np.sort(rng.integers(0, 4, size=(40,), dtype=np.uint32))
+tmap, cnt = kq.expert_tile_map(mx.array(idx), 4, tile_rows=32)
+xu = mx.array((rng.standard_normal((20, 256)) * 0.3).astype(np.float32))
+xu = xu.astype(mx.bfloat16)
+x_rows = mx.array(rng.integers(0, 20, size=(40,), dtype=np.uint32))
+x8u, xsu = kq.int8_quantize_rows(xu)
+ewg_f = np.array(kq.planar_int8_dequantize(ewg, esg, dtype=mx.float32))
+ewu_f = np.array(kq.planar_int8_dequantize(ewu, esu, dtype=mx.float32))
+xuf = np.array(xu.astype(mx.float32))
+xrn = np.array(x_rows)
+for act in ("silu", "gelu_tanh"):
+    ys1 = kq.planar_int8_gather_seg_glu(
+        xu, ewg, esg, ewu, esu, tmap, cnt, tile_rows=32, activation=act,
+        x_rows=x_rows,
+    )
+    ys2 = kq.planar_int8_gather_seg_glu(
+        xu, ewg, esg, ewu, esu, tmap, cnt, tile_rows=32, activation=act,
+        x_rows=x_rows, x8=x8u, x_scales=xsu,
+    )
+    mx.eval(ys1, ys2)
+    ref_s = np.stack([
+        act_glu(xuf[xrn[i]] @ ewg_f[idx[i]].T, xuf[xrn[i]] @ ewu_f[idx[i]].T, act)
+        for i in range(40)
+    ])
+    for tag, arr in (("f", ys1), ("q8", ys2)):
+        g = np.array(arr.astype(mx.float32))
+        err = np.linalg.norm(g - ref_s) / (np.linalg.norm(ref_s) + 1e-6)
+        assert err < 4e-2, (act, tag, err)
+print("OK")
+"""
+    env = dict(os.environ, KQ_DISABLE_NAX="1")
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "OK" in res.stdout
+
+
+@pytest.mark.parametrize("n_out", [1024, 1027])
+def test_planar_int8_moe_16way_dedup_and_sum_tail(n_out, monkeypatch):
+    """T=16 with exact multiplicity counts 1, 2, 3, 4, 7, 9, 11, 12, 13, 16, and
+    18 (>16 wrap) hits every register-only dedup pass (1, 2, 3..4, 5..8, 8+{1..4},
+    8+5, 8+8, 16+2) and both float4 and tail loops of kq_pi8_mix_grp_sum, plus
+    nx=4/nt=2 levers and has_shexp at T=13."""
+    rng = np.random.default_rng(1701 + n_out)
+    t, e, k_in, n_inter, top_k = 16, 12, 256, 64, 6
+    wg, sg = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+    wu, su = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+    wd, sd = _make_weights(rng, (e, n_out, n_inter), None, mx.float32)
+
+    # Exact multiplicities summing to 16 * 6 = 96 routed slots:
+    # e0:18 (>16 wrap), e1:16, e2:13, e3:12, e4:11, e5:9, e6:7, e7:4, e8:3, e9:2, e10:1
+    flat = (
+        [0] * 18
+        + [1] * 16
+        + [2] * 13
+        + [3] * 12
+        + [4] * 11
+        + [5] * 9
+        + [6] * 7
+        + [7] * 4
+        + [8] * 3
+        + [9] * 2
+        + [10]
+    )
+    idx_np = np.array(flat, dtype=np.uint32).reshape(t, top_k)
+    idx = mx.array(idx_np)
+    x = mx.array((rng.standard_normal((t, k_in)) * 0.3).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    scores_np = rng.uniform(0.1, 0.9, size=(t, top_k)).astype(np.float32)
+    scores = mx.array(scores_np)
+    shexp_pre = mx.array(
+        (rng.standard_normal((t, n_out)) * 0.2).astype(np.float32)
+    ).astype(mx.bfloat16)
+    mx.eval(x, idx, scores, shexp_pre)
+
+    wg_f, wu_f, wd_f = _ref_dequant(wg, sg), _ref_dequant(wu, su), _ref_dequant(wd, sd)
+    x_f = np.array(x.astype(mx.float32))
+    sp_f = np.array(shexp_pre.astype(mx.float32))
+    h_ref = np.zeros((t, top_k, n_inter), dtype=np.float32)
+    y_ref = sp_f.copy()
+    for ti in range(t):
+        for si in range(top_k):
+            ei = int(idx_np[ti, si])
+            h_ref[ti, si] = _ref_act_glu(
+                x_f[ti] @ wg_f[ei].T, x_f[ti] @ wu_f[ei].T, "silu"
+            )
+            y_ref[ti] += scores_np[ti, si] * (h_ref[ti, si] @ wd_f[ei].T)
+
+    # Default levers and explicit nx=4 / nt=2 levers.
+    for env_cfg in (
+        {},
+        {"KQ_PI8_GLU_NX": "4", "KQ_PI8_DN_NX": "4", "KQ_PI8_GLU_NT": "2"},
+    ):
+        for k_env, v_env in env_cfg.items():
+            monkeypatch.setenv(k_env, v_env)
+        h = kq.planar_int8_moe_glu_gather(x, wg, sg, wu, su, idx, activation="silu")
+        y = kq.planar_int8_gather_qmv_mix(h, wd, sd, idx, scores, shexp_pre=shexp_pre)
+        mx.eval(h, y)
+        assert _rel_err(h, h_ref) < 2e-2, env_cfg
+        assert _rel_err(y, y_ref) < 2.5e-2, env_cfg
+        for k_env in env_cfg:
+            monkeypatch.delenv(k_env, raising=False)
+
+    # Shared expert (has_shexp=True) at T=13 exercises 8+5 shared_slot passes.
+    t_sh = 13
+    swg, ssg = _make_weights(rng, (n_inter, k_in), None, mx.float32)
+    swu, ssu = _make_weights(rng, (n_inter, k_in), None, mx.float32)
+    swd, ssd = _make_weights(rng, (n_out, n_inter), None, mx.float32)
+    sc_sh_np = rng.uniform(0.1, 0.9, size=(t_sh, top_k + 1)).astype(np.float32)
+    sc_sh = mx.array(sc_sh_np)
+    x_sh = x[:t_sh]
+    idx_sh = idx[:t_sh]
+    mx.eval(sc_sh, x_sh, idx_sh)
+    h_sh = kq.planar_int8_moe_glu_gather(
+        x_sh,
+        wg,
+        sg,
+        wu,
+        su,
+        idx_sh,
+        activation="silu",
+        sw_gate=swg,
+        ss_gate=ssg,
+        sw_up=swu,
+        ss_up=ssu,
+    )
+    y_sh = kq.planar_int8_gather_qmv_mix(
+        h_sh,
+        wd,
+        sd,
+        idx_sh,
+        sc_sh,
+        sw_down=swd,
+        ss_down=ssd,
+    )
+    mx.eval(h_sh, y_sh)
+    swg_f, swu_f, swd_f = (
+        _ref_dequant(swg, ssg),
+        _ref_dequant(swu, ssu),
+        _ref_dequant(swd, ssd),
+    )
+    h_sh_ref = np.zeros((t_sh, top_k + 1, n_inter), dtype=np.float32)
+    y_sh_ref = np.zeros((t_sh, n_out), dtype=np.float32)
+    for ti in range(t_sh):
+        for si in range(top_k):
+            ei = int(idx_np[ti, si])
+            h_sh_ref[ti, si] = _ref_act_glu(
+                x_f[ti] @ wg_f[ei].T, x_f[ti] @ wu_f[ei].T, "silu"
+            )
+            y_sh_ref[ti] += sc_sh_np[ti, si] * (h_sh_ref[ti, si] @ wd_f[ei].T)
+        h_sh_ref[ti, top_k] = _ref_act_glu(x_f[ti] @ swg_f.T, x_f[ti] @ swu_f.T, "silu")
+        y_sh_ref[ti] += sc_sh_np[ti, top_k] * (h_sh_ref[ti, top_k] @ swd_f.T)
+    assert _rel_err(h_sh, h_sh_ref) < 2e-2
+    assert _rel_err(y_sh, y_sh_ref) < 2.5e-2

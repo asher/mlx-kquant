@@ -711,6 +711,7 @@ constexpr int kq_fc_hc_combine = 420;
 constexpr int kq_fc_hc_up_half = 421;
 constexpr int kq_fc_hc_down_half = 422;
 constexpr int kq_fc_hc_inj_half = 423;
+constexpr int kq_fc_hc_h_half = 424;
 // Function constant 392 (kq_hc_lowrank.h): an hc epilogue of float32
 // streams writes its mixed row in the half dtype. kq_get_kernel gives
 // false to a function that declares the constant when the caller passes
@@ -762,6 +763,7 @@ struct KqFunctionInfo {
   bool hc_up_half = false;
   bool hc_down_half = false;
   bool hc_inj_half = false;
+  bool hc_h_half = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -797,6 +799,7 @@ inline KqFunctionInfo kq_function_info(
   info.hc_up_half = declares("kq_hc_up_half_fc");
   info.hc_down_half = declares("kq_hc_down_half_fc");
   info.hc_inj_half = declares("kq_hc_inj_half_fc");
+  info.hc_h_half = declares("kq_hc_h_half_fc");
   info.shape = declares("kq_shape0_fc");
   if (declares("kq_moe_nx_fc")) {
     info.moe_nx = f.moe_nx > 0 ? f.moe_nx : 8;
@@ -817,6 +820,7 @@ struct KqPipelines {
   bool hc_up_half = false;
   bool hc_down_half = false;
   bool hc_inj_half = false;
+  bool hc_h_half = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -889,6 +893,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     bool hc_up_half = false;
     bool hc_down_half = false;
     bool hc_inj_half = false;
+    bool hc_h_half = false;
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
@@ -920,6 +925,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                          info.hc_up_half,
                          info.hc_down_half,
                          info.hc_inj_half,
+                         info.hc_h_half,
                          info.fn,
                          info.x_bf16,
                          info.glu_act,
@@ -938,6 +944,7 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       hc_up_half = it->second.hc_up_half;
       hc_down_half = it->second.hc_down_half;
       hc_inj_half = it->second.hc_inj_half;
+      hc_h_half = it->second.hc_h_half;
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
@@ -1002,6 +1009,12 @@ inline MTL::ComputePipelineState* kq_get_kernel(
           })) {
         static const bool off = false;
         fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_inj_half);
+      }
+      if (hc_h_half && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_h_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_h_half);
       }
       if (shape && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
             return std::get<2>(c) == kq_fc_shape0;
