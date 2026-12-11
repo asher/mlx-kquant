@@ -37,7 +37,7 @@ import pytest
 import mlx_kquant as kq
 
 pytestmark = pytest.mark.skipif(
-    bool(os.environ.get("KQUANT_FORCE_CPU")),
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
     reason="kq DSA indexer kernels are Metal-only; no CPU path.",
 )
 
@@ -725,3 +725,193 @@ def _tail_case(dtype, QL, H, B, P, cuts):
         kq.dsa_indexer_score_decode(
             q, k, w, q_offset, 4, keys_tail=k.astype(mx.float32)
         )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("disable_mma", [False, True], ids=["mma", "steel"])
+def test_dsa_indexer_scores_h4(monkeypatch, dtype, disable_mma):
+    """4-head prefill indexer scoring matches the float32 reference."""
+    if disable_mma:
+        monkeypatch.setenv("KQ_DISABLE_INDEXER_MMA", "1")
+    else:
+        monkeypatch.delenv("KQ_DISABLE_INDEXER_MMA", raising=False)
+    q, k, w = _make_qkw(2, 4, 128, 256, dtype, True, seed=71)
+    got = kq.dsa_indexer_scores(
+        q, k, w, causal=True, causal_q_offset=100, causal_ratio=4
+    )
+    mx.eval(got)
+    g = np.array(got.astype(mx.float32))
+    ref = _ref_scores(q, k, w, True, 100, ratio=4)
+    masked = np.isneginf(ref)
+    assert np.all(np.isneginf(g[masked]) | (g[masked] <= -60000))
+    rel = np.linalg.norm(g[~masked] - ref[~masked]) / (
+        np.linalg.norm(ref[~masked]) + 1e-6
+    )
+    assert rel < REL_BOUND[dtype], (
+        f"h4 {dtype} disable_mma={disable_mma}: rel {rel:.3e}"
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("disable_mma", [False, True], ids=["mma", "steel"])
+@pytest.mark.parametrize(
+    "B,H,M,N,topk,causal,q_offset,ratio,slab,weights_lh,wf32",
+    [
+        # Single slab, ragged M and N, early causal rows (< topk visible)
+        (1, 4, 37, 513, 512, True, 0, 4, 0, True, False),
+        # Single slab, non-causal ragged N where first_pad > N (direct_k=False)
+        (1, 4, 9, 513, 512, False, -1, 1, 0, True, False),
+        # Multi-slab, ragged M and N with last slab n_live=52 < topk, B > 1
+        (2, 4, 65, 2100, 512, True, 8400, 4, 1024, True, False),
+        # Non-causal, weights [B, H, M, 1], fp32 weights, multi-slab
+        (2, 16, 13, 2500, 512, False, -1, 1, 1024, False, True),
+        # topk=2048 across multiple slabs
+        (1, 4, 17, 4500, 2048, True, 12000, 4, 2048, True, False),
+        # Exact N == topk boundary
+        (1, 64, 5, 512, 512, False, -1, 1, 0, True, False),
+    ],
+)
+def test_dsa_indexer_topk_streaming(
+    monkeypatch,
+    dtype,
+    disable_mma,
+    B,
+    H,
+    M,
+    N,
+    topk,
+    causal,
+    q_offset,
+    ratio,
+    slab,
+    weights_lh,
+    wf32,
+):
+    """Streaming slab-wise dsa_indexer_topk matches single-slab scoring and
+    satisfies the exact tie-aware top-k contract on both MMA and steel paths."""
+    if disable_mma:
+        monkeypatch.setenv("KQ_DISABLE_INDEXER_MMA", "1")
+    else:
+        monkeypatch.delenv("KQ_DISABLE_INDEXER_MMA", raising=False)
+    q, k, w = _make_qkw(B, H, M, N, dtype, weights_lh, seed=83 + M + N)
+    if wf32:
+        w = w.astype(mx.float32)
+
+    got = kq.dsa_indexer_topk(
+        q,
+        k,
+        w,
+        topk=topk,
+        causal=causal,
+        causal_q_offset=q_offset,
+        causal_ratio=ratio,
+        slab_cols=slab,
+    )
+    mx.eval(got)
+    assert got.shape == (B, 1, M, topk) and got.dtype == mx.uint32
+    sel_np = np.array(got)
+
+    # Single-slab reference via dsa_indexer_scores on padded [M_pad, N_pad].
+    m_pad = ((M + 63) // 64) * 64
+    n_pad = ((N + 63) // 64) * 64
+    qp = mx.pad(q, [(0, 0), (0, 0), (0, m_pad - M), (0, 0)]) if m_pad != M else q
+    kp = mx.pad(k, [(0, 0), (0, 0), (0, n_pad - N), (0, 0)]) if n_pad != N else k
+    if m_pad != M:
+        if weights_lh:
+            wp = mx.pad(w, [(0, 0), (0, m_pad - M), (0, 0)])
+        else:
+            wp = mx.pad(w, [(0, 0), (0, 0), (0, m_pad - M), (0, 0)])
+    else:
+        wp = w
+    scores = kq.dsa_indexer_scores(
+        qp,
+        kp,
+        wp,
+        causal=causal,
+        causal_q_offset=q_offset if (q_offset >= 0 or ratio > 1) else N - M,
+        causal_ratio=ratio,
+    )[:, :, :M, :N]
+    mx.eval(scores)
+    s_np = np.array(scores.astype(mx.float32))
+    for b in range(B):
+        for m in range(M):
+            _check_topk_row(s_np[b, 0, m], sel_np[b, 0, m], topk, N)
+
+
+def test_dsa_indexer_topk_validation():
+    """Input guards and CPU rejection for dsa_indexer_topk."""
+    q, k, w = _make_qkw(1, 4, 8, 512, mx.bfloat16, True, seed=91)
+    with pytest.raises(ValueError, match="heads"):
+        kq.dsa_indexer_topk(
+            mx.zeros((1, 8, 8, D), mx.bfloat16),
+            k,
+            mx.zeros((1, 8, 8), mx.bfloat16),
+            topk=512,
+        )
+    with pytest.raises(ValueError, match="topk"):
+        kq.dsa_indexer_topk(q, k, w, topk=256)
+    with pytest.raises(ValueError, match="smaller than topk"):
+        kq.dsa_indexer_topk(q, k[:, :, :256], w, topk=512)
+    with pytest.raises(ValueError, match="positive"):
+        kq.dsa_indexer_topk(q[:, :, :0], k, w[:, :0], topk=512)
+    with pytest.raises(ValueError, match="positive"):
+        kq.dsa_indexer_topk(q[:0], k[:0], w[:0], topk=512)
+    with pytest.raises(ValueError, match="causal_ratio"):
+        kq.dsa_indexer_topk(q, k, w, topk=512, causal_ratio=0)
+    with pytest.raises(ValueError, match="slab_cols"):
+        kq.dsa_indexer_topk(q, k, w, topk=512, slab_cols=-64)
+    with pytest.raises(ValueError, match="fp16 or bf16"):
+        kq.dsa_indexer_topk(q.astype(mx.float32), k.astype(mx.float32), w, topk=512)
+    with pytest.raises(ValueError, match="GPU only"):
+        kq.dsa_indexer_topk(q, k, w, topk=512, stream=mx.cpu)
+
+
+@pytest.mark.parametrize("disable_mma", [False, True], ids=["mma", "steel"])
+def test_dsa_indexer_topk_guards_ties_and_unaligned(monkeypatch, disable_mma):
+    """Unaligned key/query views, cross-slab exact score ties (lowest index
+    first), and large slab_cols near INT_MAX."""
+    if disable_mma:
+        monkeypatch.setenv("KQ_DISABLE_INDEXER_MMA", "1")
+    else:
+        monkeypatch.delenv("KQ_DISABLE_INDEXER_MMA", raising=False)
+    B, H, M, N, topk = 1, 4, 8, 1500, 512
+    q, k, w = _make_qkw(B, H, M, N, mx.bfloat16, True, seed=97)
+    ref = kq.dsa_indexer_topk(q, k, w, topk=topk, causal=False, slab_cols=1024)
+    # Build 6-byte-offset row-contiguous views (offset % 16 != 0) for q and k.
+    q_flat = mx.concatenate([mx.zeros((3,), mx.bfloat16), q.reshape(-1)])
+    k_flat = mx.concatenate([mx.zeros((3,), mx.bfloat16), k.reshape(-1)])
+    mx.eval(q_flat, k_flat, ref)
+    q_unaligned = q_flat[3:].reshape(q.shape)
+    k_unaligned = k_flat[3:].reshape(k.shape)
+    got = kq.dsa_indexer_topk(
+        q_unaligned, k_unaligned, w, topk=topk, causal=False, slab_cols=1024
+    )
+    huge_slab = kq.dsa_indexer_topk(
+        q, k, w, topk=topk, causal=False, slab_cols=(1 << 31) - 10
+    )
+    mx.eval(got, huge_slab)
+    assert mx.array_equal(got, ref).item()
+    assert set(np.array(huge_slab)[0, 0, 0].tolist()) == set(
+        np.array(ref)[0, 0, 0].tolist()
+    )
+
+    # Deterministic cross-slab ties: every column ties at score 1.0 except two
+    # higher-scoring columns in slab 1 (indices 1100 and 1499). Tie-breaking
+    # must select {1100, 1499} plus the lowest 510 indices [0..509], never
+    # any padding column >= N.
+    qt = mx.zeros((1, 4, 4, D), mx.bfloat16)
+    qt[:, :, :, 0] = 1.0
+    kt_np = np.zeros((1, 1, 1500, D), dtype=np.float32)
+    kt_np[:, :, :, 0] = 1.0
+    kt_np[:, :, 1100, 0] = 4.0
+    kt_np[:, :, 1499, 0] = 4.0
+    kt = mx.array(kt_np).astype(mx.bfloat16)
+    wt = mx.ones((1, 4, 4), mx.bfloat16)
+    mx.eval(qt, kt, wt)
+    sel_t = kq.dsa_indexer_topk(qt, kt, wt, topk=512, causal=False, slab_cols=1024)
+    mx.eval(sel_t)
+    want_set = set(range(510)) | {1100, 1499}
+    for m in range(4):
+        got_list = np.array(sel_t)[0, 0, m].tolist()
+        assert all(idx < 1500 for idx in got_list)
+        assert set(got_list) == want_set

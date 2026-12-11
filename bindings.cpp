@@ -2445,6 +2445,40 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "dsa_indexer_topk",
+      &mlx_kquant::dsa_indexer_topk,
+      "queries"_a,
+      "keys"_a,
+      "weights"_a,
+      "topk"_a = 512,
+      "causal"_a = true,
+      "causal_q_offset"_a = -1,
+      "causal_ratio"_a = 1,
+      "slab_cols"_a = 0,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Streaming slab-wise lightning-indexer top-k over 16-bit queries and
+        keys, without materializing the full [B, 1, M, N] score matrix. Keys
+        are streamed in bounded slabs (<= 128 MiB transient scores by default),
+        scored via the NAX MMA (or steel) indexer kernel, radix-selected per
+        slab, and bitonic-merged into the global top-k.
+
+        Args:
+            queries (array): [B, H, M, 128] fp16/bf16, H in {4, 16, 32, 64}.
+            keys (array): [B, 1, N, 128] fp16/bf16, N >= topk.
+            weights (array): [B, M, H] or [B, H, M, 1] fp16/bf16/fp32.
+            topk (int): 512 or 2048. Default 512.
+            causal (bool): apply causal visibility mask. Default True.
+            causal_q_offset (int): row 0 causal offset (-1 -> N - M at ratio 1).
+            causal_ratio (int): pooled block compression ratio. Default 1.
+            slab_cols (int): slab width in key columns (0 = auto). Default 0.
+
+        Returns:
+            array: uint32 top-k key indices [B, 1, M, topk].
+      )");
+
+  m.def(
       "dsa_indexer_qat",
       &mlx_kquant::dsa_indexer_qat,
       "x"_a,
@@ -4382,6 +4416,45 @@ NB_MODULE(_ext, m) {
       R"(
         Batched dense segmented attention over B independent (kb, kt, vb, vt)
         caches for q [B, H, L, D], with causal or non-causal masking.
+      )");
+
+  m.def(
+      "qsa_batch_sparse_attend",
+      &mlx_kquant::qsa_batch_sparse_attend,
+      "q"_a,
+      "kbs"_a,
+      "kts"_a,
+      "vbs"_a,
+      "vts"_a,
+      "bls"_a,
+      "lens"_a,
+      "pages"_a,
+      "scale"_a,
+      nb::kw_only(),
+      "page_rows"_a = 4,
+      "tail_page"_a = true,
+      "causal"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Batched sparse segmented attention over B independent (kb, kt, vb, vt)
+        caches using per-(batch, query) selected page lists [B, L, n_pages].
+      )");
+
+  m.def(
+      "qsa_batch_sparse_select",
+      &mlx_kquant::qsa_batch_sparse_select,
+      "queries"_a,
+      "bbs"_a,
+      "bts"_a,
+      "weights"_a,
+      "q_offsets"_a,
+      "ratio"_a,
+      "topk"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Batched sparse indexer scoring and radix top-k over B independent
+        segmented (base, tail) pooled block caches, returning int32 [B, L, topk].
       )");
 
   m.def(

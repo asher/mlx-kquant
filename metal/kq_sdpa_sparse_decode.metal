@@ -66,4 +66,18 @@ instantiate_kernel("kq_qsa_batch_dense_float_bfloat16_t", kq_qsa_batch_dense, fl
 instantiate_kernel("kq_qsa_batch_dense_bfloat16_t_bfloat16_t", kq_qsa_batch_dense, bfloat16_t, bfloat16_t)
 instantiate_kernel("kq_qsa_batch_dense_float_float16_t", kq_qsa_batch_dense, float, half)
 instantiate_kernel("kq_qsa_batch_dense_float16_t_float16_t", kq_qsa_batch_dense, half, half)
+
+instantiate_kernel("kq_qsa_batch_sparse_float_bfloat16_t", kq_qsa_batch_sparse, float, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_sparse_bfloat16_t_bfloat16_t", kq_qsa_batch_sparse, bfloat16_t, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_sparse_float_float16_t", kq_qsa_batch_sparse, float, half)
+instantiate_kernel("kq_qsa_batch_sparse_float16_t_float16_t", kq_qsa_batch_sparse, half, half)
+
+instantiate_kernel("kq_qsa_batch_sparse_gqa_float_bfloat16_t", kq_qsa_batch_sparse_gqa, float, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_sparse_gqa_bfloat16_t_bfloat16_t", kq_qsa_batch_sparse_gqa, bfloat16_t, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_sparse_gqa_float_float16_t", kq_qsa_batch_sparse_gqa, float, half)
+instantiate_kernel("kq_qsa_batch_sparse_gqa_float16_t_float16_t", kq_qsa_batch_sparse_gqa, half, half)
+
+instantiate_kernel("kq_qsa_batch_sparse_merge_float", kq_qsa_batch_sparse_merge, float)
+instantiate_kernel("kq_qsa_batch_sparse_merge_bfloat16_t", kq_qsa_batch_sparse_merge, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_sparse_merge_float16_t", kq_qsa_batch_sparse_merge, half)
     // clang-format on

@@ -1111,6 +1111,10 @@ mx::array qsa_batch_dense_attend(
     throw std::invalid_argument(
         op + " q dtype must be float32 or match the cache dtype.");
   }
+  if (kbs[0].ndim() != 4) {
+    throw std::invalid_argument(
+        op + " kb must be [1, Hkv, cap, D] in the cache dtype.");
+  }
   const int Hkv = kbs[0].shape(1);
   if (Hkv <= 0 || H % Hkv != 0) {
     throw std::invalid_argument(op + " H must be a multiple of Hkv.");
@@ -1160,6 +1164,485 @@ mx::array qsa_batch_dense_attend(
       out_dt,
       std::make_shared<KQuantQSABatchDenseAttend>(
           s, std::move(bls), std::move(lens), scale, causal),
+      std::move(inputs));
+}
+
+#ifdef _METAL_
+
+void KQuantQSABatchSparseAttend::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  const mx::array q = kq_x_aligned_gpu(inputs[0], s, "qsa_batch_sparse q", 16);
+  const mx::array pages = inputs[1].size() == 0
+      ? inputs[1]
+      : kq_x_aligned_gpu(inputs[1], s, "qsa_batch_sparse pages", 4);
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+
+  const int B = static_cast<int>(bls_.size());
+  const int H = q.shape(1);
+  const int L = q.shape(2);
+  const int D = q.shape(3);
+  const int Hkv = inputs[2].shape(1);
+  const mx::Dtype kv_dt = inputs[2].dtype();
+  const int n_pages = pages.shape(2);
+
+  std::vector<mx::array> kbs, kts, vbs, vts;
+  kbs.reserve(B);
+  kts.reserve(B);
+  vbs.reserve(B);
+  vts.reserve(B);
+  auto prep_seg = [&](const mx::array& a) -> mx::array {
+    return a.size() == 0 ? a : kq_x_aligned_gpu(a, s, "qsa_batch_sparse", 16);
+  };
+  for (int i = 0; i < B; i++) {
+    kbs.push_back(prep_seg(inputs[2 + i]));
+    kts.push_back(prep_seg(inputs[2 + B + i]));
+    vbs.push_back(prep_seg(inputs[2 + 2 * B + i]));
+    vts.push_back(prep_seg(inputs[2 + 3 * B + i]));
+  }
+
+  const int G = H / Hkv;
+  if (G >= 4) {
+    int g_tile = 8;
+    while (g_tile > 1 && (G % g_tile != 0)) {
+      g_tile--;
+    }
+    const std::string gkname = "kq_qsa_batch_sparse_gqa_" +
+        kq_type_string(q.dtype()) + "_" + kq_type_string(kv_dt);
+    auto gkernel = kq_get_kernel(d, gkname);
+    const size_t max_sg =
+        std::max<size_t>(1, gkernel->maxTotalThreadsPerThreadgroup() / 32);
+    while (g_tile > static_cast<int>(max_sg) || (G % g_tile != 0)) {
+      g_tile--;
+    }
+    if (g_tile >= 4) {
+      const int g_blocks = G / g_tile;
+      const int base_tgs = B * Hkv * g_blocks * L;
+      const int target_tgs = std::max(64, gpu_core_count() * 2);
+      int splits = (target_tgs + base_tgs - 1) / std::max(1, base_tgs);
+      splits = std::clamp(splits, 1, 16);
+      const int max_by_pages = std::max(1, (n_pages + 1) / 16);
+      splits = std::min(splits, max_by_pages);
+
+      mx::array part_o(
+          {splits > 1 ? B : 1,
+           splits > 1 ? H : 1,
+           splits > 1 ? L : 1,
+           splits > 1 ? splits : 1,
+           splits > 1 ? D : 1},
+          mx::float32,
+          nullptr,
+          {});
+      mx::array part_max(
+          {splits > 1 ? B : 1,
+           splits > 1 ? H : 1,
+           splits > 1 ? L : 1,
+           splits > 1 ? splits : 1},
+          mx::float32,
+          nullptr,
+          {});
+      mx::array part_sum(
+          {splits > 1 ? B : 1,
+           splits > 1 ? H : 1,
+           splits > 1 ? L : 1,
+           splits > 1 ? splits : 1},
+          mx::float32,
+          nullptr,
+          {});
+      part_o.set_data(mx::allocator::malloc(part_o.nbytes()));
+      part_max.set_data(mx::allocator::malloc(part_max.nbytes()));
+      part_sum.set_data(mx::allocator::malloc(part_sum.nbytes()));
+
+      auto& ce = mx::metal::get_command_encoder(s);
+      ce.add_temporary(part_o);
+      ce.add_temporary(part_max);
+      ce.add_temporary(part_sum);
+
+      struct {
+        int B_chunk;
+        int b0;
+        int H;
+        int Hkv;
+        int G;
+        int g_tile;
+        int g_blocks;
+        int L;
+        int D;
+        float scale;
+        int causal;
+        int n_pages;
+        int page_rows;
+        int tail_page;
+        int splits;
+        int bl[4];
+        int len[4];
+        int kb_cap[4];
+        int kt_cap[4];
+      } args{};
+      args.H = H;
+      args.Hkv = Hkv;
+      args.G = G;
+      args.g_tile = g_tile;
+      args.g_blocks = g_blocks;
+      args.L = L;
+      args.D = D;
+      args.scale = scale_;
+      args.causal = causal_ ? 1 : 0;
+      args.n_pages = n_pages;
+      args.page_rows = page_rows_;
+      args.tail_page = tail_page_ ? 1 : 0;
+      args.splits = splits;
+
+      {
+        auto cc = ce.start_concurrent();
+        for (int b0 = 0; b0 < B; b0 += 4) {
+          const int chunk = std::min(4, B - b0);
+          args.B_chunk = chunk;
+          args.b0 = b0;
+          for (int j = 0; j < 4; j++) {
+            const int bi = b0 + std::min(j, chunk - 1);
+            args.bl[j] = bls_[bi];
+            args.len[j] = lens_[bi];
+            args.kb_cap[j] = kbs[bi].shape(2);
+            args.kt_cap[j] = kts[bi].shape(2);
+          }
+          ce.set_compute_pipeline_state(gkernel);
+          ce.set_input_array(q, 0);
+          ce.set_output_array(out, 1);
+          ce.set_bytes(args, 2);
+          for (int j = 0; j < 4; j++) {
+            const int bi = b0 + std::min(j, chunk - 1);
+            ce.set_input_array(kbs[bi].size() > 0 ? kbs[bi] : q, 3 + j);
+            ce.set_input_array(kts[bi].size() > 0 ? kts[bi] : q, 7 + j);
+            ce.set_input_array(vbs[bi].size() > 0 ? vbs[bi] : q, 11 + j);
+            ce.set_input_array(vts[bi].size() > 0 ? vts[bi] : q, 15 + j);
+          }
+          ce.set_input_array(pages.size() > 0 ? pages : q, 19);
+          ce.set_output_array(part_o, 20);
+          ce.set_output_array(part_max, 21);
+          ce.set_output_array(part_sum, 22);
+          ce.dispatch_threadgroups(
+              MTL::Size(Hkv * g_blocks, chunk, L * splits),
+              MTL::Size(32, g_tile, 1));
+        }
+      }
+      if (splits > 1) {
+        const std::string mkname =
+            "kq_qsa_batch_sparse_merge_" + kq_type_string(q.dtype());
+        auto mkernel = kq_get_kernel(d, mkname);
+        ce.set_compute_pipeline_state(mkernel);
+        ce.set_input_array(part_o, 0);
+        ce.set_input_array(part_max, 1);
+        ce.set_input_array(part_sum, 2);
+        ce.set_output_array(out, 3);
+        ce.set_bytes(H, 4);
+        ce.set_bytes(L, 5);
+        ce.set_bytes(D, 6);
+        ce.set_bytes(splits, 7);
+        ce.dispatch_threadgroups(MTL::Size(H, B, L), MTL::Size(32, 1, 1));
+      }
+      return;
+    }
+  }
+
+  const std::string kname = "kq_qsa_batch_sparse_" + kq_type_string(q.dtype()) +
+      "_" + kq_type_string(kv_dt);
+  auto kernel = kq_get_kernel(d, kname);
+  const size_t max_sg =
+      std::max<size_t>(1, kernel->maxTotalThreadsPerThreadgroup() / 32);
+  const size_t nsg = std::min<size_t>(8, max_sg);
+
+  struct {
+    int B_chunk;
+    int b0;
+    int H;
+    int Hkv;
+    int L;
+    int D;
+    float scale;
+    int causal;
+    int n_pages;
+    int page_rows;
+    int tail_page;
+    int bl[4];
+    int len[4];
+    int kb_cap[4];
+    int kt_cap[4];
+  } args{};
+  args.H = H;
+  args.Hkv = Hkv;
+  args.L = L;
+  args.D = D;
+  args.scale = scale_;
+  args.causal = causal_ ? 1 : 0;
+  args.n_pages = n_pages;
+  args.page_rows = page_rows_;
+  args.tail_page = tail_page_ ? 1 : 0;
+
+  auto& ce = mx::metal::get_command_encoder(s);
+  auto cc = ce.start_concurrent();
+  for (int b0 = 0; b0 < B; b0 += 4) {
+    const int chunk = std::min(4, B - b0);
+    args.B_chunk = chunk;
+    args.b0 = b0;
+    for (int j = 0; j < 4; j++) {
+      const int bi = b0 + std::min(j, chunk - 1);
+      args.bl[j] = bls_[bi];
+      args.len[j] = lens_[bi];
+      args.kb_cap[j] = kbs[bi].shape(2);
+      args.kt_cap[j] = kts[bi].shape(2);
+    }
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(q, 0);
+    ce.set_output_array(out, 1);
+    ce.set_bytes(args, 2);
+    for (int j = 0; j < 4; j++) {
+      const int bi = b0 + std::min(j, chunk - 1);
+      ce.set_input_array(kbs[bi].size() > 0 ? kbs[bi] : q, 3 + j);
+      ce.set_input_array(kts[bi].size() > 0 ? kts[bi] : q, 7 + j);
+      ce.set_input_array(vbs[bi].size() > 0 ? vbs[bi] : q, 11 + j);
+      ce.set_input_array(vts[bi].size() > 0 ? vts[bi] : q, 15 + j);
+    }
+    ce.set_input_array(pages.size() > 0 ? pages : q, 19);
+    ce.dispatch_threadgroups(MTL::Size(H, chunk, L), MTL::Size(32, nsg, 1));
+  }
+}
+
+#else // !_METAL_
+
+void KQuantQSABatchSparseAttend::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.qsa_batch_sparse_attend] GPU eval requires a Metal build.");
+}
+
+#endif // _METAL_
+
+void KQuantQSABatchSparseAttend::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& out = outputs[0];
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+  const int B = static_cast<int>(bls_.size());
+  auto& encoder = mx::cpu::get_command_encoder(stream());
+  for (const auto& in : inputs) {
+    encoder.set_input_array(in);
+  }
+  encoder.set_output_array(out);
+  std::vector<mx::array> ins_w;
+  ins_w.reserve(inputs.size());
+  for (const auto& in : inputs) {
+    ins_w.push_back(mx::array::unsafe_weak_copy(in));
+  }
+  auto out_w = mx::array::unsafe_weak_copy(out);
+  auto bls = bls_;
+  auto lens = lens_;
+  const float scale = scale_;
+  const int pr = page_rows_;
+  const bool tail_page = tail_page_;
+  const bool causal = causal_;
+  encoder.dispatch([ins = std::move(ins_w),
+                    out = std::move(out_w),
+                    bls = std::move(bls),
+                    lens = std::move(lens),
+                    scale,
+                    pr,
+                    tail_page,
+                    causal,
+                    B]() mutable {
+    const auto& q = ins[0];
+    const auto& pages = ins[1];
+    const int H = q.shape(1);
+    const int L = q.shape(2);
+    const int D = q.shape(3);
+    const int Hkv = ins[2].shape(1);
+    const int G = H / Hkv;
+    const int n_pages = pages.shape(2);
+    std::vector<float> acc(D);
+    for (int b = 0; b < B; b++) {
+      const auto& kb = ins[2 + b];
+      const auto& kt = ins[2 + B + b];
+      const auto& vb = ins[2 + 2 * B + b];
+      const auto& vt = ins[2 + 3 * B + b];
+      const int bl = bls[b];
+      const int len = lens[b];
+      const int kb_cap = kb.shape(2);
+      const int kt_cap = kt.shape(2);
+      for (int h = 0; h < H; h++) {
+        const int kvh = h / G;
+        for (int l = 0; l < L; l++) {
+          const int key_end = causal ? (len - L + l + 1) : len;
+          const int64_t q_base = ((int64_t(b) * H + h) * L + l) * D;
+          const bool has_tail = tail_page && key_end > 0 && (key_end % pr != 0);
+          const int tail_pg = key_end / pr;
+          const int total_pages = n_pages + (has_tail ? 1 : 0);
+          float max_s = -std::numeric_limits<float>::infinity();
+          float sum_e = 0.0f;
+          std::fill(acc.begin(), acc.end(), 0.0f);
+          for (int pi = 0; pi < total_pages; pi++) {
+            int pg = tail_pg;
+            if (pi < n_pages) {
+              const int64_t pflat = (int64_t(b) * L + l) * n_pages + pi;
+              const int64_t ploc =
+                  elem_to_loc64(pflat, pages.shape(), pages.strides());
+              pg = pages.dtype() == mx::uint32
+                  ? static_cast<int>(pages.data<uint32_t>()[ploc])
+                  : pages.data<int32_t>()[ploc];
+            }
+            if (pg < 0) {
+              continue;
+            }
+            for (int r = 0; r < pr; r++) {
+              const int64_t row = int64_t(pg) * pr + r;
+              if (row >= key_end) {
+                break;
+              }
+              const mx::array& ksrc = row < bl ? kb : kt;
+              const mx::array& vsrc = row < bl ? vb : vt;
+              const int64_t cap = row < bl ? kb_cap : kt_cap;
+              const int64_t rr = row < bl ? row : (row - bl);
+              const int64_t kv_base = (int64_t(kvh) * cap + rr) * D;
+              float score = 0.0f;
+              for (int d = 0; d < D; d++) {
+                score += qsa_elem_f32(q, q_base + d) *
+                    qsa_elem_f32(ksrc, kv_base + d);
+              }
+              score *= scale;
+              const float new_max = std::max(max_s, score);
+              const float factor =
+                  sum_e > 0.0f ? std::exp(max_s - new_max) : 0.0f;
+              const float e = std::exp(score - new_max);
+              max_s = new_max;
+              sum_e = sum_e * factor + e;
+              for (int d = 0; d < D; d++) {
+                acc[d] = acc[d] * factor + e * qsa_elem_f32(vsrc, kv_base + d);
+              }
+            }
+          }
+          const float inv = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
+          for (int d = 0; d < D; d++) {
+            qsa_write_f32(out, q_base + d, acc[d] * inv);
+          }
+        }
+      }
+    }
+  });
+}
+
+mx::array qsa_batch_sparse_attend(
+    mx::array q,
+    std::vector<mx::array> kbs,
+    std::vector<mx::array> kts,
+    std::vector<mx::array> vbs,
+    std::vector<mx::array> vts,
+    std::vector<int> bls,
+    std::vector<int> lens,
+    mx::array pages,
+    float scale,
+    int page_rows,
+    bool tail_page,
+    bool causal,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.qsa_batch_sparse_attend]";
+  if (q.ndim() != 4) {
+    throw std::invalid_argument(op + " q must be [B, H, L, D].");
+  }
+  const int B = q.shape(0);
+  const int H = q.shape(1);
+  const int L = q.shape(2);
+  const int D = q.shape(3);
+  if (B <= 0 || H <= 0 || L <= 0 || D <= 0 || D % 32 != 0 || D > 256) {
+    throw std::invalid_argument(
+        op + " q must have B>0, H>0, L>0, and D a multiple of 32 at most 256.");
+  }
+  if (page_rows <= 0) {
+    throw std::invalid_argument(op + " page_rows must be positive.");
+  }
+  if (pages.ndim() != 3 || pages.shape(0) != B || pages.shape(1) != L ||
+      (pages.dtype() != mx::int32 && pages.dtype() != mx::uint32)) {
+    throw std::invalid_argument(
+        op + " pages must be [B, L, n_pages] in int32 or uint32.");
+  }
+  if (static_cast<int>(kbs.size()) != B || static_cast<int>(kts.size()) != B ||
+      static_cast<int>(vbs.size()) != B || static_cast<int>(vts.size()) != B ||
+      static_cast<int>(bls.size()) != B || static_cast<int>(lens.size()) != B) {
+    throw std::invalid_argument(
+        op + " kbs, kts, vbs, vts, bls and lens must each have length B.");
+  }
+  const mx::Dtype kv_dt = kbs[0].dtype();
+  if (kv_dt != mx::bfloat16 && kv_dt != mx::float16) {
+    throw std::invalid_argument(
+        op + " cache dtype must be bfloat16 or float16.");
+  }
+  if (q.dtype() != mx::float32 && q.dtype() != kv_dt) {
+    throw std::invalid_argument(
+        op + " q dtype must be float32 or match the cache dtype.");
+  }
+  if (kbs[0].ndim() != 4) {
+    throw std::invalid_argument(
+        op + " kb must be [1, Hkv, cap, D] in the cache dtype.");
+  }
+  const int Hkv = kbs[0].shape(1);
+  if (Hkv <= 0 || H % Hkv != 0) {
+    throw std::invalid_argument(op + " H must be a multiple of Hkv.");
+  }
+  for (int i = 0; i < B; i++) {
+    auto check_seg = [&](const mx::array& a, const char* name) {
+      if (a.ndim() != 4 || a.shape(0) != 1 || a.shape(1) != Hkv ||
+          a.shape(3) != D || a.dtype() != kv_dt) {
+        throw std::invalid_argument(
+            op + " " + name + " must be [1, Hkv, cap, D] in the cache dtype.");
+      }
+    };
+    check_seg(kbs[i], "kb");
+    check_seg(kts[i], "kt");
+    check_seg(vbs[i], "vb");
+    check_seg(vts[i], "vt");
+    if (kbs[i].shape(2) != vbs[i].shape(2) ||
+        kts[i].shape(2) != vts[i].shape(2)) {
+      throw std::invalid_argument(
+          op + " kb/vb and kt/vt capacities must match per row.");
+    }
+    if (bls[i] < 0 || lens[i] < bls[i] || bls[i] > kbs[i].shape(2) ||
+        (lens[i] - bls[i]) > kts[i].shape(2)) {
+      throw std::invalid_argument(
+          op + " bl and len must lie within kb and kt capacities.");
+    }
+  }
+  auto out_shape = q.shape();
+  auto out_dt = q.dtype();
+  std::vector<mx::array> inputs;
+  inputs.reserve(2 + 4 * B);
+  inputs.push_back(std::move(q));
+  inputs.push_back(std::move(pages));
+  for (auto& a : kbs) {
+    inputs.push_back(std::move(a));
+  }
+  for (auto& a : kts) {
+    inputs.push_back(std::move(a));
+  }
+  for (auto& a : vbs) {
+    inputs.push_back(std::move(a));
+  }
+  for (auto& a : vts) {
+    inputs.push_back(std::move(a));
+  }
+  return mx::array(
+      std::move(out_shape),
+      out_dt,
+      std::make_shared<KQuantQSABatchSparseAttend>(
+          s,
+          std::move(bls),
+          std::move(lens),
+          scale,
+          page_rows,
+          tail_page,
+          causal),
       std::move(inputs));
 }
 

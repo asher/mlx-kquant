@@ -424,16 +424,18 @@ def test_group_low_floor(T, tmp_path):
 )
 @pytest.mark.parametrize("arm", ["1", None])
 def test_group_default_floors(T, glu, mix, dense, arm, tmp_path):
-    """At the default floors both gathers run grouped from 5 to 16 rows, the
-    score-mixed down at 4 rows too (KQ_MOE_GROUP_MIX_M), and from 7 rows the
-    grouped kernels take the shared expert themselves. With KQ_MOE_GROUP
-    unset that holds on GPUs with the tensor-op units; other GPUs keep the
-    pair kernels and the dense route from 4 rows."""
+    """At the default floors both gathers run grouped from 5 to 16 rows, and
+    the score-mixed down at 4 rows too (KQ_MOE_GROUP_MIX_M). On GPUs of 40
+    cores or fewer the grouped kernels take the shared expert themselves from
+    7 rows, while on GPUs with more than 40 cores the fused kernels keep it
+    below 7 rows and the dense route runs from 7 rows. With KQ_MOE_GROUP unset
+    the grouped path runs on GPUs with the tensor-op units; other GPUs keep
+    the pair kernels and the dense route from 4 rows."""
     _, log = _arm("iq3_xxs", "q6_k", T, arm, tmp_path)
     if arm is None and not NAX:
         glu, mix, dense = False, False, T >= 4
-    if T < 7 and kq.gpu_core_count() > 40:
-        dense = False
+    if kq.gpu_core_count() > 40:
+        dense = T >= 7
     assert ("_moe_glu_gather_shexp_grp_" in log) == glu, log
     assert ("_gather_qmv_mix_grp" in log) == mix, log
     assert ("kq_moe_shexp_glu_pre" in log) == dense, log
@@ -850,12 +852,14 @@ def _close(got, key):
 @pytest.mark.parametrize("codec", ["q4_k", "iq4_xs"])
 def test_group_qf_default_form(codec, T, arm, tmp_path):
     """The default form of a qf codec at 5, 8 and 16 rows, each row beside
-    the one-row call. q4_k keeps its plain qf GLUs, with the dense route of
-    the shared expert at every width. iq4_xs runs the grouped qf GLUs,
-    where the route stands down from 7 rows. Both keep the bits of the
-    one-row calls in the routed slots. The down is tiled from 8 rows on
-    GPUs with the tensor-op units, where a row's bits depend on the width;
-    below that it keeps the form and the bits of the GLU."""
+    the one-row call. q4_k keeps its plain qf GLUs, and iq4_xs runs the
+    grouped qf GLUs. On GPUs of 40 cores or fewer q4_k takes the dense shared
+    expert route at every width and iq4_xs stands it down from 7 rows; on GPUs
+    with more than 40 cores both stay fused below 7 rows and take the dense
+    route from 7 rows. Both keep the bits of the one-row calls in the routed
+    slots. On GPUs of 40 cores or fewer with the tensor-op units the down is
+    tiled from 8 rows, where a row's bits depend on the width; elsewhere it
+    keeps the form and the bits of the GLU."""
     got, names = _qf_arm(codec, T, arm, tmp_path)
     grp = codec in QF_GRP and (arm == "1" or NAX)
     t = "float16_t"
@@ -868,7 +872,7 @@ def test_group_qf_default_form(codec, T, arm, tmp_path):
         assert not [n for n in names if "_grp" in n], sorted(names)
         assert f"kq_{codec}_qf_moe_glu_gather_silu_{t}" in names, sorted(names)
     dense = any("kq_moe_shexp_glu_pre" in n for n in names)
-    want_dense = (not grp or T < 7) and not (T < 7 and kq.gpu_core_count() > 40)
+    want_dense = T >= 7 if kq.gpu_core_count() > 40 else (not grp or T < 7)
     assert dense == want_dense, sorted(names)
     for key in ("glu", "shexp", "mix_ns"):
         assert np.isfinite(got[key]).all() and np.abs(got[key]).max() > 0, key
@@ -927,14 +931,7 @@ def test_group_shared_down_route(T, ns, levers, grouped, routed, tmp_path):
     kernel, so that down runs the grouped Ext kernel at the default levers.
     A down that is handed the route's product has a key ending in "_os32"."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
-    env.update(KQ_MOE_GROUP="1", KQ_MOE_TILE="0", **levers)
-    if (
-        T < 7
-        and "KQ_MOE_SHEXP_DENSE" not in levers
-        and "KQ_GPU_CORES" not in levers
-        and kq.gpu_core_count() > 40
-    ):
-        routed = False
+    env.update(KQ_GPU_CORES="40", KQ_MOE_GROUP="1", KQ_MOE_TILE="0", **levers)
     r = subprocess.run(
         [sys.executable, "-c", _WIDE_SNIPPET, str(T), str(ns)],
         capture_output=True,
@@ -964,3 +961,98 @@ def test_group_qf_lever(lever, tmp_path):
         assert np.array_equal(got["glu"], got["glu/rows"])
     else:
         assert _close(got, "glu")
+
+
+_WIDE_SHEXP_SNIPPET = r"""
+import sys
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+codec, scodec, T, K, N = (
+    sys.argv[1],
+    sys.argv[2],
+    int(sys.argv[3]),
+    int(sys.argv[4]),
+    int(sys.argv[5]),
+)
+rng = np.random.default_rng(53)
+E, R = 12, 4
+
+def wire(shape, c):
+    if c == "bf16":
+        return mx.array((rng.standard_normal(shape) * 0.1).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+    w = mx.array((rng.standard_normal(shape) * 0.1).astype(np.float32))
+    wq, _ = kq.quantize(w, c)
+    mx.eval(wq)
+    return wq
+
+gw, uw = wire((E, N, K), codec), wire((E, N, K), codec)
+dw = wire((E, K, N), codec)
+sgw, suw = wire((N, K), scodec), wire((N, K), scodec)
+sdw = wire((K, N), scodec)
+x = mx.array((rng.standard_normal((T, K)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+h = mx.array((rng.standard_normal((T, R + 1, N)) * 0.1).astype(np.float32)).astype(
+    mx.bfloat16
+)
+inds = mx.array(np.stack([rng.permutation(E)[:R] for _ in range(T)]).astype(np.uint32))
+sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R + 1)).astype(np.float32))
+g = kq.moe_glu_gather_shexp_kq(
+    x, gw, uw, sgw, suw, codec, inds, act="silu", shexp_kquant_type=scodec
+)
+m = kq.gather_qmv_mix_kq(h, dw, sdw, codec, inds, sc, shexp_kquant_type=scodec)
+mx.eval(g, m)
+assert mx.all(mx.isfinite(g)).item() and mx.all(mx.isfinite(m)).item()
+print("\n".join(kq.kernel_keys()))
+"""
+
+
+@pytest.mark.parametrize(
+    "cores,codec,scodec,T,K,N,want_glu,want_mix,extra",
+    [
+        ("80", "q8_0", "q8_0", 6, 512, 256, False, False, {}),
+        ("80", "q8_0", "q8_0", 7, 512, 256, True, True, {}),
+        ("80", "q8_0", "q8_0", 16, 512, 256, True, True, {}),
+        ("80", "q8_0", "q8_0", 5, 512, 256, True, True, {"KQ_MOE_SHEXP_DENSE": "4"}),
+        ("80", "q8_0", "q8_0", 8, 512, 256, False, False, {"KQ_MOE_SHEXP_DENSE": "0"}),
+        ("80", "q8_0", "bf16", 8, 512, 256, False, False, {}),
+        ("80", "q5_k", "q8_0", 7, 512, 512, True, False, {}),
+        ("80", "q5_k", "q8_0", 7, 512, 768, True, True, {}),
+        ("80", "q5_k", "q8_0", 7, 512, 512, True, True, {"KQ_MOE_QF_HALF": "0"}),
+        ("80", "q5_k", "q8_0", 8, 512, 512, True, True, {}),
+        ("40", "q8_0", "q8_0", 6, 512, 256, True, True, {}),
+        ("40", "q8_0", "q8_0", 8, 512, 256, False, False, {"KQ_MOE_TILE": "0"}),
+    ],
+)
+def test_wide_gpu_shexp_dense_route(
+    cores, codec, scodec, T, K, N, want_glu, want_mix, extra
+):
+    """On >40-core GPUs quantized shared experts take the dense matmul route
+    from 7 rows (8 rows for q5_k K<=512 down), while bf16 shared experts stay
+    fused and <=40-core GPUs keep their prior routing."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env.update(KQ_GPU_CORES=cores, KQ_MOE_GROUP="1", **extra)
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _WIDE_SHEXP_SNIPPET,
+            codec,
+            scodec,
+            str(T),
+            str(K),
+            str(N),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    keys = r.stdout.split()
+    glu_pre = any("kq_moe_shexp_glu_pre" in k for k in keys)
+    down = [k for k in keys if "_gather_qmv_mix_" in k]
+    assert len(down) == 1, keys
+    assert glu_pre == want_glu, keys
+    assert down[0].endswith("_os32") == want_mix, keys

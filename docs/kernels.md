@@ -1814,10 +1814,13 @@ to 6 times the plain kernel's time there and 1.3 to 2.3 times with each row on i
 (concurrent requests); that of `q4_0`, `q4_1`, `q5_0` and `q5_1` took 1.2 to 2.6 times and 1.0 to
 1.3.
 
-From 7 rows, where a gather's grouped kernel runs, the shared expert's dense route stands down for
-that gather: the grouped kernels read the shared expert once per eight rows. A call that keeps its
-plain kernels keeps the route. A score-mixed down with a shared expert wider than one slot has no qf kernel: where the
-grouped Ext down takes it, the shared slots run there from 7 rows.
+On GPUs of 40 cores or fewer, from 7 rows where a gather's grouped kernel runs, the shared expert's
+dense route stands down for that gather because the grouped kernels read the shared expert once per
+eight rows. A call that keeps its plain kernels keeps the route, and a score-mixed down with a
+shared expert wider than one slot has no qf kernel, so where the grouped Ext down takes it the
+shared slots run there from 7 rows. On GPUs with more than 40 cores, quantized shared experts stay
+fused below 7 rows and take the dense route from 7 rows (8 rows for q5_k half-lane downs of K 512
+or less), while half-float (`bf16`, `f16`) shared experts stay fused.
 
 From 8 rows on GPUs with the tensor-op units, `gather_qmv_mix_kq` and `gather_qmv_mix_ns_kq` sort
 their pairs by expert into tiles of up to eight (`kq_moe_tile.h`): a plan dispatch sorts the pairs

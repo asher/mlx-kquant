@@ -14,12 +14,21 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`shexp_kquant_type="bf16"` or `"f16"`) over every K-quant MoE codec.
 - `gdn_chunk` and `gdn_chunk_gates` run chunk-parallel NAX gated-delta prefill over 32-token chunks
   with a CPU fallback.
+- `dsa_indexer_topk` streams slab-wise lightning-indexer scoring and online top-k selection in
+  bounded score memory (4, 16, 32 or 64 heads, top-k 512 or 2048), and `dsa_indexer_scores`
+  now accepts 4-head inputs.
+- `qsa_batch_sparse_select` and `qsa_batch_sparse_attend` run concurrent batched sparse
+  indexing and segmented paged attention over independent per-row QSA caches.
 
 ### Changed
+- `sdpa_paged_rows` uses an O(1)-depth in-threadgroup bitonic page union at long contexts for
+  windows up to 4 queries, matching within floating-point rounding.
 - The q4_k and q5_k MoE downs of K 512 or less with a shared expert run faster at 2 to 7 rows,
   same output.
 - On GPUs with more than 40 cores, 8 to 16 row score-mixed MoE down projections default to the
-  grouped path instead of the tiled path, and fused MoE shared experts stay fused below 7 rows.
+  grouped path instead of the tiled path.
+- On GPUs with more than 40 cores, fused MoE quantized shared experts stay fused below 7 rows and
+  take the dense matmul route from 7 rows (8 rows for q5_k half-lane downs of K 512 or less).
 - Fused MoE gathers run faster across decode and verify widths on q8_0, q6_k, q5_k, q4_k,
   iq4_xs, iq3_s and iq3_xxs with a q8_0 or q6_k shared expert on GPUs with more than 40 cores.
 - Direct Metal fused-graph replay now covers `gather_qmv_kq`.
