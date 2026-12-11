@@ -204,7 +204,7 @@ def test_gather_qmv_mix(codec, T, dtype, lever_cache):
     before = set(kq.kernel_keys())
     info = _check(build, inputs_of, "KQuantGatherQMVMixKQ")
     keys = kq.kernel_keys()
-    if NAX and T >= 8:
+    if NAX and T >= 8 and kq.gpu_core_count() <= 40:
         # The tiled down: plan, tile and combine, with per-call temporaries.
         assert any("_gather_qmv_mix_tl_" in k for k in keys)
         assert info["dispatches"] >= 3

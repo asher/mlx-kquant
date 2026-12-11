@@ -1105,7 +1105,8 @@ template <
     int group_size,
     int bits,
     int results_per_simdgroup = 2,
-    bool kRows = false>
+    bool kRows = false,
+    bool kHalf = false>
 METAL_FUNC void kq_q5_k_qmv_fast_impl(
     const device uint8_t* w,
     const device T* x,
@@ -1119,6 +1120,7 @@ METAL_FUNC void kq_q5_k_qmv_fast_impl(
   static_assert(
       group_size == KQ_Q5_K_SUPERBLOCK, "Q5_K kernel requires group_size=256");
   static_assert(bits == 5, "Q5_K kernel requires bits=5");
+  static_assert(!kHalf || kRows, "kHalf returns one row's sums");
 
   constexpr int num_simdgroups = 2;
   constexpr int sb_stride = 4;
@@ -1131,8 +1133,9 @@ METAL_FUNC void kq_q5_k_qmv_fast_impl(
   thread U yh[16];
   thread U result[results_per_simdgroup] = {0};
 
+  const uint half_hi = (simd_lid >> 1) & 1u;
   const int tid_lane = simd_lid / 4;
-  const int ix = simd_lid % 4;
+  const int ix = kHalf ? int(simd_lid & 1u) : int(simd_lid % 4);
   const int iq = tid_lane / 4;
   const int ir = tid_lane % 4;
 
@@ -1143,7 +1146,7 @@ METAL_FUNC void kq_q5_k_qmv_fast_impl(
 
   const int row_bytes = in_vec_size * KQ_Q5_K_BLOCK_BYTES / KQ_Q5_K_SUPERBLOCK;
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
-      simd_gid * results_per_simdgroup;
+      (kHalf ? half_hi : simd_gid) * results_per_simdgroup;
 
   const int nb = in_vec_size / KQ_Q5_K_SUPERBLOCK;
 
@@ -1233,6 +1236,14 @@ METAL_FUNC void kq_q5_k_qmv_fast_impl(
     }
   }
 
+  if constexpr (kHalf) {
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      const U up = simd_shuffle_down(result[row], ushort(2));
+      kq_rows[row] = simd_sum(half_hi == 0 ? result[row] : U(0));
+      kq_rows[results_per_simdgroup + row] = simd_sum(half_hi == 0 ? up : U(0));
+    }
+    return;
+  }
   for (int row = 0; row < results_per_simdgroup; row++) {
     result[row] = simd_sum(result[row]);
     if constexpr (kRows) {

@@ -12,8 +12,8 @@
 // Launch: threadgroups of (32, 2, 1), each computing 2 * rps output rows,
 // grid (N / (2 * rps), slots, T). The slot-parallel mixes take (32, 2 * S, 1)
 // with one simdgroup pair per slot, (32, 2 * (S - 1), 1) when the shared slot
-// came from the dense route; the q4_k mix at K <= 512 gives each routed slot
-// one simdgroup (KqQfHalf). The host keeps N % (2 * rps) == 0 and K
+// came from the dense route; the q4_k and q5_k mixes at K <= 512 give each
+// routed slot one simdgroup (KqQfHalf). The host keeps N % (2 * rps) == 0 and K
 // a whole number of blocks (of 256 for a q8_0 shared expert). Compiled in
 // kq_moe_qf.metal and, with output scales, kq_moe_qf_os.metal, after
 // kq_moe_glu_kq.h for its epilogue and output-scale hooks.
@@ -133,6 +133,23 @@ struct KqQfHalf<KqQfQ4_K> {
       uint lid,
       thread float* res) {
     kq_q4_k_qmv_fast_impl<T, KQ_Q4_K_SUPERBLOCK, 4, R, true, 1, true>(
+        w, x, nullptr, K, N, uint3(0, tile, 0), 0, lid, res);
+  }
+};
+
+template <>
+struct KqQfHalf<KqQfQ5_K> {
+  MLX_MTL_CONST bool on = true;
+  template <typename T, int R>
+  static METAL_FUNC void rows(
+      const device uint8_t* w,
+      const device T* x,
+      const constant int& K,
+      const constant int& N,
+      uint tile,
+      uint lid,
+      thread float* res) {
+    kq_q5_k_qmv_fast_impl<T, KQ_Q5_K_SUPERBLOCK, 5, R, true, true>(
         w, x, nullptr, K, N, uint3(0, tile, 0), 0, lid, res);
   }
 };
@@ -1069,6 +1086,18 @@ template <typename T, typename C, typename SCd>
 
 #define instantiate_kq_qf(codec, core)                                        \
   instantiate_kq_qf_type_all(codec, core, kq_x16)
+
+#define instantiate_kq_qf_mix_sx_type(codec, core, scodec, score, type)       \
+  instantiate_kernel("kq_" #codec "_qf_sx_" #scodec "_gather_qmv_mix_" #type, \
+      KQ_MOE_KERNEL(kq_qf_gather_qmv_mix), type, core, score)                  \
+  instantiate_kernel(                                                         \
+      "kq_" #codec "_qf_sx_" #scodec "_gather_qmv_mix_sp_" #type,             \
+      KQ_MOE_KERNEL(kq_qf_gather_qmv_mix_sp), type, core, score)
+
+#define instantiate_kq_qf_q5_k_mix()                                          \
+  instantiate_kq_qf_mix_sx_type(q5_k, KqQfQ5_K, q5_k, KqQfQ5_K, kq_x16)       \
+  instantiate_kq_qf_mix_sx_type(q5_k, KqQfQ5_K, q6_k, KqQfQ6_K, kq_x16)       \
+  instantiate_kq_qf_mix_sx_type(q5_k, KqQfQ5_K, q8_0, KqQfQ8_0, kq_x16)
 
 #define instantiate_kq_qf_bias(codec, core)                                   \
   instantiate_kq_qf_bias_type(codec, core, kq_x16)

@@ -2,6 +2,7 @@
 // Sparse decode attention instantiations; see kq_sdpa_sparse_decode.h.
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/kq_sdpa_sparse_decode.h"
+#include "mlx/backend/metal/kernels/kq_qsa_batch.h"
 
 #define instantiate_kq_sdpa_sparse_decode_split(tname, dtype, iname, itype, d, hg) \
   instantiate_kernel(                                                          \
@@ -60,4 +61,9 @@ instantiate_kq_sdpa_sparse_prefill_cfg(512, 32, 4, 8)
 instantiate_kq_sdpa_sparse_prefill_cfg(512, 16, 2, 8)
 // A 512 latent with a 64-wide score-only tail (score_tail).
 instantiate_kq_sdpa_sparse_prefill_cfg(576, 16, 4, 8)
+
+instantiate_kernel("kq_qsa_batch_dense_float_bfloat16_t", kq_qsa_batch_dense, float, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_dense_bfloat16_t_bfloat16_t", kq_qsa_batch_dense, bfloat16_t, bfloat16_t)
+instantiate_kernel("kq_qsa_batch_dense_float_float16_t", kq_qsa_batch_dense, float, half)
+instantiate_kernel("kq_qsa_batch_dense_float16_t_float16_t", kq_qsa_batch_dense, half, half)
     // clang-format on

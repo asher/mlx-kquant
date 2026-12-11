@@ -4309,6 +4309,38 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "kv_append_batch",
+      &mlx_kquant::kv_append_batch,
+      "bufs"_a,
+      "x"_a,
+      "offsets"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Append rows of x [B, H, n, D] into B independent [1, H, cap_i, D]
+        buffers at per-row offsets without copying the buffers.
+      )");
+
+  m.def(
+      "qsa_batch_dense_attend",
+      &mlx_kquant::qsa_batch_dense_attend,
+      "q"_a,
+      "kbs"_a,
+      "kts"_a,
+      "vbs"_a,
+      "vts"_a,
+      "bls"_a,
+      "lens"_a,
+      "scale"_a,
+      nb::kw_only(),
+      "causal"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Batched dense segmented attention over B independent (kb, kt, vb, vt)
+        caches for q [B, H, L, D], with causal or non-causal masking.
+      )");
+
+  m.def(
       "file_rows",
       &mlx_kquant::file_rows,
       "ids"_a,
