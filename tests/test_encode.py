@@ -248,5 +248,24 @@ def test_encode_cpu_matches_gpu_kquant(codec):
     )
 
 
+@pytest.mark.parametrize("codec", ["q4_k", "q8_0"])
+def test_scales_placeholder_is_zero_after_dirty_buffers(codec):
+    """The scales output is a [1] uint8 placeholder that reads 0, as the GGUF
+    loader and KQuantLinear build it, even when the allocator hands quantize a
+    reused buffer that held other bytes."""
+    rng = np.random.default_rng(3)
+    w = mx.array((rng.standard_normal((32, 256)) * 0.1).astype(np.float32))
+    mx.eval(w)
+    for fill in (0xA5, 0x01, 0xFF, 0x5A):
+        junk = [mx.full((n,), fill, dtype=mx.uint8) for n in (1, 2, 4, 8, 16) * 8]
+        mx.eval(*junk)
+        del junk
+        _, scales = kq.quantize(w, codec)
+        mx.eval(scales)
+        assert scales.dtype == mx.uint8 and scales.shape == (1,)
+        got = scales.tolist()
+        assert got == [0], f"{codec}: placeholder {got} after {fill:#x}"
+
+
 if __name__ == "__main__":
     sys.exit(main())

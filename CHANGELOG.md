@@ -44,6 +44,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counters held in the pool until the pool closes.
 - A direct record called in one bound session after another no longer keeps an entry for each
   closed session for its whole life.
+- `quantize` returns a scales placeholder of 0, as `load_gguf` does, where it held whatever byte
+  a reused buffer had, so two encodes of one weight could differ in it.
 
 ## [0.5.20]
 
