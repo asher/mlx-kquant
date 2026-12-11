@@ -22,7 +22,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
-from qmm_probe import force_cpu
+from qmm_probe import no_metal
 
 import mlx_kquant as kq
 
@@ -201,7 +201,7 @@ def test_cpu_stream(mix, m):
             kq.fuse_release(handle)
 
 
-@pytest.mark.skipif(force_cpu(), reason="the serial encoder is a Metal lever")
+@pytest.mark.skipif(no_metal(), reason="the serial encoder is a Metal lever")
 @pytest.mark.parametrize("m", ROWS)
 def test_serial_encoder_bits(m):
     c1, c2 = "iq4_xs", "q6_k"
@@ -218,7 +218,7 @@ def test_serial_encoder_bits(m):
         kq.fuse_release(handle)
 
 
-@pytest.mark.skipif(force_cpu(), reason="needs two devices")
+@pytest.mark.skipif(no_metal(), reason="needs two devices")
 def test_a_graph_on_two_streams_is_refused():
     x = _x(8, mx.float32, 0)
     a = mx.add(x, x, stream=mx.cpu)
@@ -230,7 +230,7 @@ def test_a_graph_on_two_streams_is_refused():
 # Direct replay: a record made with direct=True writes down the Metal calls
 # of its primitives on its first eval and replays them from the second.
 
-metal = pytest.mark.skipif(force_cpu(), reason="direct replay is a Metal path")
+metal = pytest.mark.skipif(no_metal(), reason="direct replay is a Metal path")
 
 
 @pytest.fixture
@@ -661,7 +661,7 @@ def _cfg_conv():
             _cfg_sdpa_pad,
             "ScaledDotProductAttention",
             marks=pytest.mark.skipif(
-                force_cpu() or not kq.nax_available(),
+                no_metal() or not kq.nax_available(),
                 reason="mlx pads head dims on NAX GPUs only",
             ),
         ),
@@ -729,7 +729,7 @@ def _in_child(code):
 
 @metal
 @pytest.mark.skipif(
-    force_cpu() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+    no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
 )
 @pytest.mark.parametrize(("q_len", "k_len", "first"), [(16, 64, 0), (512, 512, 1)])
 def test_mlx_keeps_the_first_default_of_the_sdpa_pad_key(q_len, k_len, first):
@@ -2085,7 +2085,7 @@ def test_param_block_offset_of_rope(dtype, monkeypatch):
 def test_an_evaluated_output_is_returned_as_itself(direct, lever_cache):
     # An output the walk does not enter (an evaluated array that is not an
     # input) is held as a constant, numbered apart from the node outputs.
-    if direct and force_cpu():
+    if direct and no_metal():
         pytest.skip("direct replay is a Metal path")
     held = mx.arange(7, dtype=mx.float32) * 3.0
     x0 = _x(2, mx.bfloat16, 0)

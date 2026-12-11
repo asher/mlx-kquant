@@ -470,3 +470,10 @@ def tile_of(kname):
 
 def force_cpu() -> bool:
     return bool(os.environ.get("KQUANT_FORCE_CPU"))
+
+
+def no_metal() -> bool:
+    """True where a Metal-only test skips: KQUANT_FORCE_CPU or no Metal."""
+    import mlx.core as mx
+
+    return force_cpu() or not mx.metal.is_available()

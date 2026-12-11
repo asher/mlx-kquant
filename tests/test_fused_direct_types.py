@@ -17,13 +17,13 @@ import time
 import mlx.core as mx
 import numpy as np
 import pytest
-from qmm_probe import force_cpu
+from qmm_probe import no_metal
 
 import mlx_kquant as kq
 
-pytestmark = pytest.mark.skipif(force_cpu(), reason="direct replay is a Metal path")
+pytestmark = pytest.mark.skipif(no_metal(), reason="direct replay is a Metal path")
 
-NAX = not force_cpu() and kq.nax_available()
+NAX = not no_metal() and kq.nax_available()
 nax_only = pytest.mark.skipif(not NAX, reason="NAX GPU route")
 
 E, R = 12, 5
