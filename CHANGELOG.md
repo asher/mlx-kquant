@@ -61,6 +61,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
 
 ### Fixed
+- `quantized_matmul_residual` on a q6_k weight without a gate no longer returns the residual alone
+  for a few outputs in the last 64 columns when N is no multiple of 64 (M5, from 1024 rows).
 - A direct replay no longer gives the bits of an earlier mlx config after `mx.config` changes
   TF32 or an SDPA or conv key, for the process or for one thread: the record learns again.
 - `load_gguf` zero-copy tensors are wired under a raised `mx.set_wired_limit` again, as on mlx

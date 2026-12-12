@@ -1394,8 +1394,10 @@ above held its weights in half, so `mxfp4` has no entry and keeps the routes bef
   residual and the gate run in the output dtype, the dtype `quantized_matmul` gives for x.
 
   On a NAX GPU (M5), for `q4_k`, `q5_k`, `q6_k` and `q8_0` weights on bfloat16 activations, from
-  1024 activation rows, one dispatch walks K into one f32 sum per output, then reads its tile of the
-  residual and its columns of the gate and stores `residual + gate * sum`, rounded once. The product
+  1024 activation rows, one dispatch walks K into one f32 sum per output and stores
+  `residual + gate * sum`, rounded once. Without a gate the sum starts at the residual, so nothing
+  is loaded between the K walk and the store; with a gate the kernel reads its tile of the
+  residual and its columns of the gate after the walk. The product
   is never written, where the unfused ops write it, then read it and the residual and write the
   sum, or two passes on stock elementwise ops. Each threadgroup owns a 128 by 64 tile of y, or 64 by
   64 for `q4_k` and `q8_0` above K 10240, the K ceiling of the large-row tile of

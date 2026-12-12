@@ -448,6 +448,29 @@ def test_resid_compiles_and_repeats():
         assert mx.array_equal(got, want).item()
 
 
+@pytest.mark.parametrize("gate", ["none", "n"])
+@pytest.mark.parametrize("n", [96, 112])
+def test_resid_last_column_tile_repeats(n, gate):
+    """Every call gives the bits of the first, which meet the model. The
+    q6_k kernel without a gate once read its sums back as zero for a few
+    elements of the last column tile of an N off the column tile, in about
+    one call in ten at 16384 rows, so those outputs were the residual."""
+    if not _nax():
+        pytest.skip("the kernel needs a NAX GPU")
+    codec, m = "q6_k", 16384
+    w, wd = _weight(codec, n, K)
+    x = _x([m, K], mx.bfloat16, 7 * m + n)
+    r = _x([m, n], mx.bfloat16, 11 * m + n, scale=1.0)
+    g = _gate(gate, [m, K], n, mx.bfloat16, 13 * m + n)
+    _check(x, w, wd, r, g, codec)
+    want = kq.quantized_matmul_residual(x, w, codec, r, gate=g)
+    mx.eval(want)
+    for i in range(80):
+        got = kq.quantized_matmul_residual(x, w, codec, r, gate=g)
+        mx.eval(got)
+        assert mx.array_equal(got, want).item(), i
+
+
 @pytest.mark.parametrize("codec", CODECS)
 def test_resid_weight_off_its_byte_boundary_raises(codec):
     if force_cpu() or mx.default_device() != mx.gpu:
