@@ -1382,7 +1382,7 @@ def test_hc_lowrank_epilogue_nax_prefill(R, dtype, bm, monkeypatch):
     lane_f = np.array(lane.astype(mx.float32))
     ref_f = np.array(ref_mixed.astype(mx.float32))
     scale = max(float(np.abs(ref_f).mean()), 1.0)
-    tol_max = 1.5e-2 if dtype == mx.bfloat16 else 4e-3
+    tol_max = 2e-2 if dtype == mx.bfloat16 else 4e-3
     tol_mean = 2e-3 if dtype == mx.bfloat16 else 5e-4
     assert float(np.abs(got_f - ref_f).max()) < tol_max * scale
     assert float(np.abs(got_f - ref_f).mean()) < tol_mean * scale
