@@ -1,17 +1,19 @@
 // Planar INT8 ops: row-major int8 weights with separate per-channel or
 // grouped float32/float16/bfloat16 scales.
 //   planar_int8_dequantize     - int8 + scales -> float array
-//   planar_int8_matmul         - dense linear (M=1 split-K, M=2..16 NAX W8A16,
-//                                M>16 NAX W8A16/W8A8, non-NAX GPU & CPU)
-//   planar_int8_glu_matmul     - dense gate+up+GLU (per-channel NAX W8A8 fast)
+//   planar_int8_matmul         - dense linear (M=1 split-K, M=2..128 NAX W8A16,
+//                                M>128 NAX W8A16/W8A8, non-NAX GPU & CPU)
+//   planar_int8_glu_matmul     - dense gate+up+GLU (NAX W8A16 rows + W8A8)
 //   planar_int8_moe_glu_gather - fused MoE gate+up+act (+ optional shared exp)
 //   planar_int8_gather_qmv_mix - fused MoE down+score mix (+ optional shexp)
 //   planar_int8_gather_seg     - prefill segmented MoE (NAX W8A8/W8A16 + ALU)
 //   planar_int8_gather_seg_glu - fused prefill segmented gate+up+GLU (+ gather)
+//   moe_pack_tiles             - single-pass MoE histogram, tile map + permute
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -60,7 +62,7 @@ constexpr int kFcAct = 438;
 constexpr int kFcHasShexpPre = 439;
 constexpr int kFcAlignN = 440;
 constexpr int kFcRowsNsg = 441;
-constexpr int kFcRows16 = 442;
+constexpr int kFcRowsBm = 442;
 constexpr int kFcNx = 443;
 constexpr int kFcGluGrp = 444;
 #endif
@@ -402,6 +404,33 @@ std::pair<mx::array, mx::array> encode_gather_qrows_tmp(
   return {x8_out, xs_out};
 }
 
+// Coalesced 16-byte gather of float/half rows into an encoder temporary.
+mx::array encode_gather_t_rows_tmp(
+    const mx::array& x_in,
+    const mx::array& x_rows,
+    int in_rows,
+    int out_rows,
+    int K,
+    mx::metal::Device& d,
+    mx::metal::CommandEncoder& ce) {
+  mx::array x_out({out_rows, K}, x_in.dtype(), nullptr, {});
+  x_out.set_data(mx::allocator::malloc(x_out.nbytes()));
+  ce.add_temporary(x_out);
+
+  auto kernel =
+      kq_get_kernel(d, "kq_pi8_gather_t_rows_" + kq_type_string(x_in.dtype()));
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x_in, 0);
+  ce.set_input_array(x_rows, 1);
+  ce.set_output_array(x_out, 2);
+  ce.set_bytes(K, 3);
+  ce.set_bytes(in_rows, 4);
+  ce.set_bytes(out_rows, 5);
+  ce.dispatch_threadgroups(
+      MTL::Size(static_cast<size_t>(out_rows), 1, 1), MTL::Size(128, 1, 1));
+  return x_out;
+}
+
 // Dequantize (q8 [rows, K], float32 qs [rows, G]) into temporary float buffer.
 mx::array encode_dequant_q8_tmp(
     const mx::array& q8,
@@ -565,15 +594,16 @@ void dispatch_pi8_dense_non_w8a8(
     dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
     return;
   }
-  if (half_x && M <= 16 && (mode == 0 || mode == 2)) {
+  if (half_x && M <= 128 && (mode == 0 || mode == 2)) {
     const std::string kname = "kq_pi8_rows_nax_" + kq_type_string(x.dtype());
     int ws_dt = sg.dtype_id;
     bool grouped = sg.grouped;
-    bool rows16 = M > 8;
+    int rows_bm = M <= 8 ? 8 : (M <= 16 ? 16 : 32);
+    const int tiles_m = (M + rows_bm - 1) / rows_bm;
     const int tiles_n = (N + 31) / 32;
     const int target_sgs = std::max(40, gpu_core_count()) * 12;
     int nsg = 4;
-    while (nsg < 16 && tiles_n * nsg < target_sgs &&
+    while (nsg < 16 && tiles_m * tiles_n * nsg < target_sgs &&
            (grouped ? (sg.G >= nsg * 2) : (K / 32 >= nsg * 2))) {
       nsg *= 2;
     }
@@ -582,10 +612,10 @@ void dispatch_pi8_dense_non_w8a8(
           {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
           {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
           {&n_sg, MTL::DataType::DataTypeInt, kFcRowsNsg},
-          {&rows16, MTL::DataType::DataTypeBool, kFcRows16}};
+          {&rows_bm, MTL::DataType::DataTypeInt, kFcRowsBm}};
       const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
-          (grouped ? "_g1" : "_g0") + "_s" + std::to_string(n_sg) +
-          (rows16 ? "_r16" : "_r8");
+          (grouped ? "_g1" : "_g0") + "_s" + std::to_string(n_sg) + "_r" +
+          std::to_string(rows_bm);
       return kq_get_kernel(d, kname, hname, fc);
     };
     auto kernel = get_rows_kernel(nsg);
@@ -599,7 +629,7 @@ void dispatch_pi8_dense_non_w8a8(
       nsg = clamped;
       kernel = get_rows_kernel(nsg);
     }
-    Pi8MMParams p{M, N, K, sg.G, sg.gs, 1};
+    Pi8MMParams p{M, N, K, sg.G, sg.gs, tiles_m};
     ce.set_compute_pipeline_state(kernel);
     ce.set_input_array(x, 0);
     ce.set_input_array(w8, 1);
@@ -609,7 +639,8 @@ void dispatch_pi8_dense_non_w8a8(
     ce.set_threadgroup_memory_length(
         static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
     ce.dispatch_threadgroups(
-        MTL::Size(static_cast<size_t>(tiles_n), 1, 1),
+        MTL::Size(
+            static_cast<size_t>(tiles_n), static_cast<size_t>(tiles_m), 1),
         MTL::Size(32, static_cast<size_t>(nsg), 1));
     return;
   }
@@ -676,9 +707,10 @@ void dispatch_pi8_seg_w8a8(
     mx::metal::Device& d,
     mx::metal::CommandEncoder& ce) {
   const int bm = tile_rows;
-  constexpr int bn = 128;
-  const int nsg = bm == 32 ? 4 : 8;
-  const std::string tile = bm == 32 ? "32x128" : "64x128";
+  const int bn = bm == 16 ? 64 : 128;
+  const int nsg = bm == 64 ? 8 : 4;
+  const std::string tile =
+      bm == 16 ? "16x64" : (bm == 32 ? "32x128" : "64x128");
   const std::string kname =
       "kq_pi8_seg_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
   int ws_dt = sg.dtype_id;
@@ -737,9 +769,10 @@ void dispatch_pi8_seg_w8a16(
     mx::metal::Device& d,
     mx::metal::CommandEncoder& ce) {
   const int bm = tile_rows;
-  constexpr int bn = 128;
-  const int nsg = bm == 32 ? 4 : 8;
-  const std::string tile = bm == 32 ? "32x128" : "64x128";
+  const int bn = bm == 16 ? 64 : 128;
+  const int nsg = bm == 64 ? 8 : 4;
+  const std::string tile =
+      bm == 16 ? "16x64" : (bm == 32 ? "32x128" : "64x128");
   const std::string kname =
       "kq_pi8_seg_w8a16_nax_" + tile + "_" + kq_type_string(x.dtype());
   int ws_dt = sg.dtype_id;
@@ -1015,8 +1048,9 @@ void KQuantPlanarInt8Matmul::eval_gpu(
   const bool use_nax = kq_pi8_use_nax();
   const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
   const bool can_w8a8 = sg.grouped || K <= kMaxGroupLen;
+  const int rows_max_m = (N <= 1024 || K <= 512) ? 128 : 64;
   const bool want_w8a8 = use_nax && can_w8a8 &&
-      (mode_ == 1 || (mode_ == 0 && (M > 48 || (!half_x && M > 16))));
+      (mode_ == 1 || (mode_ == 0 && (M > rows_max_m || (!half_x && M > 16))));
 
   if (!want_w8a8) {
     dispatch_pi8_dense_non_w8a8(
@@ -1252,7 +1286,7 @@ void KQuantPlanarInt8MoeGlu::eval_gpu(
   if (nx_env == 4 || nx_env == 8 || nx_env == 16 || nx_env == 32) {
     nx = nx_env;
   }
-  bool glu_grp = T >= 5 && T <= 16;
+  bool glu_grp = T >= 5 && T <= 64;
   const int nt = std::max(1, kq_env_lever_from("KQ_PI8_GLU_NT", 1, 1));
   const std::string kname = "kq_pi8_moe_glu_" + kq_type_string(x.dtype());
   mx::metal::MTLFCList fc = {
@@ -1527,10 +1561,10 @@ void KQuantPlanarInt8GatherMix::eval_gpu(
       nt};
   auto& ce = mx::metal::get_command_encoder(s);
 
-  // Grouped expert-deduped down for T = 5..16 shares each active expert weight
-  // load across tokens hitting the same expert (up to 16-way dedup).
+  // Grouped expert-deduped down for T = 5..64 shares each active expert weight
+  // load across tokens hitting the same expert (16-way dedup chunks).
   const int grp_min_t = kq_env_lever_from("KQ_PI8_GRP_MIN_T", 5, 2);
-  if (T >= grp_min_t && T <= 16) {
+  if (T >= grp_min_t && T <= 64) {
     const int part_slots = k_slots + (has_shexp ? 1 : 0);
     mx::array part({T, part_slots, N}, mx::float32, nullptr, {});
     part.set_data(mx::allocator::malloc(part.nbytes()));
@@ -2028,9 +2062,71 @@ void KQuantPlanarInt8GluMatmul::eval_gpu(
   const bool half_out =
       out.dtype() == mx::bfloat16 || out.dtype() == mx::float16;
   const bool can_w8a8 = sgeom.grouped || K <= kMaxGroupLen;
+  const int glu_rows_max_m = N <= 1024 ? 128 : 64;
   const bool want_w8a8 = use_nax && can_w8a8 &&
       ((has_x8_ && (mode_ == 0 || mode_ == 1)) || mode_ == 1 ||
-       (mode_ == 0 && (M > 48 || (!half_out && M > 16))));
+       (mode_ == 0 && (M > glu_rows_max_m || (!half_out && M > 16))));
+
+  // Small-M fused NAX W8A16 gate + up + GLU (no activation quant pass,
+  // BN=32 + split-K for full GPU occupancy on narrow N such as shared experts).
+  if (use_nax && half_out && !has_x8_ && !want_w8a8 && M >= 2 && M <= 128 &&
+      (mode_ == 0 || mode_ == 2)) {
+    const mx::array x =
+        kq_x_aligned_gpu(inputs[0], s, "planar_int8_glu_matmul x", 16);
+    const std::string kname =
+        "kq_pi8_glu_rows_nax_" + kq_type_string(x.dtype());
+    int ws_dt = sgeom.dtype_id;
+    bool grouped = sgeom.grouped;
+    int act = activation_;
+    int rows_bm = M <= 8 ? 8 : 16;
+    const int tiles_m = (M + rows_bm - 1) / rows_bm;
+    const int tiles_n = (N + 31) / 32;
+    const int target_sgs = std::max(40, gpu_core_count()) * 12;
+    int nsg = 4;
+    while (nsg < 16 && tiles_m * tiles_n * nsg < target_sgs &&
+           (grouped ? (sgeom.G >= nsg * 2) : (K / 32 >= nsg * 2))) {
+      nsg *= 2;
+    }
+    auto get_glu_rows_kernel = [&](int n_sg) {
+      mx::metal::MTLFCList fc = {
+          {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+          {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+          {&act, MTL::DataType::DataTypeInt, kFcAct},
+          {&n_sg, MTL::DataType::DataTypeInt, kFcRowsNsg},
+          {&rows_bm, MTL::DataType::DataTypeInt, kFcRowsBm}};
+      const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+          (grouped ? "_g1" : "_g0") + "_a" + std::to_string(act) + "_s" +
+          std::to_string(n_sg) + "_r" + std::to_string(rows_bm);
+      return kq_get_kernel(d, kname, hname, fc);
+    };
+    auto kernel = get_glu_rows_kernel(nsg);
+    const int max_nsg = std::max(
+        1, static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) / 32);
+    if (nsg > max_nsg) {
+      int clamped = 1;
+      while (clamped * 2 <= max_nsg) {
+        clamped *= 2;
+      }
+      nsg = clamped;
+      kernel = get_glu_rows_kernel(nsg);
+    }
+    Pi8MMParams p{M, N, K, sgeom.G, sgeom.gs, tiles_m};
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(x, 0);
+    ce.set_input_array(wg, 1);
+    ce.set_input_array(sg_arr, 2);
+    ce.set_input_array(wu, 3);
+    ce.set_input_array(su_arr, 4);
+    ce.set_output_array(out, 5);
+    ce.set_bytes(p, 6);
+    ce.set_threadgroup_memory_length(
+        static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
+    ce.dispatch_threadgroups(
+        MTL::Size(
+            static_cast<size_t>(tiles_n), static_cast<size_t>(tiles_m), 1),
+        MTL::Size(32, static_cast<size_t>(nsg), 1));
+    return;
+  }
 
   // Fast path: per-channel (G == 1) fused NAX W8A8 gate + up + GLU.
   if (want_w8a8 && !sgeom.grouped) {
@@ -2380,13 +2476,14 @@ void KQuantPlanarInt8GatherSegGlu::eval_gpu(
     return {q8_src, qs_src};
   };
 
-  // Fast path: per-channel (G == 1) fused NAX W8A8 segmented gate+up+GLU.
+  // Fast path 1: per-channel (G == 1) fused NAX W8A8 segmented gate+up+GLU.
   if (use_nax && want_w8a8 && !sgeom.grouped) {
     auto [q8, qs] = prepare_q8();
     const int bm = tile_rows_;
     constexpr int bn = 64;
     constexpr int nsg = 4;
-    const std::string tile = bm == 32 ? "32x64" : "64x64";
+    const std::string tile =
+        bm == 16 ? "16x64" : (bm == 32 ? "32x64" : "64x64");
     const std::string kname =
         "kq_pi8_seg_glu_w8a8_nax_" + tile + "_" + kq_type_string(out.dtype());
     int ws_dt = sgeom.dtype_id;
@@ -2415,6 +2512,59 @@ void KQuantPlanarInt8GatherSegGlu::eval_gpu(
     ce.set_input_array(counts, 7);
     ce.set_output_array(out, 8);
     ce.set_bytes(p, 9);
+    ce.dispatch_threadgroups(
+        MTL::Size(
+            static_cast<size_t>((N + bn - 1) / bn),
+            static_cast<size_t>(max_tiles),
+            1),
+        MTL::Size(static_cast<size_t>(nsg * 32), 1, 1));
+    return;
+  }
+
+  // Fast path 2: fused NAX W8A16 segmented gate+up+GLU (per-channel and
+  // grouped, tile_rows 16 or 32) without quantizing activations.
+  if (use_nax && half_out && !want_w8a8 && !has_x8_ &&
+      (tile_rows_ == 16 || tile_rows_ == 32)) {
+    const mx::array x_src =
+        kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg_glu x", 16);
+    const mx::array xf = has_x_rows_
+        ? encode_gather_t_rows_tmp(x_src, *x_rows_arr, in_rows, rows, K, d, ce)
+        : x_src;
+    constexpr int bn = 64;
+    constexpr int nsg = 4;
+    const std::string tile = tile_rows_ == 16 ? "16x64" : "32x64";
+    const std::string kname =
+        "kq_pi8_seg_glu_w8a16_nax_" + tile + "_" + kq_type_string(xf.dtype());
+    int ws_dt = sgeom.dtype_id;
+    bool grouped = sgeom.grouped;
+    int fc_k = K;
+    int fc_gs = sgeom.gs;
+    bool align_n = N % bn == 0;
+    int act = activation_;
+    mx::metal::MTLFCList fc = {
+        {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
+        {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+        {&fc_k, MTL::DataType::DataTypeInt, kFcK},
+        {&fc_gs, MTL::DataType::DataTypeInt, kFcGs},
+        {&align_n, MTL::DataType::DataTypeBool, kFcAlignN},
+        {&act, MTL::DataType::DataTypeInt, kFcAct}};
+    const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+        (grouped ? "_g" + std::to_string(fc_gs) : "_g0") + "_k" +
+        std::to_string(fc_k) + (align_n ? "_an1" : "_an0") + "_a" +
+        std::to_string(act);
+    auto kernel = kq_get_kernel(d, kname, hname, fc);
+
+    Pi8SegParams p{N, K, sgeom.G, sgeom.gs};
+    ce.set_compute_pipeline_state(kernel);
+    ce.set_input_array(xf, 0);
+    ce.set_input_array(wg, 1);
+    ce.set_input_array(wu, 2);
+    ce.set_input_array(sg_arr, 3);
+    ce.set_input_array(su_arr, 4);
+    ce.set_input_array(map, 5);
+    ce.set_input_array(counts, 6);
+    ce.set_output_array(out, 7);
+    ce.set_bytes(p, 8);
     ce.dispatch_threadgroups(
         MTL::Size(
             static_cast<size_t>((N + bn - 1) / bn),
@@ -2466,13 +2616,17 @@ void KQuantPlanarInt8GatherSegGlu::eval_gpu(
         ce);
   } else {
     mx::array xf = inputs[0];
-    if (has_x8_ || has_x_rows_) {
+    if (has_x8_) {
       auto [q8, qs] = prepare_q8();
       xf = encode_dequant_q8_tmp(q8, qs, rows, K, sgeom, out.dtype(), d, ce);
     } else {
-      xf = kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg_glu x", 16);
+      const mx::array x_src =
+          kq_x_aligned_gpu(inputs[0], s, "planar_int8_gather_seg_glu x", 16);
+      xf = has_x_rows_ ? encode_gather_t_rows_tmp(
+                             x_src, *x_rows_arr, in_rows, rows, K, d, ce)
+                       : x_src;
     }
-    if (!use_nax || !half_out || has_x8_ || has_x_rows_) {
+    if (!use_nax || !half_out || has_x8_) {
       dispatch_pi8_seg_alu(
           xf, wg, sg_arr, map, counts, g_tmp, N, K, max_tiles, sgeom, d, ce);
       dispatch_pi8_seg_alu(
@@ -2516,6 +2670,166 @@ void KQuantPlanarInt8GatherSegGlu::eval_gpu(
     std::vector<mx::array>&) {
   throw std::runtime_error(
       "[mlx_kquant.planar_int8_gather_seg_glu] requires a Metal build.");
+}
+#endif
+
+// ===========================================================================
+// 8. KQuantMoePackTiles
+// ===========================================================================
+
+namespace {
+
+int moe_pack_max_tiles(int P, int n_experts, int tile_rows) {
+  if (P <= 0) {
+    return 1;
+  }
+  const int m = std::min(P, n_experts);
+  return m + (P - m) / tile_rows;
+}
+
+} // namespace
+
+std::vector<mx::Shape> KQuantMoePackTiles::output_shapes(
+    const std::vector<mx::array>& inputs) {
+  const int64_t P64 =
+      static_cast<int64_t>(inputs[0].shape(0)) * inputs[0].shape(1);
+  if (P64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(
+        "[mlx_kquant.moe_pack_tiles] indices element count exceeds int32.");
+  }
+  const int P = static_cast<int>(P64);
+  const int cap = moe_pack_max_tiles(P, n_experts_, tile_rows_);
+  return {{cap, 3}, {1}, {P}, {P}};
+}
+
+void KQuantMoePackTiles::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  const auto& indices = inputs[0];
+  auto& map = outputs[0];
+  auto& counts = outputs[1];
+  auto& x_rows = outputs[2];
+  auto& inv_order = outputs[3];
+  for (auto& out : outputs) {
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+  }
+  const int T = indices.shape(0);
+  const int k_slots = indices.shape(1);
+  const int64_t P64 = static_cast<int64_t>(T) * k_slots;
+  if (P64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(
+        "[mlx_kquant.moe_pack_tiles] indices element count exceeds int32.");
+  }
+  const int P = static_cast<int>(P64);
+  const int E = n_experts_;
+  const int tr = tile_rows_;
+
+  auto& enc = mx::cpu::get_command_encoder(stream());
+  enc.set_input_array(indices);
+  for (auto& out : outputs) {
+    enc.set_output_array(out);
+  }
+  enc.dispatch(
+      [indices, map, counts, x_rows, inv_order, P, k_slots, E, tr]() mutable {
+        uint32_t* mp = map.data<uint32_t>();
+        uint32_t* cnt = counts.data<uint32_t>();
+        if (P == 0) {
+          cnt[0] = 0;
+          return;
+        }
+        uint32_t* xr = x_rows.data<uint32_t>();
+        uint32_t* inv = inv_order.data<uint32_t>();
+        std::vector<uint32_t> hist(static_cast<size_t>(E), 0u);
+        for (int i = 0; i < P; ++i) {
+          const uint32_t e =
+              std::min(read_u32_elem(indices, i), static_cast<uint32_t>(E - 1));
+          ++hist[e];
+        }
+        std::vector<uint32_t> cursor(static_cast<size_t>(E), 0u);
+        uint32_t row_acc = 0;
+        uint32_t tile_acc = 0;
+        for (int e = 0; e < E; ++e) {
+          const uint32_t c = hist[e];
+          cursor[e] = row_acc;
+          for (uint32_t off = 0; off < c; off += static_cast<uint32_t>(tr)) {
+            const uint32_t len = std::min(static_cast<uint32_t>(tr), c - off);
+            const size_t base = static_cast<size_t>(tile_acc) * 3;
+            mp[base] = static_cast<uint32_t>(e);
+            mp[base + 1] = row_acc + off;
+            mp[base + 2] = len;
+            ++tile_acc;
+          }
+          row_acc += c;
+        }
+        cnt[0] = tile_acc;
+        for (int i = 0; i < P; ++i) {
+          const uint32_t e =
+              std::min(read_u32_elem(indices, i), static_cast<uint32_t>(E - 1));
+          const uint32_t dst = cursor[e]++;
+          xr[dst] = static_cast<uint32_t>(i / k_slots);
+          inv[i] = dst;
+        }
+      });
+}
+
+#ifdef _METAL_
+void KQuantMoePackTiles::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  auto& map = outputs[0];
+  auto& counts = outputs[1];
+  auto& x_rows = outputs[2];
+  auto& inv_order = outputs[3];
+  for (auto& out : outputs) {
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+  }
+  const int T = inputs[0].shape(0);
+  const int k_slots = inputs[0].shape(1);
+  const int64_t P64 = static_cast<int64_t>(T) * k_slots;
+  if (P64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(
+        "[mlx_kquant.moe_pack_tiles] indices element count exceeds int32.");
+  }
+  const int P = static_cast<int>(P64);
+  auto& ce = mx::metal::get_command_encoder(s);
+  if (P == 0) {
+    auto zero = kq_get_kernel(d, "kq_seg_zero_counts");
+    ce.set_compute_pipeline_state(zero);
+    ce.set_output_array(counts, 0);
+    ce.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    return;
+  }
+  if (n_experts_ > 512) {
+    throw std::invalid_argument(
+        "[mlx_kquant.moe_pack_tiles] GPU primitive requires n_experts <= 512.");
+  }
+  const mx::array idx = kq_row_major_gpu(inputs[0], s);
+  auto kernel = kq_get_kernel(d, "kq_moe_pack_tiles");
+  if (kernel->maxTotalThreadsPerThreadgroup() < 256) {
+    throw std::runtime_error(
+        "[mlx_kquant.moe_pack_tiles] GPU threadgroup width below 256.");
+  }
+  const uint32_t tr = static_cast<uint32_t>(tile_rows_);
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(idx, 0);
+  ce.set_output_array(map, 1);
+  ce.set_output_array(counts, 2);
+  ce.set_output_array(x_rows, 3);
+  ce.set_output_array(inv_order, 4);
+  ce.set_bytes(P, 5);
+  ce.set_bytes(k_slots, 6);
+  ce.set_bytes(n_experts_, 7);
+  ce.set_bytes(tr, 8);
+  ce.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+}
+#else
+void KQuantMoePackTiles::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.moe_pack_tiles] requires a Metal build.");
 }
 #endif
 
@@ -2824,8 +3138,8 @@ mx::array planar_int8_gather_seg(
       counts.dtype() != mx::uint32) {
     throw std::invalid_argument(op + "counts must be uint32 [>= 1].");
   }
-  if (tile_rows != 32 && tile_rows != 64) {
-    throw std::invalid_argument(op + "tile_rows must be 32 or 64.");
+  if (tile_rows != 16 && tile_rows != 32 && tile_rows != 64) {
+    throw std::invalid_argument(op + "tile_rows must be 16, 32 or 64.");
   }
   const int mode_id = parse_seg_mode(mode, op);
   if (x8.has_value() != x_scales.has_value()) {
@@ -3104,8 +3418,8 @@ mx::array planar_int8_gather_seg_glu(
       counts.dtype() != mx::uint32) {
     throw std::invalid_argument(op + "counts must be uint32 [>= 1].");
   }
-  if (tile_rows != 32 && tile_rows != 64) {
-    throw std::invalid_argument(op + "tile_rows must be 32 or 64.");
+  if (tile_rows != 16 && tile_rows != 32 && tile_rows != 64) {
+    throw std::invalid_argument(op + "tile_rows must be 16, 32 or 64.");
   }
   const int act = parse_activation(activation, op);
   const int mode_id = parse_seg_mode(mode, op);
@@ -3173,7 +3487,7 @@ mx::array planar_int8_gather_seg_glu(
         (!half_out || (rows >= 4096 && (rows >= 8192 || K >= 1024)))));
 
   if (has_x_rows_in) {
-    if (want_w8a8 && x.shape(0) <= rows) {
+    if (!want_w8a8 || x.shape(0) <= rows) {
       mx::array xr = x_rows->dtype() == mx::uint32
           ? *x_rows
           : mx::astype(*x_rows, mx::uint32, s);
@@ -3181,7 +3495,7 @@ mx::array planar_int8_gather_seg_glu(
           {rows, N},
           out_dtype,
           std::make_shared<KQuantPlanarInt8GatherSegGlu>(
-              s, tile_rows, act, 1, false, true, out_dtype),
+              s, tile_rows, act, mode_id, false, true, out_dtype),
           {std::move(x),
            std::move(w_gate),
            std::move(s_gate),
@@ -3207,6 +3521,59 @@ mx::array planar_int8_gather_seg_glu(
        std::move(s_up),
        std::move(map),
        std::move(counts)});
+}
+
+std::vector<mx::array> moe_pack_tiles(
+    mx::array indices,
+    int n_experts,
+    int tile_rows,
+    mx::StreamOrDevice s_) {
+  const std::string op = "[mlx_kquant.moe_pack_tiles] ";
+  auto s = mx::to_stream(s_);
+  if (indices.ndim() != 2 ||
+      (indices.dtype() != mx::uint32 && indices.dtype() != mx::int32)) {
+    throw std::invalid_argument(
+        op + "indices must be 2-D uint32 or int32 [T, k].");
+  }
+  if (n_experts < 1) {
+    throw std::invalid_argument(op + "n_experts must be positive.");
+  }
+  if (tile_rows != 16 && tile_rows != 32 && tile_rows != 64 &&
+      tile_rows != 128) {
+    throw std::invalid_argument(op + "tile_rows must be 16, 32, 64 or 128.");
+  }
+  const int64_t P64 = static_cast<int64_t>(indices.shape(0)) * indices.shape(1);
+  if (P64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(op + "indices element count exceeds int32.");
+  }
+  const int P = static_cast<int>(P64);
+  if (indices.dtype() != mx::uint32) {
+    indices = mx::astype(indices, mx::uint32, s);
+  }
+  if (s.device == mx::Device::gpu && n_experts > 512 && P > 0) {
+    const int k_slots = indices.shape(1);
+    auto flat = mx::reshape(indices, {P}, s);
+    auto clamped = mx::minimum(
+        flat, mx::array(static_cast<uint32_t>(n_experts - 1), mx::uint32), s);
+    auto order = mx::argsort(clamped, 0, s);
+    auto sorted_e = mx::take(clamped, order, 0, s);
+    auto tc = expert_tile_map(sorted_e, n_experts, tile_rows, s);
+    auto x_rows = mx::astype(
+        mx::floor_divide(order, mx::array(k_slots, order.dtype()), s),
+        mx::uint32,
+        s);
+    auto inv_order = mx::astype(mx::argsort(order, 0, s), mx::uint32, s);
+    return {tc[0], tc[1], x_rows, inv_order};
+  }
+  const int cap = moe_pack_max_tiles(P, n_experts, tile_rows);
+  std::vector<mx::Shape> shapes = {{cap, 3}, {1}, {P}, {P}};
+  std::vector<mx::Dtype> dtypes = {
+      mx::uint32, mx::uint32, mx::uint32, mx::uint32};
+  return mx::array::make_arrays(
+      std::move(shapes),
+      dtypes,
+      std::make_shared<KQuantMoePackTiles>(s, n_experts, tile_rows),
+      {std::move(indices)});
 }
 
 } // namespace mlx_kquant

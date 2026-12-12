@@ -39,6 +39,10 @@ constant bool verify_has_ends_fc [[function_constant(14)]];
 constant bool verify_has_ends = is_function_constant_defined(verify_has_ends_fc)
     ? verify_has_ends_fc
     : false;
+constant bool verify_has_window_fc [[function_constant(15)]];
+constant bool verify_has_window =
+    is_function_constant_defined(verify_has_window_fc) ? verify_has_window_fc
+                                                       : false;
 
 namespace kq_sdpa_nax {
 
@@ -658,6 +662,7 @@ kq_sdpa_fa_verify_2pass_1_nax(
     const constant size_t& v_batch_stride [[buffer(15)]],
     const device int* starts [[buffer(16)]],
     const device int* ends [[buffer(17)]],
+    const constant int& window [[buffer(18)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -687,8 +692,11 @@ kq_sdpa_fa_verify_2pass_1_nax(
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   const int Ne = verify_has_ends ? clamp(ends[tid.y], 0, N) : N;
   const int k1 = min(split_idx * chunk + chunk, Ne);
-  const int k0 =
-      max(split_idx * chunk, gqa_has_starts ? max(0, starts[tid.y]) : 0);
+  const int k_lo_base = gqa_has_starts ? max(0, starts[tid.y]) : 0;
+  const int k_win_min = verify_has_window
+      ? int(metal::max(int64_t(k_lo_base), int64_t(Ne) - q_len - window + 1))
+      : k_lo_base;
+  const int k0 = max(split_idx * chunk, k_win_min);
 
   const int k_ld = int(k_seq_stride);
   const int v_ld = int(v_seq_stride);
@@ -716,14 +724,21 @@ kq_sdpa_fa_verify_2pass_1_nax(
   Otile.clear();
   metal::vec<float, kRowsPT> max_score;
   metal::vec<float, kRowsPT> sum_score{0};
-  // Highest key of this lane's rows (tm + sm and tm + sm + 8).
+  // Highest (and optional sliding-window lowest) key of this lane's rows.
   int lim[kRowsPT];
+  int lim_lo[kRowsPT];
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
     max_score[i] = Limits<float>::finite_min;
     lim[i] = Ne - q_len + ((tm + sm + i * 8) % q_len);
+    lim_lo[i] = verify_has_window
+        ? int(metal::max(int64_t(k_lo_base), int64_t(lim[i]) - window + 1))
+        : k_lo_base;
   }
   const int lim_min = Ne - q_len; // every row reaches it
+  const int lo_max = verify_has_window
+      ? int(metal::max(int64_t(-1), int64_t(Ne) - window))
+      : -1;
   const float scale2 = scale * M_LOG2E_F;
 
   for (int kt = k0; kt < k1; kt += BK) {
@@ -788,8 +803,8 @@ kq_sdpa_fa_verify_2pass_1_nax(
     for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {
       Stile.elems()[ii] *= scale2;
     }
-    // Only the split tail or a tile reaching past Ne - q_len masks.
-    if (!full || kt + BK - 1 > lim_min) {
+    // Only the split tail, a causal tail tile, or a window leading tile masks.
+    if (!full || kt + BK - 1 > lim_min || (verify_has_window && kt < lo_max)) {
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
         thread auto& fg = Stile.frag_at(0, ik);
@@ -799,7 +814,8 @@ kq_sdpa_fa_verify_2pass_1_nax(
           for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
             const int c = kt + ik * kU + sn + jj;
             const short loc = ii * stile_t::kFragThrCols + jj;
-            if (c >= k1 || c > lim[ii]) {
+            if (c >= k1 || c > lim[ii] ||
+                (verify_has_window && c < lim_lo[ii])) {
               fg[loc] = Limits<float>::finite_min;
             }
           }

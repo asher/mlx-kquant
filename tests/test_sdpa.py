@@ -1480,6 +1480,84 @@ def test_sdpa_fa_verify_bounds(D, lo, hi, fa_pass1):
     assert _rel(got, ref) < REL_BOUND[mx.bfloat16]
 
 
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize(
+    "lo,hi,win",
+    [
+        (None, None, 2048),
+        (None, None, 64),
+        (None, None, 4096),
+        (0, 2055, 2048),
+        (7, 2062, 2048),
+        (3, 2058, 128),
+        (0, 120, 2048),
+        (5, 200, 1),
+    ],
+)
+def test_sdpa_fa_verify_window(D, dtype, lo, hi, win, fa_pass1):
+    # Causal sliding-window draft over a ring buffer: folded row r (query
+    # index i = r % qL) attends keys in [max(start, lim - win + 1), lim],
+    # where lim = end - qL + i. Covers both NAX and simdgroup pass 1, window
+    # shorter and longer than the key span, and GPU starts/ends bounds.
+    qL, G, N = 8, 4, 2062
+    q, k, v = _make(
+        1, 2, 2, G * qL, N, D, dtype, seed=D + win + (lo or 0), strided=True
+    )
+    scale = 1.0 / (D**0.5)
+    starts = None if lo is None else mx.array([lo], dtype=mx.int32)
+    ends = None if hi is None else mx.array([hi], dtype=mx.int32)
+    got = kq.sdpa_fa_verify(q, k, v, scale, qL, starts=starts, ends=ends, window=win)
+    a, b = lo or 0, N if hi is None else hi
+    qf = q.astype(mx.float32).reshape(1, 2, G, qL, D)
+    kf = k[:, :, a:b].astype(mx.float32)
+    vf = v[:, :, a:b].astype(mx.float32)
+    L_sub = b - a
+    pos_q = mx.arange(L_sub - qL, L_sub)[:, None]
+    pos_k = mx.arange(L_sub)[None, :]
+    mask = (pos_k <= pos_q) & (pos_k >= pos_q - win + 1)
+    outs = []
+    for g in range(G):
+        scores = (qf[:, :, g] @ kf.transpose(0, 1, 3, 2)) * scale
+        scores = mx.where(mask[None, None], scores, -1e30)
+        p = mx.softmax(scores, axis=-1)
+        outs.append(p @ vf)
+    ref = mx.stack(outs, axis=2).reshape(1, 2, G * qL, D).astype(dtype)
+    _eval_or_skip(got, ref)
+    assert _rel(got, ref) < REL_BOUND[dtype]
+
+
+def test_sdpa_fa_verify_window_guards(fa_pass1):
+    q = mx.zeros((1, 2, 8, 128), dtype=mx.bfloat16)
+    k = mx.zeros((1, 2, 32, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="window must be >= 0"):
+        kq.sdpa_fa_verify(q, k, k, 0.1, 4, window=-1)
+    q512 = mx.zeros((1, 1, 4, 512), dtype=mx.bfloat16)
+    k512 = mx.zeros((1, 1, 32, 512), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="window needs head_dim"):
+        kq.sdpa_fa_verify(q512, k512, k512, 0.1, 4, window=16)
+
+    # Also cover return_lse=True with sliding window and large / active windows
+    # with ends < q_len (no signed int32 underflow).
+    qL, G, N, D = 8, 2, 128, 128
+    q2, k2, v2 = _make(1, 2, 2, G * qL, N, D, mx.bfloat16, seed=901, strided=True)
+    scale = 1.0 / (D**0.5)
+    out, lse = kq.sdpa_fa_verify(q2, k2, v2, scale, qL, window=32, return_lse=True)
+    out_only = kq.sdpa_fa_verify(q2, k2, v2, scale, qL, window=32)
+    ends_short = mx.array([4], dtype=mx.int32)
+    out_w64 = kq.sdpa_fa_verify(q2, k2, v2, scale, qL, ends=ends_short, window=64)
+    out_maxw = kq.sdpa_fa_verify(
+        q2, k2, v2, scale, qL, ends=ends_short, window=(1 << 31) - 1
+    )
+    out_unb = kq.sdpa_fa_verify(q2, k2, v2, scale, qL, ends=ends_short, window=0)
+    _eval_or_skip(out, lse, out_only, out_w64, out_maxw, out_unb)
+    assert lse.shape == (1, 2, G * qL) and lse.dtype == mx.float32
+    assert mx.all(mx.isfinite(lse))
+    assert _rel(out, out_only) < 1e-4
+    assert _rel(out_w64, out_unb) < 1e-4
+    assert _rel(out_maxw, out_unb) < 1e-4
+
+
 def test_sdpa_fa_verify_lazy_strided_q():
     # Regression: an UNEVALUATED strided q view (here a chunk of a folded
     # tile) must not be trusted as row-contiguous at op-build time; the op

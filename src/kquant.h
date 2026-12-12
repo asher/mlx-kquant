@@ -430,6 +430,7 @@ mx::array sdpa_fa_verify(
     int splits = 0,
     const std::optional<mx::array>& starts = std::nullopt,
     const std::optional<mx::array>& ends = std::nullopt,
+    int window = 0,
     mx::StreamOrDevice s = {});
 
 // Index-gathered attention over a shared K/V latent (absorbed MLA decode
@@ -733,6 +734,19 @@ mx::array planar_int8_gather_seg_glu(
     const std::string& mode = "auto",
     mx::StreamOrDevice s = {});
 
+// Single-pass MoE routing pack for segmented MoE kernels: counts expert hits,
+// builds the (map, counts) tile table, token row gather map x_rows, and
+// inverse scatter indices inv_order in one dispatch (n_experts <= 512 on GPU;
+// falls back to argsort + expert_tile_map for larger n_experts).
+// indices: 2-D uint32 or int32 [T, k].
+// Returns {map [cap, 3] u32, counts [1] u32, x_rows [T*k] u32,
+//          inv_order [T*k] u32}.
+std::vector<mx::array> moe_pack_tiles(
+    mx::array indices,
+    int n_experts,
+    int tile_rows = 16,
+    mx::StreamOrDevice s = {});
+
 // sdpa_fa_verify returning {out, lse}: lse [B, Hkv, n_rows] float32 is the
 // natural-log softmax normalizer per folded row (cascade merge weight).
 std::vector<mx::array> sdpa_fa_verify_lse(
@@ -744,6 +758,7 @@ std::vector<mx::array> sdpa_fa_verify_lse(
     int splits = 0,
     const std::optional<mx::array>& starts = std::nullopt,
     const std::optional<mx::array>& ends = std::nullopt,
+    int window = 0,
     mx::StreamOrDevice s = {});
 
 // sdpa_fa_verify over a KVarN-backed KV cache: the same GQA-folded query
@@ -1949,7 +1964,8 @@ class KQuantSDPAFAVerify : public mx::Primitive {
       int kvarn_n_attend = 0,
       bool kvarn_full_vis = false,
       bool has_starts = false,
-      bool has_ends = false)
+      bool has_ends = false,
+      int window = 0)
       : mx::Primitive(stream),
         scale_(scale),
         q_len_(q_len),
@@ -1962,7 +1978,8 @@ class KQuantSDPAFAVerify : public mx::Primitive {
         kvarn_n_attend_(kvarn_n_attend),
         kvarn_full_vis_(kvarn_full_vis),
         has_starts_(has_starts),
-        has_ends_(has_ends) {}
+        has_ends_(has_ends),
+        window_(window) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -1993,6 +2010,7 @@ class KQuantSDPAFAVerify : public mx::Primitive {
   // Plain K/V only: inputs [q, k, v, starts?, ends?].
   bool has_starts_ = false;
   bool has_ends_ = false;
+  int window_ = 0;
 };
 
 // Chunked KDA prefill: the per-key-channel gated delta rule
@@ -3530,6 +3548,36 @@ class KQuantPlanarInt8GatherSegGlu : public mx::Primitive {
   bool has_x8_;
   bool has_x_rows_;
   mx::Dtype out_dtype_;
+};
+
+// Single-pass MoE routing pack primitive (see moe_pack_tiles).
+// Multi-output: {map, counts, x_rows, inv_order}.
+class KQuantMoePackTiles : public mx::Primitive {
+ public:
+  explicit KQuantMoePackTiles(mx::Stream stream, int n_experts, int tile_rows)
+      : mx::Primitive(stream), n_experts_(n_experts), tile_rows_(tile_rows) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantMoePackTiles";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantMoePackTiles&>(other);
+    return n_experts_ == o.n_experts_ && tile_rows_ == o.tile_rows_;
+  }
+
+ private:
+  int n_experts_;
+  int tile_rows_;
 };
 
 // Fused shared-prefix cascade attention (see sdpa_decode_gqa_cascade).

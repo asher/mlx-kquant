@@ -1,8 +1,9 @@
 // Planar INT8 kernels: row-major int8 weights [..., N, K] with separate
 // per-channel ([..., N]) or grouped ([..., N, G]) float32/float16/bfloat16
-// scales. Covers dequantize, dense matmul (M=1 split-K, M=2..16 native NAX
-// W8A16, M>16 NAX W8A16 and W8A8), decode MoE GLU + score-mixed down with
-// optional shared expert, and prefill segmented MoE (NAX W8A8/W8A16 + ALU).
+// scales. Covers dequantize, dense matmul (M=1 split-K, M=2..128 native NAX
+// W8A16, M>128 NAX W8A16 and W8A8), dense GLU, decode MoE GLU + score-mixed
+// down with optional shared expert, prefill segmented MoE (NAX W8A8/W8A16 +
+// ALU), and single-pass moe_pack_tiles.
 //
 // Function constants 430..444 specialize scale dtype, grouping, shape, TG
 // scale staging, shared expert, and GLU activation so one kernel body covers
@@ -30,7 +31,7 @@ constant int kq_pi8_act [[function_constant(438)]];
 constant bool kq_pi8_has_shexp_pre [[function_constant(439)]];
 constant bool kq_pi8_align_n [[function_constant(440)]];
 constant int kq_pi8_rows_nsg [[function_constant(441)]];
-constant bool kq_pi8_rows16 [[function_constant(442)]];
+constant int kq_pi8_rows_bm [[function_constant(442)]];
 constant int kq_pi8_nx [[function_constant(443)]];
 constant bool kq_pi8_glu_grp [[function_constant(444)]];
 
@@ -319,7 +320,8 @@ template <typename T>
 }
 
 // ---------------------------------------------------------------------------
-// 3. Dense M=2..16 NAX W8A16: BMx32x32 single-SG op, 4..16 SGs split K
+// 3. Dense small-M NAX W8A16: BMx32x32 single-SG op, 4..16 SGs split K,
+//    tiled along M by grid.y (covers M = 2..128 with BN = 32 occupancy).
 // ---------------------------------------------------------------------------
 
 namespace kq_pi8 {
@@ -331,13 +333,15 @@ METAL_FUNC void rows_nax_body(
     const device uint8_t* w_scales,
     device T* out,
     const constant KqPi8MMParams& p,
+    int row0,
+    int live_m,
     int col0,
     int live_n,
     threadgroup float* tg_acc,
     uint lane,
     uint sg) {
   constexpr int BN = 32;
-  constexpr int CAP = 16;
+  constexpr int CAP = BM < 16 ? 16 : BM;
   const int nsg = kq_pi8_rows_nsg;
 
   using Op = to::matmul2d<
@@ -355,13 +359,14 @@ METAL_FUNC void rows_nax_body(
   using TB = metal::
       tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
 
-  const int M = p.M;
   const int N = p.N;
   const int K = p.K;
   const int G = p.G;
   const int gs = p.gs;
 
-  TA tA((device T*)x, metal::dextents<int32_t, 2>(K, M));
+  TA tA(
+      (device T*)(x + size_t(row0) * size_t(K)),
+      metal::dextents<int32_t, 2>(K, live_m));
   TB tB(
       (device int8_t*)(w8 + size_t(col0) * size_t(K)),
       metal::dextents<int32_t, 2>(K, live_n));
@@ -390,7 +395,10 @@ METAL_FUNC void rows_nax_body(
       float>();
   const uint16_t cap = metal::min(uint16_t(CAP), cT.get_capacity());
 
-  float acc[CAP];
+  const int rh = BM / 8;
+  const int lid = int(sg) * 32 + int(lane);
+  const int stride = nsg * 32;
+
   if (!kq_pi8_grouped) {
     STEEL_PRAGMA_UNROLL
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
@@ -401,11 +409,42 @@ METAL_FUNC void rows_nax_body(
       auto b = make_b(k);
       op.run(a, b, cT);
     }
-    STEEL_PRAGMA_UNROLL
-    for (uint16_t i = 0; i < cap; ++i) {
-      acc[i] = cT[i];
+    for (int h = 0; h < rh; ++h) {
+      const int r_lo = h * 8;
+      const int r_hi = metal::min(live_m, r_lo + 8);
+      if (r_lo >= live_m) {
+        break;
+      }
+      if (h > 0) {
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+          auto idx = cT.get_multidimensional_index(i);
+          const int c = int(idx[0]);
+          const int r = int(idx[1]);
+          if (r >= r_lo && r < r_hi && c < live_n) {
+            tg_acc[int(sg) * 256 + (r - r_lo) * 32 + c] = cT[i];
+          }
+        }
+      }
+      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      const int total = (r_hi - r_lo) * live_n;
+      for (int e = lid; e < total; e += stride) {
+        const int dr = e / live_n;
+        const int c = e - dr * live_n;
+        const int off = dr * 32 + c;
+        float sum = 0.f;
+        for (int g = 0; g < nsg; ++g) {
+          sum += tg_acc[g * 256 + off];
+        }
+        sum *= ld_scale(w_scales, size_t(col0 + c), kq_pi8_ws_dtype);
+        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] = T(sum);
+      }
     }
   } else {
+    float acc[CAP];
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < CAP; ++i) {
       acc[i] = 0.f;
@@ -428,7 +467,7 @@ METAL_FUNC void rows_nax_body(
           auto idx = cT.get_multidimensional_index(i);
           const int c = int(idx[0]);
           const int r = int(idx[1]);
-          if (r < M && c < live_n) {
+          if (r < live_m && c < live_n) {
             const float sw = ld_scale(
                 w_scales,
                 size_t(col0 + c) * size_t(G) + size_t(g),
@@ -438,47 +477,258 @@ METAL_FUNC void rows_nax_body(
         }
       }
     }
+    for (int h = 0; h < rh; ++h) {
+      const int r_lo = h * 8;
+      const int r_hi = metal::min(live_m, r_lo + 8);
+      if (r_lo >= live_m) {
+        break;
+      }
+      if (h > 0) {
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cap; ++i) {
+        if (cT.is_valid_element(i)) {
+          auto idx = cT.get_multidimensional_index(i);
+          const int c = int(idx[0]);
+          const int r = int(idx[1]);
+          if (r >= r_lo && r < r_hi && c < live_n) {
+            tg_acc[int(sg) * 256 + (r - r_lo) * 32 + c] = acc[i];
+          }
+        }
+      }
+      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      const int total = (r_hi - r_lo) * live_n;
+      for (int e = lid; e < total; e += stride) {
+        const int dr = e / live_n;
+        const int c = e - dr * live_n;
+        const int off = dr * 32 + c;
+        float sum = 0.f;
+        for (int g = 0; g < nsg; ++g) {
+          sum += tg_acc[g * 256 + off];
+        }
+        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] = T(sum);
+      }
+    }
   }
+}
 
-  // Reduce 8 rows at a time through tg_acc[nsg * 256] (<= 16 KB even at
-  // nsg=16).
-  const int rh = (BM > 8) ? 2 : 1;
+template <int BM, bool FULL_M, bool FULL_N, typename T>
+METAL_FUNC void glu_rows_nax_body(
+    const device T* x,
+    const device int8_t* wg,
+    const device uint8_t* sg_arr,
+    const device int8_t* wu,
+    const device uint8_t* su_arr,
+    device T* out,
+    const constant KqPi8MMParams& p,
+    int row0,
+    int live_m,
+    int col0,
+    int live_n,
+    threadgroup float* tg_acc,
+    uint lane,
+    uint sg) {
+  constexpr int BN = 32;
+  constexpr int CAP = BM < 16 ? 16 : BM;
+  const int nsg = kq_pi8_rows_nsg;
+
+  using Op = to::matmul2d<
+      to::matmul2d_descriptor(
+          BM,
+          BN,
+          SK,
+          false,
+          true,
+          false,
+          to::matmul2d_descriptor::mode::multiply_accumulate),
+      metal::execution_simdgroup>;
+  using TA = metal::
+      tensor<device T, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+  using TB = metal::
+      tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+
+  const int N = p.N;
+  const int K = p.K;
+  const int G = p.G;
+  const int gs = p.gs;
+
+  TA tA(
+      (device T*)(x + size_t(row0) * size_t(K)),
+      metal::dextents<int32_t, 2>(K, live_m));
+  TB tBG(
+      (device int8_t*)(wg + size_t(col0) * size_t(K)),
+      metal::dextents<int32_t, 2>(K, live_n));
+  TB tBU(
+      (device int8_t*)(wu + size_t(col0) * size_t(K)),
+      metal::dextents<int32_t, 2>(K, live_n));
+  Op op;
+
+  auto make_a = [&](int k) {
+    if constexpr (FULL_M) {
+      return tA.template slice<SK, BM>(k, 0);
+    } else {
+      return tA.slice(k, 0);
+    }
+  };
+  auto make_bg = [&](int k) {
+    if constexpr (FULL_N) {
+      return tBG.template slice<SK, BN>(k, 0);
+    } else {
+      return tBG.slice(k, 0);
+    }
+  };
+  auto make_bu = [&](int k) {
+    if constexpr (FULL_N) {
+      return tBU.template slice<SK, BN>(k, 0);
+    } else {
+      return tBU.slice(k, 0);
+    }
+  };
+
+  auto a0 = make_a(0);
+  auto b0 = make_bg(0);
+  auto cG = op.template get_destination_cooperative_tensor<
+      decltype(a0),
+      decltype(b0),
+      float>();
+  auto cU = op.template get_destination_cooperative_tensor<
+      decltype(a0),
+      decltype(b0),
+      float>();
+  const uint16_t cap = metal::min(uint16_t(CAP), cG.get_capacity());
+
+  const int rh = BM / 4;
   const int lid = int(sg) * 32 + int(lane);
   const int stride = nsg * 32;
-  for (int h = 0; h < rh; ++h) {
-    const int r_lo = h * 8;
-    const int r_hi = metal::min(M, r_lo + 8);
-    if (r_lo >= M) {
-      break;
-    }
-    if (h > 0) {
-      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    }
+
+  if (!kq_pi8_grouped) {
     STEEL_PRAGMA_UNROLL
-    for (uint16_t i = 0; i < cap; ++i) {
-      if (cT.is_valid_element(i)) {
-        auto idx = cT.get_multidimensional_index(i);
-        const int c = int(idx[0]);
-        const int r = int(idx[1]);
-        if (r >= r_lo && r < r_hi && c < live_n) {
-          tg_acc[int(sg) * 256 + (r - r_lo) * 32 + c] = acc[i];
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+      cG[i] = 0.f;
+      cU[i] = 0.f;
+    }
+    for (int k = int(sg) * SK; k < K; k += nsg * SK) {
+      auto a = make_a(k);
+      auto bg = make_bg(k);
+      auto bu = make_bu(k);
+      op.run(a, bg, cG);
+      op.run(a, bu, cU);
+    }
+    for (int h = 0; h < rh; ++h) {
+      const int r_lo = h * 4;
+      const int r_hi = metal::min(live_m, r_lo + 4);
+      if (r_lo >= live_m) {
+        break;
+      }
+      if (h > 0) {
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+        if (cG.is_valid_element(i)) {
+          auto idx = cG.get_multidimensional_index(i);
+          const int c = int(idx[0]);
+          const int r = int(idx[1]);
+          if (r >= r_lo && r < r_hi && c < live_n) {
+            const int off = (r - r_lo) * 32 + c;
+            tg_acc[int(sg) * 256 + off] = cG[i];
+            tg_acc[int(sg) * 256 + 128 + off] = cU[i];
+          }
+        }
+      }
+      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      const int total = (r_hi - r_lo) * live_n;
+      for (int e = lid; e < total; e += stride) {
+        const int dr = e / live_n;
+        const int c = e - dr * live_n;
+        const int off = dr * 32 + c;
+        float sum_g = 0.f;
+        float sum_u = 0.f;
+        for (int g = 0; g < nsg; ++g) {
+          sum_g += tg_acc[g * 256 + off];
+          sum_u += tg_acc[g * 256 + 128 + off];
+        }
+        sum_g *= ld_scale(sg_arr, size_t(col0 + c), kq_pi8_ws_dtype);
+        sum_u *= ld_scale(su_arr, size_t(col0 + c), kq_pi8_ws_dtype);
+        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] =
+            T(act_glu(sum_g, sum_u));
+      }
+    }
+  } else {
+    float accG[CAP];
+    float accU[CAP];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < CAP; ++i) {
+      accG[i] = 0.f;
+      accU[i] = 0.f;
+    }
+    for (int g = int(sg); g < G; g += nsg) {
+      const int k0 = g * gs;
+      const int k_end = metal::min(k0 + gs, K);
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+        cG[i] = 0.f;
+        cU[i] = 0.f;
+      }
+      for (int k = k0; k < k_end; k += SK) {
+        auto a = make_a(k);
+        auto bg = make_bg(k);
+        auto bu = make_bu(k);
+        op.run(a, bg, cG);
+        op.run(a, bu, cU);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cap; ++i) {
+        if (cG.is_valid_element(i)) {
+          auto idx = cG.get_multidimensional_index(i);
+          const int c = int(idx[0]);
+          const int r = int(idx[1]);
+          if (r < live_m && c < live_n) {
+            const size_t si = size_t(col0 + c) * size_t(G) + size_t(g);
+            accG[i] += cG[i] * ld_scale(sg_arr, si, kq_pi8_ws_dtype);
+            accU[i] += cU[i] * ld_scale(su_arr, si, kq_pi8_ws_dtype);
+          }
         }
       }
     }
-    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    const int total = (r_hi - r_lo) * live_n;
-    for (int e = lid; e < total; e += stride) {
-      const int dr = e / live_n;
-      const int c = e - dr * live_n;
-      const int off = dr * 32 + c;
-      float sum = 0.f;
-      for (int g = 0; g < nsg; ++g) {
-        sum += tg_acc[g * 256 + off];
+    for (int h = 0; h < rh; ++h) {
+      const int r_lo = h * 4;
+      const int r_hi = metal::min(live_m, r_lo + 4);
+      if (r_lo >= live_m) {
+        break;
       }
-      if (!kq_pi8_grouped) {
-        sum *= ld_scale(w_scales, size_t(col0 + c), kq_pi8_ws_dtype);
+      if (h > 0) {
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
       }
-      out[size_t(r_lo + dr) * size_t(N) + size_t(col0 + c)] = T(sum);
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cap; ++i) {
+        if (cG.is_valid_element(i)) {
+          auto idx = cG.get_multidimensional_index(i);
+          const int c = int(idx[0]);
+          const int r = int(idx[1]);
+          if (r >= r_lo && r < r_hi && c < live_n) {
+            const int off = (r - r_lo) * 32 + c;
+            tg_acc[int(sg) * 256 + off] = accG[i];
+            tg_acc[int(sg) * 256 + 128 + off] = accU[i];
+          }
+        }
+      }
+      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+      const int total = (r_hi - r_lo) * live_n;
+      for (int e = lid; e < total; e += stride) {
+        const int dr = e / live_n;
+        const int c = e - dr * live_n;
+        const int off = dr * 32 + c;
+        float sum_g = 0.f;
+        float sum_u = 0.f;
+        for (int g = 0; g < nsg; ++g) {
+          sum_g += tg_acc[g * 256 + off];
+          sum_u += tg_acc[g * 256 + 128 + off];
+        }
+        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] =
+            T(act_glu(sum_g, sum_u));
+      }
     }
   }
 }
@@ -493,39 +743,282 @@ template <typename T>
     device T* out [[buffer(3)]],
     const constant KqPi8MMParams& p [[buffer(4)]],
     threadgroup float* tg_acc [[threadgroup(0)]],
-    uint tid [[threadgroup_position_in_grid]],
+    uint2 tid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  const int col0 = int(tid) * 32;
-  if (col0 >= p.N) {
+  const int col0 = int(tid.x) * 32;
+  const int bm = kq_pi8_rows_bm;
+  const int row0 = int(tid.y) * bm;
+  if (col0 >= p.N || row0 >= p.M) {
     return;
   }
+  const int live_m = metal::min(bm, p.M - row0);
   const int live_n = metal::min(32, p.N - col0);
-  if (!kq_pi8_rows16) {
+  if (bm == 8) {
     if (live_n == 32) {
-      if (p.M == 8) {
+      if (live_m == 8) {
         kq_pi8::rows_nax_body<8, true, true, T>(
-            x, w8, w_scales, out, p, col0, live_n, tg_acc, lane, sg);
+            x,
+            w8,
+            w_scales,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
       } else {
         kq_pi8::rows_nax_body<8, false, true, T>(
-            x, w8, w_scales, out, p, col0, live_n, tg_acc, lane, sg);
+            x,
+            w8,
+            w_scales,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
       }
     } else {
       kq_pi8::rows_nax_body<8, false, false, T>(
-          x, w8, w_scales, out, p, col0, live_n, tg_acc, lane, sg);
+          x,
+          w8,
+          w_scales,
+          out,
+          p,
+          row0,
+          live_m,
+          col0,
+          live_n,
+          tg_acc,
+          lane,
+          sg);
     }
-  } else {
+  } else if (bm == 16) {
     if (live_n == 32) {
-      if (p.M == 16) {
+      if (live_m == 16) {
         kq_pi8::rows_nax_body<16, true, true, T>(
-            x, w8, w_scales, out, p, col0, live_n, tg_acc, lane, sg);
+            x,
+            w8,
+            w_scales,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
       } else {
         kq_pi8::rows_nax_body<16, false, true, T>(
-            x, w8, w_scales, out, p, col0, live_n, tg_acc, lane, sg);
+            x,
+            w8,
+            w_scales,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
       }
     } else {
       kq_pi8::rows_nax_body<16, false, false, T>(
-          x, w8, w_scales, out, p, col0, live_n, tg_acc, lane, sg);
+          x,
+          w8,
+          w_scales,
+          out,
+          p,
+          row0,
+          live_m,
+          col0,
+          live_n,
+          tg_acc,
+          lane,
+          sg);
+    }
+  } else {
+    if (live_n == 32) {
+      if (live_m == 32) {
+        kq_pi8::rows_nax_body<32, true, true, T>(
+            x,
+            w8,
+            w_scales,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
+      } else {
+        kq_pi8::rows_nax_body<32, false, true, T>(
+            x,
+            w8,
+            w_scales,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
+      }
+    } else {
+      kq_pi8::rows_nax_body<32, false, false, T>(
+          x,
+          w8,
+          w_scales,
+          out,
+          p,
+          row0,
+          live_m,
+          col0,
+          live_n,
+          tg_acc,
+          lane,
+          sg);
+    }
+  }
+}
+
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(512)]] void kq_pi8_glu_rows_nax(
+    const device T* x [[buffer(0)]],
+    const device int8_t* wg [[buffer(1)]],
+    const device uint8_t* sg_arr [[buffer(2)]],
+    const device int8_t* wu [[buffer(3)]],
+    const device uint8_t* su_arr [[buffer(4)]],
+    device T* out [[buffer(5)]],
+    const constant KqPi8MMParams& p [[buffer(6)]],
+    threadgroup float* tg_acc [[threadgroup(0)]],
+    uint2 tid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const int col0 = int(tid.x) * 32;
+  const int bm = kq_pi8_rows_bm;
+  const int row0 = int(tid.y) * bm;
+  if (col0 >= p.N || row0 >= p.M) {
+    return;
+  }
+  const int live_m = metal::min(bm, p.M - row0);
+  const int live_n = metal::min(32, p.N - col0);
+  if (bm == 8) {
+    if (live_n == 32) {
+      if (live_m == 8) {
+        kq_pi8::glu_rows_nax_body<8, true, true, T>(
+            x,
+            wg,
+            sg_arr,
+            wu,
+            su_arr,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
+      } else {
+        kq_pi8::glu_rows_nax_body<8, false, true, T>(
+            x,
+            wg,
+            sg_arr,
+            wu,
+            su_arr,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
+      }
+    } else {
+      kq_pi8::glu_rows_nax_body<8, false, false, T>(
+          x,
+          wg,
+          sg_arr,
+          wu,
+          su_arr,
+          out,
+          p,
+          row0,
+          live_m,
+          col0,
+          live_n,
+          tg_acc,
+          lane,
+          sg);
+    }
+  } else {
+    if (live_n == 32) {
+      if (live_m == 16) {
+        kq_pi8::glu_rows_nax_body<16, true, true, T>(
+            x,
+            wg,
+            sg_arr,
+            wu,
+            su_arr,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
+      } else {
+        kq_pi8::glu_rows_nax_body<16, false, true, T>(
+            x,
+            wg,
+            sg_arr,
+            wu,
+            su_arr,
+            out,
+            p,
+            row0,
+            live_m,
+            col0,
+            live_n,
+            tg_acc,
+            lane,
+            sg);
+      }
+    } else {
+      kq_pi8::glu_rows_nax_body<16, false, false, T>(
+          x,
+          wg,
+          sg_arr,
+          wu,
+          su_arr,
+          out,
+          p,
+          row0,
+          live_m,
+          col0,
+          live_n,
+          tg_acc,
+          lane,
+          sg);
     }
   }
 }
@@ -553,7 +1046,7 @@ METAL_FUNC void gemm_w8a16_body(
     size_t sb_row_base,
     threadgroup float* tsb,
     uint lid) {
-  constexpr int CAP = BM * BN / (NSG * 32);
+  constexpr int CAP = (BM * BN / (NSG * 32)) < 16 ? 16 : (BM * BN / (NSG * 32));
   using Op = to::matmul2d<
       to::matmul2d_descriptor(
           BM,
@@ -704,7 +1197,7 @@ METAL_FUNC void gemm_w8a8_body(
     size_t sb_row_base,
     threadgroup float* tg_scales,
     uint lid) {
-  constexpr int CAP = BM * BN / (NSG * 32);
+  constexpr int CAP = (BM * BN / (NSG * 32)) < 16 ? 16 : (BM * BN / (NSG * 32));
   using Op = to::matmul2d<
       to::matmul2d_descriptor(
           BM,
@@ -1162,7 +1655,7 @@ template <typename T>
   const int out_slots = k_slots + (kq_pi8_has_shexp ? 1 : 0);
   const bool shared_slot = kq_pi8_has_shexp && slot == k_slots;
 
-  const bool do_grp = kq_pi8_glu_grp && p.T >= 2 && p.T <= 16;
+  const bool do_grp = kq_pi8_glu_grp && p.T >= 2 && p.T <= 64;
 
   // Group finder runs before any per-row exit so simd_ballot sees all 32 lanes.
   int cnt = 1;
@@ -1170,10 +1663,10 @@ template <typename T>
   mem[0] = t * k_slots + slot;
   if (do_grp) {
     if (shared_slot) {
-      if (t != 0) {
+      if ((t & 15) != 0) {
         return;
       }
-      cnt = p.T;
+      cnt = metal::min(16, p.T - t);
     } else {
       const int pair = t * k_slots + slot;
       cnt = kq_pi8::pi8_grp_run(indices, p.T * k_slots, pair, lane, mem);
@@ -1856,15 +2349,15 @@ template <typename T>
   int mem[16];
   mem[0] = t * k_slots + slot;
   if (shared_slot) {
-    if (p.T >= 2 && p.T <= 16) {
-      if (t != 0) {
+    if (p.T >= 2 && p.T <= 64) {
+      if ((t & 15) != 0) {
         return;
       }
-      cnt = p.T;
+      cnt = metal::min(16, p.T - t);
     }
   } else {
     const int pair = t * k_slots + slot;
-    if (p.T >= 2 && p.T <= 16) {
+    if (p.T >= 2 && p.T <= 64) {
       cnt = kq_pi8::pi8_grp_run(indices, p.T * k_slots, pair, lane, mem);
       if (cnt == 0) {
         return;
@@ -2391,4 +2884,355 @@ kq_pi8_seg_glu_w8a8_nax(
       p.N,
       K,
       sb_row_base);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Fused Segmented W8A16 NAX GLU + 16B Row Gather + Single-Pass Tile Pack
+// ---------------------------------------------------------------------------
+
+// Coalesced 16-byte gather of float/half rows x [in_rows, K] by x_rows
+// [out_rows]. Requires K * sizeof(T) % 16 == 0, x 16B-aligned.
+template <typename T>
+[[kernel, max_total_threads_per_threadgroup(128)]] void kq_pi8_gather_t_rows(
+    const device T* x_in [[buffer(0)]],
+    const device uint32_t* x_rows [[buffer(1)]],
+    device T* x_out [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    const constant int& in_rows [[buffer(4)]],
+    const constant int& out_rows [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  if (int(tg) >= out_rows) {
+    return;
+  }
+  const uint src = metal::min(x_rows[tg], uint(in_rows - 1));
+  const int v_per_row = int((size_t(K) * sizeof(T)) >> 4);
+  const device int4* s =
+      ((const device int4*)x_in) + size_t(src) * size_t(v_per_row);
+  device int4* d = ((device int4*)x_out) + size_t(tg) * size_t(v_per_row);
+  for (int i = int(lid); i < v_per_row; i += 128) {
+    d[i] = s[i];
+  }
+}
+
+namespace kq_pi8 {
+
+// Fused W8A16 NAX gate + up + GLU activation body (per-channel and grouped).
+// Reads each half-float A tile once for both BG and BU without materializing
+// gate or up tensors or quantizing activations.
+template <int BM, int BN, int NSG, typename T>
+METAL_FUNC void gemm_glu_w8a16_body(
+    const device T* A,
+    const device int8_t* BG,
+    const device int8_t* BU,
+    const device uint8_t* sbg,
+    const device uint8_t* sbu,
+    device T* D,
+    int row0,
+    int col0,
+    int live_m,
+    int live_n,
+    int N,
+    int K,
+    int G,
+    int gs,
+    size_t sb_row_base) {
+  constexpr int CAP = (BM * BN / (NSG * 32)) < 16 ? 16 : (BM * BN / (NSG * 32));
+  using Op = to::matmul2d<
+      to::matmul2d_descriptor(
+          BM,
+          BN,
+          SK,
+          false,
+          true,
+          false,
+          to::matmul2d_descriptor::mode::multiply_accumulate),
+      metal::execution_simdgroups<NSG>>;
+  using TA = metal::
+      tensor<device T, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+  using TB = metal::
+      tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+
+  const bool full_m = live_m == BM;
+  TA tA((device T*)A, metal::dextents<int32_t, 2>(K, live_m));
+  TB tBG((device int8_t*)BG, metal::dextents<int32_t, 2>(K, live_n));
+  TB tBU((device int8_t*)BU, metal::dextents<int32_t, 2>(K, live_n));
+  Op op;
+
+  auto run_k_range =
+      [&](int k_start, int k_end, thread auto& cG, thread auto& cU) {
+        if (full_m) {
+          if (kq_pi8_align_n) {
+            for (int k = k_start; k < k_end; k += SK) {
+              auto a = tA.template slice<SK, BM>(k, 0);
+              auto bg = tBG.template slice<SK, BN>(k, 0);
+              auto bu = tBU.template slice<SK, BN>(k, 0);
+              op.run(a, bg, cG);
+              op.run(a, bu, cU);
+            }
+          } else {
+            for (int k = k_start; k < k_end; k += SK) {
+              auto a = tA.template slice<SK, BM>(k, 0);
+              auto bg = tBG.slice(k, 0);
+              auto bu = tBU.slice(k, 0);
+              op.run(a, bg, cG);
+              op.run(a, bu, cU);
+            }
+          }
+        } else {
+          if (kq_pi8_align_n) {
+            for (int k = k_start; k < k_end; k += SK) {
+              auto a = tA.slice(k, 0);
+              auto bg = tBG.template slice<SK, BN>(k, 0);
+              auto bu = tBU.template slice<SK, BN>(k, 0);
+              op.run(a, bg, cG);
+              op.run(a, bu, cU);
+            }
+          } else {
+            for (int k = k_start; k < k_end; k += SK) {
+              auto a = tA.slice(k, 0);
+              auto bg = tBG.slice(k, 0);
+              auto bu = tBU.slice(k, 0);
+              op.run(a, bg, cG);
+              op.run(a, bu, cU);
+            }
+          }
+        }
+      };
+
+  auto a0 = tA.template slice<SK, BM>(0, 0);
+  auto b0 = tBG.template slice<SK, BN>(0, 0);
+  auto cG = op.template get_destination_cooperative_tensor<
+      decltype(a0),
+      decltype(b0),
+      float>();
+  auto cU = op.template get_destination_cooperative_tensor<
+      decltype(a0),
+      decltype(b0),
+      float>();
+  const uint16_t cap = metal::min(uint16_t(CAP), cG.get_capacity());
+
+  if (!kq_pi8_grouped) {
+    STEEL_PRAGMA_UNROLL
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+      cG[i] = 0.f;
+      cU[i] = 0.f;
+    }
+    run_k_range(0, K, cG, cU);
+    STEEL_PRAGMA_UNROLL
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+      if (cG.is_valid_element(i)) {
+        auto idx = cG.get_multidimensional_index(i);
+        const int c = int(idx[0]);
+        const int r = int(idx[1]);
+        if ((full_m || r < live_m) && (kq_pi8_align_n || c < live_n)) {
+          const float sg_v =
+              ld_scale(sbg, sb_row_base + size_t(c), kq_pi8_ws_dtype);
+          const float su_v =
+              ld_scale(sbu, sb_row_base + size_t(c), kq_pi8_ws_dtype);
+          D[size_t(row0 + r) * size_t(N) + size_t(col0 + c)] =
+              T(act_glu(cG[i] * sg_v, cU[i] * su_v));
+        }
+      }
+    }
+  } else {
+    float accG[CAP];
+    float accU[CAP];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < CAP; ++i) {
+      accG[i] = 0.f;
+      accU[i] = 0.f;
+    }
+    for (int g = 0; g < G; ++g) {
+      const int k0 = g * gs;
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+        cG[i] = 0.f;
+        cU[i] = 0.f;
+      }
+      run_k_range(k0, k0 + gs, cG, cU);
+      STEEL_PRAGMA_UNROLL
+      for (uint16_t i = 0; i < cap; ++i) {
+        if (!cG.is_valid_element(i)) {
+          continue;
+        }
+        const int c = int(cG.get_multidimensional_index(i)[0]);
+        if (!kq_pi8_align_n && c >= live_n) {
+          continue;
+        }
+        const size_t si = (sb_row_base + size_t(c)) * size_t(G) + size_t(g);
+        accG[i] += cG[i] * ld_scale(sbg, si, kq_pi8_ws_dtype);
+        accU[i] += cU[i] * ld_scale(sbu, si, kq_pi8_ws_dtype);
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (uint16_t i = 0; i < cap; ++i) {
+      if (cG.is_valid_element(i)) {
+        auto idx = cG.get_multidimensional_index(i);
+        const int c = int(idx[0]);
+        const int r = int(idx[1]);
+        if ((full_m || r < live_m) && (kq_pi8_align_n || c < live_n)) {
+          D[size_t(row0 + r) * size_t(N) + size_t(col0 + c)] =
+              T(act_glu(accG[i], accU[i]));
+        }
+      }
+    }
+  }
+}
+
+} // namespace kq_pi8
+
+template <int BM, int BN, int NSG, typename T>
+[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void
+kq_pi8_seg_glu_w8a16_nax(
+    const device T* A [[buffer(0)]],
+    const device int8_t* BG [[buffer(1)]],
+    const device int8_t* BU [[buffer(2)]],
+    const device uint8_t* sbg [[buffer(3)]],
+    const device uint8_t* sbu [[buffer(4)]],
+    const device uint32_t* map [[buffer(5)]],
+    const device uint32_t* counts [[buffer(6)]],
+    device T* D [[buffer(7)]],
+    const constant KqPi8SegParams& p [[buffer(8)]],
+    uint2 tid [[threadgroup_position_in_grid]]) {
+  const uint tile_idx = tid.y;
+  if (tile_idx >= counts[0]) {
+    return;
+  }
+  const int col0 = int(tid.x) * BN;
+  if (col0 >= p.N) {
+    return;
+  }
+  const uint e = map[3u * tile_idx];
+  const int row0 = int(map[3u * tile_idx + 1u]);
+  const int live_m = metal::min(BM, int(map[3u * tile_idx + 2u]));
+  if (live_m <= 0) {
+    return;
+  }
+  const int live_n = metal::min(BN, p.N - col0);
+  const int K = kq_pi8_k > 0 ? kq_pi8_k : p.K;
+  const int gs = kq_pi8_grouped ? kq_pi8_gs : K;
+  const size_t sb_row_base = size_t(e) * size_t(p.N) + size_t(col0);
+  const device T* Ap = A + size_t(row0) * size_t(K);
+  const device int8_t* BGp = BG + sb_row_base * size_t(K);
+  const device int8_t* BUp = BU + sb_row_base * size_t(K);
+  kq_pi8::gemm_glu_w8a16_body<BM, BN, NSG, T>(
+      Ap,
+      BGp,
+      BUp,
+      sbg,
+      sbu,
+      D,
+      row0,
+      col0,
+      live_m,
+      live_n,
+      p.N,
+      K,
+      p.G,
+      gs,
+      sb_row_base);
+}
+
+// Single-threadgroup counting sort + tile map + x_rows + inv_order pack for
+// MoE routing with n_experts <= 512. Replaces argsort(flat_e) + take +
+// div(order, k) + expert_tile_map + argsort(order) in one dispatch.
+[[kernel, max_total_threads_per_threadgroup(256)]] void kq_moe_pack_tiles(
+    const device uint32_t* indices [[buffer(0)]],
+    device uint32_t* map [[buffer(1)]],
+    device uint32_t* counts [[buffer(2)]],
+    device uint32_t* x_rows [[buffer(3)]],
+    device uint32_t* inv_order [[buffer(4)]],
+    const constant int& P [[buffer(5)]],
+    const constant int& k_slots [[buffer(6)]],
+    const constant int& E [[buffer(7)]],
+    const constant uint32_t& tile_rows [[buffer(8)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint hist[512];
+  threadgroup atomic_uint cursor[512];
+  threadgroup uint sg_row_tot[16];
+  threadgroup uint sg_tile_tot[16];
+
+  if (lid < uint(E)) {
+    atomic_store_explicit(&hist[lid], 0u, metal::memory_order_relaxed);
+  }
+  if (lid + 256u < uint(E)) {
+    atomic_store_explicit(&hist[lid + 256u], 0u, metal::memory_order_relaxed);
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+  for (uint i = lid; i < uint(P); i += 256u) {
+    const uint e = metal::min(indices[i], uint(E - 1));
+    atomic_fetch_add_explicit(&hist[e], 1u, metal::memory_order_relaxed);
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+  // Two chunks of 256 experts (8 simdgroups each -> 16 simdgroups total).
+  const uint e0 = lid;
+  const uint e1 = lid + 256u;
+  const uint c0 = e0 < uint(E)
+      ? atomic_load_explicit(&hist[e0], metal::memory_order_relaxed)
+      : 0u;
+  const uint c1 = e1 < uint(E)
+      ? atomic_load_explicit(&hist[e1], metal::memory_order_relaxed)
+      : 0u;
+  const uint nt0 = c0 > 0u ? (c0 + tile_rows - 1u) / tile_rows : 0u;
+  const uint nt1 = c1 > 0u ? (c1 + tile_rows - 1u) / tile_rows : 0u;
+
+  const uint r_sg0 = metal::simd_prefix_exclusive_sum(c0);
+  const uint t_sg0 = metal::simd_prefix_exclusive_sum(nt0);
+  const uint r_sg1 = metal::simd_prefix_exclusive_sum(c1);
+  const uint t_sg1 = metal::simd_prefix_exclusive_sum(nt1);
+  if (lane == 31u) {
+    sg_row_tot[sg] = r_sg0 + c0;
+    sg_tile_tot[sg] = t_sg0 + nt0;
+    sg_row_tot[8u + sg] = r_sg1 + c1;
+    sg_tile_tot[8u + sg] = t_sg1 + nt1;
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const uint rv = lane < 16u ? sg_row_tot[lane] : 0u;
+    const uint tv = lane < 16u ? sg_tile_tot[lane] : 0u;
+    const uint rp = metal::simd_prefix_exclusive_sum(rv);
+    const uint tp = metal::simd_prefix_exclusive_sum(tv);
+    if (lane < 16u) {
+      sg_row_tot[lane] = rp;
+      sg_tile_tot[lane] = tp;
+    }
+    if (lane == 15u) {
+      counts[0] = tp + tv;
+    }
+  }
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+  auto emit_expert = [&](uint e, uint c, uint nt, uint r_base, uint t_base) {
+    if (e >= uint(E)) {
+      return;
+    }
+    atomic_store_explicit(&cursor[e], r_base, metal::memory_order_relaxed);
+    for (uint ti = 0u; ti < nt; ++ti) {
+      const uint r0 = r_base + ti * tile_rows;
+      const uint len = metal::min(tile_rows, c - ti * tile_rows);
+      const uint out_ti = t_base + ti;
+      const size_t base = size_t(out_ti) * 3;
+      map[base] = e;
+      map[base + 1] = r0;
+      map[base + 2] = len;
+    }
+  };
+  emit_expert(e0, c0, nt0, sg_row_tot[sg] + r_sg0, sg_tile_tot[sg] + t_sg0);
+  emit_expert(
+      e1, c1, nt1, sg_row_tot[8u + sg] + r_sg1, sg_tile_tot[8u + sg] + t_sg1);
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+  for (uint i = lid; i < uint(P); i += 256u) {
+    const uint e = metal::min(indices[i], uint(E - 1));
+    const uint dst =
+        atomic_fetch_add_explicit(&cursor[e], 1u, metal::memory_order_relaxed);
+    x_rows[dst] = uint(i / uint(k_slots));
+    inv_order[i] = dst;
+  }
 }
