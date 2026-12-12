@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.22]
+
 ### Added
 - `moe_pack_tiles` computes the MoE expert histogram, segmented tile map,
   permuted token row map, and inverse scatter indices in one GPU pass (with a
