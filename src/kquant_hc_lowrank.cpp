@@ -1123,12 +1123,13 @@ std::vector<mx::array> hc_lowrank_mix(
           std::string(op) + " combine_inj must be float32 [..., 4].");
     }
     const int cm = co.dtype() == mx::float32 ? 2 : 1;
+    const mx::Dtype h_dt = h.dtype();
     auto hn_shape = h.shape();
     return mx::array::make_arrays(
         {std::move(mixed_shape), std::move(inj_shape), std::move(hn_shape)},
-        {mixed_dt, inj_dtype, h.dtype()},
+        {mixed_dt, inj_dtype, h_dt},
         std::make_shared<KQuantHcLowrankMix>(
-            s, eps, cd, ci, cu, mixed_dt != h.dtype(), cm),
+            s, eps, cd, ci, cu, mixed_dt != h_dt, cm),
         {std::move(h),
          std::move(gamma),
          std::move(w_down),
@@ -1137,11 +1138,12 @@ std::vector<mx::array> hc_lowrank_mix(
          co,
          ci_arr});
   }
+  const mx::Dtype h_dt = h.dtype();
   return mx::array::make_arrays(
       {std::move(mixed_shape), std::move(inj_shape)},
       {mixed_dt, inj_dtype},
       std::make_shared<KQuantHcLowrankMix>(
-          s, eps, cd, ci, cu, mixed_dt != h.dtype(), 0),
+          s, eps, cd, ci, cu, mixed_dt != h_dt, 0),
       {std::move(h),
        std::move(gamma),
        std::move(w_down),

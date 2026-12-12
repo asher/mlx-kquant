@@ -2871,8 +2871,9 @@ mx::array planar_int8_gather_seg(
       // Non-NAX GPU or ungrouped K past int32 W8A8 range: dequantize x8 rows
       // and run the float segmented path (W8A16 on NAX, ALU otherwise).
       mx::array xf = planar_int8_dequantize(q8, qs, out_dtype, s);
+      const int out_rows = xf.shape(0);
       return mx::array(
-          {xf.shape(0), N},
+          {out_rows, N},
           out_dtype,
           std::make_shared<KQuantPlanarInt8GatherSeg>(
               s, tile_rows, mode_id, false, out_dtype),
@@ -2882,8 +2883,9 @@ mx::array planar_int8_gather_seg(
            std::move(map),
            std::move(counts)});
     }
+    const int out_rows = q8.shape(0);
     return mx::array(
-        {q8.shape(0), N},
+        {out_rows, N},
         out_dtype,
         std::make_shared<KQuantPlanarInt8GatherSeg>(
             s, tile_rows, 1, true, out_dtype),
@@ -2921,8 +2923,9 @@ mx::array planar_int8_gather_seg(
     x = mx::take(x, *x_rows, 0, s);
   }
 
+  const int out_rows = x.shape(0);
   return mx::array(
-      {x.shape(0), N},
+      {out_rows, N},
       out_dtype,
       std::make_shared<KQuantPlanarInt8GatherSeg>(
           s, tile_rows, mode_id, false, out_dtype),
@@ -3191,8 +3194,9 @@ mx::array planar_int8_gather_seg_glu(
     x = mx::take(x, *x_rows, 0, s);
   }
 
+  const int out_rows = x.shape(0);
   return mx::array(
-      {x.shape(0), N},
+      {out_rows, N},
       out_dtype,
       std::make_shared<KQuantPlanarInt8GatherSegGlu>(
           s, tile_rows, act, mode_id, false, false, out_dtype),
