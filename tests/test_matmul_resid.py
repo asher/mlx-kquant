@@ -226,10 +226,11 @@ def test_resid_batch_dims_of_several_axes():
 
 
 @pytest.mark.parametrize("codec", CODECS)
-def test_resid_inner_dim_above_the_large_tile_ceiling(codec):
+@pytest.mark.parametrize("gate", ["none", "batch"])
+def test_resid_inner_dim_above_the_large_tile_ceiling(gate, codec):
     # q4_k and q8_0 take 64 rows a tile above K 10240, q5_k and q6_k do
-    # not: both tiles hold the same sums.
-    _case([2, 1100, 10496], 64, "batch", codec=codec)
+    # not: both tiles hold the same sums, with and without a gate.
+    _case([2, 1100, 10496], 64, gate, codec=codec)
 
 
 @pytest.mark.parametrize("codec", CODECS)
