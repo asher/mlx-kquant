@@ -419,11 +419,12 @@ void hclr_epilogue_gpu(
 
 // The folded-norm front (kq_hc_lowrank_front_fn): float32 streams, q8_0
 // down, float32 inject. KQ_HC_FRONT_FN_RB (1, 2, 4 or 8) sets the rows a
-// threadgroup takes (default 2 above HC_FRONT_FN_RB2_ROWS rows, else 1) and
-// KQ_HC_FRONT_FN_NO (4 or 8) its down outputs; a row's bits depend on
-// neither. KQ_HC_FRONT_FN_SPS (1, 2 or 4, RB 1 or 2 with 4 outputs) sets
-// the simdgroups on a stream: 2 up to HC_FRONT_FN_SPS2_ROWS rows, where it
-// is faster, else 1. Each count gives other bits.
+// threadgroup takes (default 8 at >= 32 rows, 4 above 16 rows, 2 above
+// HC_FRONT_FN_RB2_ROWS rows, else 1) and KQ_HC_FRONT_FN_NO (4 or 8) its
+// down outputs; a row's bits depend on neither. KQ_HC_FRONT_FN_SPS (1, 2 or 4,
+// RB 1 or 2 with 4 outputs) sets the simdgroups on a stream: 2 up to
+// HC_FRONT_FN_SPS2_ROWS rows, where it is faster, else 1. Each count gives
+// other bits.
 constexpr int HC_FRONT_FN_RB2_ROWS = 6;
 constexpr int HC_FRONT_FN_SPS2_ROWS = 1;
 constexpr int HC_EPI_MMA_ROWS = 2;
@@ -483,8 +484,9 @@ void hclr_front_fn_gpu(
         MTL::Size(LR / 8 + 1, 1, 1), MTL::Size(32 * 8, 1, 1));
     return;
   }
-  int rb = kq_env_lever_from(
-      "KQ_HC_FRONT_FN_RB", rows > HC_FRONT_FN_RB2_ROWS ? 2 : 1, 1);
+  const int rb_def =
+      rows >= 32 ? 8 : (rows > 16 ? 4 : (rows > HC_FRONT_FN_RB2_ROWS ? 2 : 1));
+  int rb = kq_env_lever_from("KQ_HC_FRONT_FN_RB", rb_def, 1);
   rb = rb >= 8 ? 8 : rb >= 4 ? 4 : rb >= 2 ? 2 : 1;
   while (rb > 1 && rb / 2 >= rows) {
     rb /= 2;
@@ -768,10 +770,11 @@ void KQuantHcLowrankMix::eval_gpu(
     const int LR = wd.shape(0);
     const int mma_rows = kq_env_lever_from("KQ_HC_EPI_MMA", HC_EPI_MMA_ROWS, 0);
     const bool mma_up_ok = up_q8 || (up_half && wu.offset() % 8 == 0);
-    if (mma_up_ok && mma_rows > 0 && rows >= mma_rows && rows <= 16 &&
+    if (mma_up_ok && mma_rows > 0 && rows >= mma_rows && rows <= 256 &&
         LR % 64 == 0 && D % 8 == 0) {
+      const int f_tiles = rows <= 8 ? 1 : 2;
       const std::string base = std::string("kq_hc_lowrank_epilogue_mma_f") +
-          (rows <= 8 ? "1" : "2") + "_" + kq_type_string(gamma.dtype());
+          (f_tiles == 1 ? "1" : "2") + "_" + kq_type_string(gamma.dtype());
       const bool epi_mh = mixed_half_ || h_half;
       MTL::ComputePipelineState* kernel;
       if (!up_half && !h_half) {
@@ -809,7 +812,9 @@ void KQuantHcLowrankMix::eval_gpu(
       ce.set_bytes(rows, 6);
       ce.set_input_array(inv, 7);
       ce.set_input_array(gamma, 8);
-      ce.dispatch_threadgroups(MTL::Size(D / 8, 1, 1), MTL::Size(32 * 4, 1, 1));
+      ce.dispatch_threadgroups(
+          MTL::Size(D / 8, (rows + 8 * f_tiles - 1) / (8 * f_tiles), 1),
+          MTL::Size(32 * 4, 1, 1));
     } else if (!up_q8) {
       hclr_epilogue_ext_gpu(
           d, s, lo, wu, up_type_, h_epi, outputs[0], &inv, &gamma, mixed_half_);

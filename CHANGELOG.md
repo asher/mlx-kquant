@@ -7,6 +7,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `moe_pack_tiles` computes the MoE expert histogram, segmented tile map,
+  permuted token row map, and inverse scatter indices in one GPU pass (with a
+  CPU and wide-expert fallback).
+- `sdpa_fa_verify` and `sdpa_fa_verify_lse` accept an optional causal sliding
+  `window` parameter on head dimensions 64, 128 and 256.
 - Planar INT8 ops (`planar_int8_*`) run row-major `int8` weights with separate
   float scales across decode, MoE and NAX prefill, with ALU and CPU fallbacks,
   including fused dense GLU (`planar_int8_glu_matmul`) and fused segmented MoE
@@ -23,6 +28,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   GIL-released C++ call with explicit command-buffer commit points.
 
 ### Changed
+- Planar INT8 verify and prefill kernels add tiled NAX rows for `M <= 128`
+  (`planar_int8_matmul` and `planar_int8_glu_matmul`), fused NAX W8A16
+  segmented MoE GLU (`tile_rows` 16 and 32), vectorized `x_rows` gathering,
+  64-token chunked expert deduplication, and `direct_listed` fused-graph replay.
+- `hc_lowrank_mix` tiles its simdgroup MMA epilogue and folded-norm front up to
+  256 rows, extending fused hyper-connection combines to wide verify batches.
+- `expert_tile_map` accepts `tile_rows=16` in addition to 32, 64 and 128.
 - `qsa_batch_dense_attend` shares K/V loads across GQA heads on deep dense batched contexts
   (384+ keys), reducing memory bandwidth on wide-batch decode.
 - `sdpa_paged_rows` adds head-dim-split block-mask-skipping and single-pass page-union NAX

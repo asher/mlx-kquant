@@ -1126,8 +1126,8 @@ template <typename H, int F>
 // operand: a simdgroup takes two d for the four streams (its 8 up rows) and
 // up to 8 F rows of lo, with the lane map of kq_skinny_mma. Lane (fm, fn)
 // holds row fm, stream fn / 2, both d; the four streams of a row meet by
-// two xor shuffles. Grid (D / 8), threadgroups of four simdgroups. Needs
-// LR % 64 == 0. A row's bits do not depend on R.
+// two xor shuffles. Grid (D / 8, ceil(R / (8 * F))), threadgroups of four
+// simdgroups. Needs LR % 64 == 0. A row's bits do not depend on R.
 template <typename H, int F>
 [[kernel]] void kq_hc_lowrank_epilogue_mma(
     const device H* lo [[buffer(0)]],
@@ -1146,6 +1146,7 @@ template <typename H, int F>
   const short fm = (qid & 4) + short((simd_lid / 2) % 4);
   const short fn = (qid & 2) * 2 + short(simd_lid % 2) * 2;
   const int K = KQ_HCLR * D;
+  const int row0 = int(tg.y) * (8 * F);
   const int st = fn / 2;
   const int d0 = (int(tg.x) * 4 + int(simd_gid)) * 2;
   const int row_bytes = LR / KQ_Q8_0_GROUP * KQ_Q8_0_BLOCK_BYTES;
@@ -1177,7 +1178,7 @@ template <typename H, int F>
     const int k = (step * 8 + fn) * 8;
 #pragma unroll
     for (int f = 0; f < F; ++f) {
-      const int row = f * 8 + fm;
+      const int row = row0 + f * 8 + fm;
       KqHcRun8 a0 = {float4(0.0f), float4(0.0f)};
       KqHcRun8 a1 = a0;
       if (row < R) {
@@ -1199,7 +1200,7 @@ template <typename H, int F>
   }
 #pragma unroll
   for (int f = 0; f < F; ++f) {
-    const int row = min(f * 8 + int(fm), R - 1);
+    const int row = min(row0 + f * 8 + int(fm), R - 1);
     const float iv = inv[row * KQ_HCLR + st];
     float2 m;
 #pragma unroll
@@ -1218,7 +1219,7 @@ template <typename H, int F>
     }
     m += simd_shuffle_xor(m, ushort(1));
     m += simd_shuffle_xor(m, ushort(8));
-    if (fn == 0 && f * 8 + int(fm) < R) {
+    if (fn == 0 && row0 + f * 8 + int(fm) < R) {
       const int64_t o = int64_t(row) * D + d0;
       kq_hclr_store_mixed<float, H>(mixed, o, m.x * 0.25f);
       kq_hclr_store_mixed<float, H>(mixed, o + 1, m.y * 0.25f);

@@ -1480,3 +1480,65 @@ print("OK")
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "OK" in res.stdout
+
+
+@pytest.mark.parametrize("h_dtype", [mx.float32, mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("with_combine", [False, True])
+@pytest.mark.parametrize("R", [17, 32, 64, 128, 256, 257])
+def test_hc_lowrank_mix_tiled_mma_rows(R, with_combine, h_dtype, monkeypatch):
+    """Tiled MMA epilogue (rows <= 256), rb=4/8 front_fn, and R=257 fallback
+    match row-by-row results bit-for-bit (at sps=1) and agree with MMA=0."""
+    if R == 257 and (h_dtype == mx.float16 or with_combine):
+        return
+    monkeypatch.setenv("KQ_HC_FRONT_FN_SPS", "1")
+    act_dt = mx.float16 if h_dtype == mx.float16 else mx.bfloat16
+    h, gamma, wd, _, wu, _, wi = _mk(173 + R, R, 256, 64, h_dtype, act_dt)
+    rng = np.random.default_rng(179 + R)
+    kw = {}
+    if with_combine:
+        po = mx.array((rng.standard_normal((R, 256)) * 0.2).astype(np.float32)).astype(
+            act_dt
+        )
+        pi = mx.array(rng.uniform(0.1, 0.9, size=(R, HC)).astype(np.float32))
+        mx.eval(po, pi)
+        kw = {"combine_out": po, "combine_inj": pi}
+
+    monkeypatch.setenv("KQ_HC_EPI_MMA", "1")
+    got = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, **kw)
+    mx.eval(got)
+
+    monkeypatch.setenv("KQ_HC_EPI_MMA", "0")
+    lane = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, **kw)
+    mx.eval(lane)
+
+    assert len(got) == (3 if with_combine else 2)
+    assert got[0].shape == (R, 256) and got[0].dtype == h_dtype
+    got_f = np.array(got[0].astype(mx.float32))
+    lane_f = np.array(lane[0].astype(mx.float32))
+    scale = max(float(np.abs(lane_f).mean()), 1.0)
+    tol = 2e-2 if h_dtype == mx.bfloat16 else 1e-2
+    assert float(np.abs(got_f - lane_f).max()) < tol * scale
+    assert mx.array_equal(got[1], lane[1])
+    if with_combine:
+        assert mx.array_equal(got[2], lane[2])
+
+    if R > 256:
+        assert mx.array_equal(got[0], lane[0])
+
+    # Spot-check bit-exactness of first, mid, and last row against single-row.
+    monkeypatch.setenv("KQ_HC_EPI_MMA", "1" if R <= 256 else "0")
+    for r in (0, R // 2, R - 1):
+        rkw = (
+            {
+                "combine_out": kw["combine_out"][r : r + 1],
+                "combine_inj": kw["combine_inj"][r : r + 1],
+            }
+            if with_combine
+            else {}
+        )
+        one = kq.hc_lowrank_mix(h[r : r + 1], gamma, wd, wi, wu, EPS, **rkw)
+        mx.eval(one)
+        assert mx.array_equal(one[0][0], got[0][r]), (R, r)
+        assert mx.array_equal(one[1][0], got[1][r]), (R, r)
+        if with_combine:
+            assert mx.array_equal(one[2][0], got[2][r]), (R, r)

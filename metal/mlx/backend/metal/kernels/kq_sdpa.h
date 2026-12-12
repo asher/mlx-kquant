@@ -101,6 +101,10 @@ constant bool verify_has_ends_fc [[function_constant(14)]];
 constant bool verify_has_ends = is_function_constant_defined(verify_has_ends_fc)
     ? verify_has_ends_fc
     : false;
+constant bool verify_has_window_fc [[function_constant(15)]];
+constant bool verify_has_window =
+    is_function_constant_defined(verify_has_window_fc) ? verify_has_window_fc
+                                                       : false;
 
 // KVarN tile staging shared by the decode and FA verify kernels. C divides
 // 128 and every region bound is group-aligned or N itself, so a C-key tile
@@ -1311,6 +1315,7 @@ template <typename T, int D, int BQ = 32>
     const constant KQKvarnMeta& kvm [[buffer(28)]],
     const device int* starts [[buffer(22)]],
     const device int* ends [[buffer(23)]],
+    const constant int& window [[buffer(29)]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1338,8 +1343,11 @@ template <typename T, int D, int BQ = 32>
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   const int Ne = verify_has_ends ? clamp(ends[batch_idx], 0, N) : N;
-  const int k0 =
-      max(split_idx * chunk, verify_has_starts ? max(0, starts[batch_idx]) : 0);
+  const int k_lo_base = verify_has_starts ? max(0, starts[batch_idx]) : 0;
+  const int k_win_min = verify_has_window
+      ? int(metal::max(int64_t(k_lo_base), int64_t(Ne) - q_len - window + 1))
+      : k_lo_base;
+  const int k0 = max(split_idx * chunk, k_win_min);
   const int k1 = min(split_idx * chunk + chunk, Ne);
 
   // With gqa_kv_q8 the k/v buffers hold packed uint32 wire and the strides
@@ -1387,6 +1395,12 @@ template <typename T, int D, int BQ = 32>
   const bool full_vis = gqa_kv_kvarn && kvm.full_vis != 0;
   const int lim = full_vis ? Ne - 1 : Ne - q_len + (row % q_len);
   const int lim_min = full_vis ? Ne - 1 : Ne - q_len; // every row reaches it
+  const int lim_lo = verify_has_window
+      ? int(metal::max(int64_t(k_lo_base), int64_t(lim) - window + 1))
+      : k_lo_base;
+  const int lo_max = verify_has_window
+      ? int(metal::max(int64_t(-1), int64_t(Ne) - window))
+      : -1;
 
   // Q tile in float32 fragments (one device read; rows past n_rows
   // zero-fill, so padding rows score 0 everywhere).
@@ -1476,13 +1490,15 @@ template <typename T, int D, int BQ = 32>
     for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
       Stile.elems()[ii] *= scale2;
     }
-    if (krem < BK || kt + BK - 1 > lim_min) {
+    if (krem < BK || kt + BK - 1 > lim_min ||
+        (verify_has_window && kt < lo_max)) {
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
         const int kg = kt + ik * kFragSize + sn;
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < MMAFrag_t::kElemCols; jj++) {
-          if (kg + jj >= k1 || kg + jj > lim) {
+          if (kg + jj >= k1 || kg + jj > lim ||
+              (verify_has_window && kg + jj < lim_lo)) {
             Stile.frag_at(0, ik)[jj] = Limits<float>::finite_min;
           }
         }
