@@ -89,3 +89,31 @@ template <typename T>
       b * a.strides[0] + h * a.strides[1] + t * a.strides[2] + d * a.strides[3];
   outs[bi][(h * a.cap[bi] + a.offset[bi] + t) * D + d] = x[src];
 }
+
+// In-place slot scatter write: copies row m of row-contiguous x [M, ...] into
+// row slots[m] of row-contiguous out [Cap, ...] (shared buffer with pool).
+struct KqSlotWriteArgs {
+  int64_t M;
+  int64_t cap;
+  int64_t row_units;
+};
+
+template <typename T>
+[[kernel]] void kq_slot_write(
+    const device T* x [[buffer(0)]],
+    const device int32_t* slots [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant KqSlotWriteArgs& a [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+  const int64_t idx = int64_t(gid);
+  const int64_t total = a.M * a.row_units;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t m = idx / a.row_units;
+  const int64_t u = idx - m * a.row_units;
+  const int64_t s = int64_t(slots[m]);
+  if (s >= 0 && s < a.cap) {
+    out[s * a.row_units + u] = x[idx];
+  }
+}

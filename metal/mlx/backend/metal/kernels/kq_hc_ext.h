@@ -14,11 +14,11 @@ struct KqHcFloat {
   MLX_MTL_CONST int block_bytes = 16 * sizeof(W);
   static METAL_FUNC void
   deq_chunk16(const device uint8_t* block, short, thread float4x4& reg) {
-    const device vec<W, 4>* p = (const device vec<W, 4>*)block;
-    reg[0] = float4(p[0]);
-    reg[1] = float4(p[1]);
-    reg[2] = float4(p[2]);
-    reg[3] = float4(p[3]);
+    const device W* p = (const device W*)block;
+    reg[0] = float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+    reg[1] = float4(float(p[4]), float(p[5]), float(p[6]), float(p[7]));
+    reg[2] = float4(float(p[8]), float(p[9]), float(p[10]), float(p[11]));
+    reg[3] = float4(float(p[12]), float(p[13]), float(p[14]), float(p[15]));
   }
 };
 

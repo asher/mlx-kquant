@@ -915,3 +915,40 @@ def test_dsa_indexer_topk_guards_ties_and_unaligned(monkeypatch, disable_mma):
         got_list = np.array(sel_t)[0, 0, m].tolist()
         assert all(idx < 1500 for idx in got_list)
         assert set(got_list) == want_set
+
+
+@pytest.mark.parametrize(
+    "pa_list",
+    [
+        [2048, 16384, 4096, 16384],
+        [2048, 4096, 2048, 4096, 2048, 4096, 50000, 50000],
+    ],
+    ids=["b4_mixed_split", "b8_mixed_deep_split"],
+)
+def test_qsa_batch_sparse_select_concurrent_split_mixed(monkeypatch, pa_list):
+    """Concurrent 3-pass split top-k across mixed single-chunk and deep
+    split-chunk rows matches single-chunk selection on every row."""
+    B, H, QL, topk, ratio = len(pa_list), 4, 1, 512, 4
+    rng = np.random.default_rng(101 + B)
+    q = mx.array(rng.standard_normal((B, H, QL, D)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    w = mx.array(rng.uniform(0.1, 1.0, size=(B, QL, H)).astype(np.float32))
+    bbs = [
+        mx.array(rng.standard_normal((1, pa, D)).astype(np.float32)).astype(mx.bfloat16)
+        for pa in pa_list
+    ]
+    bts = [mx.zeros((1, 0, D), dtype=mx.bfloat16) for _ in pa_list]
+    q_offs = [pa * ratio - 1 for pa in pa_list]
+    mx.eval(q, w, *bbs, *bts)
+
+    monkeypatch.setenv("KQ_DSA_TOPK_CHUNKS", "1")
+    ref = kq.qsa_batch_sparse_select(q, bbs, bts, w, q_offs, ratio, topk)
+    mx.eval(ref)
+
+    monkeypatch.delenv("KQ_DSA_TOPK_CHUNKS", raising=False)
+    got = kq.qsa_batch_sparse_select(q, bbs, bts, w, q_offs, ratio, topk)
+    mx.eval(got)
+
+    assert got.shape == ref.shape == (B, QL, topk)
+    assert mx.array_equal(mx.sort(got, axis=-1), mx.sort(ref, axis=-1)).item()

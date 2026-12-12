@@ -3,6 +3,7 @@
 // update copies the whole buffer whenever a pending step still holds it.
 // This is the one kq op that writes through a shared buffer; the caller
 // keeps every other holder off the written rows (see kv_append in kquant.h).
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -429,6 +430,234 @@ std::vector<mx::array> kv_append_batch(
       std::move(out_shapes),
       std::move(out_dtypes),
       std::make_shared<KQuantKVAppendBatch>(s, std::move(offsets)),
+      std::move(inputs));
+}
+
+#ifdef _METAL_
+
+void KQuantSlotWrite::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& out = outputs[0];
+  const auto& buf = inputs[0];
+  const auto& x_in = inputs[1];
+  const auto& slots_in = inputs[2];
+  if (buf.size() == 0 || buf.flags().row_contiguous) {
+    out.copy_shared_buffer(buf);
+  } else {
+    kq_dense_copy_into_gpu(buf, out, s);
+  }
+  if (buf.size() == 0 || x_in.size() == 0) {
+    return;
+  }
+  auto& ce = mx::metal::get_command_encoder(s);
+  mx::array x = x_in;
+  const bool x_aliases_out = x.buffer().ptr() == out.buffer().ptr();
+  if (!x.flags().row_contiguous || x_aliases_out) {
+    mx::array tmp(x.shape(), x.dtype(), nullptr, {});
+    if (x.flags().row_contiguous && (x.itemsize() > 4 || x.ndim() > 8)) {
+      // Copy contiguous >4-byte or >8-D buffer as 1-D uint32/uint8 bytes so
+      // kq_dense_copy_into_gpu handles any dtype/rank cleanly.
+      const bool mul4 = (x.nbytes() % 4 == 0) && (x.offset() % 4 == 0);
+      const size_t n_elems = mul4 ? x.nbytes() / 4 : x.nbytes();
+      if (n_elems > static_cast<size_t>(INT32_MAX)) {
+        throw std::invalid_argument(
+            "[mlx_kquant.slot_write] self-aliasing unaligned >2 GiB copy "
+            "exceeds 1-D limit.");
+      }
+      const mx::Dtype cdt = mul4 ? mx::uint32 : mx::uint8;
+      const int n = static_cast<int>(n_elems);
+      mx::array x_flat({n}, cdt, nullptr, {});
+      x_flat.copy_shared_buffer(x, {1}, x.flags(), n_elems, 0);
+      mx::array t_flat({n}, cdt, nullptr, {});
+      kq_dense_copy_into_gpu(x_flat, t_flat, s);
+      tmp.copy_shared_buffer(t_flat, x.strides(), x.flags(), x.size(), 0);
+    } else {
+      kq_dense_copy_into_gpu(x, tmp, s);
+    }
+    ce.add_temporary(tmp);
+    x = std::move(tmp);
+  }
+  mx::array slots = slots_in;
+  if (!slots.flags().row_contiguous) {
+    mx::array tmp(slots.shape(), slots.dtype(), nullptr, {});
+    kq_dense_copy_into_gpu(slots, tmp, s);
+    ce.add_temporary(tmp);
+    slots = std::move(tmp);
+  }
+  const int64_t M = x.shape(0);
+  const int64_t cap = out.shape(0);
+  const int64_t row_bytes =
+      static_cast<int64_t>(x.size() / static_cast<size_t>(M)) *
+      static_cast<int64_t>(x.itemsize());
+  const bool use16 = (row_bytes % 16 == 0) && (x.offset() % 16 == 0) &&
+      (out.offset() % 16 == 0);
+  const int64_t unit_bytes = use16 ? 16 : 1;
+  struct {
+    int64_t M;
+    int64_t cap;
+    int64_t row_units;
+  } args{M, cap, row_bytes / unit_bytes};
+  const int64_t total = M * args.row_units;
+  auto& d = mx::metal::device(s.device);
+  auto kernel =
+      kq_get_kernel(d, use16 ? "kq_slot_write_16" : "kq_slot_write_1");
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x, 0);
+  ce.set_input_array(slots, 1);
+  ce.set_output_array(out, 2);
+  ce.set_bytes(args, 3);
+  const size_t max_tg =
+      std::max<size_t>(1, kernel->maxTotalThreadsPerThreadgroup());
+  const size_t tg =
+      std::min<size_t>(total < 256 ? static_cast<size_t>(total) : 256, max_tg);
+  ce.dispatch_threads(
+      MTL::Size(static_cast<size_t>(total), 1, 1), MTL::Size(tg, 1, 1));
+}
+
+#else // !_METAL_
+
+void KQuantSlotWrite::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.slot_write] GPU eval requires a Metal build.");
+}
+
+#endif // _METAL_
+
+void KQuantSlotWrite::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  const auto& buf = inputs[0];
+  auto& out = outputs[0];
+  const bool shared = buf.size() == 0 || buf.flags().row_contiguous;
+  if (shared) {
+    out.copy_shared_buffer(buf);
+  } else {
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+  }
+  auto& encoder = mx::cpu::get_command_encoder(stream());
+  encoder.set_input_array(inputs[0]);
+  encoder.set_input_array(inputs[1]);
+  encoder.set_input_array(inputs[2]);
+  encoder.set_output_array(out);
+  encoder.dispatch([buf = mx::array::unsafe_weak_copy(inputs[0]),
+                    x = mx::array::unsafe_weak_copy(inputs[1]),
+                    slots = mx::array::unsafe_weak_copy(inputs[2]),
+                    out = mx::array::unsafe_weak_copy(out),
+                    shared]() mutable {
+    const size_t item = out.itemsize();
+    char* op = out.data<char>();
+    if (!shared) {
+      const char* bp = buf.data<char>();
+      const int64_t bn = static_cast<int64_t>(buf.size());
+      for (int64_t i = 0; i < bn; i++) {
+        const int64_t loc = elem_to_loc64(i, buf.shape(), buf.strides());
+        std::memcpy(op + i * item, bp + loc * item, item);
+      }
+    }
+    const int64_t M = x.shape(0);
+    if (out.size() == 0 || M == 0 || x.size() == 0) {
+      return;
+    }
+    const int64_t cap = out.shape(0);
+    const int64_t row_elems =
+        static_cast<int64_t>(x.size()) / static_cast<int64_t>(M);
+    const size_t row_bytes = static_cast<size_t>(row_elems) * item;
+    std::vector<char> x_copy;
+    const bool x_aliases_out = x.buffer().ptr() == out.buffer().ptr();
+    const bool x_contig = x.flags().row_contiguous;
+    if (x_aliases_out) {
+      x_copy.resize(static_cast<size_t>(x.size()) * item);
+      const char* xp_raw = x.data<char>();
+      if (x_contig) {
+        std::memcpy(x_copy.data(), xp_raw, x_copy.size());
+      } else {
+        const int64_t xn = static_cast<int64_t>(x.size());
+        for (int64_t i = 0; i < xn; i++) {
+          const int64_t xloc = elem_to_loc64(i, x.shape(), x.strides());
+          std::memcpy(x_copy.data() + i * item, xp_raw + xloc * item, item);
+        }
+      }
+    }
+    const char* xp = x_aliases_out ? x_copy.data() : x.data<char>();
+    const bool x_flat = x_aliases_out || x_contig;
+    const int32_t* sp = slots.data<int32_t>();
+    const bool s_contig = slots.flags().row_contiguous;
+    for (int64_t m = 0; m < M; m++) {
+      const int64_t sloc =
+          s_contig ? m : elem_to_loc64(m, slots.shape(), slots.strides());
+      const int64_t s = static_cast<int64_t>(sp[sloc]);
+      if (s < 0 || s >= cap) {
+        continue;
+      }
+      if (x_flat) {
+        std::memcpy(
+            op + static_cast<size_t>(s) * row_bytes,
+            xp + static_cast<size_t>(m) * row_bytes,
+            row_bytes);
+      } else {
+        for (int64_t j = 0; j < row_elems; j++) {
+          const int64_t flat = m * row_elems + j;
+          const int64_t xloc = elem_to_loc64(flat, x.shape(), x.strides());
+          std::memcpy(op + (s * row_elems + j) * item, xp + xloc * item, item);
+        }
+      }
+    }
+  });
+}
+
+mx::array
+slot_write(mx::array buf, mx::array x, mx::array slots, mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.slot_write]";
+  if (buf.ndim() < 1 || x.ndim() != buf.ndim()) {
+    throw std::invalid_argument(
+        op + " buf and x must have the same rank >= 1.");
+  }
+  if (buf.dtype() != x.dtype()) {
+    throw std::invalid_argument(op + " x must have the dtype of buf.");
+  }
+  for (int i = 1; i < buf.ndim(); i++) {
+    if (buf.shape(i) != x.shape(i)) {
+      throw std::invalid_argument(
+          op + " x must match buf on every axis after axis 0.");
+    }
+  }
+  if (slots.ndim() != 1 || slots.dtype() != mx::int32 ||
+      slots.shape(0) != x.shape(0)) {
+    throw std::invalid_argument(
+        op + " slots must be a 1-D int32 array matching x.shape[0].");
+  }
+  if (x.nbytes() > UINT32_MAX) {
+    throw std::invalid_argument(op + " x exceeds 4 GiB dispatch limit.");
+  }
+  if (s.device == mx::Device::gpu) {
+    // kq_dense_copy_into_gpu supports 1/2/4-byte dtypes and <= 8 dims; densify
+    // wider dtypes or higher-rank inputs upfront via mx::contiguous when they
+    // are unscheduled or non-contiguous (unscheduled views report
+    // row_contiguous == true until evaluated).
+    if ((buf.itemsize() > 4 || buf.ndim() > 8) &&
+        (buf.status() == mx::array::Status::unscheduled ||
+         !buf.flags().row_contiguous)) {
+      buf = mx::contiguous(buf, false, s);
+    }
+    if ((x.itemsize() > 4 || x.ndim() > 8) &&
+        (x.status() == mx::array::Status::unscheduled ||
+         !x.flags().row_contiguous)) {
+      x = mx::contiguous(x, false, s);
+    }
+  }
+  auto shape = buf.shape();
+  auto dtype = buf.dtype();
+  std::vector<mx::array> inputs = {
+      std::move(buf), std::move(x), std::move(slots)};
+  return mx::array(
+      std::move(shape),
+      dtype,
+      std::make_shared<KQuantSlotWrite>(s),
       std::move(inputs));
 }
 

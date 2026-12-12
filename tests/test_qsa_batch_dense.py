@@ -47,8 +47,11 @@ def _dense_ref(
             k_pos = np.arange(tl)[None, :]
             scores = np.where(k_pos <= q_pos, scores, -np.inf)
         m = np.max(scores, axis=-1, keepdims=True)
-        w = np.exp(scores - m)
-        w = w / np.sum(w, axis=-1, keepdims=True)
+        valid = np.isfinite(m)
+        safe_m = np.where(valid, m, 0.0)
+        w = np.where(valid, np.exp(scores - safe_m), 0.0)
+        denom = np.sum(w, axis=-1, keepdims=True)
+        w = np.where(denom > 0.0, w / np.where(denom > 0.0, denom, 1.0), 0.0)
         outs.append(np.einsum("hls,hsd->hld", w, v_exp))
     return np.stack(outs, axis=0)
 
@@ -193,6 +196,128 @@ def test_qsa_batch_dense_attend_parity(kv_dtype, q_dtype, B, D, L, causal):
     np.testing.assert_allclose(
         np.array(out.astype(mx.float32)), ref, rtol=2e-2, atol=2e-2
     )
+
+
+@pytest.mark.parametrize("kv_dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize(
+    "H,Hkv,B,D,L,causal",
+    [
+        (16, 2, 4, 256, 1, False),
+        (16, 2, 5, 256, 3, True),
+        (12, 1, 2, 128, 1, False),
+        (4, 2, 2, 96, 2, True),
+        (2, 2, 2, 128, 1, False),
+    ],
+)
+def test_qsa_batch_dense_attend_gqa_deep_parity(kv_dtype, H, Hkv, B, D, L, causal):
+    rng = np.random.default_rng(101 + H + B + D + L)
+    base_lens = [384, 512, 400, 0, 448][:B]
+    tail_lens = [32, 0, 64, 420, 17][:B]
+    total_lens = [b + t for b, t in zip(base_lens, tail_lens, strict=True)]
+
+    k_bases, k_tails, v_bases, v_tails = [], [], [], []
+    for bl, tl in zip(base_lens, tail_lens, strict=True):
+        kb = mx.array(
+            rng.standard_normal((1, Hkv, max(bl, 1), D)).astype(np.float32)
+        ).astype(kv_dtype)
+        vb = mx.array(
+            rng.standard_normal((1, Hkv, max(bl, 1), D)).astype(np.float32)
+        ).astype(kv_dtype)
+        kt = mx.array(
+            rng.standard_normal((1, Hkv, max(tl, 1), D)).astype(np.float32)
+        ).astype(kv_dtype)
+        vt = mx.array(
+            rng.standard_normal((1, Hkv, max(tl, 1), D)).astype(np.float32)
+        ).astype(kv_dtype)
+        k_bases.append(kb)
+        v_bases.append(vb)
+        k_tails.append(kt)
+        v_tails.append(vt)
+
+    q = mx.array(rng.standard_normal((B, H, L, D)).astype(np.float32)).astype(kv_dtype)
+    mx.eval(q, k_bases, k_tails, v_bases, v_tails)
+    scale = 1.0 / math.sqrt(D)
+
+    out = kq.qsa_batch_dense_attend(
+        q,
+        k_bases,
+        k_tails,
+        v_bases,
+        v_tails,
+        base_lens,
+        total_lens,
+        scale,
+        causal=causal,
+    )
+    mx.eval(out)
+    ref = _dense_ref(
+        q, k_bases, k_tails, v_bases, v_tails, base_lens, total_lens, scale, causal
+    )
+    np.testing.assert_allclose(
+        np.array(out.astype(mx.float32)), ref, rtol=2e-2, atol=2e-2
+    )
+
+
+def test_qsa_batch_dense_gqa_f32_mixed_and_env_guards(monkeypatch):
+    """Covers float32 q on the GQA-shared dense path, mixed long + short/empty
+    rows (including causal len < L), misaligned/non-contiguous KV at
+    max_len >= 384, and KQ_QSA_DENSE_GQA / KQ_QSA_DENSE_GQA_MIN_LEN."""
+    rng = np.random.default_rng(211)
+    B, H, Hkv, L, D = 4, 12, 2, 4, 128
+    # Row 0: deep (410), misaligned offset; Row 1: empty (0);
+    # Row 2: short causal (2 < L); Row 3: deep (400), non-contiguous tail.
+    flat_k = mx.array(
+        rng.standard_normal((1 + Hkv * 410 * D,)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    flat_v = mx.array(
+        rng.standard_normal((1 + Hkv * 410 * D,)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    kb0 = flat_k[1:].reshape(1, Hkv, 410, D)
+    vb0 = flat_v[1:].reshape(1, Hkv, 410, D)
+    kt0 = mx.zeros((1, Hkv, 0, D), dtype=mx.bfloat16)
+    vt0 = mx.zeros((1, Hkv, 0, D), dtype=mx.bfloat16)
+
+    z0 = mx.zeros((1, Hkv, 0, D), dtype=mx.bfloat16)
+    kb2 = mx.array(rng.standard_normal((1, Hkv, 2, D)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    vb2 = mx.array(rng.standard_normal((1, Hkv, 2, D)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    kt3 = (
+        mx.array(rng.standard_normal((1, 400, Hkv, D)).astype(np.float32))
+        .astype(mx.bfloat16)
+        .transpose(0, 2, 1, 3)
+    )
+    vt3 = (
+        mx.array(rng.standard_normal((1, 400, Hkv, D)).astype(np.float32))
+        .astype(mx.bfloat16)
+        .transpose(0, 2, 1, 3)
+    )
+
+    k_bases = [kb0, z0, kb2, z0]
+    k_tails = [kt0, z0, z0, kt3]
+    v_bases = [vb0, z0, vb2, z0]
+    v_tails = [vt0, z0, z0, vt3]
+    bls = [410, 0, 2, 0]
+    lens = [410, 0, 2, 400]
+    q = mx.array(rng.standard_normal((B, H, L, D)).astype(np.float32))
+    mx.eval(q, k_bases, k_tails, v_bases, v_tails)
+    scale = 1.0 / math.sqrt(D)
+    ref = _dense_ref(
+        q, k_bases, k_tails, v_bases, v_tails, bls, lens, scale, causal=True
+    )
+
+    for gqa_flag, min_len in (("1", "384"), ("0", "384"), ("1", "512")):
+        monkeypatch.setenv("KQ_QSA_DENSE_GQA", gqa_flag)
+        monkeypatch.setenv("KQ_QSA_DENSE_GQA_MIN_LEN", min_len)
+        out = kq.qsa_batch_dense_attend(
+            q, k_bases, k_tails, v_bases, v_tails, bls, lens, scale, causal=True
+        )
+        mx.eval(out)
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)), ref, rtol=2e-2, atol=2e-2
+        )
 
 
 def test_qsa_batch_dense_attend_misaligned_noncontig_and_zero_cap():

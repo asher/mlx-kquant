@@ -1616,12 +1616,169 @@ void KQuantSDPAPagedRows::eval_gpu(
   // keeps the simdgroup-matrix kernel.
   const bool nax = D <= 256 && gqa_factor <= 128 &&
       kq_env_flag("KQ_PAGED_ROWS_NAX", 1) != 0 && kq_is_nax_available();
+  std::string ts = kq_type_string(q.dtype());
+
+  const bool auto_win =
+      window_ < 0 && kq_getenv("KQ_PAGED_ROWS_WINDOW") == nullptr;
+
+  // Head-dim-split block-mask-skipping NAX FlashAttention for moderate-context
+  // contiguous prefill (N <= 7168, D=256, PR=4): builds a 1-byte/tile bitmask
+  // + 2-byte union/full meta and runs at full coalesced NAX speed. Above 7168,
+  // the single-pass page-union kernel below skips unselected blocks in O(topk).
+  if (nax && !tails && D == 256 && page_rows_ == 4 && N > 0 && N <= 7168 &&
+      qL >= 64 && (splits_ == 0 || splits_ == 1) && auto_win &&
+      kq_env_flag("KQ_PAGED_ROWS_BMASK", 1) != 0) {
+    auto kbuild = kq_get_kernel(d, "kq_qsa_block_mask_build");
+    const std::string kbname = "kq_sdpa_qsa_bmask_nax_" + ts + "_256";
+    auto kb = kq_get_kernel(d, kbname);
+    if (kbuild->maxTotalThreadsPerThreadgroup() >= 128 &&
+        kb->maxTotalThreadsPerThreadgroup() >= 64) {
+      const int n_tiles = (N + 31) / 32;
+      const int n_qsg = (qL + 15) / 16;
+      const int p_heads = pages.ndim() == 4 ? n_kv_heads : 1;
+      const int tail_i = tail_page_ ? 1 : 0;
+
+      array tile_mask({B * p_heads, qL, n_tiles}, mx::uint8, nullptr, {});
+      array sg_meta({B * p_heads, n_qsg, n_tiles}, mx::uint16, nullptr, {});
+      tile_mask.set_data(mx::allocator::malloc(tile_mask.nbytes()));
+      sg_meta.set_data(mx::allocator::malloc(sg_meta.nbytes()));
+
+      KQPagedRowsMeta pm = {};
+      pm.N = N;
+      pm.n_pages = n_pages;
+      pm.q_len = qL;
+      pm.base_len = N;
+      pm.page_heads = p_heads;
+      pm.tail_page = tail_i;
+      pm.scale = scale_;
+      pm.win = 0;
+      pm.gqa = gqa_factor;
+      pm.k_batch = static_cast<uint64_t>(k.strides(0));
+      pm.k_head = static_cast<uint64_t>(k.strides(1));
+      pm.k_seq = static_cast<uint64_t>(k.strides(2));
+      pm.v_batch = static_cast<uint64_t>(v.strides(0));
+      pm.v_head = static_cast<uint64_t>(v.strides(1));
+      pm.v_seq = static_cast<uint64_t>(v.strides(2));
+
+      auto& ce = mx::metal::get_command_encoder(s);
+      ce.add_temporary(tile_mask);
+      ce.add_temporary(sg_meta);
+
+      ce.set_compute_pipeline_state(kbuild);
+      ce.set_input_array(pages, 0);
+      ce.set_input_array(ends, 1);
+      ce.set_output_array(tile_mask, 2);
+      ce.set_output_array(sg_meta, 3);
+      ce.set_bytes(qL, 4);
+      ce.set_bytes(n_pages, 5);
+      ce.set_bytes(N, 6);
+      ce.set_bytes(n_tiles, 7);
+      ce.set_bytes(p_heads, 8);
+      ce.set_bytes(tail_i, 9);
+      ce.dispatch_threadgroups(
+          MTL::Size(n_qsg, static_cast<size_t>(B) * p_heads, 1),
+          MTL::Size(128, 1, 1));
+
+      ce.set_compute_pipeline_state(kb);
+      ce.set_input_array(q, 0);
+      ce.set_input_array(k, 1);
+      ce.set_input_array(v, 2);
+      ce.set_output_array(out, 3);
+      ce.set_input_array(tile_mask, 4);
+      ce.set_input_array(sg_meta, 5);
+      ce.set_input_array(ends, 6);
+      ce.set_bytes(pm, 7);
+      ce.dispatch_threadgroups(
+          MTL::Size(n_qsg, n_q_heads, B), MTL::Size(32, 2, 1));
+      return;
+    }
+  }
+
+  // Single-pass NAX prefill fast path (WN=2, 2 simdgroups/TG, no partials or
+  // pass-2 merge): activates when the (B, n_kv_heads, n_win) grid saturates the
+  // GPU on its own and the window's page union fits in ubuf[2052].
+  if (nax && D == 256 && page_rows_ == 4 && gqa_factor <= 16 &&
+      (splits_ == 0 || splits_ == 1) && auto_win &&
+      kq_env_flag("KQ_PAGED_ROWS_1PASS", 1) != 0) {
+    int win1 = std::min(4, std::max(1, 16 / gqa_factor));
+    const int max_by_pages = 2048 / std::max(1, n_pages);
+    if (max_by_pages >= 1) {
+      win1 = std::min({win1, qL, max_by_pages});
+      const int n_win1 = (qL + win1 - 1) / win1;
+      const int max_N = tails ? (S + static_cast<int>(kt.shape(2))) : N;
+      const int NP = (max_N + page_rows_ - 1) / page_rows_;
+      if (B * n_kv_heads * n_win1 >= std::max(32, gpu_core_count()) &&
+          win1 * n_pages + win1 <= 2052 && NP < (1 << 27)) {
+        KQPagedRowsMeta pm = {};
+        pm.N = N;
+        pm.n_pages = n_pages;
+        pm.q_len = qL;
+        pm.base_len = tails ? base_len : pm.N;
+        pm.page_heads = pages.ndim() == 4 ? n_kv_heads : 1;
+        pm.tail_page = tail_page_ ? 1 : 0;
+        pm.scale = scale_;
+        pm.win = win1;
+        pm.gqa = gqa_factor;
+        pm.k_batch = static_cast<uint64_t>(k.strides(0));
+        pm.k_head = static_cast<uint64_t>(k.strides(1));
+        pm.k_seq = static_cast<uint64_t>(k.strides(2));
+        pm.v_batch = static_cast<uint64_t>(v.strides(0));
+        pm.v_head = static_cast<uint64_t>(v.strides(1));
+        pm.v_seq = static_cast<uint64_t>(v.strides(2));
+        pm.kt_batch = static_cast<uint64_t>(kt.strides(0));
+        pm.kt_head = static_cast<uint64_t>(kt.strides(1));
+        pm.kt_seq = static_cast<uint64_t>(kt.strides(2));
+        pm.vt_batch = static_cast<uint64_t>(vt.strides(0));
+        pm.vt_head = static_cast<uint64_t>(vt.strides(1));
+        pm.vt_seq = static_cast<uint64_t>(vt.strides(2));
+
+        const std::string k1name =
+            "kq_sdpa_paged_rows_1pass_nax_" + ts + "_256_p4";
+        auto k1 = kq_get_kernel(d, k1name);
+        if (k1->maxTotalThreadsPerThreadgroup() >= 64) {
+          auto& ce = mx::metal::get_command_encoder(s);
+          ce.set_compute_pipeline_state(k1);
+          ce.set_input_array(q, 0);
+          ce.set_input_array(k, 1);
+          ce.set_input_array(v, 2);
+          ce.set_output_array(out, 3);
+          ce.set_input_array(pages, 4);
+          ce.set_input_array(ends, 5);
+          ce.set_input_array(kt, 6);
+          ce.set_input_array(vt, 7);
+          ce.set_bytes(pm, 8);
+          if (patched) {
+            kq_param_site(
+                8,
+                offsetof(KQPagedRowsMeta, N),
+                param_slot_,
+                1,
+                static_cast<int>(kt.shape(2)),
+                0,
+                S);
+            kq_param_site(
+                8,
+                offsetof(KQPagedRowsMeta, base_len),
+                param_slot_,
+                1,
+                0,
+                0,
+                S);
+          }
+          ce.dispatch_threadgroups(
+              MTL::Size(n_kv_heads, static_cast<size_t>(B) * n_win1, 1),
+              MTL::Size(32, 2, 1));
+          return;
+        }
+      }
+    }
+  }
+
   int win = kq_paged_rows_window(window_, qL, gqa_factor, D, nax);
   int splits = splits_;
   if (win > 0 && splits == 0) {
     splits = kq_paged_rows_union_splits(qL, win, B * n_kv_heads);
   }
-  std::string ts = kq_type_string(q.dtype());
   bool off = false;
   int zero = 0;
   mx::metal::MTLFCList fc = {

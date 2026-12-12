@@ -669,3 +669,212 @@ def test_paged_rows_bitonic_capacity_boundary_and_fallback():
         once = np.array([_first_only(list(sel[i]) + [ends[i] // pr]) for i in range(L)])
         ref = _ref(_f32(q), _f32(k), _f32(v), scale, once[None], ends[None], pr)
         assert _rel(g_f32, ref) < REL_BOUND[mx.bfloat16], n_pages
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("B,qL,N,page_heads", [(1, 85, 381, 1), (2, 67, 515, 2)])
+def test_paged_rows_bmask_and_1pass_prefill_parity(
+    dtype, B, qL, N, page_heads, monkeypatch
+):
+    """Covers both 1-pass NAX prefill paths (bmask with empty/full/mixed tiles
+    and page-union 1pass) against the independent float32 numpy reference."""
+    rng = np.random.default_rng(209 + B + qL + N + page_heads)
+    Hq, Hkv, D, pr = 16, 2, 256, 4
+    npages_total = (N + pr - 1) // pr
+    n_sel = 24
+    q, k, v = _make(rng, B, Hq, Hkv, qL, N, D, dtype)
+    ends = np.zeros((B, qL), dtype=np.int32)
+    for b in range(B):
+        ends[b] = np.clip(N - qL + np.arange(qL, dtype=np.int32) + 1 - b * 3, 1, N)
+    # Build pages so tile 0 (pages 0..7) is full/causal (meta == 0x1FF),
+    # tile 2 (16..23) is empty (meta == 0), and remaining tiles are mixed.
+    ph = Hkv if page_heads > 1 else 1
+    sel_shape = (B, ph, qL, n_sel) if page_heads > 1 else (B, qL, n_sel)
+    sel = np.full(sel_shape, -1, dtype=np.int32)
+    pool = [p for p in range(8, npages_total - 1) if not (16 <= p < 24)]
+    for b in range(B):
+        for h in range(ph):
+            for l in range(qL):
+                row = np.empty(n_sel, dtype=np.int32)
+                row[:8] = np.arange(8, dtype=np.int32)
+                max_p = max(9, ends[b, l] // pr)
+                avail = [p for p in pool if p < max_p]
+                pick = rng.choice(avail, size=min(n_sel - 8, len(avail)), replace=False)
+                row[8 : 8 + len(pick)] = pick
+                row[8 + len(pick) :] = -1
+                if page_heads > 1:
+                    sel[b, h, l] = row
+                else:
+                    sel[b, l] = row
+    scale = 1.0 / D**0.5
+    ref_pages = (
+        np.concatenate(
+            [sel, (ends[:, None, :] // pr)[..., None].repeat(ph, axis=1)], axis=-1
+        )
+        if page_heads > 1
+        else np.concatenate([sel, (ends // pr)[..., None]], axis=-1)
+    )
+    # Deduplicate per query for _ref (which sums duplicates).
+    ref_clean = np.full_like(ref_pages, -1)
+    for b in range(B):
+        if page_heads > 1:
+            for h in range(ph):
+                for l in range(qL):
+                    u = _first_only(list(ref_pages[b, h, l]))
+                    ref_clean[b, h, l, : len(u)] = u
+        else:
+            for l in range(qL):
+                u = _first_only(list(ref_pages[b, l]))
+                ref_clean[b, l, : len(u)] = u
+    ref = _ref(_f32(q), _f32(k), _f32(v), scale, ref_clean, ends, pr)
+
+    for bmask_on, onepass_on in ((1, 1), (0, 1)):
+        monkeypatch.setenv("KQ_PAGED_ROWS_BMASK", str(bmask_on))
+        monkeypatch.setenv("KQ_PAGED_ROWS_1PASS", str(onepass_on))
+        got = kq.sdpa_paged_rows(
+            q, k, v, scale, mx.array(sel), mx.array(ends), page_rows=pr, tail_page=True
+        )
+        g_f32 = _f32(got)
+        rel = _rel(g_f32, ref)
+        assert rel < REL_BOUND[dtype], f"bmask={bmask_on} 1p={onepass_on} rel={rel:.3e}"
+
+
+def test_paged_rows_bmask_nan_tail_and_unselected_pages(monkeypatch):
+    """bmask must not read NaN/Inf from unwritten tail rows (>= max_end) or
+    unselected pages inside mixed tiles."""
+    rng = np.random.default_rng(401)
+    B, Hq, Hkv, qL, D, pr = 1, 16, 2, 80, 256, 4
+    N_live, N_cap = 263, 320  # capacity N_cap > max_end = 263
+    q, k, v = _make(rng, B, Hq, Hkv, qL, N_cap, D, mx.bfloat16)
+    k_np = _f32(k).copy()
+    v_np = _f32(v).copy()
+    # Plant NaN/Inf past max_end, in an all-empty tile (pages 16..23), and
+    # in an unselected page inside a mixed tile (page 9 of tile 1 = pages 8..15).
+    k_np[:, :, N_live:, :] = np.nan
+    v_np[:, :, N_live:, :] = np.inf
+    k_np[:, :, 16 * pr : 24 * pr, :] = np.nan
+    v_np[:, :, 16 * pr : 24 * pr, :] = -np.inf
+    k_np[:, :, 9 * pr : 10 * pr, :] = np.nan
+    v_np[:, :, 9 * pr : 10 * pr, :] = np.nan
+    k_bad = mx.array(k_np).astype(mx.bfloat16)
+    v_bad = mx.array(v_np).astype(mx.bfloat16)
+
+    ends = np.array([N_live - qL + i + 1 for i in range(qL)], dtype=np.int32)[None]
+    # Select pages 0..7 (full tile 0) and 8, 10, 11 (mixed tile 1, skipping page 9).
+    sel = np.tile(
+        np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 24], dtype=np.int32), (B, qL, 1)
+    )
+    scale = 1.0 / D**0.5
+    ref_pages = np.concatenate([sel, (ends // pr)[..., None]], axis=-1)
+    ref = _ref(_f32(q), k_np, v_np, scale, ref_pages, ends, pr)
+
+    monkeypatch.setenv("KQ_PAGED_ROWS_BMASK", "1")
+    monkeypatch.setenv("KQ_PAGED_ROWS_1PASS", "1")
+    got = kq.sdpa_paged_rows(
+        q,
+        k_bad,
+        v_bad,
+        scale,
+        mx.array(sel),
+        mx.array(ends),
+        page_rows=pr,
+        tail_page=True,
+    )
+    g_f32 = _f32(got)
+    assert np.all(np.isfinite(g_f32))
+    assert _rel(g_f32, ref) < REL_BOUND[mx.bfloat16]
+
+
+def test_paged_rows_window_override_and_negative_ends(monkeypatch):
+    """Explicit window=0 and KQ_PAGED_ROWS_WINDOW must not be hijacked by
+    bmask or 1pass; negative/zero ends produce clean zero rows."""
+    rng = np.random.default_rng(409)
+    B, Hq, Hkv, qL, D, pr = 1, 16, 2, 85, 256, 4
+    N = 320
+    q, k, v = _make(rng, B, Hq, Hkv, qL, N, D, mx.bfloat16)
+    ends = np.array([N - qL + i + 1 for i in range(qL)], dtype=np.int32)[None]
+    ends[0, 0] = -1
+    ends[0, 1] = 0
+    sel = np.zeros((B, qL, 12), dtype=np.int32)
+    for l in range(qL):
+        sel[0, l] = np.arange(12, dtype=np.int32)
+    scale = 1.0 / D**0.5
+    tail_col = np.where(ends > 0, ends // pr, -1)[..., None]
+    ref_pages = np.concatenate([sel, tail_col], axis=-1)
+    ref = _ref(_f32(q), _f32(k), _f32(v), scale, ref_pages, ends, pr)
+
+    # Explicit window=0 and KQ_PAGED_ROWS_WINDOW=0/4 bypass bmask and 1pass.
+    monkeypatch.setenv("KQ_PAGED_ROWS_BMASK", "1")
+    monkeypatch.setenv("KQ_PAGED_ROWS_1PASS", "1")
+    mx.eval(q, k, v)
+    sel_mx, ends_mx = mx.array(sel), mx.array(ends)
+    mx.eval(sel_mx, ends_mx)
+    for win_arg, env_val in ((0, None), (-1, "0"), (-1, "4")):
+        if env_val is None:
+            monkeypatch.delenv("KQ_PAGED_ROWS_WINDOW", raising=False)
+        else:
+            monkeypatch.setenv("KQ_PAGED_ROWS_WINDOW", env_val)
+        mx.synchronize()
+        kq.encoder_trace_begin()
+        got = kq.sdpa_paged_rows(
+            q,
+            k,
+            v,
+            scale,
+            sel_mx,
+            ends_mx,
+            page_rows=pr,
+            tail_page=True,
+            window=win_arg,
+        )
+        mx.async_eval(got)
+        trace = kq.encoder_trace_end()
+        g_f32 = _f32(got)
+        assert not any("bmask" in ln or "1pass" in ln for ln in trace), trace
+        assert np.all(g_f32[:, :, :2, :] == 0.0)
+        assert _rel(g_f32, ref) < REL_BOUND[mx.bfloat16]
+
+    # Auto path (1pass and bmask) also returns zero rows for ends <= 0.
+    monkeypatch.delenv("KQ_PAGED_ROWS_WINDOW", raising=False)
+    for bm in ("1", "0"):
+        monkeypatch.setenv("KQ_PAGED_ROWS_BMASK", bm)
+        got = kq.sdpa_paged_rows(
+            q,
+            k,
+            v,
+            scale,
+            sel_mx,
+            ends_mx,
+            page_rows=pr,
+            tail_page=True,
+        )
+        g_f32 = _f32(got)
+        assert np.all(g_f32[:, :, :2, :] == 0.0)
+        assert _rel(g_f32, ref) < REL_BOUND[mx.bfloat16]
+
+
+def test_paged_rows_1pass_deep_bitonic_parity(monkeypatch):
+    """Exercises kq_sdpa_paged_rows_1pass_nax's bitonic union branch (NP > 4096,
+    N > 7168 so bmask does not intercept)."""
+    rng = np.random.default_rng(313)
+    B, Hq, Hkv, qL, D, pr = 1, 16, 2, 164, 256, 4
+    N = 17000  # NP = 4250 > 4096 (bitonic branch) and > 7168 (skips bmask)
+    n_sel = 64
+    q, k, v = _make(rng, B, Hq, Hkv, qL, N, D, mx.bfloat16)
+    ends = np.array([N - qL + i + 1 for i in range(qL)], dtype=np.int32)[None]
+    sel = np.zeros((B, qL, n_sel), dtype=np.int32)
+    for l in range(qL):
+        sel[0, l] = rng.choice(ends[0, l] // pr, size=n_sel, replace=False)
+    scale = 1.0 / D**0.5
+    monkeypatch.setenv("KQ_PAGED_ROWS_BMASK", "1")
+    monkeypatch.setenv("KQ_PAGED_ROWS_1PASS", "1")
+    got = kq.sdpa_paged_rows(
+        q, k, v, scale, mx.array(sel), mx.array(ends), page_rows=pr, tail_page=True
+    )
+    monkeypatch.setenv("KQ_PAGED_ROWS_1PASS", "0")
+    ref2p = kq.sdpa_paged_rows(
+        q, k, v, scale, mx.array(sel), mx.array(ends), page_rows=pr, tail_page=True
+    )
+    g_f32, r_f32 = _f32(got), _f32(ref2p)
+    rel = _rel(g_f32, r_f32)
+    assert rel < REL_BOUND[mx.bfloat16], f"bitonic 1pass vs 2pass rel={rel:.3e}"

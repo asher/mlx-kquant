@@ -7,6 +7,11 @@
 
 #include <metal_simdgroup>
 
+constant bool kq_qsa_gqa_dense_fc [[function_constant(450)]];
+constant bool kq_qsa_gqa_dense =
+    is_function_constant_defined(kq_qsa_gqa_dense_fc) ? kq_qsa_gqa_dense_fc
+                                                      : false;
+
 struct KqQsaBatchArgs {
   int B_chunk;
   int b0;
@@ -502,14 +507,20 @@ template <typename QT, typename KVT>
 
   const int n_pages = a.n_pages;
   const int pr = a.page_rows;
-  const bool has_tail =
-      (a.tail_page != 0) && (key_end > 0) && (key_end % pr != 0);
-  const int tail_pg = key_end / pr;
-  const int total_pages = n_pages + (has_tail ? 1 : 0);
-  const int p0 = (total_pages * sp) / a.splits;
-  const int p1 = (total_pages * (sp + 1)) / a.splits;
-  const device int* prow = pages + (int64_t(b) * a.L + l) * n_pages;
-  const int64_t total_slots = int64_t(p1 - p0) * pr;
+  const bool has_tail = !kq_qsa_gqa_dense && (a.tail_page != 0) &&
+      (key_end > 0) && (key_end % pr != 0);
+  const int tail_pg = kq_qsa_gqa_dense ? 0 : (key_end / pr);
+  const int total_pages = kq_qsa_gqa_dense ? 0 : (n_pages + (has_tail ? 1 : 0));
+  const int p0 = kq_qsa_gqa_dense ? 0 : ((total_pages * sp) / a.splits);
+  const int p1 = kq_qsa_gqa_dense ? 0 : ((total_pages * (sp + 1)) / a.splits);
+  const int64_t d_r0 =
+      kq_qsa_gqa_dense ? ((int64_t(key_end) * sp) / a.splits) : 0;
+  const int64_t d_r1 =
+      kq_qsa_gqa_dense ? ((int64_t(key_end) * (sp + 1)) / a.splits) : 0;
+  const device int* prow =
+      kq_qsa_gqa_dense ? nullptr : (pages + (int64_t(b) * a.L + l) * n_pages);
+  const int64_t total_slots =
+      kq_qsa_gqa_dense ? (d_r1 - d_r0) : (int64_t(p1 - p0) * pr);
 
   alignas(16) threadgroup KVT K_smem[BLK * 256];
   alignas(16) threadgroup KVT V_smem[BLK * 256];
@@ -520,32 +531,38 @@ template <typename QT, typename KVT>
     for (int r_slot = int(simd_gid); r_slot < BLK; r_slot += int(nsg)) {
       const int64_t sl = slot0 + r_slot;
       bool ok = false;
+      int64_t row = -1;
       if (sl < total_slots) {
-        const int p_idx = p0 + int(sl / pr);
-        const int r_in_p = int(sl % pr);
-        const int pg = p_idx < n_pages ? prow[p_idx] : tail_pg;
-        if (pg >= 0) {
-          const int64_t row = int64_t(pg) * pr + r_in_p;
-          if (row < key_end) {
-            ok = true;
-            const device KVT* kp =
-                row < bl ? (kb + row * D) : (kt + (row - bl) * D);
-            const device KVT* vp =
-                row < bl ? (vb + row * D) : (vt + (row - bl) * D);
-            threadgroup KVT* ks = K_smem + r_slot * D + lane_d;
-            threadgroup KVT* vs = V_smem + r_slot * D + lane_d;
-            if (qk == 8) {
-              *(threadgroup uint4*)ks = *(const device uint4*)kp;
-              *(threadgroup uint4*)vs = *(const device uint4*)vp;
-            } else if (qk == 4) {
-              *(threadgroup uint2*)ks = *(const device uint2*)kp;
-              *(threadgroup uint2*)vs = *(const device uint2*)vp;
-            } else {
-              for (int j = 0; j < qk; j++) {
-                ks[j] = kp[j];
-                vs[j] = vp[j];
-              }
-            }
+        if (kq_qsa_gqa_dense) {
+          row = d_r0 + sl;
+          ok = row < key_end;
+        } else {
+          const int p_idx = p0 + int(sl / pr);
+          const int r_in_p = int(sl % pr);
+          const int pg = p_idx < n_pages ? prow[p_idx] : tail_pg;
+          if (pg >= 0) {
+            row = int64_t(pg) * pr + r_in_p;
+            ok = row < key_end;
+          }
+        }
+      }
+      if (ok) {
+        const device KVT* kp =
+            row < bl ? (kb + row * D) : (kt + (row - bl) * D);
+        const device KVT* vp =
+            row < bl ? (vb + row * D) : (vt + (row - bl) * D);
+        threadgroup KVT* ks = K_smem + r_slot * D + lane_d;
+        threadgroup KVT* vs = V_smem + r_slot * D + lane_d;
+        if (qk == 8) {
+          *(threadgroup uint4*)ks = *(const device uint4*)kp;
+          *(threadgroup uint4*)vs = *(const device uint4*)vp;
+        } else if (qk == 4) {
+          *(threadgroup uint2*)ks = *(const device uint2*)kp;
+          *(threadgroup uint2*)vs = *(const device uint2*)vp;
+        } else {
+          for (int j = 0; j < qk; j++) {
+            ks[j] = kp[j];
+            vs[j] = vp[j];
           }
         }
       }

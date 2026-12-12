@@ -1268,10 +1268,45 @@ bool KQuantExpertTileMap::is_equivalent(const mx::Primitive& other) const {
 }
 
 void KQuantExpertTileMap::eval_cpu(
-    const std::vector<mx::array>&,
-    std::vector<mx::array>&) {
-  throw std::runtime_error(
-      "[mlx_kquant] expert_tile_map has no CPU implementation.");
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  const auto& indices = inputs[0];
+  auto& map = outputs[0];
+  auto& counts = outputs[1];
+  map.set_data(mx::allocator::malloc(map.nbytes()));
+  counts.set_data(mx::allocator::malloc(counts.nbytes()));
+
+  const uint32_t* idx = indices.data<uint32_t>();
+  uint32_t* mp = map.data<uint32_t>();
+  uint32_t* cnt = counts.data<uint32_t>();
+  const int rows = indices.shape(0);
+  const int tr = tile_rows_;
+  const uint32_t cap = static_cast<uint32_t>(map.shape(0));
+
+  auto& encoder = mx::cpu::get_command_encoder(stream());
+  encoder.set_input_array(indices);
+  encoder.set_output_array(map);
+  encoder.set_output_array(counts);
+  encoder.dispatch([idx, mp, cnt, rows, tr, cap]() {
+    uint32_t n_tiles = 0;
+    int r = 0;
+    while (r < rows && n_tiles < cap) {
+      const uint32_t e = idx[r];
+      int end = r + 1;
+      while (end < rows && idx[end] == e) {
+        ++end;
+      }
+      for (int start = r; start < end && n_tiles < cap; start += tr) {
+        const uint32_t len = static_cast<uint32_t>(std::min(tr, end - start));
+        mp[3u * n_tiles] = e;
+        mp[3u * n_tiles + 1u] = static_cast<uint32_t>(start);
+        mp[3u * n_tiles + 2u] = len;
+        ++n_tiles;
+      }
+      r = end;
+    }
+    cnt[0] = n_tiles;
+  });
 }
 
 std::vector<mx::Shape> KQuantGatherQMMSeg::output_shapes(

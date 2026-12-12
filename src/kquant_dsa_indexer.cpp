@@ -861,19 +861,48 @@ void KQQsaBatchSparseSelect::eval_gpu(
     }
   }
 
-  // Phase 2: radix top-k over all B rows concurrently when rows fill the GPU
-  // or stay below the split threshold. Fall back to split select only for
-  // narrow deep batches where one threadgroup per row would leave cores idle.
-  const bool force_single = (B * QL >= 8);
-  std::vector<int> split_rows;
-  {
+  // Phase 2: radix top-k over all B rows concurrently. Split-chunk rows scale
+  // chunks to fill the GPU (kq_dsa_topk_chunks(B * QL, PA)) and execute their
+  // three radix phases concurrently across all split rows so wide deep batches
+  // (e.g. B=8..16 at 128k..256k context) saturate all cores in 3 passes.
+  constexpr int topk_threads = 512;
+  const MTL::Size topk_group(topk_threads, 1, 1);
+  struct SplitRow {
+    int b;
+    int PA;
+    int chunks;
+    int64_t hi_off;
+    int64_t lo_off;
+  };
+  std::vector<int> single_rows;
+  std::vector<SplitRow> split_rows;
+  single_rows.reserve(B);
+  split_rows.reserve(B);
+  int64_t total_hi_elems = 0;
+  int64_t total_lo_elems = 0;
+  const bool force_chunks_env = kq_getenv("KQ_DSA_TOPK_CHUNKS") != nullptr;
+  for (int b = 0; b < B; ++b) {
+    const int PA = ps[b] + pts[b];
+    // Wide batches (B * QL >= 8) already occupy multiple cores per row, so
+    // the 3-dispatch split path only beats single-chunk past PA >= 49152.
+    const bool allow_split = force_chunks_env || (B * QL < 8) || (PA >= 49152);
+    const int chunks = allow_split ? kq_dsa_topk_chunks(B * QL, PA) : 1;
+    if (chunks <= 1) {
+      single_rows.push_back(b);
+    } else {
+      const int64_t hi_off = total_hi_elems * int64_t(sizeof(uint32_t));
+      const int64_t lo_off = total_lo_elems * int64_t(sizeof(uint32_t));
+      total_hi_elems += int64_t(QL) * chunks * 256;
+      const int64_t lo_row = int64_t(QL) * chunks * KQ_DSA_TOPK_LO_STRIDE;
+      total_lo_elems += ((lo_row + 15) / 16) * 16;
+      split_rows.push_back({b, PA, chunks, hi_off, lo_off});
+    }
+  }
+
+  if (split_rows.empty()) {
     auto cc = ce.start_concurrent();
-    for (int b = 0; b < B; ++b) {
+    for (int b : single_rows) {
       const int PA = ps[b] + pts[b];
-      if (!force_single && kq_dsa_topk_chunks(QL, PA) > 1) {
-        split_rows.push_back(b);
-        continue;
-      }
       const int64_t out_off = int64_t(b) * QL * topk_ * sizeof(int32_t);
       dispatch_topk_select(
           d,
@@ -888,12 +917,95 @@ void KQQsaBatchSparseSelect::eval_gpu(
           out_off,
           true);
     }
+    return;
   }
-  for (int b : split_rows) {
-    const int PA = ps[b] + pts[b];
-    const int64_t out_off = int64_t(b) * QL * topk_ * sizeof(int32_t);
-    dispatch_topk_select(
-        d, ce, scores_buf, out, 1, QL, PA, topk_, score_byte_off[b], out_off);
+
+  if (total_hi_elems > std::numeric_limits<int>::max() ||
+      total_lo_elems > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(
+        "[mlx_kquant.qsa_batch_sparse_select] split histogram buffer exceeds "
+        "INT_MAX elements.");
+  }
+
+  mx::array hist_hi(
+      {static_cast<int>(total_hi_elems)}, mx::uint32, nullptr, {});
+  mx::array hist_lo(
+      {static_cast<int>(total_lo_elems)}, mx::uint32, nullptr, {});
+  hist_hi.set_data(mx::allocator::malloc(hist_hi.nbytes()));
+  hist_lo.set_data(mx::allocator::malloc(hist_lo.nbytes()));
+  ce.add_temporary(hist_hi);
+  ce.add_temporary(hist_lo);
+
+  const std::string score_t = kq_type_string(scores_buf.dtype());
+
+  // Pass 2a: single-chunk rows + split-row hist_hi concurrently.
+  {
+    auto cc = ce.start_concurrent();
+    for (int b : single_rows) {
+      const int PA = ps[b] + pts[b];
+      const int64_t out_off = int64_t(b) * QL * topk_ * sizeof(int32_t);
+      dispatch_topk_select(
+          d,
+          ce,
+          scores_buf,
+          out,
+          1,
+          QL,
+          PA,
+          topk_,
+          score_byte_off[b],
+          out_off,
+          true);
+    }
+    for (const auto& sr : split_rows) {
+      KQDsaTopKParams params{QL, QL, sr.PA, topk_, false};
+      const std::string tail = score_t + "_c" + std::to_string(sr.chunks) +
+          "_t" + std::to_string(topk_threads);
+      ce.set_compute_pipeline_state(
+          kq_get_kernel(d, "kq_dsa_topk_hist_hi_" + tail));
+      ce.set_input_array(scores_buf, 0, score_byte_off[sr.b]);
+      ce.set_output_array(hist_hi, 1, sr.hi_off);
+      ce.set_bytes(params, 2);
+      ce.dispatch_threadgroups(
+          MTL::Size(size_t(QL) * sr.chunks, 1, 1), topk_group);
+    }
+  }
+
+  // Pass 2b: split-row hist_lo concurrently.
+  {
+    auto cc = ce.start_concurrent();
+    for (const auto& sr : split_rows) {
+      KQDsaTopKParams params{QL, QL, sr.PA, topk_, false};
+      const std::string tail = score_t + "_c" + std::to_string(sr.chunks) +
+          "_t" + std::to_string(topk_threads);
+      ce.set_compute_pipeline_state(
+          kq_get_kernel(d, "kq_dsa_topk_hist_lo_" + tail));
+      ce.set_input_array(scores_buf, 0, score_byte_off[sr.b]);
+      ce.set_input_array(hist_hi, 1, sr.hi_off);
+      ce.set_output_array(hist_lo, 2, sr.lo_off);
+      ce.set_bytes(params, 3);
+      ce.dispatch_threadgroups(
+          MTL::Size(size_t(QL) * sr.chunks, 1, 1), topk_group);
+    }
+  }
+
+  // Pass 2c: split-row emit concurrently.
+  {
+    auto cc = ce.start_concurrent();
+    for (const auto& sr : split_rows) {
+      KQDsaTopKParams params{QL, QL, sr.PA, topk_, false};
+      const std::string tail = score_t + "_c" + std::to_string(sr.chunks) +
+          "_t" + std::to_string(topk_threads);
+      const int64_t out_off = int64_t(sr.b) * QL * topk_ * sizeof(int32_t);
+      ce.set_compute_pipeline_state(
+          kq_get_kernel(d, "kq_dsa_topk_emit_" + tail));
+      ce.set_input_array(scores_buf, 0, score_byte_off[sr.b]);
+      ce.set_input_array(hist_lo, 1, sr.lo_off);
+      ce.set_output_array(out, 2, out_off);
+      ce.set_bytes(params, 3);
+      ce.dispatch_threadgroups(
+          MTL::Size(size_t(QL) * sr.chunks, 1, 1), topk_group);
+    }
   }
 }
 

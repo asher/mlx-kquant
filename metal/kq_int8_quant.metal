@@ -40,6 +40,50 @@ template <typename T, bool VEC>
   const device T* xr = x + base;
   device int8_t* qr = q + base;
 
+  if (VEC && len <= 128) {
+    const int i = int(lane) * 4;
+    const float4 f0 =
+        i < len ? float4(*(const device vec<T, 4>*)(xr + i)) : float4(0.f);
+    float m = metal::max(
+        metal::max(metal::abs(f0.x), metal::abs(f0.y)),
+        metal::max(metal::abs(f0.z), metal::abs(f0.w)));
+    m = simd_max(m);
+    const float sc = m > 0.f ? metal::max(m / 127.f, FLT_MIN) : 1.f / 127.f;
+    if (i < len) {
+      *(device char4*)(qr + i) =
+          char4(metal::clamp(metal::rint(f0 / sc), -127.f, 127.f));
+    }
+    if (lane == 0) {
+      s[u] = sc;
+    }
+    return;
+  }
+  if (VEC && len <= 256) {
+    const int i0 = int(lane) * 4;
+    const int i1 = i0 + 128;
+    const float4 f0 = float4(*(const device vec<T, 4>*)(xr + i0));
+    const float4 f1 =
+        i1 < len ? float4(*(const device vec<T, 4>*)(xr + i1)) : float4(0.f);
+    float m0 = metal::max(
+        metal::max(metal::abs(f0.x), metal::abs(f0.y)),
+        metal::max(metal::abs(f0.z), metal::abs(f0.w)));
+    float m1 = metal::max(
+        metal::max(metal::abs(f1.x), metal::abs(f1.y)),
+        metal::max(metal::abs(f1.z), metal::abs(f1.w)));
+    const float m = simd_max(metal::max(m0, m1));
+    const float sc = m > 0.f ? metal::max(m / 127.f, FLT_MIN) : 1.f / 127.f;
+    *(device char4*)(qr + i0) =
+        char4(metal::clamp(metal::rint(f0 / sc), -127.f, 127.f));
+    if (i1 < len) {
+      *(device char4*)(qr + i1) =
+          char4(metal::clamp(metal::rint(f1 / sc), -127.f, 127.f));
+    }
+    if (lane == 0) {
+      s[u] = sc;
+    }
+    return;
+  }
+
   float m = 0.f;
   if (VEC) {
     for (int i = int(lane) * 4; i < len; i += 128) {

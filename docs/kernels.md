@@ -96,6 +96,12 @@ two leave on the table (single-row decode, expert-sorted prefill, fused bias/mix
   caller passes each sorted row's source row instead of building the sorted copy. The NAX kernel
   reads the rows in place; the other paths gather them first. `KQuantSwitchLinear` takes `x_rows`
   the same way.
+- `planar_int8_matmul`, `planar_int8_glu_matmul`, `planar_int8_moe_glu_gather`,
+  `planar_int8_gather_qmv_mix`, `planar_int8_gather_seg`, `planar_int8_gather_seg_glu` -
+  row-major signed `int8` weights (`GGML_TYPE_I8`) with separate float scales (`.qscale`,
+  per-channel or grouped in multiples of 32), running native INT8 NAX prefill tiles on M5+ GPUs
+  with ALU and CPU fallbacks. `python -m mlx_kquant.convert_int8 src.gguf dst.gguf` streams a
+  single or split GGUF into this zero-copy format.
 
 On NAX GPUs, `quantized_matmul` transpose (decode-orientation) shapes route by row count M and
 output width N. Per-row qmv serves M 2 up to a per-codec limit, the mat-vec paths (`mv_ext`,
