@@ -13,11 +13,13 @@
 // the K walk with no load between them. With a gate it reads its tile of
 // r and its columns of g after the walk.
 //
-// An accumulator held across a device load issued after the walk can read
-// back as zero on M5: the q6_k kernel without a gate, on the tile with the
-// last columns of an N off the column tile, returned r alone for a few
-// elements of the last accumulator fragment in about one call in ten at
-// 16384 rows, more often under other GPU load.
+// Seen on M5 when this kernel read r after the walk: the q6_k kernel
+// without a gate, on the tile with the last columns of an N off the column
+// tile, returned r alone for a few elements of the last accumulator
+// fragment in about one call in ten at 16384 rows, more often under other
+// GPU load. Starting the accumulator at r removed it. The gated kernels and
+// the other kernels that load after a K walk showed no such call under the
+// same stress.
 #include "mlx/backend/metal/kernels/kq_quantized_nax.h"
 
 template <
