@@ -2085,11 +2085,15 @@ std::vector<mx::array> gdn_chunk(
     mx::array beta,
     mx::array state,
     bool tiled = true,
+    std::optional<mx::array> z = std::nullopt,
+    std::optional<mx::array> norm_weight = std::nullopt,
+    float norm_eps = 1e-6f,
     mx::StreamOrDevice s = {});
 
 // gdn_chunk with log_g = -exp(a_log[hv]) * softplus(a + dt_bias[hv]) and
 // beta = sigmoid(b) formed inside the kernel from joined ba [B, T, 2 * Hv]
-// (b columns then a columns, in the q dtype).
+// (b columns then a columns, in the q dtype). With z and norm_weight, Stage 3
+// also fuses rms_norm(y, norm_weight) * sigmoid(z) into the output store.
 std::vector<mx::array> gdn_chunk_gates(
     mx::array q,
     mx::array k,
@@ -2099,13 +2103,25 @@ std::vector<mx::array> gdn_chunk_gates(
     mx::array dt_bias,
     mx::array state,
     bool tiled = true,
+    std::optional<mx::array> z = std::nullopt,
+    std::optional<mx::array> norm_weight = std::nullopt,
+    float norm_eps = 1e-6f,
     mx::StreamOrDevice s = {});
 
 // Chunked GDN prefill primitive (see gdn_chunk, gdn_chunk_gates).
 class KQuantGdnChunk : public mx::Primitive {
  public:
-  KQuantGdnChunk(mx::Stream stream, bool gated, bool tiled)
-      : mx::Primitive(stream), gated_(gated), tiled_(tiled) {}
+  KQuantGdnChunk(
+      mx::Stream stream,
+      bool gated,
+      bool tiled,
+      bool out_gated = false,
+      float norm_eps = 1e-6f)
+      : mx::Primitive(stream),
+        gated_(gated),
+        tiled_(tiled),
+        out_gated_(out_gated),
+        norm_eps_(norm_eps) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -2125,6 +2141,103 @@ class KQuantGdnChunk : public mx::Primitive {
  private:
   bool gated_;
   bool tiled_;
+  bool out_gated_;
+  float norm_eps_;
+};
+
+// Slotted single-token GDN decode (see kq_gdn_decode_slotted.h).
+// Reads conv_in[slots[b]] and writes updated conv window into conv_out_buf
+// [slots[b]] (distinct ping-pong buffer, mutated in-place). Reads
+// state_pool[slots[b]] and writes updated state into state_out_buf[slots[b]]
+// (distinct ping-pong buffer when given, or state_pool in-place when omitted).
+// Returns {y, state_out, conv_out}.
+std::vector<mx::array> gdn_decode_slotted(
+    mx::array conv_in,
+    mx::array conv_out_buf,
+    mx::array qkv,
+    mx::array conv_weight,
+    mx::array a,
+    mx::array b,
+    mx::array a_log,
+    mx::array dt_bias,
+    mx::array state_pool,
+    mx::array z,
+    mx::array norm_weight,
+    mx::array slots,
+    mx::array ba_in,
+    mx::array x_in,
+    int Hk,
+    int Hv,
+    int Dk,
+    int Dv,
+    int K_size,
+    int sg,
+    int ng,
+    bool tiled = true,
+    bool gate_sigmoid = false,
+    bool qkvz_packed = false,
+    int ba_fold = 0,
+    float norm_eps = 1e-6f,
+    std::optional<mx::array> state_out_buf = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+class KQuantGdnDecodeSlotted : public mx::Primitive {
+ public:
+  KQuantGdnDecodeSlotted(
+      mx::Stream stream,
+      int Hk,
+      int Hv,
+      int Dk,
+      int Dv,
+      int K_size,
+      int sg,
+      int ng,
+      bool tiled,
+      bool gate_sigmoid,
+      bool qkvz_packed,
+      int ba_fold,
+      float norm_eps)
+      : mx::Primitive(stream),
+        Hk_(Hk),
+        Hv_(Hv),
+        Dk_(Dk),
+        Dv_(Dv),
+        K_size_(K_size),
+        sg_(sg),
+        ng_(ng),
+        tiled_(tiled),
+        gate_sigmoid_(gate_sigmoid),
+        qkvz_packed_(qkvz_packed),
+        ba_fold_(ba_fold),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantGdnDecodeSlotted";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  int Hk_;
+  int Hv_;
+  int Dk_;
+  int Dv_;
+  int K_size_;
+  int sg_;
+  int ng_;
+  bool tiled_;
+  bool gate_sigmoid_;
+  bool qkvz_packed_;
+  int ba_fold_;
+  float norm_eps_;
 };
 
 // Expert store of a fused MoE block (kq_moe_store.h): a copy of routed
@@ -4795,6 +4908,33 @@ class KQuantKVAppendBatch : public mx::Primitive {
   std::vector<int64_t> offsets_;
 };
 
+// In-place slot scatter write: copies row m of x [M, ...] into row slots[m]
+// of row-contiguous pool buf [Cap, ...] and returns a shared-buffer view.
+mx::array slot_write(
+    mx::array buf,
+    mx::array x,
+    mx::array slots,
+    mx::StreamOrDevice s = {});
+
+class KQuantSlotWrite : public mx::Primitive {
+ public:
+  explicit KQuantSlotWrite(mx::Stream stream) : mx::Primitive(stream) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantSlotWrite";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+};
+
 // Batched dense segmented attention over B independent QSA caches.
 class KQuantQSABatchDenseAttend : public mx::Primitive {
  public:
@@ -5462,6 +5602,7 @@ struct BoundSessionInfo {
   uint64_t copies{0}; // arrays copied by bound_copy
   uint64_t fence_waits{0}; // waits for an earlier encoder's fence
   size_t pool_bytes{0}; // the session's buffers between kernels
+  size_t in_flight{0}; // committed command buffers not yet reaped
 };
 // A session takes the stream of the first record it is called with.
 std::shared_ptr<BoundSession> bound_session();
@@ -5470,6 +5611,26 @@ int bound_call(
     const std::shared_ptr<const FusedTape>& tape,
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs);
+struct BoundChainResult {
+  int completed{0};
+  int rc{0};
+  std::vector<mx::array> carry;
+  std::vector<std::vector<mx::array>> extras;
+};
+// Encode a consecutive chain of direct records in one C++ call, carrying
+// the first `out_carry_counts[i]` outputs of step i into step i + 1 and
+// committing before steps where `commit_before[i]` is true. All chain
+// lengths and carry counts are validated before any step is encoded or
+// committed. On partial completion (`rc != 0` at step `completed`),
+// `commit_before[completed]` has already run if true; otherwise work from
+// steps 0..completed-1 remains open on the session until bound_commit.
+BoundChainResult bound_call_chain(
+    BoundSession& session,
+    const std::vector<std::shared_ptr<const FusedTape>>& tapes,
+    const std::vector<mx::array>& init_carry,
+    const std::vector<std::vector<mx::array>>& step_extras,
+    const std::vector<int>& out_carry_counts,
+    const std::vector<bool>& commit_before);
 // Copies of `inputs` (row contiguous arrays that are evaluated or in
 // flight) into new buffers, as one blit encoder on the session's open
 // command buffer: the copy a caller owes before a record writes an array

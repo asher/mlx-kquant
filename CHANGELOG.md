@@ -16,8 +16,21 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `hc_lowrank_mix` now supports folding a preceding hyper-connection combine (`combine_out` and
   `combine_inj`) on both float32 and half-float streams, and half-float `up`, `down` and
   `inject` weights.
+- `slot_write` scatters rows into a fixed-slot pool buffer in place with GPU and CPU support, and
+  `gdn_decode_slotted` runs slotted single-token GDN decode directly over pooled conv and recurrent
+  state buffers with optional ping-pong state output (`state_out_buf`).
+- `bound_call_chain` encodes a consecutive sequence of direct-replay fused graphs in one
+  GIL-released C++ call with explicit command-buffer commit points.
 
 ### Changed
+- `qsa_batch_dense_attend` shares K/V loads across GQA heads on deep dense batched contexts
+  (384+ keys), reducing memory bandwidth on wide-batch decode.
+- `sdpa_paged_rows` adds head-dim-split block-mask-skipping and single-pass page-union NAX
+  prefill kernels for 4-row paged head_dim 256 attention.
+- `gdn_chunk` and `gdn_chunk_gates` support optional Stage-3 fused output gating (`z`,
+  `norm_weight`, `norm_eps`) and Dk-split Stage-2 state recurrence on NAX GPUs.
+- `bound_session_info` reports `in_flight` committed command buffers, and `bound_commit` on an
+  empty session non-blockingly reaps completed buffers and surfaces any Metal failure.
 - `hc_lowrank_epilogue` runs a fused NAX prefill kernel for half-float streams above 16 rows
   without materializing the `[R, 4 * D]` up projection.
 - `planar_int8_moe_glu_gather` and `planar_int8_gather_qmv_mix` deduplicate up to 16 tokens per

@@ -2136,6 +2136,9 @@ NB_MODULE(_ext, m) {
       "state"_a,
       "tiled"_a = true,
       nb::kw_only(),
+      "z"_a = nb::none(),
+      "norm_weight"_a = nb::none(),
+      "norm_eps"_a = 1e-6f,
       "stream"_a = nb::none(),
       R"(
         Chunked GDN prefill: the scalar-decay gated delta rule
@@ -2144,9 +2147,11 @@ NB_MODULE(_ext, m) {
         v is [B, T, Hv, 128] (Hv a multiple of Hk, float16/bfloat16/float32),
         log_g and beta are [B, T, Hv], and state is [B, Hv, 128, 128] fp32.
         tiled=True pairs value head hv with key head hv % Hk (GGUF layout);
-        tiled=False uses hv // (Hv // Hk). Tensor-op GPUs run 32-token chunks
-        on NAX tiles without host padding; CPU runs the sequential fp32
-        recurrence. Other GPUs raise, so gate on nax_available().
+        tiled=False uses hv // (Hv // Hk). Optional z [B, T, Hv, 128] and
+        norm_weight [128] fuse rms_norm(y, norm_weight, norm_eps) * sigmoid(z)
+        into the output write. Tensor-op GPUs run 32-token chunks on NAX tiles
+        without host padding; CPU runs the sequential fp32 recurrence. Other
+        GPUs raise, so gate on nax_available().
       )");
 
   m.def(
@@ -2161,11 +2166,56 @@ NB_MODULE(_ext, m) {
       "state"_a,
       "tiled"_a = true,
       nb::kw_only(),
+      "z"_a = nb::none(),
+      "norm_weight"_a = nb::none(),
+      "norm_eps"_a = 1e-6f,
       "stream"_a = nb::none(),
       R"(
         gdn_chunk with log_g = -exp(a_log[hv]) * softplus(a + dt_bias[hv]) and
         beta = sigmoid(b) formed inside the kernel from joined ba [B, T, 2 * Hv]
-        (b columns then a columns, matching the q dtype).
+        (b columns then a columns, matching the q dtype). Optional z and
+        norm_weight fuse rms_norm(y, norm_weight, norm_eps) * sigmoid(z) into
+        Stage 3.
+      )");
+
+  m.def(
+      "gdn_decode_slotted",
+      &mlx_kquant::gdn_decode_slotted,
+      "conv_in"_a,
+      "conv_out_buf"_a,
+      "qkv"_a,
+      "conv_weight"_a,
+      "a"_a,
+      "b"_a,
+      "a_log"_a,
+      "dt_bias"_a,
+      "state_pool"_a,
+      "z"_a,
+      "norm_weight"_a,
+      "slots"_a,
+      "ba_in"_a,
+      "x_in"_a,
+      "Hk"_a,
+      "Hv"_a,
+      "Dk"_a,
+      "Dv"_a,
+      "K_size"_a,
+      "sg"_a,
+      "ng"_a,
+      nb::kw_only(),
+      "tiled"_a = true,
+      "gate_sigmoid"_a = false,
+      "qkvz_packed"_a = false,
+      "ba_fold"_a = 0,
+      "norm_eps"_a = 1e-6f,
+      "state_out_buf"_a = nb::none(),
+      "stream"_a = nb::none(),
+      R"(
+        Slotted single-token GDN decode over pooled conv and recurrent state
+        buffers. Reads conv_in[slots[b]] and writes updated window into
+        conv_out_buf[slots[b]] in-place; reads state_pool[slots[b]] and writes
+        updated state into state_out_buf[slots[b]] (or state_pool in-place when
+        state_out_buf is None). Returns (y, state_out, conv_out).
       )");
 
   m.def(
@@ -4371,9 +4421,14 @@ NB_MODULE(_ext, m) {
             handle < 0 || handle >= int(tab.size()) || !tab[handle]) {
           throw std::invalid_argument("[mlx_kquant.bound_call] bad handle.");
         }
+        auto s = st[session];
+        auto tape = tab[handle];
         std::vector<mx::array> outputs;
-        int rc =
-            mlx_kquant::bound_call(*st[session], tab[handle], inputs, outputs);
+        int rc = 0;
+        {
+          nb::gil_scoped_release release;
+          rc = mlx_kquant::bound_call(*s, tape, inputs, outputs);
+        }
         if (rc != 0) {
           return nb::int_(rc);
         }
@@ -4384,11 +4439,71 @@ NB_MODULE(_ext, m) {
       "inputs"_a,
       R"(
         Encode one replay of a direct record onto the session's open command
-        buffer. Returns the outputs (arrays mlx takes for evaluated, read by
-        an mlx eval; see bound_wait for host reads), or an int code when the
-        record cannot be replayed now and nothing was encoded (3: an input
-        is lazy; see kquant.h). Call bound_commit before any mlx eval or
-        host read.
+        buffer (with the GIL released). Returns the outputs (arrays mlx takes
+        for evaluated, read by an mlx eval; see bound_wait for host reads), or
+        an int code when the record cannot be replayed now and nothing was
+        encoded (3: an input is lazy; see kquant.h). Call bound_commit before
+        any mlx eval or host read.
+      )");
+  m.def(
+      "bound_call_chain",
+      [](int session,
+         const std::vector<int>& handles,
+         const std::vector<mx::array>& init_carry,
+         const std::vector<std::vector<mx::array>>& step_extras,
+         const std::vector<int>& out_carry_counts,
+         const std::vector<bool>& commit_before) {
+        auto& st = kq_session_table();
+        auto& tab = kq_fused_table();
+        if (session < 0 || session >= int(st.size()) || !st[session]) {
+          throw std::invalid_argument(
+              "[mlx_kquant.bound_call_chain] bad session.");
+        }
+        const size_t n = handles.size();
+        if (step_extras.size() != n || out_carry_counts.size() != n ||
+            (!commit_before.empty() && commit_before.size() != n)) {
+          throw std::invalid_argument(
+              "[mlx_kquant.bound_call_chain] mismatched chain lengths.");
+        }
+        std::vector<std::shared_ptr<const mlx_kquant::FusedTape>> tapes;
+        tapes.reserve(n);
+        for (int h : handles) {
+          if (h < 0 || h >= int(tab.size()) || !tab[h]) {
+            throw std::invalid_argument(
+                "[mlx_kquant.bound_call_chain] bad handle.");
+          }
+          tapes.push_back(tab[h]);
+        }
+        auto s = st[session];
+        mlx_kquant::BoundChainResult res;
+        {
+          nb::gil_scoped_release release;
+          res = mlx_kquant::bound_call_chain(
+              *s,
+              tapes,
+              init_carry,
+              step_extras,
+              out_carry_counts,
+              commit_before);
+        }
+        return nb::make_tuple(
+            res.completed, res.rc, nb::cast(res.carry), nb::cast(res.extras));
+      },
+      "session"_a,
+      "handles"_a,
+      "init_carry"_a,
+      "step_extras"_a,
+      "out_carry_counts"_a,
+      "commit_before"_a = std::vector<bool>{},
+      R"(
+        Encode a consecutive sequence of direct records in one GIL-released C++
+        call, carrying the first out_carry_counts[i] outputs of step i into step
+        i + 1 and committing before steps where commit_before[i] is true.
+        Validates chain lengths and out_carry_counts before encoding or
+        committing any step. When rc != 0 at step `completed`,
+        commit_before[completed] (if true) has already committed; otherwise
+        call bound_commit before reading carried outputs from an MLX eval.
+        Returns (completed, rc, carry, extras).
       )");
   m.def(
       "bound_copy",
@@ -4397,9 +4512,14 @@ NB_MODULE(_ext, m) {
         if (session < 0 || session >= int(st.size()) || !st[session]) {
           throw std::invalid_argument("[mlx_kquant.bound_copy] bad session.");
         }
+        auto s = st[session];
+        auto stream = mx::default_stream(mx::Device::gpu);
         std::vector<mx::array> outputs;
-        int rc = mlx_kquant::bound_copy(
-            *st[session], mx::default_stream(mx::Device::gpu), inputs, outputs);
+        int rc = 0;
+        {
+          nb::gil_scoped_release release;
+          rc = mlx_kquant::bound_copy(*s, stream, inputs, outputs);
+        }
         if (rc != 0) {
           return nb::int_(rc);
         }
@@ -4420,7 +4540,9 @@ NB_MODULE(_ext, m) {
         if (session < 0 || session >= int(st.size()) || !st[session]) {
           throw std::invalid_argument("[mlx_kquant.bound_commit] bad session.");
         }
-        return mlx_kquant::bound_commit(*st[session]);
+        auto s = st[session];
+        nb::gil_scoped_release release;
+        return mlx_kquant::bound_commit(*s);
       },
       "session"_a,
       "End and commit the session's open command buffer. False when none "
@@ -4465,6 +4587,7 @@ NB_MODULE(_ext, m) {
         d["copies"] = i.copies;
         d["fence_waits"] = i.fence_waits;
         d["pool_bytes"] = i.pool_bytes;
+        d["in_flight"] = i.in_flight;
         return d;
       },
       "session"_a,
@@ -4647,6 +4770,19 @@ NB_MODULE(_ext, m) {
       R"(
         Append rows of x [B, H, n, D] into B independent [1, H, cap_i, D]
         buffers at per-row offsets without copying the buffers.
+      )");
+
+  m.def(
+      "slot_write",
+      &mlx_kquant::slot_write,
+      "buf"_a,
+      "x"_a,
+      "slots"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Scatter rows of x [M, ...] into pool buf [Cap, ...] at int32 row
+        indices slots [M] without copying buf. Returns a view sharing buf.
       )");
 
   m.def(

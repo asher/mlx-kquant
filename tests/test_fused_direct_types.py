@@ -1059,3 +1059,124 @@ def test_planar_int8_moe_glu_and_mix_direct(T, shexp_mode, group_size, lever_cac
         assert "KQuantPlanarInt8GatherMix" in kq.fused_info(h_chk)[0]
     finally:
         kq.fuse_release(h_chk)
+
+
+def _check_inplace(build, inputs_of, name, calls=4, **kw):
+    """Like _check, but passes fresh identical copies to fused_call and build
+    so ops that mutate call inputs in place compare against unmutated inputs."""
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True, **kw)
+    try:
+        names = kq.fused_info(handle)[0]
+        assert name in names, names
+        assert kq.fused_direct_info(handle)["state"] == "new"
+        for seed in range(1, calls + 1):
+            a_in = inputs_of(seed)
+            b_in = inputs_of(seed)
+            got = kq.fused_call(handle, a_in)
+            want = list(build(*b_in))
+            for i, (a, b) in enumerate(zip(got, want, strict=True)):
+                assert _same(a, b), (seed, i)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay", info
+        assert info["replays"] == calls - 1
+        assert info["dispatches"] >= 1
+        first = kq.fused_direct_calls(handle)
+    finally:
+        kq.fuse_release(handle)
+    ins = inputs_of(100)
+    handle = kq.fuse_graph(ins, list(build(*ins)), direct=True, **kw)
+    try:
+        for seed in (101, 102):
+            a_in = inputs_of(seed)
+            b_in = inputs_of(seed)
+            got = kq.fused_call(handle, a_in)
+            for a, b in zip(got, build(*b_in), strict=True):
+                assert _same(a, b), seed
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        second = kq.fused_direct_calls(handle)
+    finally:
+        kq.fuse_release(handle)
+    assert any("groups" in c or "threads" in c for c in first)
+    assert second == first
+    return info
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=str)
+def test_slot_write_direct(dtype, lever_cache):
+    cap, M, tail = 8, 3, (4, 32)
+
+    def build(pool, x, slots):
+        return [kq.slot_write(pool, x, slots)]
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        pool = _normal(rng, (cap, *tail), dtype)
+        x = _normal(rng, (M, *tail), dtype)
+        slots = mx.array(rng.choice(cap, size=M, replace=False).astype(np.int32))
+        return _evaled([pool, x, slots])
+
+    _check_inplace(build, inputs_of, "KQuantSlotWrite")
+
+
+@pytest.mark.parametrize("ping_pong", [False, True], ids=["inplace", "pingpong"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+def test_gdn_decode_slotted_direct(dtype, ping_pong, lever_cache):
+    cap, B, Hk, Hv, Dk, Dv, K_size = 8, 3, 2, 4, 128, 128, 4
+    conv_dim = 2 * Hk * Dk + Hv * Dv
+    rng_w = np.random.default_rng(811)
+    cw = _normal(rng_w, (K_size, conv_dim), mx.float32, 0.2)
+    al = _normal(rng_w, (Hv,), mx.float32, 0.5)
+    db = _normal(rng_w, (Hv,), mx.float32, 0.2)
+    nw = mx.array((rng_w.standard_normal((Dv,)) * 0.2 + 1.0).astype(np.float32)).astype(
+        dtype
+    )
+    dum = mx.zeros((1,), dtype=dtype)
+    mx.eval(cw, al, db, nw, dum)
+
+    def build(conv_in, conv_alt, qkv, a, b, st_in, z, slots, *rest):
+        st_out_buf = rest[0] if ping_pong else None
+        return list(
+            kq.gdn_decode_slotted(
+                conv_in,
+                conv_alt,
+                qkv,
+                cw,
+                a,
+                b,
+                al,
+                db,
+                st_in,
+                z,
+                nw,
+                slots,
+                dum,
+                dum,
+                Hk,
+                Hv,
+                Dk,
+                Dv,
+                K_size,
+                8,
+                16,
+                state_out_buf=st_out_buf,
+            )
+        )
+
+    def inputs_of(seed):
+        rng = np.random.default_rng(seed)
+        ins = [
+            _normal(rng, (cap, K_size - 1, conv_dim), dtype),
+            _normal(rng, (cap, K_size - 1, conv_dim), dtype),
+            _normal(rng, (B, 1, conv_dim), dtype),
+            _normal(rng, (B, 1, Hv), dtype),
+            _normal(rng, (B, 1, Hv), dtype),
+            _normal(rng, (cap, Hv, Dv, Dk), mx.float32, 0.1),
+            _normal(rng, (B, 1, Hv, Dv), dtype),
+            mx.array(rng.choice(cap, size=B, replace=False).astype(np.int32)),
+        ]
+        if ping_pong:
+            ins.append(_normal(rng, (cap, Hv, Dv, Dk), mx.float32, 0.1))
+        return _evaled(ins)
+
+    _check_inplace(build, inputs_of, "KQuantGdnDecodeSlotted")

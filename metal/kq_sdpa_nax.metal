@@ -59,6 +59,15 @@ instantiate_kq_sdpa_fa_verify_nax_rows(float16_t, 128, 2)
 instantiate_kq_sdpa_paged_rows_u_nax_t(bfloat16_t)
 instantiate_kq_sdpa_paged_rows_u_nax_t(float16_t)
 
+// Single-pass prefill form of sdpa_paged_rows (WN=2, 2 simdgroups/TG, direct out).
+instantiate_kernel("kq_sdpa_paged_rows_1pass_nax_bfloat16_t_256_p4", kq_sdpa_paged_rows_1pass_nax, bfloat16_t, 256, 4)
+instantiate_kernel("kq_sdpa_paged_rows_1pass_nax_float16_t_256_p4", kq_sdpa_paged_rows_1pass_nax, float16_t, 256, 4)
+
+// Head-dim-split (WN=2, 8 KB double-buffered TG mem) block-mask-skipping NAX
+// FlashAttention for moderate-context prefill.
+instantiate_kernel("kq_sdpa_qsa_bmask_nax_bfloat16_t_256", kq_sdpa_qsa_bmask_nax, bfloat16_t, 256)
+instantiate_kernel("kq_sdpa_qsa_bmask_nax_float16_t_256", kq_sdpa_qsa_bmask_nax, float16_t, 256)
+
 // sdpa_decode_gqa pass 1 at head_dim 128 under KQ_GQA_NAX_SPLIT_P=1: the
 // fa_verify kernel, one row group, two d groups, P @ V on split P. The
 // default runs the fa_verify instantiation itself.

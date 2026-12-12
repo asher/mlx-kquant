@@ -866,7 +866,7 @@ void KQuantQSABatchDenseAttend::eval_gpu(
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
   const int B = static_cast<int>(bls_.size());
-  const mx::array q = kq_row_major_gpu(inputs[0], s);
+  const mx::array q = kq_x_aligned_gpu(inputs[0], s, "qsa_batch_dense q", 16);
   const int H = q.shape(1);
   const int L = q.shape(2);
   const int D = q.shape(3);
@@ -882,13 +882,167 @@ void KQuantQSABatchDenseAttend::eval_gpu(
   vbs.reserve(B);
   vts.reserve(B);
   auto prep_seg = [&](const mx::array& a) -> mx::array {
-    return a.size() == 0 ? a : kq_x_aligned_gpu(a, s, "qsa_batch_dense", 8);
+    return a.size() == 0 ? a : kq_x_aligned_gpu(a, s, "qsa_batch_dense", 16);
   };
+  int max_len = 0;
   for (int i = 0; i < B; i++) {
     kbs.push_back(prep_seg(inputs[1 + i]));
     kts.push_back(prep_seg(inputs[1 + B + i]));
     vbs.push_back(prep_seg(inputs[1 + 2 * B + i]));
     vts.push_back(prep_seg(inputs[1 + 3 * B + i]));
+    max_len = std::max(max_len, lens_[i]);
+  }
+
+  const int G = H / Hkv;
+  const char* gqa_min_env = kq_getenv("KQ_QSA_DENSE_GQA_MIN_LEN");
+  const int gqa_min_len =
+      gqa_min_env ? std::max(0, std::atoi(gqa_min_env)) : 384;
+  if (G >= 2 && max_len >= gqa_min_len &&
+      kq_env_flag("KQ_QSA_DENSE_GQA", 1) != 0) {
+    int g_tile = 8;
+    while (g_tile > 1 && (G % g_tile != 0)) {
+      g_tile--;
+    }
+    const std::string gkname = "kq_qsa_batch_sparse_gqa_" +
+        kq_type_string(q.dtype()) + "_" + kq_type_string(kv_dt);
+    bool is_dense = true;
+    mx::metal::MTLFCList fc = {
+        {&is_dense, MTL::DataType::DataTypeBool, 450},
+    };
+    auto gkernel = kq_get_kernel(d, gkname, gkname + "_dense", fc);
+    const size_t max_sg =
+        std::max<size_t>(1, gkernel->maxTotalThreadsPerThreadgroup() / 32);
+    while (g_tile > static_cast<int>(max_sg) || (G % g_tile != 0)) {
+      g_tile--;
+    }
+    if (g_tile >= 2) {
+      const int g_blocks = G / g_tile;
+      const int base_tgs = B * Hkv * g_blocks * L;
+      const int target_tgs = std::max(64, gpu_core_count() * 2);
+      int splits = (target_tgs + base_tgs - 1) / std::max(1, base_tgs);
+      splits = std::clamp(splits, 1, 16);
+      const int max_by_rows = std::max(1, max_len / 64);
+      splits = std::min(splits, max_by_rows);
+
+      mx::array part_o(
+          {splits > 1 ? B : 1,
+           splits > 1 ? H : 1,
+           splits > 1 ? L : 1,
+           splits > 1 ? splits : 1,
+           splits > 1 ? D : 1},
+          mx::float32,
+          nullptr,
+          {});
+      mx::array part_max(
+          {splits > 1 ? B : 1,
+           splits > 1 ? H : 1,
+           splits > 1 ? L : 1,
+           splits > 1 ? splits : 1},
+          mx::float32,
+          nullptr,
+          {});
+      mx::array part_sum(
+          {splits > 1 ? B : 1,
+           splits > 1 ? H : 1,
+           splits > 1 ? L : 1,
+           splits > 1 ? splits : 1},
+          mx::float32,
+          nullptr,
+          {});
+      part_o.set_data(mx::allocator::malloc(part_o.nbytes()));
+      part_max.set_data(mx::allocator::malloc(part_max.nbytes()));
+      part_sum.set_data(mx::allocator::malloc(part_sum.nbytes()));
+
+      auto& ce = mx::metal::get_command_encoder(s);
+      ce.add_temporary(part_o);
+      ce.add_temporary(part_max);
+      ce.add_temporary(part_sum);
+
+      struct {
+        int B_chunk;
+        int b0;
+        int H;
+        int Hkv;
+        int G;
+        int g_tile;
+        int g_blocks;
+        int L;
+        int D;
+        float scale;
+        int causal;
+        int n_pages;
+        int page_rows;
+        int tail_page;
+        int splits;
+        int bl[4];
+        int len[4];
+        int kb_cap[4];
+        int kt_cap[4];
+      } args{};
+      args.H = H;
+      args.Hkv = Hkv;
+      args.G = G;
+      args.g_tile = g_tile;
+      args.g_blocks = g_blocks;
+      args.L = L;
+      args.D = D;
+      args.scale = scale_;
+      args.causal = causal_ ? 1 : 0;
+      args.n_pages = 0;
+      args.page_rows = 1;
+      args.tail_page = 0;
+      args.splits = splits;
+
+      {
+        auto cc = ce.start_concurrent();
+        for (int b0 = 0; b0 < B; b0 += 4) {
+          const int chunk = std::min(4, B - b0);
+          args.B_chunk = chunk;
+          args.b0 = b0;
+          for (int j = 0; j < 4; j++) {
+            const int bi = b0 + std::min(j, chunk - 1);
+            args.bl[j] = bls_[bi];
+            args.len[j] = lens_[bi];
+            args.kb_cap[j] = kbs[bi].shape(2);
+            args.kt_cap[j] = kts[bi].shape(2);
+          }
+          ce.set_compute_pipeline_state(gkernel);
+          ce.set_input_array(q, 0);
+          ce.set_output_array(out, 1);
+          ce.set_bytes(args, 2);
+          for (int j = 0; j < 4; j++) {
+            const int bi = b0 + std::min(j, chunk - 1);
+            ce.set_input_array(kbs[bi].size() > 0 ? kbs[bi] : q, 3 + j);
+            ce.set_input_array(kts[bi].size() > 0 ? kts[bi] : q, 7 + j);
+            ce.set_input_array(vbs[bi].size() > 0 ? vbs[bi] : q, 11 + j);
+            ce.set_input_array(vts[bi].size() > 0 ? vts[bi] : q, 15 + j);
+          }
+          ce.set_input_array(q, 19);
+          ce.set_output_array(part_o, 20);
+          ce.set_output_array(part_max, 21);
+          ce.set_output_array(part_sum, 22);
+          ce.dispatch_threadgroups(
+              MTL::Size(Hkv * g_blocks, chunk, L * splits),
+              MTL::Size(32, g_tile, 1));
+        }
+      }
+      if (splits > 1) {
+        const std::string mkname =
+            "kq_qsa_batch_sparse_merge_" + kq_type_string(q.dtype());
+        auto mkernel = kq_get_kernel(d, mkname);
+        ce.set_compute_pipeline_state(mkernel);
+        ce.set_input_array(part_o, 0);
+        ce.set_input_array(part_max, 1);
+        ce.set_input_array(part_sum, 2);
+        ce.set_output_array(out, 3);
+        ce.set_bytes(H, 4);
+        ce.set_bytes(L, 5);
+        ce.set_bytes(D, 6);
+        ce.set_bytes(splits, 7);
+        ce.dispatch_threadgroups(MTL::Size(H, B, L), MTL::Size(32, 1, 1));
+      }
+      return;
+    }
   }
 
   const std::string kname = "kq_qsa_batch_dense_" + kq_type_string(q.dtype()) +
@@ -1212,7 +1366,11 @@ void KQuantQSABatchSparseAttend::eval_gpu(
     }
     const std::string gkname = "kq_qsa_batch_sparse_gqa_" +
         kq_type_string(q.dtype()) + "_" + kq_type_string(kv_dt);
-    auto gkernel = kq_get_kernel(d, gkname);
+    bool is_dense = false;
+    mx::metal::MTLFCList fc = {
+        {&is_dense, MTL::DataType::DataTypeBool, 450},
+    };
+    auto gkernel = kq_get_kernel(d, gkname, gkname + "_sparse", fc);
     const size_t max_sg =
         std::max<size_t>(1, gkernel->maxTotalThreadsPerThreadgroup() / 32);
     while (g_tile > static_cast<int>(max_sg) || (G % g_tile != 0)) {

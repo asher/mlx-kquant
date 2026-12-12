@@ -189,7 +189,7 @@ kq_sdpa_fa_indexed_nax_2pass_1(
   };
 
   int parity = 0;
-  auto step = [&](int kt, thread Tile& cur) {
+  auto step = [&](int /*kt*/, thread Tile& cur) {
     // Partial S^T = K @ Q^T over this simdgroup's columns: 16 keys x 32
     // heads.
     sttile_t STt;
@@ -1414,5 +1414,890 @@ kq_sdpa_paged_rows_u_nax(
           ? Limits<float>::finite_min
           : max_score[i] * M_LN2_F;
     }
+  }
+}
+
+// Single-pass, head-dim-split (WN=2, 2 simdgroups/TG = 64 threads) tensor-op
+// prefill kernel for sdpa_paged_rows. Splits D=256 across 2 simdgroups (TDh=8)
+// so Otile (64 floats/thread) and Q (Qtiles[8]) stay register-resident without
+// spilling, while avoiding the 2-pass float32 partials buffer and merge kernel.
+template <typename T, int D, int PR>
+[[kernel, max_total_threads_per_threadgroup(64)]] void
+kq_sdpa_paged_rows_1pass_nax(
+    const device T* queries [[buffer(0)]],
+    const device T* keys [[buffer(1)]],
+    const device T* values [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const device int* pages [[buffer(4)]],
+    const device int* ends [[buffer(5)]],
+    const device T* keys_tail [[buffer(6)]],
+    const device T* values_tail [[buffer(7)]],
+    const constant KQPagedRowsMeta& pm [[buffer(8)]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  using namespace kq_sdpa_nax;
+  constexpr short kU = 16;
+  constexpr int BK = 32; // keys per tile
+  constexpr int PPT = BK / PR; // pages per tile
+  constexpr short TK = BK / kU;
+  constexpr int WN = 2;
+  constexpr short TDh = D / kU / WN;
+  constexpr int BDh = D / WN;
+  constexpr int kFastMaxPages = 4096;
+  constexpr int kFastWords = kFastMaxPages / 8; // 8 4-bit pages per uint
+  constexpr int kMaxUnion = 2052; // up to 2048 pages + 4 tail pages
+  static_assert(TK == 2, "a tile is one 16x32 score fragment pair");
+  static_assert(TDh % 2 == 0, "P @ V accumulates column fragments in pairs");
+  static_assert(
+      PR % 4 == 0 && BK % PR == 0, "a lane's 4 score columns share a page");
+  using T4 = metal::vec<T, 4>;
+  using otile_t = NAXTile<float, 1, TDh>;
+  using stile_t = NAXTile<float, 1, TK>;
+  using kfrag_t = typename BaseNAXFrag::dtype_frag_t<T>;
+  constexpr short kEPF = stile_t::kElemsPerFrag;
+  constexpr short kRowsPT = otile_t::kRowsPerThread;
+
+  threadgroup float s_xchg[TK * kEPF * 32];
+  threadgroup atomic_uint marks[kFastWords];
+  threadgroup uint ubuf[kMaxUnion];
+  threadgroup int ucount[1];
+
+  const int nq = pm.q_len;
+  const int W = pm.win;
+  const int G = pm.gqa;
+  const int n_win = (nq + W - 1) / W;
+  const int kv_head_idx = int(tid.x);
+  const int batch_idx = int(tid.y) / n_win;
+  const int l0 = (int(tid.y) % n_win) * W;
+  const int wl = min(W, nq - l0);
+  const int num_q_heads = int(tpg.x) * G;
+  const int N = pm.N;
+  const int n_pages = pm.n_pages;
+  const int n_all = n_pages + pm.tail_page;
+  const int base_len = pm.base_len;
+  const int lane = int(simd_lane_id);
+  const int d_group = int(simd_group_id);
+  const int flat = d_group * 32 + lane;
+  const int n_rows = G * wl;
+  const int NP = (N + PR - 1) / PR;
+
+  const device int* plist = pages +
+      ((size_t)(batch_idx * pm.page_heads +
+                (pm.page_heads > 1 ? kv_head_idx : 0)) *
+       nq) *
+          n_pages;
+  const device int* wends = ends + batch_idx * nq;
+  int wend = 0;
+  for (int j = 0; j < wl; j++) {
+    wend = max(wend, wends[l0 + j]);
+  }
+  const int row_end = min(wend, N);
+
+  const short2 sc = BaseNAXFrag::get_coord();
+  const short sm = sc.y;
+  const short sn = sc.x;
+  const size_t col0 = size_t(d_group) * BDh + sn;
+
+  bool live[kRowsPT];
+  uint qbit[kRowsPT];
+  int lim[kRowsPT];
+  size_t qrow[kRowsPT];
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; i++) {
+    const int r = sm + i * 8;
+    live[i] = r < n_rows;
+    const int rr = live[i] ? r : 0;
+    const int g = rr / wl;
+    const int lq = rr - g * wl;
+    qbit[i] = live[i] ? (1u << lq) : 0u;
+    lim[i] = min(wends[l0 + lq], N) - 1;
+    qrow[i] =
+        (size_t)(batch_idx * num_q_heads + kv_head_idx * G + g) * nq + l0 + lq;
+  }
+
+  // Keep this simdgroup's D/2 Q slice resident in registers (8 fragments).
+  kfrag_t Qf[TDh];
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; i++) {
+    const device T* qp = queries + qrow[i] * D + col0;
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TDh; id++) {
+      const T4 v = *((const device T4*)(qp + id * kU));
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < 4; j++) {
+        Qf[id][i * 4 + j] = live[i] ? v[j] : T(0);
+      }
+    }
+  }
+
+  // Build sorted unique page union for this window in ubuf[0..cnt-1]:
+  // each entry packs (pg << 4) | query_mask4.
+  if (NP <= kFastMaxPages) {
+    const int n_words = (NP + 7) >> 3;
+    for (int i = flat; i < n_words; i += 64) {
+      atomic_store_explicit(&marks[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int total_in = wl * n_all;
+    for (int i = flat; i < total_in; i += 64) {
+      const int mq = i / n_all;
+      const int pi = i - mq * n_all;
+      const int ml = l0 + mq;
+      const int pg = pi < n_pages ? plist[(size_t)ml * n_pages + pi]
+                                  : (wends[ml] > 0 ? wends[ml] / PR : -1);
+      if (pg >= 0 && pg < NP) {
+        const uint shift = uint(pg & 7) * 4u;
+        atomic_fetch_or_explicit(
+            &marks[pg >> 3], (1u << mq) << shift, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d_group == 0) {
+      int base = 0;
+      for (int w0 = 0; w0 < n_words; w0 += 32) {
+        const int wi = w0 + lane;
+        const uint word = wi < n_words
+            ? atomic_load_explicit(&marks[wi], memory_order_relaxed)
+            : 0u;
+        uint nz =
+            (word | (word >> 1) | (word >> 2) | (word >> 3)) & 0x11111111u;
+        const int pop = int(metal::popcount(nz));
+        int at = base + int(simd_prefix_exclusive_sum(pop));
+        while (nz != 0u) {
+          const uint bit_pos = metal::ctz(nz);
+          const uint pg = uint(wi) * 8u + (bit_pos >> 2);
+          const uint mask4 = (word >> bit_pos) & 0xFu;
+          ubuf[at++] = (pg << 4) | mask4;
+          nz &= nz - 1u;
+        }
+        base += int(simd_sum(pop));
+      }
+      if (lane == 0) {
+        ucount[0] = base;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    if (flat == 0) {
+      atomic_store_explicit(&marks[0], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int total_in = wl * n_pages;
+    for (int i = flat; i < total_in; i += 64) {
+      const int mq = i / n_pages;
+      const int pi = i - mq * n_pages;
+      const int pg = plist[(size_t)(l0 + mq) * n_pages + pi];
+      if (pg >= 0 && pg < NP) {
+        const uint pos =
+            atomic_fetch_add_explicit(&marks[0], 1u, memory_order_relaxed);
+        ubuf[pos] = (uint(pg) << 4) | (1u << mq);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int m = int(atomic_load_explicit(&marks[0], memory_order_relaxed));
+    int p2 = m > 0 ? 1 : 0;
+    while (p2 < m) {
+      p2 <<= 1;
+    }
+    for (int i = m + flat; i < p2; i += 64) {
+      ubuf[i] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 2; k <= p2; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        for (int pair = flat; pair < (p2 >> 1); pair += 64) {
+          const int low = pair & (j - 1);
+          const int idx = ((pair - low) << 1) | low;
+          const int ixj = idx | j;
+          const bool asc = (idx & k) == 0;
+          const uint a = ubuf[idx];
+          const uint b = ubuf[ixj];
+          if ((a > b) == asc) {
+            ubuf[idx] = b;
+            ubuf[ixj] = a;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    if (flat == 0) {
+      int out_n = 0;
+      for (int i = 0; i < m; ++i) {
+        const uint v = ubuf[i];
+        const uint pg = v >> 4;
+        if (out_n > 0 && (ubuf[out_n - 1] >> 4) == pg) {
+          ubuf[out_n - 1] |= (v & 0xFu);
+        } else {
+          ubuf[out_n++] = v;
+        }
+      }
+      if (pm.tail_page) {
+        for (int mq = 0; mq < wl; ++mq) {
+          const int we = wends[l0 + mq];
+          const int pg = we > 0 ? we / PR : -1;
+          if (pg >= 0 && pg < NP) {
+            const uint bit = 1u << mq;
+            int lo = 0;
+            int hi = out_n;
+            while (lo < hi) {
+              const int mid = (lo + hi) >> 1;
+              if ((ubuf[mid] >> 4) < uint(pg)) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+            if (lo < out_n && (ubuf[lo] >> 4) == uint(pg)) {
+              ubuf[lo] |= bit;
+            } else {
+              for (int s = out_n; s > lo; --s) {
+                ubuf[s] = ubuf[s - 1];
+              }
+              ubuf[lo] = (uint(pg) << 4) | bit;
+              out_n++;
+            }
+          }
+        }
+      }
+      ucount[0] = out_n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int cnt = ucount[0];
+
+  otile_t Otile;
+  Otile.clear();
+  metal::vec<float, kRowsPT> max_score;
+  metal::vec<float, kRowsPT> sum_score{0};
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    max_score[i] = Limits<float>::finite_min;
+  }
+  const float scale2 = pm.scale * M_LOG2E_F;
+
+  const device T* kbase =
+      keys + batch_idx * pm.k_batch + (size_t)kv_head_idx * pm.k_head + col0;
+  const device T* vbase =
+      values + batch_idx * pm.v_batch + (size_t)kv_head_idx * pm.v_head + col0;
+  const device T* ktail = keys_tail + batch_idx * pm.kt_batch +
+      (size_t)kv_head_idx * pm.kt_head + col0;
+  const device T* vtail = values_tail + batch_idx * pm.vt_batch +
+      (size_t)kv_head_idx * pm.vt_head + col0;
+
+  for (int t0 = 0; t0 < cnt; t0 += PPT) {
+    int krow[TK][2];
+    bool kok[TK][2];
+    const device T* kp[TK][2];
+    STEEL_PRAGMA_UNROLL
+    for (short kf = 0; kf < TK; kf++) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 2; i++) {
+        const int j = kf * kU + sm + i * 8;
+        const int pi = t0 + j / PR;
+        const int pg = pi < cnt ? int(ubuf[pi] >> 4) : -1;
+        const int kg = pg * PR + j % PR;
+        kok[kf][i] = pg >= 0 && kg < row_end;
+        const int kc = kok[kf][i] ? kg : 0;
+        krow[kf][i] = kc;
+        kp[kf][i] = kc < base_len ? kbase + (size_t)kc * pm.k_seq
+                                  : ktail + (size_t)(kc - base_len) * pm.kt_seq;
+      }
+    }
+
+    int ckg[TK];
+    uint cmask[TK];
+    STEEL_PRAGMA_UNROLL
+    for (short kf = 0; kf < TK; kf++) {
+      const int j = kf * kU + sn;
+      const int pi = t0 + j / PR;
+      const uint entry = pi < cnt ? ubuf[pi] : 0u;
+      ckg[kf] = pi < cnt ? int(entry >> 4) * PR + j % PR : -1;
+      cmask[kf] = pi < cnt ? (entry & 0xFu) : 0u;
+    }
+
+    // Partial S = Q @ K^T over this simdgroup's D/2 slice.
+    stile_t Stile;
+    Stile.clear();
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TDh; id++) {
+      kfrag_t k0, k1;
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 2; i++) {
+        const T4 a0 = *((const device T4*)(kp[0][i] + id * kU));
+        const T4 a1 = *((const device T4*)(kp[1][i] + id * kU));
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) {
+          k0[i * 4 + j] = kok[0][i] ? a0[j] : T(0);
+          k1[i * 4 + j] = kok[1][i] ? a1[j] : T(0);
+        }
+      }
+      stile_t::NAXFrag_t::mma(
+          Stile.frag_at(0, 0),
+          Stile.frag_at(0, 1),
+          Qf[id],
+          metal::false_type{},
+          k0,
+          k1,
+          metal::true_type{});
+    }
+
+    // Exchange partial scores across the 2 D-groups.
+    const short sbase = short(lane) * (TK * kEPF);
+    if (d_group == 1) {
+      STEEL_PRAGMA_UNROLL
+      for (short kf = 0; kf < TK; kf++) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kEPF; i++) {
+          s_xchg[sbase + kf * kEPF + i] = Stile.frag_at(0, kf)[i];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d_group == 0) {
+      STEEL_PRAGMA_UNROLL
+      for (short kf = 0; kf < TK; kf++) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kEPF; i++) {
+          const float s =
+              Stile.frag_at(0, kf)[i] + s_xchg[sbase + kf * kEPF + i];
+          Stile.frag_at(0, kf)[i] = s;
+          s_xchg[sbase + kf * kEPF + i] = s;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d_group == 1) {
+      STEEL_PRAGMA_UNROLL
+      for (short kf = 0; kf < TK; kf++) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kEPF; i++) {
+          Stile.frag_at(0, kf)[i] = s_xchg[sbase + kf * kEPF + i];
+        }
+      }
+    }
+
+    // Mask and scale.
+    STEEL_PRAGMA_UNROLL
+    for (short kf = 0; kf < TK; kf++) {
+      thread auto& fg = Stile.frag_at(0, kf);
+      STEEL_PRAGMA_UNROLL
+      for (short ii = 0; ii < kRowsPT; ii++) {
+        const bool member = ckg[kf] >= 0 && (cmask[kf] & qbit[ii]) != 0u;
+        STEEL_PRAGMA_UNROLL
+        for (short jj = 0; jj < 4; jj++) {
+          const short loc = ii * 4 + jj;
+          fg[loc] = member && ckg[kf] + jj <= lim[ii]
+              ? fg[loc] * scale2
+              : Limits<float>::finite_min;
+        }
+      }
+    }
+
+    // Online softmax.
+    metal::vec<float, kRowsPT> new_max = max_score;
+    Stile.template row_reduce<MaxOp>(new_max);
+    Stile.template row_bin_op<ExpSubOp>(new_max);
+    metal::vec<float, kRowsPT> factor;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      if (new_max[i] > Limits<float>::finite_min) {
+        factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        max_score[i] = new_max[i];
+      } else {
+        factor[i] = 1.0f;
+        STEEL_PRAGMA_UNROLL
+        for (short kf = 0; kf < TK; kf++) {
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < 4; jj++) {
+            Stile.frag_at(0, kf)[i * 4 + jj] = 0.0f;
+          }
+        }
+      }
+    }
+    sum_score = sum_score * factor;
+    Stile.template row_reduce<SumOp>(sum_score);
+    Otile.template row_bin_op<MulOp>(factor);
+
+    // O += P @ V over this simdgroup's D/2 slice.
+    const device T* vp[TK][2];
+    STEEL_PRAGMA_UNROLL
+    for (short kf = 0; kf < TK; kf++) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 2; i++) {
+        const int kc = krow[kf][i];
+        vp[kf][i] = kc < base_len ? vbase + (size_t)kc * pm.v_seq
+                                  : vtail + (size_t)(kc - base_len) * pm.vt_seq;
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TDh; id += 2) {
+      STEEL_PRAGMA_UNROLL
+      for (short kf = 0; kf < TK; kf++) {
+        kfrag_t v0, v1;
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 2; i++) {
+          const T4 a = *((const device T4*)(vp[kf][i] + id * kU));
+          const T4 b = *((const device T4*)(vp[kf][i] + (id + 1) * kU));
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 4; j++) {
+            v0[i * 4 + j] = kok[kf][i] ? a[j] : T(0);
+            v1[i * 4 + j] = kok[kf][i] ? b[j] : T(0);
+          }
+        }
+        otile_t::NAXFrag_t::mma(
+            Otile.frag_at(0, id),
+            Otile.frag_at(0, id + 1),
+            Stile.frag_at(0, kf),
+            metal::false_type{},
+            v0,
+            v1,
+            metal::false_type{});
+      }
+    }
+  }
+
+  // Normalize and write final outputs directly to `out`.
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; i++) {
+    if (!live[i]) {
+      continue;
+    }
+    const float inv = sum_score[i] > 0.0f ? (1.0f / sum_score[i]) : 0.0f;
+    device T* orow = out + qrow[i] * D + col0;
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TDh; id++) {
+      const thread auto& fg = Otile.frag_at(0, id);
+      *((device T4*)(orow + id * kU)) =
+          T4(T(fg[i * 4] * inv),
+             T(fg[i * 4 + 1] * inv),
+             T(fg[i * 4 + 2] * inv),
+             T(fg[i * 4 + 3] * inv));
+    }
+  }
+}
+
+// Builds a compact per-query 8-block tile mask (1 byte per BK=32 tile of eight
+// PR=4 pages) and per-(16-query simdgroup, tile) skip/full metadata for
+// kq_sdpa_qsa_bmask_nax. Supports N <= 16384 (n_tiles <= 512).
+// sg_meta bits: 0 = all 16 queries empty (skip tile), bits [7:0] = OR of the
+// 16 query byte masks (active pages in tile), bit 8 (0x100) = all 16 queries
+// 0xFF and strictly causal (skip per-query mask).
+[[kernel, max_total_threads_per_threadgroup(128)]] void kq_qsa_block_mask_build(
+    const device int* pages [[buffer(0)]],
+    const device int* ends [[buffer(1)]],
+    device uchar* tile_mask [[buffer(2)]],
+    device ushort* sg_meta [[buffer(3)]],
+    const constant int& qL [[buffer(4)]],
+    const constant int& n_pages [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& n_tiles [[buffer(7)]],
+    const constant int& page_heads [[buffer(8)]],
+    const constant int& tail_page [[buffer(9)]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint3 tid [[threadgroup_position_in_grid]]) {
+  constexpr int kMaxWords = 128; // 128 * 32 = 4096 pages = 16384 keys
+  threadgroup atomic_uint bits[16][kMaxWords];
+
+  const int q_sg = int(tid.x);
+  const int bh = int(tid.y);
+  const int batch_idx = bh / page_heads;
+  const int q0 = q_sg * 16;
+  const int ql_valid = min(16, qL - q0);
+  if (ql_valid <= 0) {
+    return;
+  }
+
+  const int n_words = (n_tiles + 3) >> 2;
+  const int NP = (N + 3) >> 2;
+  const int total_words = ql_valid * n_words;
+  for (int i = int(lid); i < total_words; i += 128) {
+    const int mq = i / n_words;
+    const int w = i - mq * n_words;
+    atomic_store_explicit(&bits[mq][w], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device int* plist = pages + (size_t(bh) * qL + q0) * n_pages;
+  const device int* wends = ends + size_t(batch_idx) * qL + q0;
+  const int n_all = n_pages + tail_page;
+  const int total_in = ql_valid * n_all;
+  for (int i = int(lid); i < total_in; i += 128) {
+    const int mq = i / n_all;
+    const int pi = i - mq * n_all;
+    const int pg = pi < n_pages ? plist[size_t(mq) * n_pages + pi]
+                                : (wends[mq] > 0 ? (wends[mq] >> 2) : -1);
+    if (pg >= 0 && pg < NP) {
+      atomic_fetch_or_explicit(
+          &bits[mq][pg >> 5], 1u << (pg & 31), memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int min_end = N;
+  for (int mq = 0; mq < ql_valid; ++mq) {
+    min_end = min(min_end, wends[mq]);
+  }
+  const int n_qsg = (qL + 15) >> 4;
+  device uchar* tm_base = tile_mask + (size_t(bh) * qL + q0) * n_tiles;
+  device ushort* sm_base = sg_meta + (size_t(bh) * n_qsg + q_sg) * n_tiles;
+
+  for (int t = int(lid); t < n_tiles; t += 128) {
+    const int w_idx = t >> 2;
+    const uint shift = uint(t & 3) * 8u;
+    uchar any_m = 0;
+    uchar all_m = 0xFFu;
+    for (int mq = 0; mq < ql_valid; ++mq) {
+      const uint w =
+          atomic_load_explicit(&bits[mq][w_idx], memory_order_relaxed);
+      const uchar b = uchar((w >> shift) & 0xFFu);
+      tm_base[size_t(mq) * n_tiles + t] = b;
+      any_m |= b;
+      all_m &= b;
+    }
+    const bool full_causal = ((t + 1) * 32) <= min_end;
+    const ushort meta = any_m == 0
+        ? ushort(0)
+        : ushort(any_m | ((all_m == 0xFFu && full_causal) ? 0x100u : 0u));
+    sm_base[t] = meta;
+  }
+}
+
+// Head-dim-split (WM=1, WN=2, BQ=16, BK=32, 64 threads/TG, 8 KB double-buffered
+// TG mem) NAX FlashAttention driven by kq_qsa_block_mask_build's compact tile
+// bitmask + skip/full meta. Matches MLX attention_nax_dsplit's zero-spill
+// register working set (Otile TDh=8 + Qtiles[8]) with only 1 barrier per tile
+// (parity-double-buffered s_xchg) and hoisted full-tile K/V loads.
+template <typename T, int D>
+[[kernel, max_total_threads_per_threadgroup(64)]] void kq_sdpa_qsa_bmask_nax(
+    const device T* queries [[buffer(0)]],
+    const device T* keys [[buffer(1)]],
+    const device T* values [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const device uchar* tile_mask [[buffer(4)]],
+    const device ushort* sg_meta [[buffer(5)]],
+    const device int* ends [[buffer(6)]],
+    const constant KQPagedRowsMeta& pm [[buffer(7)]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  using namespace kq_sdpa_nax;
+  constexpr int BK = 32;
+  constexpr short kU = 16;
+  constexpr short TK = BK / kU;
+  constexpr int WN = 2;
+  constexpr short TDh = D / kU / WN;
+  constexpr int BDh = D / WN;
+  static_assert(TK == 2, "BK=32 -> 2 score column fragments");
+  static_assert(TDh % 2 == 0, "P @ V accumulates column fragments in pairs");
+  using otile_t = NAXTile<float, 1, TDh>;
+  using stile_t = NAXTile<float, 1, TK>;
+  constexpr short kEPF = stile_t::kElemsPerFrag;
+  constexpr short kRowsPT = otile_t::kRowsPerThread;
+
+  // Parity-double-buffered score exchange: 1 barrier per active tile.
+  threadgroup float s_xchg[2][WN][TK * kEPF * 32];
+
+  const int qL = pm.q_len;
+  const int N = pm.N;
+  const int n_tiles = (N + BK - 1) / BK;
+  const int n_qsg = (qL + 15) >> 4;
+  const int q_sg = int(tid.x);
+  const int q_base = q_sg * 16;
+  if (q_base >= qL) {
+    return;
+  }
+
+  const int d_group = int(simd_group_id);
+  const int q_head = int(tid.y);
+  const int batch_idx = int(tid.z);
+  const int num_q_heads = int(tpg.y);
+  const int kv_head = q_head / pm.gqa;
+  const int p_head = pm.page_heads > 1 ? kv_head : 0;
+  const int bh = batch_idx * pm.page_heads + p_head;
+  const short q_rem = short(min(16, qL - q_base));
+
+  const short2 sc = BaseNAXFrag::get_coord();
+  const short sm = sc.y;
+  const short sn = sc.x;
+
+  const device int* wends = ends + size_t(batch_idx) * qL;
+  int max_end = 0;
+  for (int r = 0; r < int(q_rem); ++r) {
+    max_end = max(max_end, min(wends[q_base + r], N));
+  }
+  const int kb_lim = min(n_tiles, (max_end + BK - 1) / BK);
+
+  int lim[kRowsPT];
+  const int q_row0 = q_base + sm;
+  const int q_row1 = q_base + sm + 8;
+  lim[0] = q_row0 < qL ? (min(wends[q_row0], N) - 1) : -1;
+  lim[1] = q_row1 < qL ? (min(wends[q_row1], N) - 1) : -1;
+
+  const size_t q_off =
+      ((size_t(batch_idx) * num_q_heads + q_head) * qL + q_base) * D +
+      size_t(d_group) * BDh;
+  const device T* Q = queries + q_off;
+  device T* O = out + q_off;
+  const device T* K_base = keys + batch_idx * pm.k_batch +
+      size_t(kv_head) * pm.k_head + size_t(d_group) * BDh;
+  const device T* V_base = values + batch_idx * pm.v_batch +
+      size_t(kv_head) * pm.v_head + size_t(d_group) * BDh;
+  const size_t k_seq = pm.k_seq;
+  const size_t v_seq = pm.v_seq;
+
+  const device ushort* sm_ptr = sg_meta + (size_t(bh) * n_qsg + q_sg) * n_tiles;
+  const device uchar* tm_row0 =
+      tile_mask + (size_t(bh) * qL + min(q_row0, qL - 1)) * n_tiles;
+  const device uchar* tm_row1 =
+      tile_mask + (size_t(bh) * qL + min(q_row1, qL - 1)) * n_tiles;
+
+  // Keep Q slice resident in registers across all key tiles.
+  NAXTile<T, 1, 1> Qtiles[TDh];
+  STEEL_PRAGMA_UNROLL
+  for (short id = 0; id < TDh; ++id) {
+    if (q_rem < 16) {
+      Qtiles[id].load_rows(Q + id * 16, D, q_rem);
+    } else {
+      Qtiles[id].load(Q + id * 16, D);
+    }
+  }
+
+  otile_t Otile;
+  Otile.clear();
+  metal::vec<float, kRowsPT> max_score;
+  metal::vec<float, kRowsPT> sum_score{0};
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    max_score[i] = Limits<float>::finite_min;
+  }
+  const float scale2 = pm.scale * M_LOG2E_F;
+  const short blk_off = sn >> 2;
+  const short sbase = short(simd_lane_id) * (TK * kEPF);
+  int parity = 0;
+
+  using T4 = metal::vec<T, 4>;
+  using kfrag_t = typename BaseNAXFrag::dtype_frag_t<T>;
+
+  for (int kb = 0; kb < kb_lim; ++kb) {
+    // Uniform across both D-groups (both own the exact same 16 queries).
+    const ushort meta = sm_ptr[kb];
+    if (meta == 0u) {
+      continue;
+    }
+    const int k0 = kb * BK;
+    const short k_rem = short(min(BK, max_end - k0));
+    if (k_rem <= 0) {
+      continue;
+    }
+    const bool is_full = (meta & 0x100u) != 0u;
+    const uchar pmask = uchar(meta & 0xFFu);
+    const bool dense_tile = (k_rem == BK) && (pmask == 0xFFu);
+    const device T* K = K_base + size_t(k0) * k_seq;
+    const device T* V = V_base + size_t(k0) * v_seq;
+
+    bool kok[TK][2];
+    if (!dense_tile) {
+      STEEL_PRAGMA_UNROLL
+      for (short kf = 0; kf < TK; ++kf) {
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 2; ++i) {
+          const short row = kf * kU + sm + i * 8;
+          kok[kf][i] = (row < k_rem) && (((pmask >> (row >> 2)) & 1u) != 0u);
+        }
+      }
+    }
+
+    stile_t Stile;
+    Stile.clear();
+
+    // Partial S = Q @ K^T for this D/2 slice (hoist full-tile check).
+    if (dense_tile) {
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TDh; ++id) {
+        NAXTile<T, 2, 1> Ktile;
+        Ktile.load(K + id * 16, k_seq);
+        stile_t::NAXFrag_t::mma(
+            Stile.frag_at(0, 0),
+            Stile.frag_at(0, 1),
+            Qtiles[id].frag_at(0, 0),
+            metal::false_type{},
+            Ktile.frag_at(0, 0),
+            Ktile.frag_at(1, 0),
+            metal::true_type{});
+      }
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TDh; ++id) {
+        kfrag_t kfr[TK];
+        STEEL_PRAGMA_UNROLL
+        for (short kf = 0; kf < TK; ++kf) {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 2; ++i) {
+            const short row = kf * kU + sm + i * 8;
+            const T4 v = kok[kf][i]
+                ? *((const device T4*)(K + size_t(row) * k_seq + id * kU + sn))
+                : T4(T(0));
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < 4; ++j) {
+              kfr[kf][i * 4 + j] = v[j];
+            }
+          }
+        }
+        stile_t::NAXFrag_t::mma(
+            Stile.frag_at(0, 0),
+            Stile.frag_at(0, 1),
+            Qtiles[id].frag_at(0, 0),
+            metal::false_type{},
+            kfr[0],
+            kfr[1],
+            metal::true_type{});
+      }
+    }
+
+    // 1-barrier score exchange using parity-double-buffered s_xchg[parity].
+    threadgroup float* my_slot = s_xchg[parity][d_group];
+    STEEL_PRAGMA_UNROLL
+    for (short kf = 0; kf < TK; ++kf) {
+      const thread auto& s = Stile.frag_at(0, kf);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kEPF; ++i) {
+        my_slot[sbase + kf * kEPF + i] = s[i];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const threadgroup float* s0 = s_xchg[parity][0];
+    const threadgroup float* s1 = s_xchg[parity][1];
+    STEEL_PRAGMA_UNROLL
+    for (short kf = 0; kf < TK; ++kf) {
+      thread auto& s = Stile.frag_at(0, kf);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kEPF; ++i) {
+        const short idx = sbase + kf * kEPF + i;
+        s[i] = s0[idx] + s1[idx];
+      }
+    }
+    parity ^= 1;
+
+    if (is_full) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < stile_t::kElemsPerTile; ++i) {
+        Stile.elems()[i] *= scale2;
+      }
+    } else {
+      const uchar mm[2] = {
+          q_row0 < qL ? tm_row0[kb] : uchar(0),
+          q_row1 < qL ? tm_row1[kb] : uchar(0)};
+      STEEL_PRAGMA_UNROLL
+      for (short kf = 0; kf < TK; ++kf) {
+        thread auto& fg = Stile.frag_at(0, kf);
+        const short bit = kf * 4 + blk_off;
+        const int kc = k0 + kf * 16 + sn;
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < kRowsPT; ++ii) {
+          const bool active = ((mm[ii] >> bit) & 1u) != 0u;
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < 4; ++jj) {
+            const short loc = ii * 4 + jj;
+            fg[loc] = (active && kc + jj <= lim[ii])
+                ? fg[loc] * scale2
+                : Limits<float>::finite_min;
+          }
+        }
+      }
+    }
+
+    // Online softmax.
+    metal::vec<float, kRowsPT> new_max = max_score;
+    Stile.template row_reduce<MaxOp>(new_max);
+    Stile.template row_bin_op<ExpSubOp>(new_max);
+    metal::vec<float, kRowsPT> factor;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      if (new_max[i] > Limits<float>::finite_min) {
+        factor[i] = fast::exp2(max_score[i] - new_max[i]);
+        max_score[i] = new_max[i];
+      } else {
+        factor[i] = 1.0f;
+        STEEL_PRAGMA_UNROLL
+        for (short kf = 0; kf < TK; ++kf) {
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < 4; ++jj) {
+            Stile.frag_at(0, kf)[i * 4 + jj] = 0.0f;
+          }
+        }
+      }
+    }
+    sum_score = sum_score * factor;
+    Stile.template row_reduce<SumOp>(sum_score);
+    Otile.template row_bin_op<MulOp>(factor);
+    simdgroup_barrier(mem_flags::mem_none);
+
+    // O += P @ V for this D/2 slice (hoist full-tile check).
+    if (dense_tile) {
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TDh; id += 2) {
+        STEEL_PRAGMA_UNROLL
+        for (short kf = 0; kf < TK; ++kf) {
+          NAXTile<T, 1, 2> Vtile;
+          Vtile.load(V + kf * 16 * v_seq + id * 16, v_seq);
+          otile_t::NAXFrag_t::mma(
+              Otile.frag_at(0, id),
+              Otile.frag_at(0, id + 1),
+              Stile.frag_at(0, kf),
+              metal::false_type{},
+              Vtile.frag_at(0, 0),
+              Vtile.frag_at(0, 1),
+              metal::false_type{});
+        }
+      }
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TDh; id += 2) {
+        STEEL_PRAGMA_UNROLL
+        for (short kf = 0; kf < TK; ++kf) {
+          kfrag_t v0, v1;
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 2; ++i) {
+            const short row = kf * kU + sm + i * 8;
+            const T4 a = kok[kf][i]
+                ? *((const device T4*)(V + size_t(row) * v_seq + id * kU + sn))
+                : T4(T(0));
+            const T4 b = kok[kf][i]
+                ? *((const device T4*)(V + size_t(row) * v_seq + (id + 1) * kU +
+                                       sn))
+                : T4(T(0));
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < 4; ++j) {
+              v0[i * 4 + j] = a[j];
+              v1[i * 4 + j] = b[j];
+            }
+          }
+          otile_t::NAXFrag_t::mma(
+              Otile.frag_at(0, id),
+              Otile.frag_at(0, id + 1),
+              Stile.frag_at(0, kf),
+              metal::false_type{},
+              v0,
+              v1,
+              metal::false_type{});
+        }
+      }
+    }
+  }
+
+  // Normalize and store directly to O.
+  metal::vec<float, kRowsPT> inv_sum;
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    inv_sum[i] = sum_score[i] > 0.0f ? (1.0f / sum_score[i]) : 0.0f;
+  }
+  Otile.template row_bin_op<MulOp>(inv_sum);
+  if (q_rem < 16) {
+    Otile.store_rows(O, D, q_rem);
+  } else {
+    Otile.store(O, D);
   }
 }

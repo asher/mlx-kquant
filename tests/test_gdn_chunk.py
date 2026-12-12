@@ -293,3 +293,127 @@ def test_gdn_chunk_validation_guards():
         )
     with pytest.raises(ValueError, match="dt_bias must be"):
         kq.gdn_chunk_gates(q, k, v, ba, a_log, mx.zeros((2,), dtype=mx.float32), state)
+    with pytest.raises(ValueError, match="both be provided"):
+        kq.gdn_chunk_gates(q, k, v, ba, a_log, dt_bias, state, z=v)
+    with pytest.raises(ValueError, match="match v"):
+        kq.gdn_chunk_gates(
+            q,
+            k,
+            v,
+            ba,
+            a_log,
+            dt_bias,
+            state,
+            z=v[:, :16],
+            norm_weight=mx.ones((D,), dtype=mx.bfloat16),
+        )
+    with pytest.raises(ValueError, match="norm_weight"):
+        kq.gdn_chunk_gates(
+            q,
+            k,
+            v,
+            ba,
+            a_log,
+            dt_bias,
+            state,
+            z=v,
+            norm_weight=mx.ones((64,), dtype=mx.bfloat16),
+        )
+
+
+@requires_nax_or_cpu
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("dk_sg", [1, 2, 4])
+def test_gdn_chunk_gates_fused_output_gate_parity(dtype, dk_sg, monkeypatch):
+    """Stage-3 fused rms_norm(y, wt) * sigmoid(z) matches unfused output +
+    rms_norm * sigmoid across all Stage-2 Dk-split modes (and CPU)."""
+    monkeypatch.setenv("KQ_GDN_STATE_DK_SG", str(dk_sg))
+    B, T, Hk, Hv = 1, 97, 2, 4
+    q, k, v, _, _, state = _make(B, T, Hk, Hv, dtype, seed=41 + dk_sg)
+    key = mx.random.key(77 + dk_sg)
+    k0, k1, k2, k3, k4 = mx.random.split(key, 5)
+    ba = mx.random.normal((B, T, 2 * Hv), key=k0).astype(dtype)
+    a_log = mx.random.normal((Hv,), key=k1) * 0.5
+    dt_bias = mx.random.normal((Hv,), key=k2) * 0.2
+    z = mx.random.normal((B, T, Hv, D), key=k3).astype(dtype)
+    wt = (mx.random.normal((D,), key=k4) * 0.5 + 1.0).astype(dtype)
+    eps = 1e-6
+    mx.eval(ba, a_log, dt_bias, z, wt)
+
+    y_raw, s_raw = kq.gdn_chunk_gates(q, k, v, ba, a_log, dt_bias, state, tiled=True)
+    y_fused, s_fused = kq.gdn_chunk_gates(
+        q,
+        k,
+        v,
+        ba,
+        a_log,
+        dt_bias,
+        state,
+        tiled=True,
+        z=z,
+        norm_weight=wt,
+        norm_eps=eps,
+    )
+    yf = y_raw.astype(mx.float32)
+    inv = mx.rsqrt(mx.mean(yf * yf, axis=-1, keepdims=True) + eps)
+    y_ref = (wt * (yf * inv).astype(dtype)) * mx.sigmoid(z)
+    mx.eval(y_fused, s_fused, y_ref, s_raw)
+    assert _rel(y_fused, y_ref) < REL_BOUND[dtype]
+    assert _rel(s_fused, s_raw) < 1e-5
+
+
+@requires_nax_or_cpu
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("dk_sg", [1, 2, 4])
+def test_gdn_chunk_fused_output_gate_parity(dtype, dk_sg, monkeypatch):
+    """Non-gated gdn_chunk path also supports Stage-3 fused rms_norm * sigmoid(z)."""
+    monkeypatch.setenv("KQ_GDN_STATE_DK_SG", str(dk_sg))
+    B, T, Hk, Hv = 1, 71, 2, 4
+    q, k, v, log_g, beta, state = _make(B, T, Hk, Hv, dtype, seed=141 + dk_sg)
+    k0, k1 = mx.random.split(mx.random.key(177 + dk_sg), 2)
+    z = mx.random.normal((B, T, Hv, D), key=k0).astype(dtype)
+    wt = (mx.random.normal((D,), key=k1) * 0.5 + 1.0).astype(dtype)
+    eps = 1e-6
+    mx.eval(z, wt)
+
+    y_raw, s_raw = kq.gdn_chunk(q, k, v, log_g, beta, state, tiled=True)
+    y_fused, s_fused = kq.gdn_chunk(
+        q,
+        k,
+        v,
+        log_g,
+        beta,
+        state,
+        tiled=True,
+        z=z,
+        norm_weight=wt,
+        norm_eps=eps,
+    )
+    yf = y_raw.astype(mx.float32)
+    inv = mx.rsqrt(mx.mean(yf * yf, axis=-1, keepdims=True) + eps)
+    y_ref = (wt * (yf * inv).astype(dtype)) * mx.sigmoid(z)
+    mx.eval(y_fused, s_fused, y_ref, s_raw)
+    assert _rel(y_fused, y_ref) < REL_BOUND[dtype]
+    assert _rel(s_fused, s_raw) < 1e-5
+
+
+@requires_nax_or_cpu
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("tiled", [True, False])
+@pytest.mark.parametrize("dk_sg", [2, 4])
+@pytest.mark.parametrize("T", [1, 31, 32, 33, 129, 260])
+def test_gdn_chunk_state_dk_matches_recurrence(T, dk_sg, tiled, dtype, monkeypatch):
+    """Dk-split Stage-2 (2 and 4 simdgroups/TG) matches the fp32 recurrence
+    across partial and multi-chunk sequences."""
+    if FORCE_CPU and T > 129:
+        pytest.skip("skip long CPU recurrence")
+    monkeypatch.setenv("KQ_GDN_STATE_DK_SG", str(dk_sg))
+    B, Hk, Hv = 1, 2, 4
+    q, k, v, log_g, beta, state = _make(B, T, Hk, Hv, dtype, seed=300 + T + dk_sg)
+    y, s_out = kq.gdn_chunk(q, k, v, log_g, beta, state, tiled=tiled)
+    y_ref, s_ref = _ref(q, k, v, log_g, beta, state, tiled=tiled)
+    mx.eval(y, s_out, y_ref, s_ref)
+    assert _rel(y, y_ref) < REL_BOUND[dtype], f"T={T} y rel {_rel(y, y_ref):.3e}"
+    assert _rel(s_out, s_ref) < REL_BOUND[dtype], (
+        f"T={T} s rel {_rel(s_out, s_ref):.3e}"
+    )
