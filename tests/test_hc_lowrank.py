@@ -278,11 +278,19 @@ def test_hc_lowrank_mix_folded_norm(
     monkeypatch.setenv("KQ_HC_MIX_FN", "0")
     want, want_inj = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS)
     mx.eval(want, want_inj)
-    np.testing.assert_allclose(np.array(inj), np.array(want_inj), rtol=1e-5, atol=1e-6)
+    if h_dtype == mx.float32:
+        np.testing.assert_allclose(
+            np.array(inj), np.array(want_inj), rtol=1e-5, atol=1e-6
+        )
+    else:
+        # On half streams front_fn skips the intermediate half-rounding of xn.
+        np.testing.assert_allclose(
+            np.array(inj), np.array(want_inj), rtol=2e-3, atol=2e-3
+        )
     d = np.abs(np.array(mixed.astype(mx.float32)) - np.array(want.astype(mx.float32)))
     scale = float(np.abs(np.array(want.astype(mx.float32))).mean())
-    assert float(d.max()) < 1e-2 * max(scale, 1.0)
-    assert float(d.mean()) < 1e-4 * max(scale, 1.0)
+    assert float(d.max()) < (2e-2 if h_dtype != mx.float32 else 1e-2) * max(scale, 1.0)
+    assert float(d.mean()) < (2e-3 if h_dtype != mx.float32 else 1e-4) * max(scale, 1.0)
 
 
 @pytest.mark.parametrize("sps", ["2", "4"])
@@ -728,7 +736,7 @@ def test_hc_lowrank_mix_codec_refusals():
 
 
 @pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
-@pytest.mark.parametrize("up", ["bf16", "f16", "q5_0", "q4_0"])
+@pytest.mark.parametrize("up", ["f16", "q5_0", "q4_0"])
 @pytest.mark.parametrize("R", [1, 2, 3, 8, 13, 16])
 def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
     """q8_0 down and a float32 inject with an up of another codec: unset,
@@ -781,7 +789,7 @@ def test_hc_lowrank_mix_exact_fold_front_rows(rb, monkeypatch):
     """The exact folded front at each count of rows a threadgroup takes,
     against the three kernels, with the last threadgroup's rows partial."""
     h, gamma, ws, _ = _mk_codecs(
-        89, 7, 2048, 256, mx.float32, mx.bfloat16, "q8_0", "f32", "bf16"
+        89, 7, 2048, 256, mx.float32, mx.bfloat16, "q8_0", "f32", "f16"
     )
     monkeypatch.setenv("KQ_HC_FRONT_RB", rb)
     got = kq.hc_lowrank_mix(h, gamma, *ws, EPS)
@@ -791,7 +799,7 @@ def test_hc_lowrank_mix_exact_fold_front_rows(rb, monkeypatch):
 
 
 @pytest.mark.parametrize("mixed_dtype", [None, mx.bfloat16], ids=["f32", "bf16"])
-@pytest.mark.parametrize("up", ["bf16", "q5_0"])
+@pytest.mark.parametrize("up", ["f16", "q5_0"])
 @pytest.mark.parametrize("R", [1, 5, 17])
 @pytest.mark.parametrize("D", [64, 320, 8192])
 def test_hc_lowrank_mix_exact_fold_widths(D, R, up, mixed_dtype, monkeypatch):
@@ -943,3 +951,532 @@ def test_hc_lowrank_mix_mixed_dtype_refusals():
     hb = h.astype(mx.bfloat16)
     with pytest.raises(ValueError):  # half streams keep their dtype
         kq.hc_lowrank_mix(hb, gamma, wd, wi, wu, EPS, mixed_dtype=mx.float32)
+
+
+@pytest.mark.parametrize(
+    "down,inject,up,half_dtype",
+    [
+        ("q8_0", "f32", "q8_0", mx.bfloat16),
+        ("q8_0", "f32", "bf16", mx.bfloat16),
+        ("bf16", "f32", "bf16", mx.bfloat16),
+        ("bf16", "bf16", "bf16", mx.bfloat16),
+        ("f16", "f32", "f16", mx.float16),
+        ("q8_0", "f32", "q5_0", mx.bfloat16),
+        ("q4_k", "q4_k", "q5_0", mx.bfloat16),
+    ],
+    ids=[
+        "q8_q8",
+        "q8_bf16",
+        "bf16_f32_bf16",
+        "bf16_bf16_bf16",
+        "f16_f32_f16",
+        "q8_q5",
+        "q4k_q5",
+    ],
+)
+@pytest.mark.parametrize("out_f32", [False, True], ids=["out_half", "out_f32"])
+@pytest.mark.parametrize("R", [1, 4, 16])
+def test_hc_lowrank_mix_combine_fold(down, inject, up, half_dtype, out_f32, R):
+    """Folding h + combine_out * combine_inj into hc_lowrank_mix matches the
+    separate combine + hc_lowrank_mix across front_fn, exact folded front, and
+    the general norm path, for both half and float32 combine_out."""
+    D, LR = 256, 64
+    h, gamma, ws, _ = _mk_codecs(
+        101, R, D, LR, mx.float32, half_dtype, down, inject, up
+    )
+    kw = _types(down, inject, up)
+    mx.random.seed(102)
+    out_dt = mx.float32 if out_f32 else half_dtype
+    prev_out = (mx.random.normal((R, D)) * 0.5).astype(out_dt)
+    prev_inj = (mx.random.normal((R, HC)) * 0.5 + 1.0).astype(mx.float32)
+    hn_ref = h + prev_out[:, None, :].astype(mx.float32) * prev_inj[..., None]
+    want_m, want_i = kq.hc_lowrank_mix(hn_ref, gamma, *ws, EPS, **kw)
+    got_m, got_i, got_hn = kq.hc_lowrank_mix(
+        h, gamma, *ws, EPS, combine_out=prev_out, combine_inj=prev_inj, **kw
+    )
+    mx.eval(want_m, want_i, hn_ref, got_m, got_i, got_hn)
+    assert got_hn.dtype == mx.float32 and got_hn.shape == h.shape
+    assert mx.array_equal(got_hn, hn_ref)
+    assert mx.array_equal(got_i, want_i)
+    assert mx.array_equal(got_m, want_m)
+    # Also with mixed_dtype=half_dtype
+    got_mh, got_ih, got_hnh = kq.hc_lowrank_mix(
+        h,
+        gamma,
+        *ws,
+        EPS,
+        mixed_dtype=half_dtype,
+        combine_out=prev_out,
+        combine_inj=prev_inj,
+        **kw,
+    )
+    mx.eval(got_mh, got_ih, got_hnh)
+    assert got_mh.dtype == half_dtype
+    assert mx.array_equal(_bits16(got_mh), _bits16(got_m.astype(half_dtype)))
+    assert mx.array_equal(got_ih, got_i)
+    assert mx.array_equal(got_hnh, got_hn)
+
+
+@pytest.mark.parametrize("R", [1, 4, 16])
+def test_hc_lowrank_mix_half_fast_path_dispatches_and_unaligned_guard(R, monkeypatch):
+    """Half-float down/up/inject weights take the 2-dispatch front_fn +
+    epilogue_mma fast path when aligned, and fall back safely when a weight
+    view starts off an 8-byte boundary."""
+    monkeypatch.setenv("KQ_HC_EPI_LPR", "8")
+    D, LR = 256, 64
+    h, gamma, ws, deqs = _mk_codecs(
+        107, R, D, LR, mx.float32, mx.bfloat16, "bf16", "bf16", "bf16"
+    )
+    wd, wi, wu = ws
+
+    def mix():
+        return list(kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS))
+
+    assert _dispatches(mix) == 2
+    want = mix()
+    mx.eval(want)
+    # Shift each weight by 1 bf16 element (2 bytes, off 8-byte boundary).
+    for idx in (0, 1, 2):
+        w_cur = ws[idx]
+        pad = mx.zeros((w_cur.size + 1,), dtype=w_cur.dtype)
+        pad[1:] = w_cur.reshape(-1)
+        unaligned = pad[1:].reshape(w_cur.shape)
+        mx.eval(unaligned)
+        w_list = list(ws)
+        w_list[idx] = unaligned
+        got = kq.hc_lowrank_mix(h, gamma, *w_list, EPS)
+        mx.eval(got)
+        _check_mixed(got[0], want[0])
+        np.testing.assert_allclose(
+            np.array(got[1]), np.array(want[1]), rtol=1e-4, atol=1e-5
+        )
+
+
+def test_hc_lowrank_mix_combine_direct_and_cache_limit_zero():
+    """Combined hc_lowrank_mix works under direct Metal replay and repeated
+    calls with cache_limit=0 (eager and compiled)."""
+    D, LR, R = 256, 64, 4
+    h, gamma, ws, _ = _mk_codecs(
+        109, R, D, LR, mx.float32, mx.bfloat16, "q8_0", "f32", "bf16"
+    )
+    kw = _types("q8_0", "f32", "bf16")
+    prev_out = mx.random.normal((R, D)).astype(mx.bfloat16)
+    prev_inj = mx.random.normal((R, HC)).astype(mx.float32)
+    mx.eval(h, gamma, ws, prev_out, prev_inj)
+
+    def build(h_in, o_in, i_in):
+        return list(
+            kq.hc_lowrank_mix(
+                h_in,
+                gamma,
+                *ws,
+                EPS,
+                mixed_dtype=mx.bfloat16,
+                combine_out=o_in,
+                combine_inj=i_in,
+                **kw,
+            )
+        )
+
+    want = build(h, prev_out, prev_inj)
+    mx.eval(want)
+    was_ec = kq.env_cache(True)
+    rec_out = build(h, prev_out, prev_inj)
+    handle = kq.fuse_graph([h, prev_out, prev_inj], rec_out, direct=True, level=2)
+    try:
+        for scale in (0.5, 0.75):
+            h2 = h * scale + 0.1
+            o2 = prev_out * scale
+            i2 = prev_inj * scale
+            mx.eval(h2, o2, i2)
+            ref2 = build(h2, o2, i2)
+            got2 = kq.fused_call(handle, [h2, o2, i2])
+            mx.eval(ref2, got2)
+            for a, b in zip(got2, ref2, strict=True):
+                assert mx.array_equal(a, b)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay"
+        assert info["replays"] >= 1
+    finally:
+        kq.fuse_release(handle)
+        kq.env_cache(was_ec)
+
+    prev_lim = mx.set_cache_limit(0)
+    try:
+        comp = mx.compile(build)
+        for _ in range(3):
+            e = build(h, prev_out, prev_inj)
+            c = comp(h, prev_out, prev_inj)
+            mx.eval(e, c)
+            for a, b in zip(e, want, strict=True):
+                assert mx.array_equal(a, b)
+            for a, b in zip(c, want, strict=True):
+                assert mx.array_equal(a, b)
+    finally:
+        mx.set_cache_limit(prev_lim)
+
+
+@pytest.mark.parametrize("half_dtype", [mx.bfloat16, mx.float16], ids=["bf16", "f16"])
+@pytest.mark.parametrize(
+    "down,inject,up",
+    [
+        ("q8_0", "f32", "q8_0"),
+        ("bf16", "bf16", "bf16"),
+        ("q8_0", "f32", "bf16"),
+        ("q4_k", "f32", "q5_0"),
+    ],
+    ids=["q8_q8", "half_all", "q8_half", "q4k_q5_0"],
+)
+@pytest.mark.parametrize("out_f32", [False, True], ids=["out_half", "out_f32"])
+@pytest.mark.parametrize("R", [1, 4, 16, 24])
+def test_hc_lowrank_mix_half_streams_and_combine_fold(
+    down, inject, up, half_dtype, out_f32, R, monkeypatch
+):
+    """Half-float streams h use front_fn + epilogue_mma/fn_mr (with and without
+    combine_out/combine_inj), match eager combine + hc_lowrank_mix, and return
+    hn in the h dtype. R=24 also guards inv == nullptr on the NAX epilogue."""
+    monkeypatch.setenv("KQ_HC_EPI_LPR", "8")
+    D, LR = 256, 64
+    d_c = "f16" if (down == "bf16" and half_dtype == mx.float16) else down
+    i_c = "f16" if (inject == "bf16" and half_dtype == mx.float16) else inject
+    u_c = "f16" if (up == "bf16" and half_dtype == mx.float16) else up
+    h, gamma, ws, _ = _mk_codecs(111, R, D, LR, half_dtype, half_dtype, d_c, i_c, u_c)
+    kw = _types(d_c, i_c, u_c)
+    # Without combine: compare against KQ_HC_MIX_FN=0 reference.
+    got_m0, got_i0 = kq.hc_lowrank_mix(h, gamma, *ws, EPS, **kw)
+    mx.eval(got_m0, got_i0)
+    assert got_m0.dtype == half_dtype
+    want_inj_dt = half_dtype if i_c in ("bf16", "f16") else mx.float32
+    assert got_i0.dtype == want_inj_dt
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    ref_m0, ref_i0 = kq.hc_lowrank_mix(h, gamma, *ws, EPS, **kw)
+    mx.eval(ref_m0, ref_i0)
+    monkeypatch.delenv("KQ_HC_MIX_FN")
+    _check_mixed(got_m0, ref_m0)
+    np.testing.assert_allclose(
+        np.array(got_i0.astype(mx.float32)),
+        np.array(ref_i0.astype(mx.float32)),
+        rtol=2e-2 if want_inj_dt != mx.float32 else 5e-3,
+        atol=2e-2 if want_inj_dt != mx.float32 else 2e-3,
+    )
+    # With combine_out + combine_inj: bit-exact match vs pre-combined half hn.
+    mx.random.seed(112)
+    out_dt = mx.float32 if out_f32 else half_dtype
+    prev_out = (mx.random.normal((R, D)) * 0.5).astype(out_dt)
+    prev_inj = (mx.random.normal((R, HC)) * 0.5 + 1.0).astype(mx.float32)
+    hn_ref = (
+        h.astype(mx.float32)
+        + prev_out[:, None, :].astype(mx.float32) * prev_inj[..., None]
+    ).astype(half_dtype)
+    want_m, want_i = kq.hc_lowrank_mix(hn_ref, gamma, *ws, EPS, **kw)
+    got_m, got_i, got_hn = kq.hc_lowrank_mix(
+        h, gamma, *ws, EPS, combine_out=prev_out, combine_inj=prev_inj, **kw
+    )
+    mx.eval(want_m, want_i, hn_ref, got_m, got_i, got_hn)
+    assert got_hn.dtype == half_dtype and got_hn.shape == h.shape
+    assert got_m.dtype == half_dtype and got_i.dtype == want_inj_dt
+    assert mx.array_equal(_bits16(got_hn), _bits16(hn_ref))
+    assert mx.array_equal(_bits16(got_m), _bits16(want_m))
+    if want_inj_dt == mx.float32:
+        assert mx.array_equal(got_i, want_i)
+    else:
+        assert mx.array_equal(_bits16(got_i), _bits16(want_i))
+
+
+@pytest.mark.parametrize("R", [1, 4, 16])
+def test_hc_lowrank_mix_half_h_dispatches_and_unaligned_guard(R, monkeypatch):
+    """Aligned half-float streams take the 2-dispatch front_fn + epilogue fast
+    path (with and without combine_out), and unaligned h views (offset % 8 != 0)
+    fall back cleanly without misreading."""
+    monkeypatch.setenv("KQ_HC_EPI_LPR", "8")
+    D, LR = 256, 64
+    h, gamma, ws, _ = _mk_codecs(
+        115, R, D, LR, mx.bfloat16, mx.bfloat16, "q8_0", "f32", "q8_0"
+    )
+    prev_out = mx.random.normal((R, D)).astype(mx.bfloat16)
+    prev_inj = mx.random.normal((R, HC)).astype(mx.float32)
+    mx.eval(h, gamma, ws, prev_out, prev_inj)
+
+    assert _dispatches(lambda: list(kq.hc_lowrank_mix(h, gamma, *ws, EPS))) == 2
+    assert (
+        _dispatches(
+            lambda: list(
+                kq.hc_lowrank_mix(
+                    h, gamma, *ws, EPS, combine_out=prev_out, combine_inj=prev_inj
+                )
+            )
+        )
+        == 2
+    )
+    want_m, want_i, want_hn = kq.hc_lowrank_mix(
+        h, gamma, *ws, EPS, combine_out=prev_out, combine_inj=prev_inj
+    )
+    mx.eval(want_m, want_i, want_hn)
+    # Shift h by 1 bfloat16 element (2 bytes, off 8-byte boundary).
+    pad = mx.zeros((h.size + 1,), dtype=mx.bfloat16)
+    pad[1:] = h.reshape(-1)
+    h_unaligned = pad[1:].reshape(h.shape)
+    # Shift combine_out by 1 bfloat16 element (2 bytes, off 8-byte boundary).
+    po_pad = mx.zeros((prev_out.size + 1,), dtype=mx.bfloat16)
+    po_pad[1:] = prev_out.reshape(-1)
+    po_unaligned = po_pad[1:].reshape(prev_out.shape)
+    mx.eval(h_unaligned, po_unaligned)
+    for h_in, po_in in [(h_unaligned, prev_out), (h, po_unaligned)]:
+        got_m, got_i, got_hn = kq.hc_lowrank_mix(
+            h_in, gamma, *ws, EPS, combine_out=po_in, combine_inj=prev_inj
+        )
+        mx.eval(got_m, got_i, got_hn)
+        assert mx.array_equal(_bits16(got_hn), _bits16(want_hn))
+        _check_mixed(got_m, want_m)
+        np.testing.assert_allclose(
+            np.array(got_i), np.array(want_i), rtol=5e-3, atol=2e-3
+        )
+
+    # Float32 streams h with unaligned half combine_out also guard offset % 8.
+    h_f32 = h.astype(mx.float32)
+    mx.eval(h_f32)
+    want_mf, want_if, want_hnf = kq.hc_lowrank_mix(
+        h_f32, gamma, *ws, EPS, combine_out=prev_out, combine_inj=prev_inj
+    )
+    got_mf, got_if, got_hnf = kq.hc_lowrank_mix(
+        h_f32, gamma, *ws, EPS, combine_out=po_unaligned, combine_inj=prev_inj
+    )
+    mx.eval(want_mf, want_if, want_hnf, got_mf, got_if, got_hnf)
+    assert mx.array_equal(got_hnf, want_hnf)
+    _check_mixed(got_mf, want_mf)
+    np.testing.assert_allclose(
+        np.array(got_if), np.array(want_if), rtol=5e-3, atol=2e-3
+    )
+
+
+def test_hc_lowrank_mix_half_combine_direct_and_cache_limit_zero():
+    """Half-stream combined hc_lowrank_mix works under direct Metal replay and
+    repeated calls with cache_limit=0 (eager and compiled)."""
+    D, LR, R = 256, 64, 16
+    h, gamma, ws, _ = _mk_codecs(
+        117, R, D, LR, mx.bfloat16, mx.bfloat16, "q8_0", "f32", "q8_0"
+    )
+    prev_out = mx.random.normal((R, D)).astype(mx.bfloat16)
+    prev_inj = mx.random.normal((R, HC)).astype(mx.float32)
+    mx.eval(h, gamma, ws, prev_out, prev_inj)
+
+    def build(h_in, o_in, i_in):
+        return list(
+            kq.hc_lowrank_mix(h_in, gamma, *ws, EPS, combine_out=o_in, combine_inj=i_in)
+        )
+
+    want = build(h, prev_out, prev_inj)
+    mx.eval(want)
+    was_ec = kq.env_cache(True)
+    rec_out = build(h, prev_out, prev_inj)
+    handle = kq.fuse_graph([h, prev_out, prev_inj], rec_out, direct=True, level=2)
+    try:
+        for scale in (0.5, 0.75):
+            h2 = (h.astype(mx.float32) * scale + 0.1).astype(mx.bfloat16)
+            o2 = (prev_out.astype(mx.float32) * scale).astype(mx.bfloat16)
+            i2 = prev_inj * scale
+            mx.eval(h2, o2, i2)
+            ref2 = build(h2, o2, i2)
+            got2 = kq.fused_call(handle, [h2, o2, i2])
+            mx.eval(ref2, got2)
+            for a, b in zip(got2, ref2, strict=True):
+                assert mx.array_equal(a, b)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay"
+        assert info["replays"] >= 1
+    finally:
+        kq.fuse_release(handle)
+        kq.env_cache(was_ec)
+
+    prev_lim = mx.set_cache_limit(0)
+    try:
+        comp = mx.compile(build)
+        for _ in range(3):
+            e = build(h, prev_out, prev_inj)
+            c = comp(h, prev_out, prev_inj)
+            mx.eval(e, c)
+            for a, b in zip(e, want, strict=True):
+                assert mx.array_equal(a, b)
+            for a, b in zip(c, want, strict=True):
+                assert mx.array_equal(a, b)
+    finally:
+        mx.set_cache_limit(prev_lim)
+
+
+def test_hc_lowrank_mix_combine_refusals():
+    D, LR, R = 256, 64, 2
+    h, gamma, wd, _, wu, _, wi = _mk(113, R, D, LR, mx.float32, mx.bfloat16)
+    po = mx.zeros((R, D), dtype=mx.bfloat16)
+    pi = mx.zeros((R, HC), dtype=mx.float32)
+    with pytest.raises(ValueError):  # only one of pair
+        kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, combine_out=po)
+    with pytest.raises(ValueError):
+        kq.hc_lowrank_mix(h, gamma, wd, wi, wu, EPS, combine_inj=pi)
+    with pytest.raises(ValueError):  # mismatched half h vs gamma
+        kq.hc_lowrank_mix(
+            h.astype(mx.float16),
+            gamma,
+            wd,
+            wi,
+            wu,
+            EPS,
+            combine_out=po,
+            combine_inj=pi,
+        )
+    with pytest.raises(ValueError):  # mismatched combine_out dtype
+        kq.hc_lowrank_mix(
+            h,
+            gamma,
+            wd,
+            wi,
+            wu,
+            EPS,
+            combine_out=po.astype(mx.float16),
+            combine_inj=pi,
+        )
+    with pytest.raises(ValueError):  # bad combine_out shape
+        kq.hc_lowrank_mix(
+            h, gamma, wd, wi, wu, EPS, combine_out=po[:, :-1], combine_inj=pi
+        )
+    with pytest.raises(ValueError):  # bad combine_inj dtype
+        kq.hc_lowrank_mix(
+            h,
+            gamma,
+            wd,
+            wi,
+            wu,
+            EPS,
+            combine_out=po,
+            combine_inj=pi.astype(mx.bfloat16),
+        )
+    with pytest.raises(ValueError):  # bad combine_inj shape
+        kq.hc_lowrank_mix(
+            h, gamma, wd, wi, wu, EPS, combine_out=po, combine_inj=pi[:, :3]
+        )
+
+
+@pytest.mark.parametrize("bm", ["64", "128"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("R", [17, 25, 64, 128, 130])
+def test_hc_lowrank_epilogue_nax_prefill(R, dtype, bm, monkeypatch):
+    """Prefill NAX hc_lowrank_epilogue matches the lane epilogue and eager
+    reference across aligned and tail row counts, both half dtypes, and both
+    BM=64 and BM=128 tiles."""
+    h, gamma, wd, wd_deq, wu, wu_deq, wi = _mk(131 + R, R, 256, 64, dtype, dtype)
+    _, ref_mixed, _, _ = _ref(h, gamma, wd_deq, wu_deq, wi, dtype)
+    xn = kq.hc_lowrank_norm(h, gamma, EPS)
+    lo, _ = kq.hc_lowrank_front(xn, wd, wi, dtype)
+    mx.eval(xn, lo, ref_mixed)
+
+    monkeypatch.setenv("KQ_HC_EPI_NAX", "0")
+    lane = kq.hc_lowrank_epilogue(lo, wu, xn)
+    mx.eval(lane)
+
+    monkeypatch.setenv("KQ_HC_EPI_NAX", "1")
+    monkeypatch.setenv("KQ_HC_EPI_BM", bm)
+    got = kq.hc_lowrank_epilogue(lo, wu, xn)
+    mx.eval(got)
+
+    assert got.dtype == dtype and got.shape == (R, 256)
+    got_f = np.array(got.astype(mx.float32))
+    lane_f = np.array(lane.astype(mx.float32))
+    ref_f = np.array(ref_mixed.astype(mx.float32))
+    scale = max(float(np.abs(ref_f).mean()), 1.0)
+    tol_max = 2e-2 if dtype == mx.bfloat16 else 4e-3
+    tol_mean = 2e-3 if dtype == mx.bfloat16 else 5e-4
+    assert float(np.abs(got_f - ref_f).max()) < tol_max * scale
+    assert float(np.abs(got_f - ref_f).mean()) < tol_mean * scale
+    assert float(np.abs(got_f - lane_f).max()) < tol_max * scale
+
+
+def test_hc_lowrank_epilogue_nax_host_guards_and_cache_zero(monkeypatch):
+    """Host guards (R<=16, D%64!=0, LR%64!=0, f32 xn, unaligned lo/xn views,
+    KQ_DISABLE_NAX=1) and cache_limit=0 eager + compiled calls."""
+    import subprocess
+    import sys
+
+    # Guard cases that must decline NAX and match KQ_HC_EPI_NAX=0 exactly.
+    for R, D, LR, h_dt in [
+        (16, 256, 64, mx.bfloat16),  # rows <= 16
+        (24, 256, 32, mx.bfloat16),  # LR % 64 != 0
+        (24, 256, 64, mx.float32),  # xn.dtype != lo.dtype
+    ]:
+        h, gamma, wd, _, wu, _, wi = _mk(149 + R + D, R, D, LR, h_dt, mx.bfloat16)
+        xn = kq.hc_lowrank_norm(h, gamma, EPS)
+        lo, _ = kq.hc_lowrank_front(xn, wd, wi, mx.bfloat16)
+        mx.eval(xn, lo)
+        monkeypatch.setenv("KQ_HC_EPI_NAX", "0")
+        want = kq.hc_lowrank_epilogue(lo, wu, xn)
+        mx.eval(want)
+        monkeypatch.setenv("KQ_HC_EPI_NAX", "1")
+        got = kq.hc_lowrank_epilogue(lo, wu, xn)
+        mx.eval(got)
+        assert mx.array_equal(got, want), (R, D, LR, h_dt)
+
+    # Unaligned lo and xn views (shifted by 1 bf16 element off 16B alignment)
+    # must match aligned inputs bit-for-bit.
+    h, gamma, wd, _, wu, _, wi = _mk(157, 70, 256, 64, mx.bfloat16, mx.bfloat16)
+    xn = kq.hc_lowrank_norm(h, gamma, EPS)
+    lo, _ = kq.hc_lowrank_front(xn, wd, wi, mx.bfloat16)
+    mx.eval(xn, lo)
+    want = kq.hc_lowrank_epilogue(lo, wu, xn)
+    mx.eval(want)
+
+    lo_pad = mx.concatenate([mx.zeros((1,), mx.bfloat16), lo.reshape(-1)])
+    xn_pad = mx.concatenate([mx.zeros((1,), mx.bfloat16), xn.reshape(-1)])
+    lo_off = lo_pad[1:].reshape(lo.shape)
+    xn_off = xn_pad[1:].reshape(xn.shape)
+    mx.eval(lo_off, xn_off)
+    got_off = kq.hc_lowrank_epilogue(lo_off, wu, xn_off)
+    mx.eval(got_off)
+    assert mx.array_equal(got_off, want)
+
+    # Repeated calls under cache_limit=0 (eager and compiled).
+    prev_lim = mx.set_cache_limit(0)
+    try:
+        comp = mx.compile(lambda a, b: kq.hc_lowrank_epilogue(a, wu, b))
+        for _ in range(3):
+            e = kq.hc_lowrank_epilogue(lo, wu, xn)
+            c = comp(lo, xn)
+            mx.eval(e, c)
+            assert mx.array_equal(e, want)
+            assert mx.array_equal(c, want)
+    finally:
+        mx.set_cache_limit(prev_lim)
+
+    # Child process with KQ_DISABLE_NAX=1 falls back to the lane epilogue.
+    code = """
+import mlx.core as mx, mlx_kquant as kq, numpy as np
+from gguf import GGMLQuantizationType, quants
+rng = np.random.default_rng(163)
+R, D, LR = 70, 256, 64
+h = mx.array((rng.standard_normal((R, 4, D)) * 0.5).astype(np.float32))
+h = h.astype(mx.bfloat16)
+g = mx.array((rng.standard_normal((4 * D,)) * 0.2 + 1.0).astype(np.float32))
+g = g.astype(mx.bfloat16)
+raw_u = quants.quantize(
+    (rng.standard_normal((4 * D, LR)) * 0.2).astype(np.float32),
+    GGMLQuantizationType.Q8_0,
+)
+wu = mx.array(
+    np.ascontiguousarray(raw_u, dtype=np.uint8).reshape(4 * D, LR // 32 * 34)
+)
+lo = mx.array((rng.standard_normal((R, LR)) * 0.5).astype(np.float32))
+lo = lo.astype(mx.bfloat16)
+xn = kq.hc_lowrank_norm(h, g, 1e-6)
+y = kq.hc_lowrank_epilogue(lo, wu, xn)
+mx.eval(y)
+assert y.shape == (R, D) and y.dtype == mx.bfloat16
+assert bool(mx.all(mx.isfinite(y)).item())
+print("OK")
+"""
+    env = dict(os.environ, KQ_DISABLE_NAX="1")
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "OK" in res.stdout

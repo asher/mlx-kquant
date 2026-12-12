@@ -956,9 +956,9 @@ std::vector<mx::array> expert_tile_map(
         "[mlx_kquant.expert_tile_map] indices must be non-empty and "
         "n_experts positive.");
   }
-  if (tile_rows != 64 && tile_rows != 128) {
+  if (tile_rows != 32 && tile_rows != 64 && tile_rows != 128) {
     throw std::invalid_argument(
-        "[mlx_kquant.expert_tile_map] tile_rows must be 64 or 128.");
+        "[mlx_kquant.expert_tile_map] tile_rows must be 32, 64 or 128.");
   }
 
   auto s = mx::to_stream(s_);

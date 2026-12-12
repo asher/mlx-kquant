@@ -808,7 +808,10 @@ Class direct_proxy_class() {
 //     the copy's arguments its shape and strides), KQuantQmvNorm and
 //     KQuantQmvNormPair (route by shape, levers and the alignment of x and
 //     w as KQuantMatmul; the arrival counter is a counter of the pool,
-//     kq_direct_counter, which the kernels return to zero).
+//     kq_direct_counter, which the kernels return to zero),
+//     KQuantPlanarInt8Matmul, KQuantPlanarInt8MoeGlu and
+//     KQuantPlanarInt8GatherMix (route by shape, scale layout, alignment and
+//     levers; expert ids stay on the GPU).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -862,10 +865,15 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQDsaTopKIndices",
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
+      "KQuantSlotWrite",
+      "KQuantGdnDecodeSlotted",
       "KQuantSDPAGQA",
       "KQuantMatrixDense",
       "KQuantQmvNorm",
-      "KQuantQmvNormPair"};
+      "KQuantQmvNormPair",
+      "KQuantPlanarInt8Matmul",
+      "KQuantPlanarInt8MoeGlu",
+      "KQuantPlanarInt8GatherMix"};
   // mlx names a View with its dtype ("View int32").
   return listed.count(name) != 0 || name.rfind("Compiled", 0) == 0 ||
       name.rfind("View ", 0) == 0;
@@ -3387,6 +3395,66 @@ int bound_call(
 #endif
 }
 
+BoundChainResult bound_call_chain(
+    BoundSession& b,
+    const std::vector<std::shared_ptr<const FusedTape>>& tapes,
+    const std::vector<mx::array>& init_carry,
+    const std::vector<std::vector<mx::array>>& step_extras,
+    const std::vector<int>& out_carry_counts,
+    const std::vector<bool>& commit_before) {
+#ifdef _METAL_
+  bound_check(b);
+#endif
+  const size_t n = tapes.size();
+  if (step_extras.size() != n || out_carry_counts.size() != n ||
+      (!commit_before.empty() && commit_before.size() != n)) {
+    throw std::invalid_argument(
+        "[mlx_kquant.bound_call_chain] mismatched chain lengths.");
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (!tapes[i]) {
+      throw std::invalid_argument(
+          "[mlx_kquant.bound_call_chain] null tape handle.");
+    }
+    const int cc = out_carry_counts[i];
+    if (cc < 0 || size_t(cc) > tapes[i]->out_shapes.size()) {
+      throw std::invalid_argument(
+          "[mlx_kquant.bound_call_chain] out_carry_count exceeds output count.");
+    }
+  }
+  BoundChainResult res;
+  res.carry = init_carry;
+  res.extras.reserve(n);
+  std::vector<mx::array> ins;
+  std::vector<mx::array> outs;
+  for (size_t i = 0; i < n; ++i) {
+    if (i < commit_before.size() && commit_before[i]) {
+      bound_commit(b);
+    }
+    ins.clear();
+    ins.reserve(res.carry.size() + step_extras[i].size());
+    for (const auto& a : res.carry) {
+      ins.push_back(a);
+    }
+    for (const auto& a : step_extras[i]) {
+      ins.push_back(a);
+    }
+    outs.clear();
+    const int rc = bound_call(b, tapes[i], ins, outs);
+    if (rc != 0) {
+      res.completed = int(i);
+      res.rc = rc;
+      return res;
+    }
+    const int cc = out_carry_counts[i];
+    res.carry.assign(outs.begin(), outs.begin() + cc);
+    res.extras.emplace_back(outs.begin() + cc, outs.end());
+  }
+  res.completed = int(n);
+  res.rc = 0;
+  return res;
+}
+
 int bound_copy(
     BoundSession& b,
     mx::Stream stream,
@@ -3496,6 +3564,8 @@ int bound_copy(
 bool bound_commit(BoundSession& b) {
 #ifdef _METAL_
   if (b.cb == nullptr) {
+    auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    bound_reap(b, false);
     bound_check(b);
     return false;
   }
@@ -3577,6 +3647,7 @@ void bound_fail(BoundSession& b, const std::string& what, bool next) {
 BoundSessionInfo bound_session_info(const BoundSession& b) {
 #ifdef _METAL_
   BoundSessionInfo info = b.info;
+  info.in_flight = b.flight.size();
   // A completion handler frees pool buffers on another thread.
   std::lock_guard<std::mutex> lk(b.pool->mtx);
   info.pool_bytes = b.pool->bytes;

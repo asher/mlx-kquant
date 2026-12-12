@@ -564,3 +564,158 @@ KQ_NAX_DEFINE_GLU_WALKS_KERNEL(q8_0, KqNaxQ8_0BlockLoader, KqNaxQ8_0BlockLoader)
 #undef KQ_NAX_DEFINE_GLU_WALKS_KERNEL
 #undef KQ_NAX_DEFINE_GLU_KERNEL
 #undef KQ_NAX_DEFINE_GLU_D128_KERNEL
+
+// Prefill NAX hyper-connection epilogue (qwen4exp): for each of the 4 streams,
+// multiplies lo [R, LR] against stream s's q8_0 up weights using NAXTile and
+// KqNaxQ8_0BlockLoader, loads xn [R, 4, D] directly into a matching NAXTile,
+// accumulates sigmoid(up) * xn in float32 registers, and stores mixed [R, D]
+// without materializing [R, 4 * D]. Requires D % 64 == 0, LR % 64 == 0.
+template <typename T, int BM>
+[[kernel]] void kq_hc_up_epi_q8_nax(
+    const device T* lo [[buffer(0)]],
+    const device uint8_t* w_up [[buffer(1)]],
+    const device T* xn [[buffer(2)]],
+    device T* mixed [[buffer(3)]],
+    const constant int& D [[buffer(4)]],
+    const constant int& LR [[buffer(5)]],
+    const constant int& R [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tgp_grid [[threadgroups_per_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 64;
+  constexpr int BK = 64;
+  constexpr int WM = 2;
+  constexpr int WN = 2;
+  constexpr int HC = 4;
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+
+  tid = kq_swizzle_tid(tid, tgp_grid, D, BN);
+  const int y_row = int(tid.y) * BM;
+  if (y_row >= R) {
+    return;
+  }
+  const int y_col = int(tid.x) * BN;
+
+  using LoaderW = KqNaxQ8_0BlockLoader<
+      T,
+      BN,
+      BK,
+      BK_padded,
+      /*reduction_dim=*/1,
+      /*tgp_size=*/WM * WN * SIMD_SIZE>;
+  threadgroup T Ws[BN * BK_padded];
+
+  const int K_w = (LR / LoaderW::weights_per_block) * LoaderW::bytes_per_block;
+  const int K_xn = HC * D;
+
+  constexpr short SM = BM / WM;
+  constexpr short SN = BN / WN;
+  constexpr short SK = 32;
+  constexpr short TM = SM / 16;
+  constexpr short TN = SN / 16;
+  constexpr short TK = SK / 16;
+
+  const short tm = SM * (simd_gid / WN);
+  const short tn = SN * (simd_gid % WN);
+  const short sgp_sm = short(min(int(SM), R - (y_row + tm)));
+  const bool is_unaligned_sm = (R - y_row) < BM;
+  const bool sg_live = tm < R - y_row;
+
+  const device T* x_base = lo + int64_t(y_row + tm) * LR;
+
+  dispatch_bool(!is_unaligned_sm, [&](auto kAlignedM) {
+    NAXTile<float, TM, TN> Mtile;
+    Mtile.clear();
+
+    STEEL_PRAGMA_NO_UNROLL
+    for (int s = 0; s < HC; ++s) {
+      const device uint8_t* ws_ptr = w_up + (int64_t(s) * D + y_col) * K_w;
+      LoaderW loader_w(ws_ptr, LR, Ws, simd_gid, simd_lid);
+      const device T* xk = x_base;
+
+      NAXTile<float, TM, TN> Dtile;
+      Dtile.clear();
+
+      for (int k = 0; k < LR; k += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        loader_w.load_unsafe();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; sg_live && kk1 < BK; kk1 += SK) {
+          NAXTile<T, TM, TK> Atile;
+          NAXTile<T, TN, TK> Btile;
+
+          volatile int compiler_barrier;
+
+          if constexpr (kAlignedM.value) {
+            Atile.load(xk + kk1, LR);
+          } else {
+            Atile.load_safe(xk + kk1, LR, short2(SK, sgp_sm));
+          }
+
+          Btile.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk1);
+          tile_matmad_nax(
+              Dtile,
+              Atile,
+              metal::bool_constant<false>{},
+              Btile,
+              metal::bool_constant<true>{});
+
+          (void)compiler_barrier;
+        }
+
+        xk += BK;
+        loader_w.next();
+      }
+
+      if (!sg_live) {
+        continue;
+      }
+
+      NAXTile<float, TM, TN> Xtile;
+      const device T* xn_ptr =
+          xn + int64_t(y_row + tm) * K_xn + int64_t(s) * D + y_col + tn;
+      if constexpr (kAlignedM.value) {
+        Xtile.load(xn_ptr, K_xn);
+      } else {
+        Xtile.load_safe(xn_ptr, K_xn, short2(SN, sgp_sm));
+      }
+
+      constexpr short NE = decltype(Dtile)::kElemsPerFrag;
+      constexpr short NF = decltype(Dtile)::kNumFrags;
+      STEEL_PRAGMA_UNROLL
+      for (short f = 0; f < NF; ++f) {
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < NE; ++e) {
+          const float up_h = float(T(Dtile.val_frags[f][e]));
+          const float g = float(T(1.0f / (1.0f + precise::exp(-up_h))));
+          Mtile.val_frags[f][e] =
+              metal::fma(g, Xtile.val_frags[f][e], Mtile.val_frags[f][e]);
+        }
+      }
+    }
+
+    if (!sg_live) {
+      return;
+    }
+
+    constexpr short NE = decltype(Mtile)::kElemsPerFrag;
+    constexpr short NF = decltype(Mtile)::kNumFrags;
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < NF; ++f) {
+      STEEL_PRAGMA_UNROLL
+      for (short e = 0; e < NE; ++e) {
+        Mtile.val_frags[f][e] *= 0.25f;
+      }
+    }
+
+    device T* y_ptr = mixed + int64_t(y_row + tm) * D + y_col + tn;
+    if constexpr (kAlignedM.value) {
+      Mtile.store(y_ptr, D);
+    } else {
+      Mtile.store_safe(y_ptr, D, short2(SN, sgp_sm));
+    }
+  });
+}

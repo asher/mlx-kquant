@@ -31,6 +31,11 @@
 using namespace metal;
 using namespace mlx::steel;
 
+constant bool kq_gdn_out_gated_fc [[function_constant(451)]];
+constant bool kq_gdn_out_gated =
+    is_function_constant_defined(kq_gdn_out_gated_fc) ? kq_gdn_out_gated_fc
+                                                      : false;
+
 namespace kq_gdn {
 
 constant constexpr int C = 32; // tokens per chunk
@@ -576,23 +581,22 @@ template <typename T, bool GATED>
   }
 }
 
-// ---- Stage 2: inter-chunk state scan (1 simdgroup/TG, 0 barriers, 0 TG mem)
+// ---- Stage 2: inter-chunk state scan (1 simdgroup/TG, in-place u_buf)
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(32)]] void kq_gdn_chunk_state_nax(
     const device T* q [[buffer(0)]],
     const device T* k [[buffer(1)]],
     const device bfloat16_t* w_buf [[buffer(2)]],
-    const device bfloat16_t* u_buf [[buffer(3)]],
+    device bfloat16_t* u_buf [[buffer(3)]],
     const device float* gam_buf [[buffer(4)]],
     const device float* state_in [[buffer(5)]],
-    device bfloat16_t* u_out [[buffer(6)]],
-    device bfloat16_t* o_inter [[buffer(7)]],
-    device float* state_out [[buffer(8)]],
-    const constant int& T_len [[buffer(9)]],
-    const constant int& Hk [[buffer(10)]],
-    const constant int& Hv [[buffer(11)]],
-    const constant int& NC [[buffer(12)]],
-    const constant int& tiled [[buffer(13)]],
+    device bfloat16_t* o_inter [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    const constant int& T_len [[buffer(8)]],
+    const constant int& Hk [[buffer(9)]],
+    const constant int& Hv [[buffer(10)]],
+    const constant int& NC [[buffer(11)]],
+    const constant int& tiled [[buffer(12)]],
     uint3 tgid [[threadgroup_position_in_grid]]) {
   using namespace kq_gdn;
   using ST = bfloat16_t;
@@ -642,7 +646,7 @@ template <typename T>
     mma_s_dev_bt<ST, T>(o0, o1, S, qb + size_t(t0) * HkD, HkD, lim);
 
     ffrag up0, up1;
-    const device ST* up = u_buf + chunk_id * (D * C) + size_t(dv0) * C;
+    device ST* up = u_buf + chunk_id * (D * C) + size_t(dv0) * C;
     load_dev4_f<ST>(up0, up, C);
     load_dev4_f<ST>(up1, up + 16, C);
     ffrag u0 = up0 - z0;
@@ -655,10 +659,9 @@ template <typename T>
       o1[e] *= eg1[j];
     }
 
-    device ST* uo = u_out + chunk_id * (D * C) + size_t(dv0) * C;
     device ST* oi = o_inter + chunk_id * (D * C) + size_t(dv0) * C;
-    store_dev4<ST>(u0, uo, C);
-    store_dev4<ST>(u1, uo + 16, C);
+    store_dev4<ST>(u0, up, C);
+    store_dev4<ST>(u1, up + 16, C);
     store_dev4<ST>(o0, oi, C);
     store_dev4<ST>(o1, oi + 16, C);
 
@@ -705,7 +708,269 @@ template <typename T>
   S.store(state_out + soff, D);
 }
 
+// ---- Stage 2 (Dk-split): inter-chunk state scan with NSG_K simdgroups/TG --
+// Splits Dk=128 across NSG_K (2 or 4) simdgroups inside each of the B*Hv*8
+// threadgroups. Each simdgroup owns S[16 x (128/NSG_K)] in fp32 registers,
+// cutting sequential MMA depth and register pressure per simdgroup by NSG_K
+// while multiplying active simdgroups on low-batch prefill (e.g. B=1, Hv=32:
+// 256 -> 512 or 1024 simdgroups across 80 cores).
+template <typename T, int NSG_K>
+[[kernel, max_total_threads_per_threadgroup(NSG_K * 32)]] void
+kq_gdn_chunk_state_dk_nax(
+    const device T* q [[buffer(0)]],
+    const device T* k [[buffer(1)]],
+    const device bfloat16_t* w_buf [[buffer(2)]],
+    device bfloat16_t* u_buf [[buffer(3)]],
+    const device float* gam_buf [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device bfloat16_t* o_inter [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    const constant int& T_len [[buffer(8)]],
+    const constant int& Hk [[buffer(9)]],
+    const constant int& Hv [[buffer(10)]],
+    const constant int& NC [[buffer(11)]],
+    const constant int& tiled [[buffer(12)]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+  using namespace kq_gdn;
+  using ST = bfloat16_t;
+  using tf = tfrag<ST>;
+  using st4 = metal::vec<ST, 4>;
+  constexpr int KT = 8 / NSG_K; // 4 for NSG_K=2, 2 for NSG_K=4
+  constexpr int N_PEERS = NSG_K - 1;
+  using stile_t = NAXTile<float, 1, KT>;
+
+  // Lane-indexed exchange (same NAX fragment coordinate map in every SG):
+  // tg_red holds peer partial fragments (4 KB for NSG_K=2, 12 KB for NSG_K=4);
+  // tg_u holds scaled bf16 u0_ex, u1_ex (1 KB).
+  threadgroup float4 tg_red[4 * N_PEERS * 32 * 2];
+  threadgroup st4 tg_u[2 * 32 * 2];
+
+  const int head_linear = int(tgid.x) >> 3;
+  const int strip = int(tgid.x) & 7;
+  const int dv0 = strip * 16;
+  const int b = head_linear / Hv;
+  const int hv = head_linear % Hv;
+  const int hk = tiled ? (hv % Hk) : (hv / (Hv / Hk));
+  const int sg = int(simd_group_id);
+  const int lane = int(simd_lane_id);
+  const int k_base = sg * (KT * 16);
+
+  const size_t HkD = size_t(Hk) * D;
+  const device T* qb = q + (size_t(b) * T_len * Hk + hk) * D + k_base;
+  const device T* kb = k + (size_t(b) * T_len * Hk + hk) * D + k_base;
+  const size_t soff = (size_t(head_linear) * D + dv0) * D + k_base;
+
+  stile_t S;
+  S.load(state_in + soff, D);
+  const short2 sc = BaseNAXFrag::get_coord();
+
+  auto store_ff = [&](int slot, const thread ffrag& f) {
+    const int idx = (slot * 32 + lane) * 2;
+    tg_red[idx + 0] = float4(f[0], f[1], f[2], f[3]);
+    tg_red[idx + 1] = float4(f[4], f[5], f[6], f[7]);
+  };
+  auto add_ff = [&](thread ffrag& f, int slot) {
+    const int idx = (slot * 32 + lane) * 2;
+    f += ffrag(tg_red[idx + 0], tg_red[idx + 1]);
+  };
+  auto store_u = [&](int which, const thread tf& u) {
+    const int idx = (which * 32 + lane) * 2;
+    tg_u[idx + 0] = st4(u[0], u[1], u[2], u[3]);
+    tg_u[idx + 1] = st4(u[4], u[5], u[6], u[7]);
+  };
+  auto load_u = [&](int which) -> tf {
+    const int idx = (which * 32 + lane) * 2;
+    return tf(tg_u[idx + 0], tg_u[idx + 1]);
+  };
+
+  for (int c = 0; c < NC; ++c) {
+    const int t0 = c * C;
+    const int lim = T_len - t0;
+    const bool full = lim >= C;
+    const size_t chunk_id = size_t(head_linear) * NC + c;
+
+    const device float* gp = gam_buf + chunk_id * C;
+    const float g31 = gp[C - 1];
+    const float gc = metal::exp(g31);
+
+    // 1. Partial z = S_sg @ W_sg^T and o = S_sg @ Q_sg^T (converting S once).
+    const device ST* wp = w_buf + chunk_id * (C * D) + k_base;
+    const device T* qp = qb + size_t(t0) * HkD;
+    ffrag z0 = ffrag(0), z1 = ffrag(0), zd0 = ffrag(0), zd1 = ffrag(0);
+    ffrag o0 = ffrag(0), o1 = ffrag(0), od0 = ffrag(0), od1 = ffrag(0);
+    STEEL_PRAGMA_UNROLL
+    for (short kk = 0; kk < KT; kk += 2) {
+      const tf a0 = tf(S.frag_at(0, kk));
+      const tf a1 = tf(S.frag_at(0, kk + 1));
+      tf w0, w1, w2, w3;
+      load_dev4<ST, ST>(w0, wp + kk * 16, D);
+      load_dev4<ST, ST>(w1, wp + size_t(16) * D + kk * 16, D);
+      load_dev4<ST, ST>(w2, wp + (kk + 1) * 16, D);
+      load_dev4<ST, ST>(w3, wp + size_t(16) * D + (kk + 1) * 16, D);
+      BaseNAXFrag::mma(
+          z0, z1, a0, metal::false_type{}, w0, w1, metal::true_type{});
+      BaseNAXFrag::mma(
+          zd0, zd1, a1, metal::false_type{}, w2, w3, metal::true_type{});
+
+      tf q0, q1, q2, q3;
+      if (full) {
+        load_dev4<ST, T>(q0, qp + kk * 16, HkD);
+        load_dev4<ST, T>(q1, qp + size_t(16) * HkD + kk * 16, HkD);
+        load_dev4<ST, T>(q2, qp + (kk + 1) * 16, HkD);
+        load_dev4<ST, T>(q3, qp + size_t(16) * HkD + (kk + 1) * 16, HkD);
+      } else {
+        load_dev4_rows<ST, T>(q0, qp + kk * 16, HkD, lim);
+        load_dev4_rows<ST, T>(
+            q1, qp + size_t(16) * HkD + kk * 16, HkD, lim - 16);
+        load_dev4_rows<ST, T>(q2, qp + (kk + 1) * 16, HkD, lim);
+        load_dev4_rows<ST, T>(
+            q3, qp + size_t(16) * HkD + (kk + 1) * 16, HkD, lim - 16);
+      }
+      BaseNAXFrag::mma(
+          o0, o1, a0, metal::false_type{}, q0, q1, metal::true_type{});
+      BaseNAXFrag::mma(
+          od0, od1, a1, metal::false_type{}, q2, q3, metal::true_type{});
+    }
+    z0 += zd0;
+    z1 += zd1;
+    o0 += od0;
+    o1 += od1;
+
+    // 2. Cross-SG reduction in threadgroup memory, in-place u_buf & o_inter
+    //    writes, and scaled u_ex broadcast.
+    device ST* up = u_buf + chunk_id * (D * C) + size_t(dv0) * C;
+    device ST* oi = o_inter + chunk_id * (D * C) + size_t(dv0) * C;
+    if constexpr (NSG_K == 2) {
+      if (sg == 0) {
+        store_ff(1, z1);
+        store_ff(3, o1);
+      } else {
+        store_ff(0, z0);
+        store_ff(2, o0);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int col_off = sg * 16;
+      ffrag zf = sg == 0 ? z0 : z1;
+      ffrag of = sg == 0 ? o0 : o1;
+      add_ff(zf, sg);
+      add_ff(of, 2 + sg);
+      ffrag upf;
+      load_dev4_f<ST>(upf, up + col_off, C);
+      ffrag uf = upf - zf;
+      store_dev4<ST>(uf, up + col_off, C);
+      float eg[4], ex[4];
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < 4; ++j) {
+        const float g = gp[col_off + sc.x + j];
+        eg[j] = metal::exp(g);
+        ex[j] = metal::exp(g31 - g);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short e = 0; e < 8; ++e) {
+        const short j = e & 3;
+        of[e] *= eg[j];
+        uf[e] *= ex[j];
+      }
+      store_dev4<ST>(of, oi + col_off, C);
+      store_u(sg, tf(uf));
+    } else {
+      if (sg != 0) {
+        store_ff(0 * 3 + (sg - 1), z0);
+      }
+      if (sg != 1) {
+        store_ff(1 * 3 + (sg < 1 ? 0 : sg - 1), z1);
+      }
+      if (sg != 2) {
+        store_ff(2 * 3 + (sg < 2 ? sg : 2), o0);
+      }
+      if (sg != 3) {
+        store_ff(3 * 3 + sg, o1);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg < 2) {
+        const int col_off = sg * 16;
+        ffrag zf = sg == 0 ? z0 : z1;
+        add_ff(zf, sg * 3 + 0);
+        add_ff(zf, sg * 3 + 1);
+        add_ff(zf, sg * 3 + 2);
+        ffrag upf;
+        load_dev4_f<ST>(upf, up + col_off, C);
+        ffrag uf = upf - zf;
+        store_dev4<ST>(uf, up + col_off, C);
+        float ex[4];
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; ++j) {
+          ex[j] = metal::exp(g31 - gp[col_off + sc.x + j]);
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < 8; ++e) {
+          uf[e] *= ex[e & 3];
+        }
+        store_u(sg, tf(uf));
+      } else {
+        const int col_off = (sg - 2) * 16;
+        ffrag of = sg == 2 ? o0 : o1;
+        add_ff(of, sg * 3 + 0);
+        add_ff(of, sg * 3 + 1);
+        add_ff(of, sg * 3 + 2);
+        float eg[4];
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; ++j) {
+          eg[j] = metal::exp(gp[col_off + sc.x + j]);
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < 8; ++e) {
+          of[e] *= eg[e & 3];
+        }
+        store_dev4<ST>(of, oi + col_off, C);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Independent state slice update: S_sg = gc * S_sg + u_ex @ K_sg.
+    const tf u0_ex = load_u(0);
+    const tf u1_ex = load_u(1);
+    STEEL_PRAGMA_UNROLL
+    for (short kk = 0; kk < KT; ++kk) {
+      S.frag_at(0, kk) *= gc;
+    }
+    const device T* kp = kb + size_t(t0) * HkD;
+    STEEL_PRAGMA_UNROLL
+    for (short kk = 0; kk < 2; ++kk) {
+      const tf uh = kk == 0 ? u0_ex : u1_ex;
+      const device T* kr = kp + size_t(kk * 16) * HkD;
+      const int rlim = lim - kk * 16;
+      STEEL_PRAGMA_UNROLL
+      for (short nn = 0; nn < KT; nn += 2) {
+        tf b0, b1;
+        if (full) {
+          load_dev4<ST, T>(b0, kr + nn * 16, HkD);
+          load_dev4<ST, T>(b1, kr + (nn + 1) * 16, HkD);
+        } else {
+          load_dev4_rows<ST, T>(b0, kr + nn * 16, HkD, rlim);
+          load_dev4_rows<ST, T>(b1, kr + (nn + 1) * 16, HkD, rlim);
+        }
+        BaseNAXFrag::mma(
+            S.frag_at(0, nn),
+            S.frag_at(0, nn + 1),
+            uh,
+            metal::false_type{},
+            b0,
+            b1,
+            metal::false_type{});
+      }
+    }
+  }
+
+  S.store(state_out + soff, D);
+}
+
 // ---- Stage 3: per-chunk parallel output O = O_inter + P U -----------------
+// With kq_gdn_out_gated, applies rms_norm(O, norm_wt) * sigmoid(z) directly
+// from st_out before storing to y (eliminating the separate gate kernel and y
+// DRAM round-trip).
 template <typename T>
 [[kernel, max_total_threads_per_threadgroup(128)]] void kq_gdn_chunk_out_nax(
     const device bfloat16_t* u_out [[buffer(0)]],
@@ -715,6 +980,10 @@ template <typename T>
     const constant int& T_len [[buffer(4)]],
     const constant int& Hv [[buffer(5)]],
     const constant int& NC [[buffer(6)]],
+    const device T* z [[buffer(7), function_constant(kq_gdn_out_gated)]],
+    const device T* norm_wt [[buffer(8), function_constant(kq_gdn_out_gated)]],
+    const constant float& norm_eps
+    [[buffer(9), function_constant(kq_gdn_out_gated)]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]) {
@@ -800,13 +1069,45 @@ template <typename T>
   device T* yb = y + (size_t(b) * T_len * Hv + hv) * D;
   const int st_r0 = int(tid) >> 5; // 0..3
   const int st_c4 = (int(tid) & 31) * 4; // 0..124
-  STEEL_PRAGMA_UNROLL
-  for (int i = 0; i < 8; ++i) {
-    const int r = i * 4 + st_r0;
-    const int tok = t0 + r;
-    if (tok < T_len) {
-      *reinterpret_cast<device v4_in*>(yb + size_t(tok) * HvD + st_c4) =
-          *reinterpret_cast<const threadgroup v4_in*>(st_out + r * SLD + st_c4);
+  if (kq_gdn_out_gated) {
+    const device T* zb = z + (size_t(b) * T_len * Hv + hv) * D;
+    const v4_in wv = *reinterpret_cast<const device v4_in*>(norm_wt + st_c4);
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 8; ++i) {
+      const int r = i * 4 + st_r0;
+      const int tok = t0 + r;
+      if (tok < T_len) {
+        const v4_in yv = *reinterpret_cast<const threadgroup v4_in*>(
+            st_out + r * SLD + st_c4);
+        const v4_in zv = *reinterpret_cast<const device v4_in*>(
+            zb + size_t(tok) * HvD + st_c4);
+        float acc = 0.0f;
+        STEEL_PRAGMA_UNROLL
+        for (int j = 0; j < 4; ++j) {
+          const float xi = float(yv[j]);
+          acc += xi * xi;
+        }
+        acc = simd_sum(acc);
+        const float inv = metal::precise::rsqrt(acc / 128.0f + norm_eps);
+        v4_in ov;
+        STEEL_PRAGMA_UNROLL
+        for (int j = 0; j < 4; ++j) {
+          const T n = wv[j] * static_cast<T>(float(yv[j]) * inv);
+          ov[j] = n * gdn_sigmoid<T>(zv[j]);
+        }
+        *reinterpret_cast<device v4_in*>(yb + size_t(tok) * HvD + st_c4) = ov;
+      }
+    }
+  } else {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 8; ++i) {
+      const int r = i * 4 + st_r0;
+      const int tok = t0 + r;
+      if (tok < T_len) {
+        *reinterpret_cast<device v4_in*>(yb + size_t(tok) * HvD + st_c4) =
+            *reinterpret_cast<const threadgroup v4_in*>(
+                st_out + r * SLD + st_c4);
+      }
     }
   }
 }

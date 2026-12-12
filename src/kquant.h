@@ -652,6 +652,87 @@ mx::array int8_matmul(
     mx::Dtype out_dtype = mx::bfloat16,
     mx::StreamOrDevice s = {});
 
+// Planar INT8 ops: row-major int8 weights [..., K] with separate per-channel
+// ([...]) or grouped ([..., G]) float32/float16/bfloat16 scales.
+mx::array planar_int8_dequantize(
+    mx::array w8,
+    mx::array w_scales,
+    mx::Dtype dtype = mx::bfloat16,
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_matmul(
+    mx::array x,
+    mx::array w8,
+    mx::array w_scales,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_moe_glu_gather(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    mx::array indices,
+    const std::string& activation = "silu",
+    const std::optional<mx::array>& sw_gate = std::nullopt,
+    const std::optional<mx::array>& ss_gate = std::nullopt,
+    const std::optional<mx::array>& sw_up = std::nullopt,
+    const std::optional<mx::array>& ss_up = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_gather_qmv_mix(
+    mx::array h,
+    mx::array w_down,
+    mx::array s_down,
+    mx::array indices,
+    mx::array scores,
+    const std::optional<mx::array>& sw_down = std::nullopt,
+    const std::optional<mx::array>& ss_down = std::nullopt,
+    const std::optional<mx::array>& shexp_pre = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_gather_seg(
+    mx::array x,
+    mx::array w8,
+    mx::array w_scales,
+    mx::array map,
+    mx::array counts,
+    int tile_rows = 64,
+    const std::optional<mx::array>& x_rows = std::nullopt,
+    const std::optional<mx::array>& x8 = std::nullopt,
+    const std::optional<mx::array>& x_scales = std::nullopt,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_glu_matmul(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    const std::string& activation = "silu",
+    const std::optional<mx::array>& x8 = std::nullopt,
+    const std::optional<mx::array>& x_scales = std::nullopt,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
+mx::array planar_int8_gather_seg_glu(
+    mx::array x,
+    mx::array w_gate,
+    mx::array s_gate,
+    mx::array w_up,
+    mx::array s_up,
+    mx::array map,
+    mx::array counts,
+    int tile_rows = 64,
+    const std::string& activation = "silu",
+    const std::optional<mx::array>& x_rows = std::nullopt,
+    const std::optional<mx::array>& x8 = std::nullopt,
+    const std::optional<mx::array>& x_scales = std::nullopt,
+    const std::string& mode = "auto",
+    mx::StreamOrDevice s = {});
+
 // sdpa_fa_verify returning {out, lse}: lse [B, Hkv, n_rows] float32 is the
 // natural-log softmax normalizer per folded row (cascade merge weight).
 std::vector<mx::array> sdpa_fa_verify_lse(
@@ -1376,6 +1457,8 @@ std::vector<mx::array> hc_lowrank_mix(
     const std::string& inject_type = "",
     const std::string& up_type = "",
     const std::optional<mx::Dtype>& mixed_dtype = std::nullopt,
+    const std::optional<mx::array>& combine_out = std::nullopt,
+    const std::optional<mx::array>& combine_inj = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // The weight codecs hc_lowrank_mix reads: kquant types and f32, f16, bf16.
@@ -2002,11 +2085,15 @@ std::vector<mx::array> gdn_chunk(
     mx::array beta,
     mx::array state,
     bool tiled = true,
+    std::optional<mx::array> z = std::nullopt,
+    std::optional<mx::array> norm_weight = std::nullopt,
+    float norm_eps = 1e-6f,
     mx::StreamOrDevice s = {});
 
 // gdn_chunk with log_g = -exp(a_log[hv]) * softplus(a + dt_bias[hv]) and
 // beta = sigmoid(b) formed inside the kernel from joined ba [B, T, 2 * Hv]
-// (b columns then a columns, in the q dtype).
+// (b columns then a columns, in the q dtype). With z and norm_weight, Stage 3
+// also fuses rms_norm(y, norm_weight) * sigmoid(z) into the output store.
 std::vector<mx::array> gdn_chunk_gates(
     mx::array q,
     mx::array k,
@@ -2016,13 +2103,25 @@ std::vector<mx::array> gdn_chunk_gates(
     mx::array dt_bias,
     mx::array state,
     bool tiled = true,
+    std::optional<mx::array> z = std::nullopt,
+    std::optional<mx::array> norm_weight = std::nullopt,
+    float norm_eps = 1e-6f,
     mx::StreamOrDevice s = {});
 
 // Chunked GDN prefill primitive (see gdn_chunk, gdn_chunk_gates).
 class KQuantGdnChunk : public mx::Primitive {
  public:
-  KQuantGdnChunk(mx::Stream stream, bool gated, bool tiled)
-      : mx::Primitive(stream), gated_(gated), tiled_(tiled) {}
+  KQuantGdnChunk(
+      mx::Stream stream,
+      bool gated,
+      bool tiled,
+      bool out_gated = false,
+      float norm_eps = 1e-6f)
+      : mx::Primitive(stream),
+        gated_(gated),
+        tiled_(tiled),
+        out_gated_(out_gated),
+        norm_eps_(norm_eps) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -2042,6 +2141,103 @@ class KQuantGdnChunk : public mx::Primitive {
  private:
   bool gated_;
   bool tiled_;
+  bool out_gated_;
+  float norm_eps_;
+};
+
+// Slotted single-token GDN decode (see kq_gdn_decode_slotted.h).
+// Reads conv_in[slots[b]] and writes updated conv window into conv_out_buf
+// [slots[b]] (distinct ping-pong buffer, mutated in-place). Reads
+// state_pool[slots[b]] and writes updated state into state_out_buf[slots[b]]
+// (distinct ping-pong buffer when given, or state_pool in-place when omitted).
+// Returns {y, state_out, conv_out}.
+std::vector<mx::array> gdn_decode_slotted(
+    mx::array conv_in,
+    mx::array conv_out_buf,
+    mx::array qkv,
+    mx::array conv_weight,
+    mx::array a,
+    mx::array b,
+    mx::array a_log,
+    mx::array dt_bias,
+    mx::array state_pool,
+    mx::array z,
+    mx::array norm_weight,
+    mx::array slots,
+    mx::array ba_in,
+    mx::array x_in,
+    int Hk,
+    int Hv,
+    int Dk,
+    int Dv,
+    int K_size,
+    int sg,
+    int ng,
+    bool tiled = true,
+    bool gate_sigmoid = false,
+    bool qkvz_packed = false,
+    int ba_fold = 0,
+    float norm_eps = 1e-6f,
+    std::optional<mx::array> state_out_buf = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+class KQuantGdnDecodeSlotted : public mx::Primitive {
+ public:
+  KQuantGdnDecodeSlotted(
+      mx::Stream stream,
+      int Hk,
+      int Hv,
+      int Dk,
+      int Dv,
+      int K_size,
+      int sg,
+      int ng,
+      bool tiled,
+      bool gate_sigmoid,
+      bool qkvz_packed,
+      int ba_fold,
+      float norm_eps)
+      : mx::Primitive(stream),
+        Hk_(Hk),
+        Hv_(Hv),
+        Dk_(Dk),
+        Dv_(Dv),
+        K_size_(K_size),
+        sg_(sg),
+        ng_(ng),
+        tiled_(tiled),
+        gate_sigmoid_(gate_sigmoid),
+        qkvz_packed_(qkvz_packed),
+        ba_fold_(ba_fold),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantGdnDecodeSlotted";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  int Hk_;
+  int Hv_;
+  int Dk_;
+  int Dv_;
+  int K_size_;
+  int sg_;
+  int ng_;
+  bool tiled_;
+  bool gate_sigmoid_;
+  bool qkvz_packed_;
+  int ba_fold_;
+  float norm_eps_;
 };
 
 // Expert store of a fused MoE block (kq_moe_store.h): a copy of routed
@@ -3081,6 +3277,258 @@ class KQuantInt8Matmul : public mx::Primitive {
 
  private:
   std::optional<int> group_size_;
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 dequantize primitive (see planar_int8_dequantize).
+class KQuantPlanarInt8Dequant : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8Dequant(mx::Stream stream, mx::Dtype out_dtype)
+      : mx::Primitive(stream), out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8Dequant";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return out_dtype_ ==
+        static_cast<const KQuantPlanarInt8Dequant&>(other).out_dtype_;
+  }
+
+ private:
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 dense matmul primitive (see planar_int8_matmul).
+class KQuantPlanarInt8Matmul : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8Matmul(mx::Stream stream, int mode)
+      : mx::Primitive(stream), mode_(mode) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8Matmul";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return mode_ == static_cast<const KQuantPlanarInt8Matmul&>(other).mode_;
+  }
+
+ private:
+  int mode_;
+};
+
+// Planar INT8 MoE GLU gather primitive (see planar_int8_moe_glu_gather).
+class KQuantPlanarInt8MoeGlu : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8MoeGlu(
+      mx::Stream stream,
+      int activation,
+      bool has_shexp)
+      : mx::Primitive(stream), activation_(activation), has_shexp_(has_shexp) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8MoeGlu";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8MoeGlu&>(other);
+    return activation_ == o.activation_ && has_shexp_ == o.has_shexp_;
+  }
+
+ private:
+  int activation_;
+  bool has_shexp_;
+};
+
+// Planar INT8 MoE down + score mix primitive (see planar_int8_gather_qmv_mix).
+class KQuantPlanarInt8GatherMix : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GatherMix(
+      mx::Stream stream,
+      bool has_shexp,
+      bool has_shexp_pre)
+      : mx::Primitive(stream),
+        has_shexp_(has_shexp),
+        has_shexp_pre_(has_shexp_pre) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GatherMix";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GatherMix&>(other);
+    return has_shexp_ == o.has_shexp_ && has_shexp_pre_ == o.has_shexp_pre_;
+  }
+
+ private:
+  bool has_shexp_;
+  bool has_shexp_pre_;
+};
+
+// Planar INT8 segmented MoE prefill primitive (see planar_int8_gather_seg).
+class KQuantPlanarInt8GatherSeg : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GatherSeg(
+      mx::Stream stream,
+      int tile_rows,
+      int mode,
+      bool has_x8,
+      mx::Dtype out_dtype)
+      : mx::Primitive(stream),
+        tile_rows_(tile_rows),
+        mode_(mode),
+        has_x8_(has_x8),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GatherSeg";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GatherSeg&>(other);
+    return tile_rows_ == o.tile_rows_ && mode_ == o.mode_ &&
+        has_x8_ == o.has_x8_ && out_dtype_ == o.out_dtype_;
+  }
+
+ private:
+  int tile_rows_;
+  int mode_;
+  bool has_x8_;
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 dense fused GLU matmul primitive (see planar_int8_glu_matmul).
+class KQuantPlanarInt8GluMatmul : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GluMatmul(
+      mx::Stream stream,
+      int activation,
+      int mode,
+      bool has_x8,
+      mx::Dtype out_dtype)
+      : mx::Primitive(stream),
+        activation_(activation),
+        mode_(mode),
+        has_x8_(has_x8),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GluMatmul";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GluMatmul&>(other);
+    return activation_ == o.activation_ && mode_ == o.mode_ &&
+        has_x8_ == o.has_x8_ && out_dtype_ == o.out_dtype_;
+  }
+
+ private:
+  int activation_;
+  int mode_;
+  bool has_x8_;
+  mx::Dtype out_dtype_;
+};
+
+// Planar INT8 segmented MoE prefill fused GLU primitive (see
+// planar_int8_gather_seg_glu).
+class KQuantPlanarInt8GatherSegGlu : public mx::Primitive {
+ public:
+  explicit KQuantPlanarInt8GatherSegGlu(
+      mx::Stream stream,
+      int tile_rows,
+      int activation,
+      int mode,
+      bool has_x8,
+      bool has_x_rows,
+      mx::Dtype out_dtype)
+      : mx::Primitive(stream),
+        tile_rows_(tile_rows),
+        activation_(activation),
+        mode_(mode),
+        has_x8_(has_x8),
+        has_x_rows_(has_x_rows),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantPlanarInt8GatherSegGlu";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto& o = static_cast<const KQuantPlanarInt8GatherSegGlu&>(other);
+    return tile_rows_ == o.tile_rows_ && activation_ == o.activation_ &&
+        mode_ == o.mode_ && has_x8_ == o.has_x8_ &&
+        has_x_rows_ == o.has_x_rows_ && out_dtype_ == o.out_dtype_;
+  }
+
+ private:
+  int tile_rows_;
+  int activation_;
+  int mode_;
+  bool has_x8_;
+  bool has_x_rows_;
   mx::Dtype out_dtype_;
 };
 
@@ -4352,13 +4800,15 @@ class KQuantHcLowrankMix : public mx::Primitive {
       std::string down_type,
       std::string inject_type,
       std::string up_type,
-      bool mixed_half = false)
+      bool mixed_half = false,
+      int combine_mode = 0)
       : mx::Primitive(stream),
         eps_(eps),
         down_type_(std::move(down_type)),
         inject_type_(std::move(inject_type)),
         up_type_(std::move(up_type)),
-        mixed_half_(mixed_half) {}
+        mixed_half_(mixed_half),
+        combine_mode_(combine_mode) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -4378,6 +4828,7 @@ class KQuantHcLowrankMix : public mx::Primitive {
   std::string inject_type_;
   std::string up_type_;
   bool mixed_half_; // float32 streams, mixed row in the gamma dtype
+  int combine_mode_; // 0: off, 1: prev_out in gamma dtype, 2: prev_out float32
 };
 
 // Skinny matmul y = x @ w.T at token widths 1..16 (see skinny_matmul).
@@ -4455,6 +4906,33 @@ class KQuantKVAppendBatch : public mx::Primitive {
 
  private:
   std::vector<int64_t> offsets_;
+};
+
+// In-place slot scatter write: copies row m of x [M, ...] into row slots[m]
+// of row-contiguous pool buf [Cap, ...] and returns a shared-buffer view.
+mx::array slot_write(
+    mx::array buf,
+    mx::array x,
+    mx::array slots,
+    mx::StreamOrDevice s = {});
+
+class KQuantSlotWrite : public mx::Primitive {
+ public:
+  explicit KQuantSlotWrite(mx::Stream stream) : mx::Primitive(stream) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantSlotWrite";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
 };
 
 // Batched dense segmented attention over B independent QSA caches.
@@ -5124,6 +5602,7 @@ struct BoundSessionInfo {
   uint64_t copies{0}; // arrays copied by bound_copy
   uint64_t fence_waits{0}; // waits for an earlier encoder's fence
   size_t pool_bytes{0}; // the session's buffers between kernels
+  size_t in_flight{0}; // committed command buffers not yet reaped
 };
 // A session takes the stream of the first record it is called with.
 std::shared_ptr<BoundSession> bound_session();
@@ -5132,6 +5611,26 @@ int bound_call(
     const std::shared_ptr<const FusedTape>& tape,
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs);
+struct BoundChainResult {
+  int completed{0};
+  int rc{0};
+  std::vector<mx::array> carry;
+  std::vector<std::vector<mx::array>> extras;
+};
+// Encode a consecutive chain of direct records in one C++ call, carrying
+// the first `out_carry_counts[i]` outputs of step i into step i + 1 and
+// committing before steps where `commit_before[i]` is true. All chain
+// lengths and carry counts are validated before any step is encoded or
+// committed. On partial completion (`rc != 0` at step `completed`),
+// `commit_before[completed]` has already run if true; otherwise work from
+// steps 0..completed-1 remains open on the session until bound_commit.
+BoundChainResult bound_call_chain(
+    BoundSession& session,
+    const std::vector<std::shared_ptr<const FusedTape>>& tapes,
+    const std::vector<mx::array>& init_carry,
+    const std::vector<std::vector<mx::array>>& step_extras,
+    const std::vector<int>& out_carry_counts,
+    const std::vector<bool>& commit_before);
 // Copies of `inputs` (row contiguous arrays that are evaluated or in
 // flight) into new buffers, as one blit encoder on the session's open
 // command buffer: the copy a caller owes before a record writes an array

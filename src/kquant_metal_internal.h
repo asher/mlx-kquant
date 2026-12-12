@@ -703,6 +703,15 @@ bool kq_kquant_word_on();
 // the caller passes none.
 constexpr int kq_fc_out_scale = 380;
 constexpr int kq_out_scale_slot = 30;
+// Function constant 420 (kq_hc_lowrank.h): hc front/norm folds h + out * inj
+// (mode 1: out in half dtype H, mode 2: out in float32) and writes hn.
+constexpr int kq_fc_hc_combine = 420;
+// Function constants 421 to 423 (kq_hc_lowrank.h): hc_lowrank_epilogue_mma
+// and hc_lowrank_front_fn read half-float (H) up/down/inject weights directly.
+constexpr int kq_fc_hc_up_half = 421;
+constexpr int kq_fc_hc_down_half = 422;
+constexpr int kq_fc_hc_inj_half = 423;
+constexpr int kq_fc_hc_h_half = 424;
 // Function constant 392 (kq_hc_lowrank.h): an hc epilogue of float32
 // streams writes its mixed row in the half dtype. kq_get_kernel gives
 // false to a function that declares the constant when the caller passes
@@ -750,6 +759,11 @@ struct KqFunctionInfo {
   bool hc_mixed_half = false;
   bool hc_epi_fn = false;
   bool hc_front_norm = false;
+  bool hc_combine = false;
+  bool hc_up_half = false;
+  bool hc_down_half = false;
+  bool hc_inj_half = false;
+  bool hc_h_half = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -781,6 +795,11 @@ inline KqFunctionInfo kq_function_info(
   info.hc_mixed_half = declares("kq_hc_mixed_half_fc");
   info.hc_epi_fn = declares("kq_hc_epi_fn_fc");
   info.hc_front_norm = declares("kq_hc_front_norm_fc");
+  info.hc_combine = declares("kq_hc_combine_fc");
+  info.hc_up_half = declares("kq_hc_up_half_fc");
+  info.hc_down_half = declares("kq_hc_down_half_fc");
+  info.hc_inj_half = declares("kq_hc_inj_half_fc");
+  info.hc_h_half = declares("kq_hc_h_half_fc");
   info.shape = declares("kq_shape0_fc");
   if (declares("kq_moe_nx_fc")) {
     info.moe_nx = f.moe_nx > 0 ? f.moe_nx : 8;
@@ -797,6 +816,11 @@ struct KqPipelines {
   bool hc_mixed_half = false;
   bool hc_epi_fn = false;
   bool hc_front_norm = false;
+  bool hc_combine = false;
+  bool hc_up_half = false;
+  bool hc_down_half = false;
+  bool hc_inj_half = false;
+  bool hc_h_half = false;
   std::string fn;
   int x_bf16 = -1;
   int glu_act = -1;
@@ -865,6 +889,11 @@ inline MTL::ComputePipelineState* kq_get_kernel(
     bool hc_mixed_half = false;
     bool hc_epi_fn = false;
     bool hc_front_norm = false;
+    bool hc_combine = false;
+    bool hc_up_half = false;
+    bool hc_down_half = false;
+    bool hc_inj_half = false;
+    bool hc_h_half = false;
     std::string fn;
     int x_bf16 = -1;
     int glu_act = -1;
@@ -892,6 +921,11 @@ inline MTL::ComputePipelineState* kq_get_kernel(
                          info.hc_mixed_half,
                          info.hc_epi_fn,
                          info.hc_front_norm,
+                         info.hc_combine,
+                         info.hc_up_half,
+                         info.hc_down_half,
+                         info.hc_inj_half,
+                         info.hc_h_half,
                          info.fn,
                          info.x_bf16,
                          info.glu_act,
@@ -906,6 +940,11 @@ inline MTL::ComputePipelineState* kq_get_kernel(
       hc_mixed_half = it->second.hc_mixed_half;
       hc_epi_fn = it->second.hc_epi_fn;
       hc_front_norm = it->second.hc_front_norm;
+      hc_combine = it->second.hc_combine;
+      hc_up_half = it->second.hc_up_half;
+      hc_down_half = it->second.hc_down_half;
+      hc_inj_half = it->second.hc_inj_half;
+      hc_h_half = it->second.hc_h_half;
       fn = it->second.fn;
       x_bf16 = it->second.x_bf16;
       glu_act = it->second.glu_act;
@@ -946,6 +985,36 @@ inline MTL::ComputePipelineState* kq_get_kernel(
           })) {
         static const bool off = false;
         fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_front_norm);
+      }
+      if (hc_combine && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_combine;
+          })) {
+        static const int off = 0;
+        fc.emplace_back(&off, MTL::DataType::DataTypeInt, kq_fc_hc_combine);
+      }
+      if (hc_up_half && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_up_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_up_half);
+      }
+      if (hc_down_half && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_down_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_down_half);
+      }
+      if (hc_inj_half && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_inj_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_inj_half);
+      }
+      if (hc_h_half && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
+            return std::get<2>(c) == kq_fc_hc_h_half;
+          })) {
+        static const bool off = false;
+        fc.emplace_back(&off, MTL::DataType::DataTypeBool, kq_fc_hc_h_half);
       }
       if (shape && std::none_of(fc.begin(), fc.end(), [](const auto& c) {
             return std::get<2>(c) == kq_fc_shape0;
