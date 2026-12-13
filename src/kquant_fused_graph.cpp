@@ -900,9 +900,11 @@ Class direct_proxy_class() {
 //     KQuantQmvNormPair (route by shape, levers and the alignment of x and
 //     w as KQuantMatmul; the arrival counter is a counter of the pool,
 //     kq_direct_counter, which the kernels return to zero),
-//     KQuantPlanarInt8Matmul, KQuantPlanarInt8MoeGlu and
-//     KQuantPlanarInt8GatherMix (route by shape, scale layout, alignment and
-//     levers; expert ids stay on the GPU).
+//     KQuantPlanarInt8Matmul, KQuantPlanarInt8GluMatmul,
+//     KQuantPlanarInt8MoeGlu, KQuantPlanarInt8GatherMix,
+//     KQuantPlanarInt8GatherSeg, KQuantPlanarInt8GatherSegGlu,
+//     KQuantMoePackTiles and KQuantGatherMix (route by shape, scale layout,
+//     alignment and levers; expert ids and tile counts stay on the GPU).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -963,8 +965,13 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantQmvNorm",
       "KQuantQmvNormPair",
       "KQuantPlanarInt8Matmul",
+      "KQuantPlanarInt8GluMatmul",
       "KQuantPlanarInt8MoeGlu",
-      "KQuantPlanarInt8GatherMix"};
+      "KQuantPlanarInt8GatherMix",
+      "KQuantPlanarInt8GatherSeg",
+      "KQuantPlanarInt8GatherSegGlu",
+      "KQuantMoePackTiles",
+      "KQuantGatherMix"};
   // mlx names a View with its dtype ("View int32").
   return listed.count(name) != 0 || name.rfind("Compiled", 0) == 0 ||
       name.rfind("View ", 0) == 0;

@@ -886,9 +886,9 @@ NB_MODULE(_ext, m) {
       R"(
         Dense matmul y = x @ dequant(w8, w_scales)^T for planar int8
         weights w8 [N, K] with per-channel [N] or grouped [N, G] scales.
-        On NAX GPUs routes M=1 to split-K mat-vec, M=2..16 to native
-        mixed-dtype NAX rows, M=17..48 to NAX W8A16 GEMM, and larger M
-        to dynamic int8 W8A8 NAX GEMM. Runs on non-NAX GPUs and the CPU.
+        On NAX GPUs routes M=1 to split-K mat-vec, small M to native
+        mixed-dtype NAX rows, and larger M to dynamic int8 W8A8 NAX GEMM.
+        Runs on non-NAX GPUs and the CPU.
 
         Args:
             x (array): [..., K], bfloat16, float16 or float32.
@@ -988,18 +988,18 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Segmented MoE prefill matmul for planar int8 experts using
-        expert_tile_map outputs (map, counts). Supports tile_rows 32
-        and 64, optional x_rows gather, and optional pre-quantized
-        (x8, x_scales) shared across gate and up projections. Runs on
-        NAX GPUs (W8A8 and W8A16), non-NAX GPUs (ALU), and the CPU.
+        expert_tile_map or moe_pack_tiles outputs (map, counts). Supports
+        tile_rows 16, 32 and 64, optional x_rows gather, and optional
+        pre-quantized (x8, x_scales) shared across gate and up projections.
+        Runs on NAX GPUs (W8A8 and W8A16), non-NAX GPUs (ALU), and the CPU.
 
         Args:
             x (array): [rows_x, K], bfloat16, float16 or float32.
             w8 (array): int8 [E, N, K], K a positive multiple of 32.
             w_scales (array): [E, N] or [E, N, G] float32/float16/bfloat16.
-            map (array): uint32 [n_tiles, 3] from expert_tile_map.
+            map (array): uint32 [n_tiles, 3] from expert_tile_map or moe_pack_tiles.
             counts (array): uint32 [1] active tile count.
-            tile_rows (int): 32 or 64, matching expert_tile_map.
+            tile_rows (int): 16, 32 or 64, matching the tile map.
             x_rows (array, optional): uint32/int32 [rows] row index map.
             x8 (array, optional): pre-quantized int8 activations.
             x_scales (array, optional): float32 scales for x8.
@@ -1026,10 +1026,10 @@ NB_MODULE(_ext, m) {
       R"(
         Fused dense gate+up+activation matmul for planar int8 weights
         w_gate, w_up [N, K] with per-channel [N] or grouped [N, G] scales.
-        On NAX GPUs, per-channel W8A8 fuses gate, up and GLU activation in
-        one dispatch without materializing gate or up tensors, and accepts
-        optional pre-quantized (x8, x_scales). Runs on non-NAX GPUs and
-        the CPU.
+        On NAX GPUs, small-M fused W8A16 rows (M <= 128) and per-channel
+        W8A8 fuse gate, up and GLU activation in one dispatch without
+        materializing gate or up tensors, and accept optional pre-quantized
+        (x8, x_scales). Runs on non-NAX GPUs and the CPU.
 
         Args:
             x (array): [..., K], bfloat16, float16 or float32.
@@ -1066,10 +1066,11 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Fused segmented MoE prefill gate+up+activation for planar int8
-        experts using expert_tile_map outputs (map, counts). On NAX GPUs,
-        per-channel W8A8 fuses gate, up and GLU activation in one pass and
-        gathers pre-quantized (x8, x_scales) by x_rows in 16-byte chunks.
-        Runs on non-NAX GPUs and the CPU.
+        experts using expert_tile_map or moe_pack_tiles outputs (map,
+        counts). On NAX GPUs, fused W8A8 (per-channel, tile_rows 16/32/64)
+        and fused W8A16 (per-channel and grouped, tile_rows 16/32) fuse
+        gate, up and GLU activation in one pass and gather inputs by x_rows
+        in 16-byte chunks. Runs on non-NAX GPUs and the CPU.
 
         Args:
             x (array): [rows_x, K], bfloat16, float16 or float32.
@@ -1077,9 +1078,9 @@ NB_MODULE(_ext, m) {
             s_gate (array): [E, N] or [E, N, G] float32/float16/bfloat16.
             w_up (array): int8 [E, N, K].
             s_up (array): matching s_gate shape and dtype.
-            map (array): uint32 [n_tiles, 3] from expert_tile_map.
+            map (array): uint32 [n_tiles, 3] from expert_tile_map or moe_pack_tiles.
             counts (array): uint32 [1] active tile count.
-            tile_rows (int): 32 or 64, matching expert_tile_map.
+            tile_rows (int): 16, 32 or 64, matching the tile map.
             activation (str): "silu" or "gelu_tanh".
             x_rows (array, optional): uint32/int32 [rows] row index map.
             x8 (array, optional): pre-quantized int8 activations.
@@ -1088,6 +1089,31 @@ NB_MODULE(_ext, m) {
 
         Returns:
             array: [rows, N] in x.dtype.
+      )");
+
+  m.def(
+      "moe_pack_tiles",
+      &mlx_kquant::moe_pack_tiles,
+      "indices"_a,
+      "n_experts"_a,
+      nb::kw_only(),
+      "tile_rows"_a = 16,
+      "stream"_a = nb::none(),
+      R"(
+        Single-pass MoE routing pack for segmented kernels: counts expert
+        hits, builds the (map, counts) tile table, token gather indices
+        x_rows, and inverse scatter indices inv_order in one dispatch for
+        n_experts <= 512 (falls back to argsort + expert_tile_map for larger
+        n_experts). Runs on any Metal GPU and the CPU.
+
+        Args:
+            indices (array): 2-D uint32 or int32 [T, k] expert ids.
+            n_experts (int): total expert count (positive).
+            tile_rows (int): tile height, 16, 32, 64 or 128.
+
+        Returns:
+            tuple: (map uint32 [cap, 3], counts uint32 [1],
+            x_rows uint32 [T * k], inv_order uint32 [T * k]).
       )");
 
   m.def(
@@ -1192,6 +1218,7 @@ NB_MODULE(_ext, m) {
          int splits,
          const std::optional<mx::array>& starts,
          const std::optional<mx::array>& ends,
+         int window,
          bool return_lse,
          mx::StreamOrDevice s) -> nb::object {
         if (return_lse) {
@@ -1204,6 +1231,7 @@ NB_MODULE(_ext, m) {
               splits,
               starts,
               ends,
+              window,
               s);
           return nb::make_tuple(outs[0], outs[1]);
         }
@@ -1216,6 +1244,7 @@ NB_MODULE(_ext, m) {
             splits,
             starts,
             ends,
+            window,
             s));
       },
       "q"_a,
@@ -1227,6 +1256,7 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "starts"_a = nb::none(),
       "ends"_a = nb::none(),
+      "window"_a = 0,
       "return_lse"_a = false,
       "stream"_a = nb::none(),
       R"(
@@ -1261,6 +1291,10 @@ NB_MODULE(_ext, m) {
                 then only the capacity. Both bounds stay on the GPU, so a
                 window whose place is still being computed reads the cache
                 in place. Head dim 64 to 256.
+            window (int): optional causal sliding window (> 0). Folded row r
+                with causal clamp lim attends keys in
+                [max(start, lim - window + 1), lim]. 0 leaves the lower
+                bound at start. Head dim 64 to 256.
 
         Returns:
             array: attention output [1, n_kv_heads, G*q_len, D]. With
@@ -4100,6 +4134,7 @@ NB_MODULE(_ext, m) {
         passed on float32 or half-float streams, the preceding residual
         combine h + combine_out * combine_inj folds into the front/norm and
         the combined streams are returned as a third element in the h dtype.
+        The MMA epilogue tiles up to rows <= 256.
 
         Args:
             h (array): [..., 4, D] residual streams, float32 or the gamma
@@ -5113,8 +5148,8 @@ NB_MODULE(_ext, m) {
         Args:
             indices (array): 1-D uint32 expert ids, sorted ascending.
             n_experts (int): total expert count (sizes the map bound).
-            tile_rows (int): tile height, 32, 64, or 128. Pass the same value
-                to gather_qmm_seg or planar_int8_gather_seg.
+            tile_rows (int): tile height, 16, 32, 64, or 128. Pass the same
+                value to gather_qmm_seg or planar_int8_gather_seg.
 
         Returns:
             tuple: (map, counts) -- uint32 [cap, 3] tile table of

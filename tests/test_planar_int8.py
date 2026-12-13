@@ -1328,3 +1328,445 @@ def test_planar_int8_moe_16way_dedup_and_sum_tail(n_out, monkeypatch):
         y_sh_ref[ti] += sc_sh_np[ti, top_k] * (h_sh_ref[ti, top_k] @ swd_f.T)
     assert _rel_err(h_sh, h_sh_ref) < 2e-2
     assert _rel_err(y_sh, y_sh_ref) < 2.5e-2
+
+
+# ---------------------------------------------------------------------------
+# 9. Verify-width NAX rows/GLU, T<=64 dedup, tile_rows=16 seg, moe_pack_tiles
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("group_size", [None, 128])
+@pytest.mark.parametrize("m", [2, 7, 8, 9, 16, 17, 32, 33, 64, 65, 128])
+def test_planar_int8_matmul_rows_nax_verify_widths(m, group_size, dtype):
+    """Covers kq_pi8_rows_nax across BM=8/16/32, grid.y tiling, tail live_m,
+    and tail live_n (N=135) for per-channel and grouped scales."""
+    rng = np.random.default_rng(1801 + m + (group_size or 0))
+    n, k = 135, 256
+    sdtype = mx.float16 if group_size else mx.float32
+    w8, ws = _make_weights(rng, (n, k), group_size, sdtype)
+    x = mx.array((rng.standard_normal((m, k)) * 0.3).astype(np.float32)).astype(dtype)
+    mx.eval(x)
+
+    got = kq.planar_int8_matmul(x, w8, ws, mode="w8a16")
+    mx.eval(got)
+    assert got.shape == (m, n) and got.dtype == dtype
+    ref = np.array(x.astype(mx.float32)) @ _ref_dequant(w8, ws).T
+    assert _rel_err(got, ref) < (2.5e-2 if dtype == mx.bfloat16 else 5e-3)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("act", ["silu", "gelu_tanh"])
+@pytest.mark.parametrize("group_size", [None, 128])
+@pytest.mark.parametrize("m", [2, 7, 8, 16, 17, 32, 64, 128])
+def test_planar_int8_glu_matmul_rows_nax(m, group_size, act, dtype):
+    """Covers kq_pi8_glu_rows_nax across BM=8/16, grid.y tiling, both half
+    dtypes, per-channel and grouped scales, and unaligned tail N=135."""
+    rng = np.random.default_rng(1851 + m + (group_size or 0))
+    n, k = 135, 256
+    sdtype = mx.float16 if group_size else mx.float32
+    wg, sg = _make_weights(rng, (n, k), group_size, sdtype)
+    wu, su = _make_weights(rng, (n, k), group_size, sdtype)
+    x = mx.array((rng.standard_normal((m, k)) * 0.3).astype(np.float32)).astype(dtype)
+    mx.eval(x)
+
+    got = kq.planar_int8_glu_matmul(x, wg, sg, wu, su, activation=act, mode="w8a16")
+    mx.eval(got)
+    assert got.shape == (m, n) and got.dtype == dtype
+    xf = np.array(x.astype(mx.float32))
+    ref = _ref_act_glu(xf @ _ref_dequant(wg, sg).T, xf @ _ref_dequant(wu, su).T, act)
+    assert _rel_err(got, ref) < (3e-2 if dtype == mx.bfloat16 else 6e-3)
+
+
+@pytest.mark.parametrize("t", [17, 32, 48, 64])
+def test_planar_int8_moe_dedup_t32_t64(t):
+    """Extended T <= 64 deduped MoE (glu + down mix) exercises multi-chunk
+    shared_slot ((t & 15) == 0) and expert groups wrapping past 16 members."""
+    rng = np.random.default_rng(1901 + t)
+    e, k_in, n_inter, n_out, top_k = 16, 256, 64, 131, 4
+    wg, sg = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+    wu, su = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+    wd, sd = _make_weights(rng, (e, n_out, n_inter), None, mx.float32)
+    swg, ssg = _make_weights(rng, (n_inter, k_in), None, mx.float32)
+    swu, ssu = _make_weights(rng, (n_inter, k_in), None, mx.float32)
+    swd, ssd = _make_weights(rng, (n_out, n_inter), None, mx.float32)
+
+    idx_np = rng.integers(0, e, size=(t, top_k), dtype=np.uint32)
+    # Force hot expert 0 across all tokens so count == t > 16 wraps chunks.
+    idx_np[:, 0] = 0
+    idx = mx.array(idx_np)
+    x = mx.array((rng.standard_normal((t, k_in)) * 0.3).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    sc_np = rng.uniform(0.1, 0.9, size=(t, top_k + 1)).astype(np.float32)
+    sc = mx.array(sc_np)
+    mx.eval(x, idx, sc)
+
+    h = kq.planar_int8_moe_glu_gather(
+        x,
+        wg,
+        sg,
+        wu,
+        su,
+        idx,
+        activation="silu",
+        sw_gate=swg,
+        ss_gate=ssg,
+        sw_up=swu,
+        ss_up=ssu,
+    )
+    y = kq.planar_int8_gather_qmv_mix(h, wd, sd, idx, sc, sw_down=swd, ss_down=ssd)
+    mx.eval(h, y)
+
+    wg_f, wu_f, wd_f = _ref_dequant(wg, sg), _ref_dequant(wu, su), _ref_dequant(wd, sd)
+    swg_f, swu_f, swd_f = (
+        _ref_dequant(swg, ssg),
+        _ref_dequant(swu, ssu),
+        _ref_dequant(swd, ssd),
+    )
+    x_f = np.array(x.astype(mx.float32))
+    h_ref = np.zeros((t, top_k + 1, n_inter), dtype=np.float32)
+    y_ref = np.zeros((t, n_out), dtype=np.float32)
+    for ti in range(t):
+        for si in range(top_k):
+            ei = int(idx_np[ti, si])
+            h_ref[ti, si] = _ref_act_glu(
+                x_f[ti] @ wg_f[ei].T, x_f[ti] @ wu_f[ei].T, "silu"
+            )
+            y_ref[ti] += sc_np[ti, si] * (h_ref[ti, si] @ wd_f[ei].T)
+        h_ref[ti, top_k] = _ref_act_glu(x_f[ti] @ swg_f.T, x_f[ti] @ swu_f.T, "silu")
+        y_ref[ti] += sc_np[ti, top_k] * (h_ref[ti, top_k] @ swd_f.T)
+    assert _rel_err(h, h_ref) < 2e-2
+    assert _rel_err(y, y_ref) < 2.5e-2
+
+
+@pytest.mark.parametrize("tile_rows", [16, 32])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("group_size", [None, 128])
+@pytest.mark.parametrize("act", ["silu", "gelu_tanh"])
+@pytest.mark.parametrize("use_x_rows", [False, True])
+def test_planar_int8_gather_seg_and_seg_glu_tile16_w8a16(
+    tile_rows, dtype, group_size, act, use_x_rows
+):
+    """Covers tile_rows=16 (16x64) and tile_rows=32 (32x64/32x128) fused NAX
+    W8A16 segmented GLU (per-channel and grouped), 16B float row gather
+    (kq_pi8_gather_t_rows), and tile_rows=16 W8A8/W8A16 seg down."""
+    rng = np.random.default_rng(1951 + tile_rows + (group_size or 0))
+    e, n_inter, n_out, k_in = 8, 135, 131, 256
+    t_tokens, top_k = 32, 3
+    rows = t_tokens * top_k
+    sdtype = mx.float16 if group_size else mx.float32
+
+    wg, sg = _make_weights(rng, (e, n_inter, k_in), group_size, sdtype)
+    wu, su = _make_weights(rng, (e, n_inter, k_in), group_size, sdtype)
+
+    expert_ids = rng.integers(0, e, size=(rows,), dtype=np.uint32)
+    order = np.argsort(expert_ids, kind="stable")
+    sorted_e = mx.array(expert_ids[order].astype(np.uint32))
+    tmap, counts = kq.expert_tile_map(sorted_e, e, tile_rows=tile_rows)
+
+    x_unique = mx.array(
+        (rng.standard_normal((t_tokens, k_in)) * 0.35).astype(np.float32)
+    ).astype(dtype)
+    x_rows_np = (order // top_k).astype(np.uint32)
+    x_rows = mx.array(x_rows_np)
+    x_sorted = mx.take(x_unique, x_rows, axis=0)
+    mx.eval(tmap, counts, x_unique, x_rows, x_sorted)
+
+    wg_f, wu_f = _ref_dequant(wg, sg), _ref_dequant(wu, su)
+    xs_f = np.array(x_sorted.astype(mx.float32))
+    se_np = expert_ids[order]
+    h_ref = np.zeros((rows, n_inter), dtype=np.float32)
+    for r in range(rows):
+        ei = int(se_np[r])
+        h_ref[r] = _ref_act_glu(xs_f[r] @ wg_f[ei].T, xs_f[r] @ wu_f[ei].T, act)
+
+    for mode in ("w8a16", "w8a8"):
+        if use_x_rows:
+            h_got = kq.planar_int8_gather_seg_glu(
+                x_unique,
+                wg,
+                sg,
+                wu,
+                su,
+                tmap,
+                counts,
+                tile_rows=tile_rows,
+                activation=act,
+                x_rows=x_rows,
+                mode=mode,
+            )
+        else:
+            h_got = kq.planar_int8_gather_seg_glu(
+                x_sorted,
+                wg,
+                sg,
+                wu,
+                su,
+                tmap,
+                counts,
+                tile_rows=tile_rows,
+                activation=act,
+                mode=mode,
+            )
+        mx.eval(h_got)
+        assert h_got.shape == (rows, n_inter) and h_got.dtype == dtype
+        tol = 3.5e-2 if mode == "w8a8" else (2.5e-2 if dtype == mx.bfloat16 else 6e-3)
+        assert _rel_err(h_got, h_ref) < tol, (tile_rows, dtype, group_size, act, mode)
+
+    # Also test tile_rows=16 on planar_int8_gather_seg (both w8a16 and w8a8).
+    if tile_rows == 16 and not use_x_rows:
+        # Pad n_inter -> multiple of 32 (160) for down projection K.
+        k_d = 160
+        wd2, sd2 = _make_weights(rng, (e, n_out, k_d), None, mx.float32)
+        hd = mx.array(
+            (rng.standard_normal((rows, k_d)) * 0.3).astype(np.float32)
+        ).astype(dtype)
+        mx.eval(hd)
+        wd2_f = _ref_dequant(wd2, sd2)
+        hd_f = np.array(hd.astype(mx.float32))
+        y_ref = np.stack([hd_f[r] @ wd2_f[se_np[r]].T for r in range(rows)], axis=0)
+        for mode in ("w8a16", "w8a8"):
+            y_got = kq.planar_int8_gather_seg(
+                hd, wd2, sd2, tmap, counts, tile_rows=16, mode=mode
+            )
+            mx.eval(y_got)
+            assert y_got.shape == (rows, n_out) and y_got.dtype == dtype
+            tol = (
+                3.5e-2 if mode == "w8a8" else (2.5e-2 if dtype == mx.bfloat16 else 6e-3)
+            )
+            assert _rel_err(y_got, y_ref) < tol, (mode, dtype)
+
+
+@pytest.mark.parametrize("n_experts", [1, 8, 256, 512, 600])
+@pytest.mark.parametrize("tile_rows", [16, 32, 64, 128])
+@pytest.mark.parametrize("t,top_k", [(0, 4), (1, 1), (16, 8), (45, 3)])
+def test_moe_pack_tiles_invariants(n_experts, tile_rows, t, top_k):
+    """Covers single-pass GPU kernel (E <= 512), E > 512 fallback, CPU path,
+    empty T=0, out-of-range expert clamp, and full bijection/tile invariants."""
+    rng = np.random.default_rng(2001 + n_experts + tile_rows + t)
+    p = t * top_k
+    idx_np = (
+        rng.integers(0, n_experts + 3, size=(t, top_k), dtype=np.uint32)
+        if p > 0
+        else np.zeros((0, top_k), dtype=np.uint32)
+    )
+    dt = mx.int32 if (tile_rows == 32 and n_experts == 8) else mx.uint32
+    idx = mx.array(idx_np).astype(dt)
+    mx.eval(idx)
+
+    tmap, counts, x_rows, inv_order = kq.moe_pack_tiles(
+        idx, n_experts, tile_rows=tile_rows
+    )
+    mx.eval(tmap, counts, x_rows, inv_order)
+
+    assert tmap.dtype == mx.uint32 and tmap.ndim == 2 and tmap.shape[1] == 3
+    assert counts.shape == (1,) and counts.dtype == mx.uint32
+    assert x_rows.shape == (p,) and x_rows.dtype == mx.uint32
+    assert inv_order.shape == (p,) and inv_order.dtype == mx.uint32
+
+    n_tiles = int(counts[0].item())
+    assert n_tiles <= tmap.shape[0]
+    if p == 0:
+        assert n_tiles == 0
+        return
+
+    inv_np = np.array(inv_order)
+    xr_np = np.array(x_rows)
+    map_np = np.array(tmap)[:n_tiles]
+
+    # inv_order is a bijection on [0, p) and maps each slot to its token row.
+    assert np.array_equal(np.sort(inv_np), np.arange(p, dtype=np.uint32))
+    expected_tok = np.arange(p, dtype=np.uint32) // top_k
+    assert np.array_equal(xr_np[inv_np], expected_tok)
+
+    # Tiles partition [0, p) with 0 < len <= tile_rows and matching clamped expert.
+    covered = np.full(p, -1, dtype=np.int64)
+    for ti in range(n_tiles):
+        e_id, r0, ln = int(map_np[ti, 0]), int(map_np[ti, 1]), int(map_np[ti, 2])
+        assert 0 <= e_id < n_experts
+        assert 0 < ln <= tile_rows
+        assert r0 + ln <= p
+        assert np.all(covered[r0 : r0 + ln] == -1)
+        covered[r0 : r0 + ln] = e_id
+    assert np.all(covered >= 0)
+    clamped = np.minimum(idx_np.reshape(-1), n_experts - 1)
+    assert np.array_equal(covered[inv_np], clamped)
+
+
+def test_moe_pack_tiles_e2e_direct_replay_cache_zero_and_errors():
+    """End-to-end moe_pack_tiles -> seg_glu -> seg -> gather_mix, non-contiguous
+    indices, cache_limit=0 eager+compiled, direct fuse_graph replay, and errors."""
+    rng = np.random.default_rng(2101)
+    e, t, top_k, k_in, n_inter, n_out = 16, 32, 4, 256, 128, 128
+    wg, sg = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+    wu, su = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+    wd, sd = _make_weights(rng, (e, n_out, n_inter), None, mx.float32)
+    x = mx.array((rng.standard_normal((t, k_in)) * 0.3).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    # Non-contiguous strided view of indices (host layout guard).
+    idx_wide = mx.array(rng.integers(0, e, size=(t, top_k * 2), dtype=np.uint32))
+    idx = idx_wide[:, ::2]
+    sc = mx.array(rng.uniform(0.1, 0.9, size=(t, top_k)).astype(np.float32))
+    mx.eval(x, idx_wide, sc)
+
+    def run_moe(x_in, idx_in, sc_in):
+        tmap, cnt, xr, inv = kq.moe_pack_tiles(idx_in, e, tile_rows=16)
+        h = kq.planar_int8_gather_seg_glu(
+            x_in, wg, sg, wu, su, tmap, cnt, tile_rows=16, x_rows=xr, mode="w8a16"
+        )
+        ys = kq.planar_int8_gather_seg(h, wd, sd, tmap, cnt, tile_rows=16, mode="w8a16")
+        if hasattr(kq, "gather_mix") and mx.default_device() == mx.gpu:
+            return kq.gather_mix(ys, inv, sc_in)
+        yt = ys[inv].reshape(t, top_k, n_out)
+        return (yt * sc_in[..., None].astype(yt.dtype)).sum(axis=1)
+
+    got = run_moe(x, idx, sc)
+    mx.eval(got)
+
+    wg_f, wu_f, wd_f = _ref_dequant(wg, sg), _ref_dequant(wu, su), _ref_dequant(wd, sd)
+    x_f = np.array(x.astype(mx.float32))
+    idx_np = np.array(idx)
+    sc_np = np.array(sc)
+    ref = np.zeros((t, n_out), dtype=np.float32)
+    for ti in range(t):
+        for si in range(top_k):
+            ei = int(idx_np[ti, si])
+            hv = _ref_act_glu(x_f[ti] @ wg_f[ei].T, x_f[ti] @ wu_f[ei].T, "silu")
+            ref[ti] += sc_np[ti, si] * (hv @ wd_f[ei].T)
+    assert _rel_err(got, ref) < 2.5e-2
+
+    # cache_limit=0 eager + compiled.
+    prev = mx.set_cache_limit(0)
+    try:
+        comp = mx.compile(run_moe)
+        for _ in range(3):
+            e_out = run_moe(x, idx, sc)
+            c_out = comp(x, idx, sc)
+            mx.eval(e_out, c_out)
+            assert _rel_err(e_out, ref) < 2.5e-2
+            assert _rel_err(c_out, ref) < 2.5e-2
+    finally:
+        mx.set_cache_limit(prev)
+
+    # Direct fuse_graph replay on GPU (checks direct_listed allowlist).
+    if mx.default_device() == mx.gpu and not os.environ.get("KQUANT_FORCE_CPU"):
+        was_ec = kq.env_cache(True)
+        handle = None
+        try:
+            idx_c = mx.contiguous(idx)
+            mx.eval(idx_c)
+            y_rec = run_moe(x, idx_c, sc)
+            handle = kq.fuse_graph([x, idx_c, sc], [y_rec], direct=True)
+            for step in range(4):
+                x2 = mx.array(
+                    (rng.standard_normal((t, k_in)) * 0.3).astype(np.float32)
+                ).astype(mx.bfloat16)
+                idx2 = mx.array(rng.integers(0, e, size=(t, top_k), dtype=np.uint32))
+                mx.eval(x2, idx2)
+                out_f = kq.fused_call(handle, [x2, idx2, sc])[0]
+                out_r = run_moe(x2, idx2, sc)
+                mx.eval(out_f, out_r)
+                assert _rel_err(out_f, np.array(out_r.astype(mx.float32))) < 1e-4, step
+            info = kq.fused_direct_info(handle)
+            assert info["state"] == "replay", info
+            assert info["replays"] >= 1, info
+        finally:
+            if handle is not None:
+                kq.fuse_release(handle)
+            kq.env_cache(was_ec)
+
+    # Validation errors.
+    with pytest.raises(ValueError):
+        kq.moe_pack_tiles(mx.zeros((8,), dtype=mx.uint32), 16, tile_rows=16)
+    with pytest.raises(ValueError):
+        kq.moe_pack_tiles(mx.zeros((4, 2), dtype=mx.float32), 16, tile_rows=16)
+    with pytest.raises(ValueError):
+        kq.moe_pack_tiles(mx.zeros((4, 2), dtype=mx.uint32), 0, tile_rows=16)
+    with pytest.raises(ValueError):
+        kq.moe_pack_tiles(mx.zeros((4, 2), dtype=mx.uint32), 16, tile_rows=24)
+
+
+def test_planar_int8_seg_w8a16_host_guards():
+    """Host alignment and contiguity guards on tile_rows=16 W8A16 seg_glu and
+    seg (unaligned 2-byte offset x, strided x, strided x_rows, unaligned wg)."""
+    rng = np.random.default_rng(2203)
+    e, t, top_k, k_in, n_inter = 8, 24, 3, 256, 128
+    rows = t * top_k
+    # Create unaligned 1-byte/2-byte offset views via leading slice.
+    wg_raw = mx.array(
+        rng.integers(-64, 64, size=(e * n_inter * k_in + 1,), dtype=np.int8)
+    )
+    wg_unaligned = wg_raw[1:].reshape(e, n_inter, k_in)
+    sg = mx.array(rng.uniform(0.01, 0.05, size=(e, n_inter)).astype(np.float32))
+    wu, su = _make_weights(rng, (e, n_inter, k_in), None, mx.float32)
+
+    x_buf = mx.array(
+        (rng.standard_normal((t * k_in + 3,)) * 0.3).astype(np.float32)
+    ).astype(mx.bfloat16)
+    # 3 elements = 6 bytes offset -> fails 16-byte int4 alignment guard.
+    x_unaligned = x_buf[3:].reshape(t, k_in)
+    # Strided non-contiguous x and x_rows.
+    x_strided = mx.array(
+        (rng.standard_normal((t, k_in * 2)) * 0.3).astype(np.float32)
+    ).astype(mx.bfloat16)[:, ::2]
+    idx = mx.array(rng.integers(0, e, size=(t, top_k), dtype=np.uint32))
+    tmap, cnt, xr, _ = kq.moe_pack_tiles(idx, e, tile_rows=16)
+    xr_strided = mx.stack([xr, xr], axis=1)[:, 0]
+    mx.eval(wg_raw, sg, wu, su, x_buf, x_strided, tmap, cnt, xr, xr_strided)
+
+    # Reference via clean contiguous tensors.
+    wg_c = mx.contiguous(wg_unaligned)
+    x_c = mx.contiguous(x_unaligned)
+    xs_c = mx.contiguous(x_strided)
+    mx.eval(wg_c, x_c, xs_c)
+    ref_u = kq.planar_int8_gather_seg_glu(
+        x_c, wg_c, sg, wu, su, tmap, cnt, tile_rows=16, x_rows=xr, mode="w8a16"
+    )
+    ref_s = kq.planar_int8_gather_seg_glu(
+        xs_c, wg_c, sg, wu, su, tmap, cnt, tile_rows=16, x_rows=xr, mode="w8a16"
+    )
+    got_u = kq.planar_int8_gather_seg_glu(
+        x_unaligned,
+        wg_unaligned,
+        sg,
+        wu,
+        su,
+        tmap,
+        cnt,
+        tile_rows=16,
+        x_rows=xr_strided,
+        mode="w8a16",
+    )
+    got_s = kq.planar_int8_gather_seg_glu(
+        x_strided,
+        wg_unaligned,
+        sg,
+        wu,
+        su,
+        tmap,
+        cnt,
+        tile_rows=16,
+        x_rows=xr_strided,
+        mode="w8a16",
+    )
+    # Also exercise planar_int8_gather_seg W8A16 tile_rows=16 with directly
+    # unaligned x_sorted (without x_rows take, hitting eval_gpu's align guard).
+    x_sbuf = mx.array(
+        (rng.standard_normal((rows * k_in + 3,)) * 0.3).astype(np.float32)
+    ).astype(mx.bfloat16)
+    x_s_unaligned = x_sbuf[3:].reshape(rows, k_in)
+    x_s_c = mx.contiguous(x_s_unaligned)
+    mx.eval(x_sbuf, x_s_c)
+    ref_seg = kq.planar_int8_gather_seg(
+        x_s_c, wg_c, sg, tmap, cnt, tile_rows=16, mode="w8a16"
+    )
+    got_seg = kq.planar_int8_gather_seg(
+        x_s_unaligned, wg_unaligned, sg, tmap, cnt, tile_rows=16, mode="w8a16"
+    )
+    mx.eval(ref_u, ref_s, got_u, got_s, ref_seg, got_seg)
+    assert got_u.shape == (rows, n_inter)
+    assert _rel_err(got_u, np.array(ref_u.astype(mx.float32))) < 2e-2
+    assert _rel_err(got_s, np.array(ref_s.astype(mx.float32))) < 2e-2
+    assert _rel_err(got_seg, np.array(ref_seg.astype(mx.float32))) < 2e-2
