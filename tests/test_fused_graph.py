@@ -1017,7 +1017,15 @@ def test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run():
 )
 @pytest.mark.parametrize(
     ("cache_on", "ask"),
-    [(True, "info"), (False, "info"), (True, "bind"), (True, "bound"), (True, "call")],
+    [
+        (True, "info"),
+        (False, "info"),
+        (True, "bind"),
+        (False, "bind"),
+        (True, "bound"),
+        (False, "bound"),
+        (True, "call"),
+    ],
 )
 def test_asking_a_record_before_its_first_call_leaves_the_pad_key_unset(cache_on, ask):
     # Code that pins the pad key only while nobody has set it reads it with
