@@ -200,7 +200,10 @@ died of SIGBUS.
 - Dependency: mlx 0.32.3 and 0.32.5, GPU streams, measured on the matmul in both. The convolution
   layouts are read from the headers each wheel ships.
 - Affected: a matmul that mlx runs on its steel GEMM kernels, alone or behind a convolution,
-  which take `steel::GEMMParams` at buffer 4; a convolution, whose kernels take
+  which take `steel::GEMMParams` at buffer 4; the blocked attention that mlx 0.32.5 runs under
+  `ScaledDotProductAttention` on a GPU without NAX (M1 to M4) for causal float16 or bfloat16
+  attention of head dim 512 over 1024 queries or more, whose two GEMMs per block take it there
+  too; a convolution, whose kernels take
   `MLXConvParams<1>`, `<2>` or `<3>` at buffer 2 (explicit GEMM, Winograd) or 3 (implicit GEMM,
   depthwise).
 - What goes wrong: mlx fills these structs with aggregate initializers and binds them with
@@ -229,16 +232,18 @@ runs, at the last 4 bytes of a `Matmul bytes 4` line: 0 in one record, 10 in ano
 at bytes 68 to 71 of a `Convolution bytes 3` line.
 
 - Guard: `direct_clear_padding` in `src/kquant_fused_graph.cpp`. A recording zeroes the padding
-  of a `setBytes` at buffer 4 of a `Matmul` or `Convolution` whose length is that of
-  `steel::GEMMParams`, and at buffer 2 or 3 of a `Convolution` whose length is that of an
-  `MLXConvParams`. The offsets come from the structs in mlx's headers, with `static_assert`s on
+  of a `setBytes` at buffer 4 of a `Matmul`, `Convolution` or `ScaledDotProductAttention` whose
+  length is that of `steel::GEMMParams`, and at buffer 2 or 3 of a `Convolution` whose length is
+  that of an `MLXConvParams`. The offsets come from the structs in mlx's headers, with `static_assert`s on
   each, so a build against headers that move them fails, and on the mlx version, since a field
   moved into the padding keeps every size and offset. At the pinned mlx those primitives bind no
   other bytes of those lengths there.
 - Test: `test_direct_records_of_a_matmul_carry_the_same_bytes` and
   `test_direct_records_of_a_conv_carry_the_same_bytes` in `tests/test_fused_graph.py`, which hold
   the records of one key, made between other evals for the conv, to one call list and the
-  padding to zero, and `test_direct_call_list_of_the_listed_mlx_types`.
+  padding to zero, and `test_direct_call_list_of_the_listed_mlx_types`. The blocked attention
+  runs only on a GPU without NAX: `test_direct_records_of_blocked_attention_carry_the_same_bytes`
+  checks it there and skips on NAX.
 
 ## mlx keeps the first default it reads for `MLX_SDPA_PAD_HEAD_DIM`
 

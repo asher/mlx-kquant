@@ -845,6 +845,85 @@ def test_bound_replays_follow_an_mlx_config_change(lever_cache):
 
 
 @metal
+def test_direct_info_under_another_mlx_config_changes_nothing(lever_cache):
+    # fused_direct_info reads a record as a call on this thread would find
+    # it and leaves it as it was: under another config it reads new, and
+    # the program learned under the first config still replays after.
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    try:
+        for seed in (1, 2):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay"
+        with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+            assert kq.fused_direct_info(handle)["state"] == "new"
+        after = kq.fused_direct_info(handle)
+        assert after["state"] == "replay"
+        assert after["replays"] == info["replays"]
+        x = inputs_of(3)
+        assert _same(kq.fused_call(handle, x)[0], build(*x)[0])
+        assert kq.fused_direct_info(handle)["replays"] == info["replays"] + 1
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.fuse_release(handle)
+
+
+def _pad_key_after_first_call(direct):
+    # Two attentions that read the pad key with different defaults: one
+    # over x (1) and a causal one over x * 0.5 (0). The walk meets the
+    # causal one first; barrier groups run the other first, since it reads
+    # nothing written in the eval. A plain run stores the first default it
+    # reads, and a direct call reads the key as the plain run does.
+    return _in_child(
+        f"""
+        def qkv(seed):
+            x = mx.random.normal((1, 4, 512, 80), key=mx.random.key(seed))
+            return x.astype(mx.float16)
+
+        k, v = qkv(2), qkv(3)
+        mx.eval(k, v)
+
+        def build(x):
+            causal = mx.fast.scaled_dot_product_attention(
+                x * 0.5, k, v, scale=80**-0.5, mask="causal")
+            plain = mx.fast.scaled_dot_product_attention(x, k, v, scale=80**-0.5)
+            return [causal, plain]
+
+        x = qkv(1)
+        mx.eval(x)
+        handle = kq.fuse_graph([x], build(x), direct={direct}, level=2)
+        nodes = kq.fused_info(handle)[0]
+        mx.eval(kq.fused_call(handle, [qkv(4)]))
+        print(json.dumps([nodes, [mx.config.get({_PAD_KEY!r}, d) for d in (0, 1)]]))
+        """
+    )
+
+
+@metal
+@pytest.mark.skipif(
+    no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+)
+def test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run():
+    plain_nodes, plain = json.loads(
+        _pad_key_after_first_call(False).strip().splitlines()[-1]
+    )
+    direct_nodes, direct = json.loads(
+        _pad_key_after_first_call(True).strip().splitlines()[-1]
+    )
+    assert direct_nodes == plain_nodes
+    attn = [n for n in plain_nodes if n == "ScaledDotProductAttention"]
+    assert len(attn) == 2, plain_nodes
+    # The unmasked attention runs first and stores its default.
+    assert plain == [1, 1]
+    assert direct == plain
+
+
+@metal
 def test_programs_dropped_at_config_switches_leave_the_pool(lever_cache):
     # A record called by turns under two configs learns again at each
     # switch and drops the program it held. A dropped program leaves the
@@ -1287,6 +1366,49 @@ def test_direct_records_of_a_conv_carry_the_same_bytes(
                 assert h[2 * lo : 2 * hi] == "00" * (hi - lo), c
             seen += len(h) // 2 == size
     assert seen, lists[0]
+
+
+@metal
+@pytest.mark.skipif(
+    no_metal() or kq.nax_available(),
+    reason="mlx runs the blocked attention on GPUs without NAX only",
+)
+def test_direct_records_of_blocked_attention_carry_the_same_bytes(lever_cache):
+    # Causal attention of head dim 512 over 1024 queries in half precision:
+    # mlx runs it as blocks of two steel GEMMs each, which bind
+    # steel::GEMMParams at buffer 4 under ScaledDotProductAttention.
+    def inputs_of(seed):
+        q, k, v = (
+            mx.random.normal((1, 2, 1024, 512), key=mx.random.key(seed + i)).astype(
+                mx.bfloat16
+            )
+            for i in range(3)
+        )
+        mx.eval(q, k, v)
+        return [q, k, v]
+
+    def build(q, k, v):
+        return [
+            mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=512**-0.5, mask="causal"
+            )
+        ]
+
+    lists = []
+    for seed in range(4):
+        _other_kernels(seed)
+        lists += _calls_of(build, inputs_of, [10 * seed])
+    for other in lists[1:]:
+        assert other == lists[0]
+    gemm = [
+        c.split()[-1]
+        for c in lists[0]
+        if " ScaledDotProductAttention bytes 4 " in c and len(c.split()[-1]) == 2 * 72
+    ]
+    assert gemm, lists[0]
+    for h in gemm:
+        # steel::GEMMParams: 68 bytes of fields, then 4 of padding.
+        assert h[2 * 68 :] == "00000000"
 
 
 @metal

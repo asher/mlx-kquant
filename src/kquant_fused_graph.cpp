@@ -76,6 +76,8 @@ struct FusedNode {
   std::vector<int> out;
   std::vector<mx::Shape> shapes;
   std::vector<mx::Dtype> dtypes;
+  // The default an SDPA node reads MLX_SDPA_PAD_HEAD_DIM with, or -1.
+  int pad_default{-1};
 };
 
 struct DirectState;
@@ -1097,8 +1099,9 @@ bool direct_same_layout(const DirectInput& a, const DirectInput& b) {
 // kernel reads it. The recording zeroes it, so the records of one key carry
 // the same bytes. The structs with padding, at mlx 0.32.5:
 //   - steel::GEMMParams (steel/gemm/params.h), bound at buffer 4 by a
-//     Matmul and by a Convolution that runs a GEMM: 4 bytes after
-//     batch_ndim.
+//     Matmul, by a Convolution that runs a GEMM, and by the blocked
+//     attention of head dim 512 that a ScaledDotProductAttention runs on a
+//     GPU without NAX: 4 bytes after batch_ndim.
 //   - MLXConvParams<1>, <2> and <3> (steel/conv/params.h), bound at buffer
 //     2 or 3 by a Convolution: the bytes after flip, and for <2> the 4
 //     between idil and in_strides.
@@ -1149,7 +1152,8 @@ void direct_clear_padding(
     uint8_t* bytes) {
   const size_t n = r.bytes.size();
   if (r.b == 4 && n == sizeof(GemmP) &&
-      (prim == "Matmul" || prim == "Convolution")) {
+      (prim == "Matmul" || prim == "Convolution" ||
+       prim == "ScaledDotProductAttention")) {
     std::memset(bytes + kGemmUsed, 0, sizeof(GemmP) - kGemmUsed);
   } else if (prim == "Convolution" && (r.b == 2 || r.b == 3)) {
     ConvPad<1>::clear(n, bytes) || ConvPad<2>::clear(n, bytes) ||
@@ -2179,7 +2183,6 @@ std::shared_ptr<const FusedTape> fuse_graph(
 #ifdef _METAL_
   // The mlx config the nodes read when encoded (direct_config).
   unsigned cfg_keys = 0;
-  std::vector<int> pad_defaults;
 #endif
   auto leaf = [&](const mx::array& a) {
     return !a.has_primitive() || a.status() != mx::array::Status::unscheduled;
@@ -2253,9 +2256,7 @@ std::shared_ptr<const FusedTape> fuse_graph(
           cfg_keys |= kCfgTf32 | kCfgConv;
         } else if (name == "ScaledDotProductAttention") {
           cfg_keys |= kCfgTf32 | kCfgSdpa;
-          if (const int d = sdpa_pad_default(a); d >= 0) {
-            pad_defaults.push_back(d);
-          }
+          n.pad_default = sdpa_pad_default(a);
         }
       }
 #endif
@@ -2441,7 +2442,12 @@ std::shared_ptr<const FusedTape> fuse_graph(
     t->dstate->epoch = kq_env_epoch();
     // The values come with the first call, on the thread that makes it.
     t->dstate->cfg_keys = cfg_keys;
-    t->dstate->pad_defaults = std::move(pad_defaults);
+    // In the order the nodes run, as a plain run reads the key.
+    for (auto& n : t->nodes) {
+      if (n.pad_default >= 0) {
+        t->dstate->pad_defaults.push_back(n.pad_default);
+      }
+    }
     for (auto& n : t->nodes) {
       std::string name = n.prim->name();
       auto& u = t->dstate->unlisted;
@@ -2534,20 +2540,29 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   std::vector<int> cfg;
   direct_config(s, cfg);
   std::lock_guard lk(s.mtx);
-  direct_sync(s, cfg);
+  // Read only. A call with another lever epoch or mlx config would start
+  // over (direct_sync), so the record reads as that fresh state, and what
+  // it learned stays for the calls made under the config it learned with.
+  DirectState fresh;
+  const bool stale = s.epoch != kq_env_epoch() || s.cfg != cfg;
+  if (stale) {
+    fresh.unlisted = s.unlisted;
+    direct_reset(fresh);
+  }
+  const DirectState& v = stale ? fresh : s;
   static const char* names[] = {"new", "recorded", "replay", "refused"};
-  info.state = names[s.state];
-  if (s.state != 3 && !kq_env_cache_on()) {
+  info.state = names[v.state];
+  if (v.state != 3 && !kq_env_cache_on()) {
     info.state = "waiting";
     info.reason = "the lever cache is off (env_cache)";
   }
-  if (s.state == 3) {
-    info.reason = s.reason;
+  if (v.state == 3) {
+    info.reason = v.reason;
   }
-  info.primitives = s.prims;
+  info.primitives = v.prims;
   info.plain_runs = s.plain;
-  if (s.prog) {
-    auto& p = *s.prog;
+  if (v.prog) {
+    auto& p = *v.prog;
     info.replays = p.replays.load();
     info.opened = p.opened.load();
     info.calls_recorded = p.n_calls_recorded;
