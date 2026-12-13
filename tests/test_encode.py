@@ -285,20 +285,5 @@ def test_scales_placeholder_is_zero_after_dirty_buffers(codec, device):
         assert got == [0], f"{codec} {device}: placeholder {got} after {fill:#x}"
 
 
-def test_quantize_zeroes_scales_placeholder():
-    """quantize initializes its 1-byte scales placeholder to zero on both
-    GPU and CPU, even when reusing a previously dirty 1-byte uint8 buffer."""
-    mx.random.seed(29)
-    w = (mx.random.normal((64, 256)) * 0.1).astype(mx.float32)
-    mx.eval(w)
-    for _ in range(16):
-        dirty = mx.full((1,), 0xA5, dtype=mx.uint8)
-        mx.eval(dirty)
-        del dirty
-        _, sc = kq.quantize(w, "q8_0")
-        mx.eval(sc)
-        assert sc.shape == (1,) and sc.dtype == mx.uint8 and sc.item() == 0
-
-
 if __name__ == "__main__":
     sys.exit(main())
