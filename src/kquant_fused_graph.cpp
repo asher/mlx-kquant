@@ -2574,10 +2574,14 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
     return info;
   }
   DirectState& s = *t->dstate;
-  // As a call on this thread would see it.
-  std::vector<int> cfg;
-  direct_config(s, cfg);
   std::lock_guard lk(s.mtx);
+  // As a call on this thread would see it. A record no call has synced
+  // yet holds no config, and reading the keys here would store mlx's
+  // defaults for keys nobody set, which changes what later code reads.
+  std::vector<int> cfg;
+  if (!s.cfg.empty()) {
+    direct_config(s, cfg);
+  }
   // Read only. A call with another lever epoch or mlx config would start
   // over (direct_sync), so the record reads as that fresh state, and what
   // it learned stays for the calls made under the config it learned with.

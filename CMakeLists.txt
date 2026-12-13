@@ -269,8 +269,9 @@ if(MLX_BUILD_METAL)
     list(APPEND KQ_PROBE_METAL_SOURCES
          ${CMAKE_CURRENT_LIST_DIR}/metal/kq_quantized_nax_epi_probe.metal)
   endif()
-  # The .air files have no depfile; header edits retrigger them only through
-  # this list.
+  # The .air files have no depfile. An edit of a kq header retriggers them
+  # through this list, and a change of the mlx install, whose kernel headers
+  # most sources include, through KQ_MLX_STAMP below.
   file(GLOB KQ_METAL_KERNEL_HEADERS CONFIGURE_DEPENDS
        ${CMAKE_CURRENT_LIST_DIR}/metal/mlx/backend/metal/kernels/*.h)
   set(KQ_METAL_SOURCES
@@ -338,6 +339,24 @@ if(MLX_BUILD_METAL)
 
   set(KQ_AIR_DIR ${CMAKE_CURRENT_BINARY_DIR}/kq_air)
   file(MAKE_DIRECTORY ${KQ_AIR_DIR})
+  # Every build configures first. The stamp holds mlx's include dirs and
+  # version.h, and is rewritten only when they change, so an mlx upgrade or
+  # downgrade in place recompiles every .air whatever the file times are.
+  set(KQ_MLX_STAMP ${KQ_AIR_DIR}/mlx-headers.stamp)
+  set(kq_stamp "${MLX_INCLUDE_DIRS}\n")
+  foreach(dir ${MLX_INCLUDE_DIRS})
+    if(EXISTS ${dir}/mlx/version.h)
+      file(READ ${dir}/mlx/version.h kq_version_h)
+      string(APPEND kq_stamp "${kq_version_h}")
+    endif()
+  endforeach()
+  set(kq_stamp_old "")
+  if(EXISTS ${KQ_MLX_STAMP})
+    file(READ ${KQ_MLX_STAMP} kq_stamp_old)
+  endif()
+  if(NOT kq_stamp_old STREQUAL kq_stamp)
+    file(WRITE ${KQ_MLX_STAMP} "${kq_stamp}")
+  endif()
   set(KQ_AIR_FILES "")
   foreach(src ${KQ_METAL_SOURCES})
     get_filename_component(name ${src} NAME_WE)
@@ -345,7 +364,7 @@ if(MLX_BUILD_METAL)
     add_custom_command(
       OUTPUT ${air}
       COMMAND xcrun -sdk macosx metal ${KQ_METAL_FLAGS} -c ${src} -o ${air}
-      DEPENDS ${src} ${KQ_METAL_KERNEL_HEADERS}
+      DEPENDS ${src} ${KQ_METAL_KERNEL_HEADERS} ${KQ_MLX_STAMP}
       COMMENT "Compiling ${name}.metal"
       VERBATIM)
     list(APPEND KQ_AIR_FILES ${air})

@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 
 import mlx.core as mx
 import numpy as np
@@ -661,7 +662,30 @@ def test_guard_refuses_a_shapeless_compile():
         mx.compile(_attend_dense(g), shapeless=True)(q, k, v, gate)
 
 
-# MLX reads MLX_ENABLE_TF32 once a process, so these run in a child process.
+# MLX reads MLX_ENABLE_TF32 at each product, so the scores follow a switch
+# scoped to the call, whichever setting the process measured first.
+@pytest.mark.parametrize("off_first", [True, False], ids=["off_first", "on_first"])
+def test_scores_follow_a_scoped_tf32_switch(monkeypatch, off_first):
+    if not _tf32_device():
+        pytest.skip("the GPU multiplies float32 at float32.")
+    monkeypatch.setattr(vsa, "_F32_EXACT", {})
+    g = _geometry(*PREFIX, GRID)
+    q, k, v, gate = _packed(np.random.default_rng(41), _seq(g), 2)
+
+    def check(off):
+        scope = mx.config.scoped_update(MLX_ENABLE_TF32=0) if off else nullcontext()
+        with scope:
+            for s in [0.0] + ([0.8] if NAX else []):
+                out = kq.vsa_attention(q, k, v, g, s, gate=gate)
+                ref = _parts(q, k, v, gate, g, s, split=not off)[0]
+                np.testing.assert_array_equal(_bits(out), _bits(ref))
+
+    check(off_first)
+    check(not off_first)
+
+
+# The env var is read at MLX's first read of the switch, so these set it in
+# a child process.
 _CHILD = r"""
 import json
 import os

@@ -1012,6 +1012,31 @@ def test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run():
 
 
 @metal
+@pytest.mark.skipif(
+    no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+)
+@pytest.mark.parametrize("cache_on", [True, False])
+def test_direct_info_before_the_first_call_leaves_the_pad_key_unset(cache_on):
+    # Code that pins the pad key only while nobody has set it reads it with
+    # a default no run stores, as gmlx does.
+    out = _in_child(
+        f"""
+        kq.env_cache({cache_on})
+        x = mx.random.normal((1, 4, 512, 80), key=mx.random.key(1))
+        x = x.astype(mx.float16)
+        mx.eval(x)
+        out = mx.fast.scaled_dot_product_attention(x, x, x, scale=80**-0.5)
+        handle = kq.fuse_graph([x], [out], direct=True)
+        state = kq.fused_direct_info(handle)["state"]
+        print(json.dumps([state, mx.config.get({_PAD_KEY!r}, 2)]))
+        """
+    )
+    state, held = json.loads(out.strip().splitlines()[-1])
+    assert state == ("new" if cache_on else "waiting")
+    assert held == 2
+
+
+@metal
 def test_programs_dropped_at_config_switches_leave_the_pool(lever_cache):
     # A record called by turns under two configs learns again at each
     # switch and drops the program it held. A dropped program leaves the
