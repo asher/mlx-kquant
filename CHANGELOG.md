@@ -23,8 +23,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   local build of that release included, raises ImportError naming both versions. A source build
   without NDEBUG fails to compile.
 - A CMake configure with no build type builds Release, as a pip build does.
-- `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, builds the activation as
-  mlx 0.32.5's `nn.gelu_approx` does, with its bits and peak memory.
+- `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, has the bits of mlx
+  0.32.5's `nn.gelu_approx`, and on the GPU runs the activation as one kernel with half the peak.
 
 ### Fixed
 - `quantized_matmul_residual` on a q6_k weight without a gate no longer returns, in some calls, the
