@@ -1042,6 +1042,7 @@ def test_asking_a_record_before_its_first_call_leaves_the_pad_key_unset(cache_on
         if {ask!r} == "bind":
             try:
                 kq.fused_bind(handle, [x])
+                raise AssertionError("bound a record with no program")
             except RuntimeError:
                 pass
         elif {ask!r} == "bound":
