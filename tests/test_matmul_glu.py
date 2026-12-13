@@ -29,9 +29,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from conftest import _compile_switch_on
 from mlx_kquant._ext import _probe_kernels
-from qmm_probe import force_cpu
+from qmm_probe import compile_switch_on, force_cpu
 
 import mlx_kquant as kq
 
@@ -311,7 +310,7 @@ def test_glu_composition_is_the_stock_form(activation, dtype):
     if (
         activation == "gelu_tanh"
         and mx.default_device() == mx.gpu
-        and _compile_switch_on()
+        and compile_switch_on()
     ):
         assert op <= 2.05 and op <= stock - 1.95, (op, stock)
     else:

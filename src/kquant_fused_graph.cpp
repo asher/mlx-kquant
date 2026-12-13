@@ -483,6 +483,7 @@ enum : unsigned {
   kCfgTf32 = 1, // MLX_ENABLE_TF32
   kCfgSdpa = 2, // MLX_SDPA_BLOCKS
   kCfgConv = 4, // the MLX_CONV_* keys
+  kCfgConvUnfold = 8, // MLX_CONV_UNFOLD_TILE_ROWS alone
 };
 
 struct DirectState {
@@ -1024,23 +1025,51 @@ void direct_reset(DirectState& s) {
 // change what mlx reads later. For the same reason the pad key is read
 // only for the nodes mlx reads it for, with each node's default, in node
 // order, as a plain run reads it.
-void direct_config(const DirectState& s, std::vector<int>& v) {
+//
+// The keys are read once per call, or once per bound_call_chain: a chain
+// encodes its steps with no eval between them, as one eval would.
+struct DirectCfgReads {
+  enum { kTf32, kBlocks, kPad0, kPad1, kWino, kWinoWs, kWinoTb, kUnfold, kN };
+  int val[kN];
+  unsigned have{0};
+
+  int get(int k, const char* name, int dflt) {
+    if (!(have & (1u << k))) {
+      val[k] = mx::config::get(name, dflt);
+      have |= 1u << k;
+    }
+    return val[k];
+  }
+};
+
+void direct_config(
+    const DirectState& s,
+    std::vector<int>& v,
+    DirectCfgReads& r) {
+  using R = DirectCfgReads;
   v.clear();
   if (s.cfg_keys & kCfgTf32) {
-    v.push_back(mx::env::enable_tf32());
+    v.push_back(r.get(R::kTf32, "MLX_ENABLE_TF32", 1));
   }
   if (s.cfg_keys & kCfgSdpa) {
-    v.push_back(mx::config::get("MLX_SDPA_BLOCKS", 0));
+    v.push_back(r.get(R::kBlocks, "MLX_SDPA_BLOCKS", 0));
   }
   for (int d : s.pad_defaults) {
-    v.push_back(mx::config::get("MLX_SDPA_PAD_HEAD_DIM", d));
+    v.push_back(r.get(d ? R::kPad1 : R::kPad0, "MLX_SDPA_PAD_HEAD_DIM", d));
   }
   if (s.cfg_keys & kCfgConv) {
-    v.push_back(mx::config::get("MLX_CONV_WINOGRAD", 1));
-    v.push_back(mx::config::get("MLX_CONV_WINOGRAD_WORKING_SET", 0));
-    v.push_back(mx::config::get("MLX_CONV_WINOGRAD_TILE_BATCH", 0));
-    v.push_back(mx::config::get("MLX_CONV_UNFOLD_TILE_ROWS", 0));
+    v.push_back(r.get(R::kWino, "MLX_CONV_WINOGRAD", 1));
+    v.push_back(r.get(R::kWinoWs, "MLX_CONV_WINOGRAD_WORKING_SET", 0));
+    v.push_back(r.get(R::kWinoTb, "MLX_CONV_WINOGRAD_TILE_BATCH", 0));
   }
+  if (s.cfg_keys & (kCfgConv | kCfgConvUnfold)) {
+    v.push_back(r.get(R::kUnfold, "MLX_CONV_UNFOLD_TILE_ROWS", 0));
+  }
+}
+
+void direct_config(const DirectState& s, std::vector<int>& v) {
+  DirectCfgReads r;
+  direct_config(s, v, r);
 }
 
 // The default an SDPA node reads MLX_SDPA_PAD_HEAD_DIM with, or -1 when its
@@ -2249,13 +2278,22 @@ std::shared_ptr<const FusedTape> fuse_graph(
       }
 #ifdef _METAL_
       if (direct) {
+        // Only the keys whose value can change this node's kernels: mlx
+        // 0.32.5 reads TF32 as (tf32 || dtype != float32), a 1-D conv
+        // never meets Winograd (its kernel width is 1 on the second axis),
+        // and the SDPA partial count belongs to the vector kernels of up
+        // to 8 queries.
         const std::string name = n.prim->name();
+        const bool f32 = a.dtype() == mx::float32;
         if (name == "Matmul") {
-          cfg_keys |= kCfgTf32;
+          cfg_keys |= f32 ? kCfgTf32 : 0u;
         } else if (name == "Convolution") {
-          cfg_keys |= kCfgTf32 | kCfgConv;
+          cfg_keys |= (f32 ? kCfgTf32 : 0u) |
+              (a.ndim() == 3 ? kCfgConvUnfold : kCfgConv);
         } else if (name == "ScaledDotProductAttention") {
-          cfg_keys |= kCfgTf32 | kCfgSdpa;
+          const auto& q = a.inputs()[0];
+          cfg_keys |= (f32 ? kCfgTf32 : 0u) |
+              (q.ndim() == 4 && q.shape(2) <= 8 ? kCfgSdpa : 0u);
           n.pad_default = sdpa_pad_default(a);
         }
       }
@@ -3482,6 +3520,9 @@ bool bound_open_buffer(BoundSession& b) {
   return true;
 }
 
+// The config reads of the bound_call_chain running on this thread.
+thread_local DirectCfgReads* t_chain_reads = nullptr;
+
 } // namespace
 #endif
 
@@ -3517,8 +3558,11 @@ int bound_call(
   }
   std::shared_ptr<const DirectProgram> prog;
   {
-    std::vector<int> cfg;
-    direct_config(*t.dstate, cfg);
+    // bound_call encodes and never evaluates, so it is not re-entered on
+    // a thread: one buffer serves every call.
+    thread_local std::vector<int> cfg;
+    DirectCfgReads own;
+    direct_config(*t.dstate, cfg, t_chain_reads ? *t_chain_reads : own);
     std::lock_guard lk(t.dstate->mtx);
     if (t.dstate->epoch == kq_env_epoch() && t.dstate->cfg == cfg &&
         kq_env_cache_on() && t.dstate->state == 2) {
@@ -3710,6 +3754,17 @@ BoundChainResult bound_call_chain(
           "[mlx_kquant.bound_call_chain] out_carry_count exceeds output count.");
     }
   }
+#ifdef _METAL_
+  DirectCfgReads reads;
+  struct ChainReads {
+    explicit ChainReads(DirectCfgReads* r) {
+      t_chain_reads = r;
+    }
+    ~ChainReads() {
+      t_chain_reads = nullptr;
+    }
+  } chain_reads(&reads);
+#endif
   BoundChainResult res;
   res.carry = init_carry;
   res.extras.reserve(n);

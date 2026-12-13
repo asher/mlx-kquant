@@ -844,6 +844,89 @@ def test_bound_replays_follow_an_mlx_config_change(lever_cache):
         kq.fuse_release(handle)
 
 
+def _keeps_or_learns(build, inputs_of, key, default, other, **kw):
+    # Replays before and after a change of `key`: True when the program
+    # learned before the change still replays after it.
+    was = mx.config.get(key, default)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True, **kw)
+    try:
+        mx.config.update(key, default)
+        for seed in (1, 2, 3):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        before = kq.fused_direct_info(handle)["replays"]
+        mx.config.update(key, other)
+        again = inputs_of(4)
+        assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        return kq.fused_direct_info(handle)["replays"] == before + 1
+    finally:
+        mx.config.update(key, was)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_direct_keys_only_the_config_a_node_reads(lever_cache):
+    # A key whose value cannot change a node's kernels does not drop its
+    # program: TF32 on a bfloat16 matmul, Winograd on a 1-D conv, the SDPA
+    # partial count on attention of more than 8 queries. A key it reads
+    # still does.
+    w = (mx.random.normal((K, 256), key=mx.random.key(3)) * 0.05).astype(mx.bfloat16)
+    wc = (mx.random.normal((24, 3, 6), key=mx.random.key(4)) * 0.2).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, 64, 128), key=mx.random.key(5)).astype(mx.bfloat16)
+    mx.eval(w, wc, k)
+
+    def rows(shape):
+        def inputs_of(seed):
+            x = mx.random.normal(shape, key=mx.random.key(seed)).astype(mx.bfloat16)
+            mx.eval(x)
+            return [x]
+
+        return inputs_of
+
+    matmul = (lambda x: [x @ w]), rows((64, K))
+    conv1d = (lambda x: [mx.conv1d(x, wc, padding=1)]), rows((1, 40, 6))
+    sdpa = (
+        (lambda q: [mx.fast.scaled_dot_product_attention(q, k, k, scale=0.1)]),
+        rows((1, 2, 16, 128)),
+    )
+    assert _keeps_or_learns(*matmul, "MLX_ENABLE_TF32", 1, 0)
+    assert _keeps_or_learns(*conv1d, "MLX_CONV_WINOGRAD", 1, 0, bound=True)
+    assert not _keeps_or_learns(*conv1d, "MLX_CONV_UNFOLD_TILE_ROWS", 0, 7, bound=True)
+    assert _keeps_or_learns(*sdpa, "MLX_SDPA_BLOCKS", 0, 96)
+
+
+@metal
+def test_a_bound_chain_reads_the_mlx_config_it_runs_under(lever_cache):
+    # A chain reads the config once for its steps, and refuses a program
+    # learned under another value as a single bound call does.
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True, bound=True)
+    ses = kq.bound_session()
+    try:
+        for seed in (1, 2):
+            mx.eval(kq.fused_call(handle, inputs_of(seed)))
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        x = inputs_of(5)
+        want = build(*x)[0]
+        # [64, K] @ [K, 256]: one step, as the output is not the input's shape.
+        done, rc, _, extras = kq.bound_call_chain(ses, [handle], x, [[]], [0], [])
+        assert (done, rc) == (1, 0)
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        assert _same(extras[0][0], want)
+        mx.config.update("MLX_ENABLE_TF32", 0)
+        done, rc, _, _ = kq.bound_call_chain(ses, [handle], x, [[]], [0], [])
+        assert (done, rc) == (0, 4)
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
 @metal
 def test_direct_info_under_another_mlx_config_changes_nothing(lever_cache):
     # fused_direct_info reads a record as a call on this thread would find

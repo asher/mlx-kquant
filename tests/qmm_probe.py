@@ -477,3 +477,21 @@ def no_metal() -> bool:
     import mlx.core as mx
 
     return force_cpu() or not mx.metal.is_available()
+
+
+def compile_switch_on() -> bool:
+    """Whether mx's compile switch is on: a compiled function then traces
+    once over two calls, and runs on each call while it is off."""
+    import mlx.core as mx
+
+    calls = []
+
+    def f(t):
+        calls.append(1)
+        return t
+
+    g = mx.compile(f)
+    t = mx.zeros((1,))
+    g(t)
+    g(t)
+    return len(calls) == 1
