@@ -433,7 +433,9 @@ def vsa_attention(
     l = x - h. The scores are (qh @ kh.T + (qh @ kl.T + ql @ kh.T)) /
     sqrt(128), divided once after the sum, without ql @ kl.T. Elsewhere they
     are (q @ k.T) / sqrt(128). Where the GPU multiplies float32 at float32,
-    the call equals FastVideo's call bit for bit.
+    the call equals FastVideo's call bit for bit. The call reads the switch
+    when it builds its graph and MLX reads it again at the eval, so evaluate
+    the result under the setting the call was made under.
 
     Args:
         q (array): packed queries [S, heads, 128], bfloat16.
@@ -462,9 +464,10 @@ def vsa_attention(
     function holds the geometry it traced, and MLX reuses a trace for every
     call at the same input shapes, so two geometries of one length, such as
     a landscape and a portrait grid, would share a trace. Compile one
-    function per geometry. A function compiled with shapeless=True would
-    replay the traced geometry at other shapes too, so it cannot hold the
-    call: it raises ValueError.
+    function per geometry. A trace keeps the scores of the TF32 setting it
+    was traced under, so compile one function per setting too. A function
+    compiled with shapeless=True would replay the traced geometry at other
+    shapes too, so it cannot hold the call: it raises ValueError.
     """
     arrays = (q, k, v) if gate is None else (q, k, v, gate)
     if (

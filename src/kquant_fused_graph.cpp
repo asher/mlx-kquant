@@ -2578,6 +2578,8 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   // As a call on this thread would see it. A record no call has synced
   // yet holds no config, and reading the keys here would store mlx's
   // defaults for keys nobody set, which changes what later code reads.
+  // After a call the keys are read as the next call on this thread would
+  // read them, which stores the defaults of keys this thread has not set.
   std::vector<int> cfg;
   if (!s.cfg.empty()) {
     direct_config(s, cfg);
@@ -3021,12 +3023,16 @@ std::shared_ptr<FusedBinding> fused_bind(
   {
     // The binding keeps the program as it was learned: the mlx config this
     // thread reads now must be the one it was learned under.
+    // Read only for a program: on a record no call has synced, the reads
+    // would store mlx's defaults for keys nobody set.
     std::vector<int> cfg;
-    direct_config(*t.dstate, cfg);
     std::lock_guard lk(t.dstate->mtx);
-    if (t.dstate->epoch == kq_env_epoch() && t.dstate->cfg == cfg &&
-        kq_env_cache_on() && t.dstate->state == 2) {
-      prog = t.dstate->prog;
+    if (t.dstate->epoch == kq_env_epoch() && kq_env_cache_on() &&
+        t.dstate->state == 2) {
+      direct_config(*t.dstate, cfg);
+      if (t.dstate->cfg == cfg) {
+        prog = t.dstate->prog;
+      }
     }
   }
   if (!prog) {
@@ -3564,13 +3570,16 @@ int bound_call(
   {
     // bound_call encodes and never evaluates, so it is not re-entered on
     // a thread: one buffer serves every call.
+    // Read only for a program, as in fused_bind.
     thread_local std::vector<int> cfg;
     DirectCfgReads own;
-    direct_config(*t.dstate, cfg, t_chain_reads ? *t_chain_reads : own);
     std::lock_guard lk(t.dstate->mtx);
-    if (t.dstate->epoch == kq_env_epoch() && t.dstate->cfg == cfg &&
-        kq_env_cache_on() && t.dstate->state == 2) {
-      prog = t.dstate->prog;
+    if (t.dstate->epoch == kq_env_epoch() && kq_env_cache_on() &&
+        t.dstate->state == 2) {
+      direct_config(*t.dstate, cfg, t_chain_reads ? *t_chain_reads : own);
+      if (t.dstate->cfg == cfg) {
+        prog = t.dstate->prog;
+      }
     }
   }
   if (!prog) {

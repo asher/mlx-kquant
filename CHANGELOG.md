@@ -32,7 +32,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A direct replay no longer gives the bits of an earlier mlx config after `mx.config` changes
   TF32 or an SDPA or conv key, for the process or for one thread: the record learns again.
 - `vsa_attention` follows `MLX_ENABLE_TF32` set through `mx.config` for the process or one thread,
-  instead of scoring every call as the setting of its first call asked.
+  instead of scoring every call as the setting of its first call asked. A compiled call keeps the
+  setting it was traced under.
 - `load_gguf` zero-copy tensors are wired under a raised `mx.set_wired_limit` again, as on mlx
   0.32.3; mlx 0.32.5 left them out of its residency sets and wired none of them.
 - A direct replay or bound call that fails because mlx refuses a pool buffer no longer leaves its

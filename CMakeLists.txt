@@ -339,16 +339,20 @@ if(MLX_BUILD_METAL)
 
   set(KQ_AIR_DIR ${CMAKE_CURRENT_BINARY_DIR}/kq_air)
   file(MAKE_DIRECTORY ${KQ_AIR_DIR})
-  # Every build configures first. The stamp holds mlx's include dirs and
-  # version.h, and is rewritten only when they change, so an mlx upgrade or
-  # downgrade in place recompiles every .air whatever the file times are.
+  # Every build configures first. The stamp holds mlx's include dirs and a
+  # hash of version.h and each Metal kernel header, and is rewritten only
+  # when they change, so any change of the mlx install recompiles every .air
+  # whatever the file times are.
   set(KQ_MLX_STAMP ${KQ_AIR_DIR}/mlx-headers.stamp)
   set(kq_stamp "${MLX_INCLUDE_DIRS}\n")
   foreach(dir ${MLX_INCLUDE_DIRS})
-    if(EXISTS ${dir}/mlx/version.h)
-      file(READ ${dir}/mlx/version.h kq_version_h)
-      string(APPEND kq_stamp "${kq_version_h}")
-    endif()
+    file(GLOB_RECURSE kq_mlx_headers
+         ${dir}/mlx/backend/metal/kernels/*.h ${dir}/mlx/version.h)
+    list(SORT kq_mlx_headers)
+    foreach(h ${kq_mlx_headers})
+      file(SHA256 ${h} kq_hash)
+      string(APPEND kq_stamp "${kq_hash} ${h}\n")
+    endforeach()
   endforeach()
   set(kq_stamp_old "")
   if(EXISTS ${KQ_MLX_STAMP})

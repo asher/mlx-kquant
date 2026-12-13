@@ -1015,10 +1015,14 @@ def test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run():
 @pytest.mark.skipif(
     no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
 )
-@pytest.mark.parametrize("cache_on", [True, False])
-def test_direct_info_before_the_first_call_leaves_the_pad_key_unset(cache_on):
+@pytest.mark.parametrize(
+    ("cache_on", "ask"),
+    [(True, "info"), (False, "info"), (True, "bind"), (True, "bound"), (True, "call")],
+)
+def test_asking_a_record_before_its_first_call_leaves_the_pad_key_unset(cache_on, ask):
     # Code that pins the pad key only while nobody has set it reads it with
-    # a default no run stores, as gmlx does.
+    # a default no run stores, as gmlx does. A call reads the key, and
+    # stores its default 1.
     out = _in_child(
         f"""
         kq.env_cache({cache_on})
@@ -1027,11 +1031,23 @@ def test_direct_info_before_the_first_call_leaves_the_pad_key_unset(cache_on):
         mx.eval(x)
         out = mx.fast.scaled_dot_product_attention(x, x, x, scale=80**-0.5)
         handle = kq.fuse_graph([x], [out], direct=True)
+        if {ask!r} == "bind":
+            try:
+                kq.fused_bind(handle, [x])
+            except RuntimeError:
+                pass
+        elif {ask!r} == "bound":
+            assert kq.bound_call(kq.bound_session(), handle, [x]) == 4
+        elif {ask!r} == "call":
+            mx.eval(kq.fused_call(handle, [x]))
         state = kq.fused_direct_info(handle)["state"]
         print(json.dumps([state, mx.config.get({_PAD_KEY!r}, 2)]))
         """
     )
     state, held = json.loads(out.strip().splitlines()[-1])
+    if ask == "call":
+        assert held == 1
+        return
     assert state == ("new" if cache_on else "waiting")
     assert held == 2
 
