@@ -2543,6 +2543,8 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
   // Read only. A call with another lever epoch or mlx config would start
   // over (direct_sync), so the record reads as that fresh state, and what
   // it learned stays for the calls made under the config it learned with.
+  // The bytes are those held now: a stale program holds its memory until a
+  // call drops it.
   DirectState fresh;
   const bool stale = s.epoch != kq_env_epoch() || s.cfg != cfg;
   if (stale) {
@@ -2570,6 +2572,9 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
     info.dispatches = p.n_dispatch;
     info.barriers = p.n_barrier;
     info.barriers_recorded = p.n_barrier_recorded;
+  }
+  if (s.prog) {
+    auto& p = *s.prog;
     info.scratch_bytes = p.scratch_bytes;
     info.kept_bytes = p.kept_bytes;
     info.program_bytes =

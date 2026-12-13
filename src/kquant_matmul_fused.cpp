@@ -96,26 +96,30 @@ std::vector<mx::array> glu_gelu_tanh(const std::vector<mx::array>& in) {
 // microseconds and builds no new Metal library.
 constexpr size_t kGeluShapes = 64;
 
+// The ids are the addresses of a static array, shared by every thread
+// since each thread has its own cache: no function, heap or Python object
+// can hold one, so no other compiled function's entry is ever found under
+// it.
+char g_gelu_ids[kGeluShapes];
+
 uintptr_t gelu_shape_id(const mx::array& g) {
-  struct Ids {
-    // A heap byte per shape: its address is an id no live function has.
-    std::map<std::vector<int64_t>, std::unique_ptr<char>> by_shape;
-  };
-  thread_local Ids ids;
+  thread_local std::map<std::vector<int64_t>, size_t> slots;
   std::vector<int64_t> key(g.shape().begin(), g.shape().end());
   key.push_back(static_cast<int64_t>(g.dtype().val()));
-  auto it = ids.by_shape.find(key);
-  if (it == ids.by_shape.end()) {
-    if (ids.by_shape.size() >= kGeluShapes) {
+  auto it = slots.find(key);
+  if (it == slots.end()) {
+    if (slots.size() >= kGeluShapes) {
       auto cache = mx::detail::compile_cache();
-      for (auto& [k, id] : ids.by_shape) {
-        mx::detail::compile_erase(cache, reinterpret_cast<uintptr_t>(id.get()));
+      for (auto& [k, i] : slots) {
+        mx::detail::compile_erase(
+            cache, reinterpret_cast<uintptr_t>(&g_gelu_ids[i]));
       }
-      ids.by_shape.clear();
+      slots.clear();
     }
-    it = ids.by_shape.emplace(std::move(key), std::make_unique<char>()).first;
+    const size_t next = slots.size();
+    it = slots.emplace(std::move(key), next).first;
   }
-  return reinterpret_cast<uintptr_t>(it->second.get());
+  return reinterpret_cast<uintptr_t>(&g_gelu_ids[it->second]);
 }
 
 mx::array glu_activation(const mx::array& g, int act, mx::Stream s) {
@@ -126,7 +130,8 @@ mx::array glu_activation(const mx::array& g, int act, mx::Stream s) {
   // the function pointer, once per thread, and gelu_tanh on the GPU by
   // shape. The wrapper owns no cache entry, so nothing is erased when it
   // goes.
-  auto fn = act == 1 && s.device == mx::Device::gpu
+  // Inside an outer trace the function runs as it is and takes no id.
+  auto fn = act == 1 && s.device == mx::Device::gpu && !g.is_tracer()
       ? mx::detail::compile(glu_gelu_tanh, gelu_shape_id(g), false)
       : mx::compile(act == 1 ? glu_gelu_tanh : glu_silu, true);
   // The ops of the function run on the default stream.

@@ -29,6 +29,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from conftest import _compile_switch_on
 from mlx_kquant._ext import _probe_kernels
 from qmm_probe import force_cpu
 
@@ -307,7 +308,11 @@ def test_glu_composition_is_the_stock_form(activation, dtype):
         lambda: kq.quantized_matmul_glu(x, wg, wu, "q3_k", activation), out_bytes
     )
     stock = _peak_outputs(lambda: _composed(x, wg, wu, "q3_k", activation), out_bytes)
-    if activation == "gelu_tanh" and mx.default_device() == mx.gpu:
+    if (
+        activation == "gelu_tanh"
+        and mx.default_device() == mx.gpu
+        and _compile_switch_on()
+    ):
         assert op <= 2.05 and op <= stock - 1.95, (op, stock)
     else:
         assert abs(op - stock) <= 0.05, (op, stock)
@@ -365,7 +370,7 @@ def test_glu_gelu_composition_keeps_its_bits_past_the_shape_cache():
     shapes are compiled again, with the same bits and one kernel."""
     (wg, _), (wu, _) = _weights("q4_k", 64, K)
     for m in list(range(1, 81)) + [3, 1]:
-        x = _x([m, K], mx.bfloat16, 100 + m)
+        x = _x([m, K], DTYPES[m % 2], 100 + m)
         y = kq.quantized_matmul_glu(x, wg, wu, "q4_k", "gelu_tanh")
         ref = _composed(x, wg, wu, "q4_k", "gelu_tanh")
         if mx.default_device() == mx.gpu:

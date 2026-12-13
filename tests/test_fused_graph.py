@@ -860,8 +860,13 @@ def test_direct_info_under_another_mlx_config_changes_nothing(lever_cache):
             assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
         info = kq.fused_direct_info(handle)
         assert info["state"] == "replay"
+        assert info["program_bytes"] > 0
         with mx.config.scoped_update(MLX_ENABLE_TF32=0):
-            assert kq.fused_direct_info(handle)["state"] == "new"
+            stale = kq.fused_direct_info(handle)
+            assert stale["state"] == "new"
+            # The program still holds its memory until a call drops it.
+            for k in ("program_bytes", "kept_bytes", "scratch_bytes"):
+                assert stale[k] == info[k], k
         after = kq.fused_direct_info(handle)
         assert after["state"] == "replay"
         assert after["replays"] == info["replays"]
