@@ -1394,8 +1394,10 @@ above held its weights in half, so `mxfp4` has no entry and keeps the routes bef
   residual and the gate run in the output dtype, the dtype `quantized_matmul` gives for x.
 
   On a NAX GPU (M5), for `q4_k`, `q5_k`, `q6_k` and `q8_0` weights on bfloat16 activations, from
-  1024 activation rows, one dispatch walks K into one f32 sum per output, then reads its tile of the
-  residual and its columns of the gate and stores `residual + gate * sum`, rounded once. The product
+  1024 activation rows, one dispatch walks K into one f32 sum per output and stores
+  `residual + gate * sum`, rounded once. Without a gate the sum starts at the residual, so nothing
+  is loaded between the K walk and the store; with a gate the kernel reads its tile of the
+  residual and its columns of the gate after the walk. The product
   is never written, where the unfused ops write it, then read it and the residual and write the
   sum, or two passes on stock elementwise ops. Each threadgroup owns a 128 by 64 tile of y, or 64 by
   64 for `q4_k` and `q8_0` above K 10240, the K ceiling of the large-row tile of
@@ -2329,7 +2331,16 @@ partway can leave a partial count, which every later call on that counter would 
 bits: after a command buffer a binding was encoded into fails, release the binding and bind again.
 `fused_commit_detached` marks the bindings it encoded into a failed buffer and raises when one is
 committed again, and a bound session raises on every call after a failed buffer. A caller that
-commits its own buffers after `fused_encode` reads their status itself. Debug levers:
+commits its own buffers after `fused_encode` reads their status itself.
+
+A record learns again when the mlx config its primitives read changes for the calling thread, by
+`mx.config.update` or `mx.config.scoped_update` of `MLX_ENABLE_TF32`, `MLX_SDPA_BLOCKS`,
+`MLX_SDPA_PAD_HEAD_DIM` or an `MLX_CONV_*` key: the program learned under the old values is dropped.
+A record called by turns under two configs learns again at each switch, and when each config holds
+for one call only it never replays. A binding (`fused_bind`) and `bound_call` take the program only
+under the config it was learned under.
+
+Debug levers:
 
 - `KQ_FUSED_DIRECT_CHECK=1` makes a record learn twice and compare before it replays. A record whose
   two recordings differ refuses itself and names the primitives of the differing calls.

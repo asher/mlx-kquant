@@ -226,10 +226,11 @@ def test_resid_batch_dims_of_several_axes():
 
 
 @pytest.mark.parametrize("codec", CODECS)
-def test_resid_inner_dim_above_the_large_tile_ceiling(codec):
+@pytest.mark.parametrize("gate", ["none", "batch"])
+def test_resid_inner_dim_above_the_large_tile_ceiling(gate, codec):
     # q4_k and q8_0 take 64 rows a tile above K 10240, q5_k and q6_k do
-    # not: both tiles hold the same sums.
-    _case([2, 1100, 10496], 64, "batch", codec=codec)
+    # not: both tiles hold the same sums, with and without a gate.
+    _case([2, 1100, 10496], 64, gate, codec=codec)
 
 
 @pytest.mark.parametrize("codec", CODECS)
@@ -446,6 +447,29 @@ def test_resid_compiles_and_repeats():
         got = f(x, r, g)
         mx.eval(got, want)
         assert mx.array_equal(got, want).item()
+
+
+@pytest.mark.parametrize("gate", ["none", "n"])
+@pytest.mark.parametrize("n", [96, 112])
+def test_resid_last_column_tile_repeats(n, gate):
+    """Every call gives the bits of the first, which meet the model. The
+    q6_k kernel without a gate once read its sums back as zero for a few
+    elements of the last column tile of an N off the column tile, in about
+    one call in ten at 16384 rows, so those outputs were the residual."""
+    if not _nax():
+        pytest.skip("the kernel needs a NAX GPU")
+    codec, m = "q6_k", 16384
+    w, wd = _weight(codec, n, K)
+    x = _x([m, K], mx.bfloat16, 7 * m + n)
+    r = _x([m, n], mx.bfloat16, 11 * m + n, scale=1.0)
+    g = _gate(gate, [m, K], n, mx.bfloat16, 13 * m + n)
+    _check(x, w, wd, r, g, codec)
+    want = kq.quantized_matmul_residual(x, w, codec, r, gate=g)
+    mx.eval(want)
+    for i in range(80):
+        got = kq.quantized_matmul_residual(x, w, codec, r, gate=g)
+        mx.eval(got)
+        assert mx.array_equal(got, want).item(), i
 
 
 @pytest.mark.parametrize("codec", CODECS)

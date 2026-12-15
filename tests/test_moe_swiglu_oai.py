@@ -23,7 +23,9 @@ silu epilogue of the routed GLU gathers to it.
 
 swiglu_oai and situ are checked against an f32 reference. silu and silu_limit (the
 DeepSeek-V4 form), and the down gathers, are checked by value against
-outputs saved from mlx-kquant 0.5.7, the release before swiglu_oai. Each
+outputs saved from mlx-kquant 0.5.7, the release before swiglu_oai, and
+saved again from 0.5.21, whose gather rewrite moved 26 of them by one
+rounding step in a few elements. Each
 order of the two forms runs in its own process (silu forms first, then
 swiglu_oai first), so a pipeline cache entry shared by the two forms fails
 one of them.
@@ -687,11 +689,14 @@ def _mark(arm_id, act):
 
 
 def child_main(mode, order, out_path):
-    """mode ref: the 0.5.7-reference acts only; mode run: those and the
-    newer acts, in the given order."""
+    """mode ref: the reference acts only, on the arms the reference check
+    reads (not the qf arms); mode run: those and the newer acts, in the
+    given order."""
     get = _wires()
     data, rels = {}, {}
     for a in arms():
+        if mode == "ref" and a["env"]["KQ_MOE_QF"] != "0":
+            continue
         for k, v in a["env"].items():
             os.environ[k] = v
         old = OLD_ACTS[a["site"]]
@@ -817,7 +822,7 @@ def test_new_acts_match_reference(runs, order):
 @gpu_only
 @pytest.mark.parametrize("order", ["old_first", "oai_first"])
 def test_older_forms_match_the_release(runs, order):
-    """silu, silu_limit and the down gathers give the 0.5.7 values. The qf
+    """silu, silu_limit and the down gathers give the saved values. The qf
     arms sum in another order, so only swiglu_oai is checked on them."""
     if not os.path.exists(REF):
         pytest.skip("reference outputs missing")

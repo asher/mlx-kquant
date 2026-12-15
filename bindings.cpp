@@ -11,6 +11,7 @@
 #include "kquant_cpu_neon.h"
 #include "kquant_gguf.h"
 #include "kquant_internal.h"
+#include "mlx/version.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -70,6 +71,15 @@ NB_MODULE(_ext, m) {
       "mlx-kquant: standalone GGUF K-quant ops for MLX (custom Metal kernels).";
 
   // --- toolchain self-checks ---
+  m.def(
+      "_mlx_build_version",
+      []() {
+        return std::make_tuple(
+            MLX_VERSION_MAJOR, MLX_VERSION_MINOR, MLX_VERSION_PATCH);
+      },
+      "The (major, minor, patch) of the mlx headers this extension was "
+      "built against.");
+
   m.def(
       "codecs",
       &mlx_kquant::codec_names,
@@ -4168,7 +4178,9 @@ NB_MODULE(_ext, m) {
       "get_cb_caps",
       &mlx_kquant::get_cb_caps,
       R"(
-        Read MLX's live command-buffer split caps.
+        Read the command-buffer split caps the calling thread encodes
+        with: its own caps from set_thread_cb_caps if it holds any, else
+        the global caps.
 
         Returns:
             tuple: (max_ops_per_buffer, max_mb_per_buffer).
@@ -4226,7 +4238,9 @@ NB_MODULE(_ext, m) {
         lists as safe to replay; any other record keeps running its
         primitives (see fused_direct_info). A graph built from Python
         values (an offset, a length) holds them as recorded: make one
-        record per value.
+        record per value. A call that reads other mlx config values than
+        the replay was learned under (mx.config on the calling thread:
+        the TF32, SDPA and conv keys) learns again.
 
         level=2 (the default): the record runs its primitives in barrier
         groups: every kernel that reads nothing written since the last
@@ -4644,6 +4658,36 @@ NB_MODULE(_ext, m) {
       "as failed with Metal's description `what`; next=False, the session is "
       "as after such a buffer completed.");
   m.def(
+      "_direct_pool_programs",
+      [](mx::StreamOrDevice s) {
+        return mlx_kquant::direct_pool_programs(mx::to_stream(s).index);
+      },
+      "stream"_a,
+      "Test hook: (entries, live) of the calling thread's pool for GPU "
+      "stream `stream`: the direct programs it holds buffers for, and of "
+      "those the ones not yet dropped. A dropped program leaves the pool "
+      "as it goes, so the two are equal.");
+  m.def(
+      "_direct_program_pools",
+      [](int handle) {
+        auto& tab = kq_fused_table();
+        if (handle < 0 || handle >= int(tab.size()) || !tab[handle]) {
+          throw std::invalid_argument(
+              "[mlx_kquant._direct_program_pools] bad handle.");
+        }
+        return mlx_kquant::direct_program_pools(tab[handle]);
+      },
+      "handle"_a,
+      "Test hook: (entries, live) of the pools the record's program is "
+      "assigned in; (0, 0) with no program.");
+  m.def(
+      "_direct_assign_fault",
+      &mlx_kquant::direct_assign_fault,
+      "n"_a,
+      "Test hook: of the buffers this thread's direct replays and bound "
+      "calls make for their pools from now, the n-th (from 0) raises; -1 "
+      "for none. Once.");
+  m.def(
       "bound_session_close",
       [](int session) {
         auto& st = kq_session_table();
@@ -4720,21 +4764,84 @@ NB_MODULE(_ext, m) {
       []() { return mlx_kquant::cb_commit_marks(); },
       "Boundaries cb_commit_mark has made in this process.");
   m.def(
+      "cb_probe",
+      [](const mx::array& x) { return mlx_kquant::cb_probe(x); },
+      "x"_a,
+      R"(
+        x unchanged, as a node whose GPU eval logs the commits the
+        evaluating thread has made (cb_probe_log). It encodes nothing, so
+        it moves no boundary. For tests of how an eval splits into command
+        buffers.
+
+        The probe runs on the default stream, or on s when it is built
+        inside mx.stream(s). A probe on another stream than the work it
+        follows adds a fence between the two streams. The thread keeps one
+        count, summed over every stream it has probed since its log was
+        last read, and a stream's commits count from that stream's first
+        probe on. Probes on the default stream, the default stream again
+        and a new stream can log [0, 3, 3]: the third entry is the count of
+        the default stream's commits, the new stream's own adding none yet.
+      )");
+  m.def(
+      "cb_probe_log",
+      &mlx_kquant::cb_probe_log,
+      R"(
+        Return and clear the calling thread's cb_probe log.
+
+        Returns:
+            list[int]: one entry per probe evaluated on the GPU, in order:
+            the number of command buffers this thread committed between the
+            first probe and this one, however far apart the probes are,
+            summed over the streams its probes ran on, each counted from
+            its own first probe.
+      )");
+  m.def(
       "set_cb_caps",
       &mlx_kquant::set_cb_caps,
       "max_ops"_a,
       "max_mb"_a,
       R"(
-        Set MLX's command-buffer split caps at runtime. The env knobs
-        latch at device init; decode wants coarse buffers, deep prefill
-        fine ones, so servers flip these per phase.
+        Set MLX's global command-buffer split caps at runtime, over
+        MLX_MAX_OPS_PER_BUFFER and MLX_MAX_MB_PER_BUFFER. Decode wants
+        coarse buffers, deep prefill fine ones, so servers flip these per
+        phase. A thread that holds caps of its own (set_thread_cb_caps)
+        keeps them.
 
         Args:
             max_ops (int): ops per command buffer, in [1, 2^30].
             max_mb (int): MB per command buffer, in [1, 2^30].
 
         Returns:
-            tuple: the previous (max_ops, max_mb).
+            tuple: the previous global (max_ops, max_mb). An
+            mx.config.scoped_update of these keys on the calling thread
+            shows through.
+      )");
+  m.def(
+      "set_thread_cb_caps",
+      &mlx_kquant::set_thread_cb_caps,
+      "max_ops"_a,
+      "max_mb"_a,
+      R"(
+        Set command-buffer split caps for the calling thread only. They
+        replace the thread's earlier caps from this call, win over the
+        global caps, and apply to every eval the thread runs until
+        clear_thread_cb_caps. A thread that exits holding caps leaks a
+        few bytes and does not crash.
+
+        Args:
+            max_ops (int): ops per command buffer, in [1, 2^30].
+            max_mb (int): MB per command buffer, in [1, 2^30].
+
+        Returns:
+            tuple: the caps the thread encoded with before the call.
+      )");
+  m.def(
+      "clear_thread_cb_caps",
+      &mlx_kquant::clear_thread_cb_caps,
+      R"(
+        Drop the calling thread's caps from set_thread_cb_caps, so it
+        encodes with the global caps again. A no-op on a thread that holds
+        none.
       )");
 
   m.def(
@@ -5191,10 +5298,13 @@ NB_MODULE(_ext, m) {
         With ``zero_copy=True`` (default) each tensor array is a no-copy view
         over the mmap (a Metal newBufferWithBytesNoCopy per tensor, kept mapped
         until the last viewing array is freed) - no per-tensor allocation or
-        byte-copy. With ``zero_copy=False`` every tensor is memcpy'd out of the
-        mmap (~15 GB/s). Tensors that can't be wrapped no-copy, or that start
-        off the byte boundary their codec's GPU kernels need, fall back to the
-        copy path transparently.
+        byte-copy. Each view's buffer is in MLX's residency sets, as a buffer
+        MLX allocates is, so a wired limit raised with ``mx.set_wired_limit``
+        wires it up to the limit, and it leaves the sets when the last viewing
+        array is freed. With ``zero_copy=False`` every tensor is memcpy'd out
+        of the mmap (~15 GB/s). Tensors that can't be wrapped no-copy, or that
+        start off the byte boundary their codec's GPU kernels need, fall back
+        to the copy path transparently.
 
         Args:
             path (str): GGUF file path.
@@ -5204,11 +5314,15 @@ NB_MODULE(_ext, m) {
                 reads itself, such as a lookup table past the device max
                 buffer length, which no MTLBuffer can hold.
             untracked (list[str]): tensor names to load as no-copy views
-                whose Metal buffer MLX's allocator never tracks. The buffer
-                is in none of MLX's residency sets, so a raised wired limit
-                does not wire it, and ``mx.get_active_memory()`` does not
-                count it. Use it for a large table read a few rows at a
-                time, whose pages should stay pageable. A listed tensor that
+                whose Metal buffer MLX's allocator never tracks. Unlike the
+                other views, the buffer joins none of MLX's residency sets,
+                so a raised wired limit does not wire it, and
+                ``mx.get_active_memory()`` does not count it. Use it for a
+                large table read a few rows at a time on a CPU stream, whose
+                pages should stay pageable. A GPU read of the view wires the
+                whole buffer, not only the rows it reads, from the read
+                until a short while after it; only reads on a CPU stream
+                leave the pages pageable throughout. A listed tensor that
                 cannot get such a view (no Metal backend, or a tensor the
                 loader would copy) raises ``RuntimeError`` rather than load
                 as a tracked copy. Needs ``zero_copy=True``. Names the file
@@ -5230,6 +5344,16 @@ NB_MODULE(_ext, m) {
       "zero_copy_view_count",
       &mlx_kquant::zero_copy_view_count,
       "Number of live zero-copy GGUF tensor views (registered mmap ranges).");
+
+  m.def(
+      "_mlx_residency",
+      &mlx_kquant::mlx_residency_probe,
+      "set_cap"_a = -1,
+      "Test hook: MLX's residency sets as (bytes wired by MLX's count, sets, "
+      "per-set cap, bytes Metal reports in the sets), or (-1, 0, 0, -1) when "
+      "MLX keeps none (no Metal, or a GPU or OS without them). A set_cap of 0 "
+      "or more first sets the per-set cap later inserts use; the cap returned "
+      "is the one before.");
 
   m.def(
       "verify_zero_copy_views",

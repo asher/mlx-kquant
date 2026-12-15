@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -24,6 +25,7 @@
 
 #include "mlx/allocator.h"
 #include "mlx/compile.h"
+#include "mlx/compile_impl.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 #include "mlx/utils.h"
@@ -56,35 +58,82 @@ int glu_act_kind(const std::string& activation) {
 
 // The activation of the composition, built the way mlx.nn builds silu and
 // gelu_approx: the same ops in the same order, with the constants a Python
-// scalar gives, as one compiled elementwise function while mx's compile
-// switch is on and as separate ops while it is off. The composition then
-// has the bits and the peak memory of nn.silu(g) * u and
-// nn.gelu_approx(g) * u in either state: the compiled function writes into
-// g's buffer, where separate ops hold a buffer per step.
+// scalar gives, so the composition has the bits of nn.silu(g) * u and
+// nn.gelu_approx(g) * u. While mx's compile switch is on the activation is
+// one compiled elementwise function, which writes into g's buffer; while
+// it is off it is separate ops, with a buffer per step.
 std::vector<mx::array> glu_silu(const std::vector<mx::array>& in) {
   const auto& x = in[0];
   return {mx::multiply(x, mx::sigmoid(x))};
 }
 
 std::vector<mx::array> glu_gelu_tanh(const std::vector<mx::array>& in) {
-  // 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x ** 3)))
+  // t = clip(x, -10, 10)
+  // u = 1 + tanh(sqrt(2 / pi) * (t + 0.044715 * t ** 3))
+  // v = stop_gradient(u)
+  // 0.5 * x * v + 0.5 * t * (u - v)
   const auto& x = in[0];
   const auto dt = x.dtype();
-  auto x3 = mx::power(x, mx::array(3, dt));
-  auto sum = mx::add(x, mx::multiply(mx::array(0.044715f, dt), x3));
-  auto t = mx::tanh(mx::multiply(mx::array(0.7978845608028654f, dt), sum));
-  return {mx::multiply(
-      mx::multiply(mx::array(0.5f, dt), x), mx::add(mx::array(1, dt), t))};
+  auto t = mx::clip(x, mx::array(-10, dt), mx::array(10, dt));
+  auto t3 = mx::power(t, mx::array(3, dt));
+  auto sum = mx::add(t, mx::multiply(t3, mx::array(0.044715f, dt)));
+  auto th = mx::tanh(mx::multiply(sum, mx::array(0.7978845608028654f, dt)));
+  auto u = mx::add(th, mx::array(1, dt));
+  auto v = mx::stop_gradient(u);
+  auto a = mx::multiply(mx::multiply(x, mx::array(0.5f, dt)), v);
+  auto b =
+      mx::multiply(mx::multiply(t, mx::array(0.5f, dt)), mx::subtract(u, v));
+  return {mx::add(a, b)};
+}
+
+// mx's compile fuses a chain of at most 11 nodes, and a shapeless trace
+// puts a Broadcast before both operands of every binary op. Shapeless, as
+// mlx.nn compiles it, gelu_approx runs as three kernels with two [M, N]
+// temporaries; traced at its shape it is one kernel with the same bits. So
+// on the GPU each shape of g gets a compile cache id of its own, at most
+// kGeluShapes per thread. Past that the thread's ids are erased and each
+// shape is traced again when it next comes, which takes tens of
+// microseconds and builds no new Metal library.
+constexpr size_t kGeluShapes = 64;
+
+// The ids are the addresses of a static array, shared by every thread
+// since each thread has its own cache: no function, heap or Python object
+// can hold one, so no other compiled function's entry is ever found under
+// it.
+char g_gelu_ids[kGeluShapes];
+
+uintptr_t gelu_shape_id(const mx::array& g) {
+  thread_local std::map<std::vector<int64_t>, size_t> slots;
+  std::vector<int64_t> key(g.shape().begin(), g.shape().end());
+  key.push_back(static_cast<int64_t>(g.dtype().val()));
+  auto it = slots.find(key);
+  if (it == slots.end()) {
+    if (slots.size() >= kGeluShapes) {
+      auto cache = mx::detail::compile_cache();
+      for (auto& [k, i] : slots) {
+        mx::detail::compile_erase(
+            cache, reinterpret_cast<uintptr_t>(&g_gelu_ids[i]));
+      }
+      slots.clear();
+    }
+    const size_t next = slots.size();
+    it = slots.emplace(std::move(key), next).first;
+  }
+  return reinterpret_cast<uintptr_t>(&g_gelu_ids[it->second]);
 }
 
 mx::array glu_activation(const mx::array& g, int act, mx::Stream s) {
-  // mx::compile reads the compile switch when it is called, so the call is
+  // compile reads the compile switch when it is called, so the call is
   // made per activation, as a call of nn.silu does. With the switch off it
   // returns the function as it is. With it on it returns a wrapper around
-  // the compiled function, which the compile cache keys by the function
-  // pointer: the function is compiled once per thread, and the wrapper
-  // owns no cache entry, so nothing is erased when it goes.
-  auto fn = mx::compile(act == 1 ? glu_gelu_tanh : glu_silu, true);
+  // the compiled function, which the compile cache keys by the id: silu by
+  // the function pointer, once per thread, and gelu_tanh on the GPU by
+  // shape. The wrapper owns no cache entry, so nothing is erased when it
+  // goes.
+  // Inside an outer trace the function runs as it is and takes no id.
+  auto fn = act == 1 && s.device == mx::Device::gpu && !g.is_tracer()
+      ? mx::detail::compile(glu_gelu_tanh, gelu_shape_id(g), false)
+      : mx::compile(act == 1 ? glu_gelu_tanh : glu_silu, true);
   // The ops of the function run on the default stream.
   mx::StreamContext on_stream(s);
   return fn({g})[0];

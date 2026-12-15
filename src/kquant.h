@@ -5496,6 +5496,20 @@ struct FusedDirectInfo {
   size_t pool_bytes{0};
 };
 FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& tape);
+// Test hook (bindings: _direct_pool_programs): (entries, live) of the
+// calling thread's pool for GPU stream `stream_index`: the programs it holds
+// buffers for, and of those the ones not yet dropped. A dropped program
+// leaves the pool as it goes, so the two are equal.
+std::pair<int, int> direct_pool_programs(int stream_index);
+// Test hook (bindings: _direct_program_pools): (entries, live) of the list
+// of pools the record's program is assigned in, which it leaves when it
+// goes; (0, 0) with no program.
+std::pair<int, int> direct_program_pools(
+    const std::shared_ptr<const FusedTape>& tape);
+// Test hook (bindings: _direct_assign_fault): of the buffers the calling
+// thread's direct_assign calls make from now, the n-th (from 0) throws, as
+// mlx's malloc does at its resource limit; -1 for none. Once.
+void direct_assign_fault(int n);
 // The Metal calls a direct tape replays, one line a call as its primitives
 // made them, buffers by role, then one line a buffer and one an output.
 // Empty until the tape has a program. Two tapes of one key give the same
@@ -5522,8 +5536,10 @@ std::vector<bool> fused_used_inputs(
 // has completed; nothing in mlx waits for that buffer, so a host reader
 // waits on the caller's own completion. An output that is a view of an
 // input (an in-place write) shares the input's buffer. The record must
-// have its program (fused_direct_info state "replay") and the inputs the
-// recorded layout; otherwise fused_bind throws. Each binding owns a pool of
+// have its program (fused_direct_info state "replay"), learned under the
+// mlx config the binding thread reads, and the inputs the recorded layout;
+// otherwise fused_bind throws. A binding keeps the program it bound: after
+// an mlx config change, bind again. Each binding owns a pool of
 // the buffers between the record's kernels, scratch_bytes in all
 // (fused_binding_info), so stages in flight on separate command buffers
 // share none; the pool is freed with the binding. The pool also holds the
@@ -5708,10 +5724,14 @@ void bound_fail(BoundSession& session, const std::string& what, bool next);
 bool kq_env_cache(bool on);
 
 // Runtime read/write of MLX's command-buffer split caps (ops, MB per
-// buffer). set returns the previous pair. GPU-only; see
-// kquant_cb_caps.cpp for the phase-flip rationale.
+// buffer). get reads the calling thread's effective caps; set writes the
+// global caps and returns the previous global pair; set_thread holds caps
+// for the calling thread only and returns its previous effective pair;
+// clear_thread drops them. GPU-only; see kquant_cb_caps.cpp.
 std::pair<int, int> get_cb_caps();
 std::pair<int, int> set_cb_caps(int max_ops, int max_mb);
+std::pair<int, int> set_thread_cb_caps(int max_ops, int max_mb);
+void clear_thread_cb_caps();
 
 // A commit boundary carried by the graph: an identity on x whose GPU eval
 // makes mlx end and commit the command buffer encoded so far (a no-op when
@@ -5719,6 +5739,16 @@ std::pair<int, int> set_cb_caps(int max_ops, int max_mb);
 // kquant_cb_mark.cpp.
 mx::array cb_commit_mark(const mx::array& x, mx::StreamOrDevice s = {});
 uint64_t cb_commit_marks();
+
+// A probe of command buffer boundaries: an identity on x whose GPU eval logs
+// the commits the evaluating thread has made. cb_probe_log returns and
+// clears the calling thread's log: entry i is the number of commits the
+// thread made between the first probe and probe i, one count summed over
+// the streams its probes ran on, each stream counted from its own first
+// probe. While the log is open, the encoder of such a stream holds a
+// stand-in for its command queue that counts the buffers made on it.
+mx::array cb_probe(const mx::array& x, mx::StreamOrDevice s = {});
+std::vector<int> cb_probe_log();
 
 // Sparse decode attention over a window [B, 1, W, D] read whole plus pool
 // [B, P, D] rows listed per query in idx [B, L, N] (int32/uint32; a negative

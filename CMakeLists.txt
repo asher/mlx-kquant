@@ -2,8 +2,18 @@ cmake_minimum_required(VERSION 3.27)
 
 project(mlx_kquant LANGUAGES CXX C)
 
+# mlx is built with NDEBUG, and the extension fails to compile without it
+# (src/kquant_metal_internal.h). A single-config generator given no build
+# type passes no NDEBUG, so that case builds Release.
+get_property(KQ_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT KQ_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE
+      Release
+      CACHE STRING "Build type" FORCE)
+endif()
+
 # ----------------------------- Setup -----------------------------
-# C++20: MLX 0.32.3's public headers (device.h, stream.h) use defaulted
+# C++20: MLX 0.32.5's public headers (device.h, stream.h) use defaulted
 # comparison operators, a C++20 feature. Apple Clang accepts them as an
 # extension under -std=c++17, but GCC (the Linux toolchain) rejects them, so a
 # C++17 standard breaks the Metal-free Linux build. 20 builds cleanly on both.
@@ -38,7 +48,7 @@ find_package(
 # "incompatible function arguments". Build isolation installs the pin;
 # non-isolated dev builds (build_ext --inplace, -e --no-build-isolation) use
 # whatever the venv has - guard that path here.
-set(KQ_NANOBIND_PIN "3.0.1")
+set(KQ_NANOBIND_PIN "3.1.0")
 execute_process(
   COMMAND "${Python_EXECUTABLE}" -c "import nanobind; print(nanobind.__version__)"
   OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -259,8 +269,9 @@ if(MLX_BUILD_METAL)
     list(APPEND KQ_PROBE_METAL_SOURCES
          ${CMAKE_CURRENT_LIST_DIR}/metal/kq_quantized_nax_epi_probe.metal)
   endif()
-  # The .air files have no depfile; header edits retrigger them only through
-  # this list.
+  # The .air files have no depfile. An edit of a kq header retriggers them
+  # through this list, and a change of the mlx install, whose kernel headers
+  # most sources include, through KQ_MLX_STAMP below.
   file(GLOB KQ_METAL_KERNEL_HEADERS CONFIGURE_DEPENDS
        ${CMAKE_CURRENT_LIST_DIR}/metal/mlx/backend/metal/kernels/*.h)
   set(KQ_METAL_SOURCES
@@ -328,6 +339,28 @@ if(MLX_BUILD_METAL)
 
   set(KQ_AIR_DIR ${CMAKE_CURRENT_BINARY_DIR}/kq_air)
   file(MAKE_DIRECTORY ${KQ_AIR_DIR})
+  # Every build configures first. The stamp holds mlx's include dirs and a
+  # hash of version.h and each Metal kernel header, and is rewritten only
+  # when they change, so any change of the mlx install recompiles every .air
+  # whatever the file times are.
+  set(KQ_MLX_STAMP ${KQ_AIR_DIR}/mlx-headers.stamp)
+  set(kq_stamp "${MLX_INCLUDE_DIRS}\n")
+  foreach(dir ${MLX_INCLUDE_DIRS})
+    file(GLOB_RECURSE kq_mlx_headers
+         ${dir}/mlx/backend/metal/kernels/*.h ${dir}/mlx/version.h)
+    list(SORT kq_mlx_headers)
+    foreach(h ${kq_mlx_headers})
+      file(SHA256 ${h} kq_hash)
+      string(APPEND kq_stamp "${kq_hash} ${h}\n")
+    endforeach()
+  endforeach()
+  set(kq_stamp_old "")
+  if(EXISTS ${KQ_MLX_STAMP})
+    file(READ ${KQ_MLX_STAMP} kq_stamp_old)
+  endif()
+  if(NOT kq_stamp_old STREQUAL kq_stamp)
+    file(WRITE ${KQ_MLX_STAMP} "${kq_stamp}")
+  endif()
   set(KQ_AIR_FILES "")
   foreach(src ${KQ_METAL_SOURCES})
     get_filename_component(name ${src} NAME_WE)
@@ -335,7 +368,7 @@ if(MLX_BUILD_METAL)
     add_custom_command(
       OUTPUT ${air}
       COMMAND xcrun -sdk macosx metal ${KQ_METAL_FLAGS} -c ${src} -o ${air}
-      DEPENDS ${src} ${KQ_METAL_KERNEL_HEADERS}
+      DEPENDS ${src} ${KQ_METAL_KERNEL_HEADERS} ${KQ_MLX_STAMP}
       COMMENT "Compiling ${name}.metal"
       VERBATIM)
     list(APPEND KQ_AIR_FILES ${air})
@@ -378,7 +411,7 @@ if(BUILD_SHARED_LIBS)
     # installed mlx wheel at runtime. _ext.so lives in site-packages/mlx_kquant/,
     # libmlx in site-packages/mlx/lib/, so ../mlx/lib reaches it. (The absolute
     # build-tree rpath MLXConfig adds works only on the build machine; this is
-    # what makes a redistributed wheel find the ABI-pinned mlx==0.32.3. delocate
+    # what makes a redistributed wheel find the ABI-pinned mlx==0.32.5. delocate
     # must therefore *exclude* libmlx from vendoring - see [tool.cibuildwheel].)
     target_link_options(_ext PRIVATE -Wl,-rpath,@loader_path)
     target_link_options(_ext PRIVATE -Wl,-rpath,@loader_path/../mlx/lib)

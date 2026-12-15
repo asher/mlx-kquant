@@ -30,7 +30,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx_kquant._ext import _probe_kernels
-from qmm_probe import force_cpu
+from qmm_probe import compile_switch_on, force_cpu
 
 import mlx_kquant as kq
 
@@ -290,12 +290,11 @@ def test_glu_row_bands_are_read_in_place():
 @pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "f16"])
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 def test_glu_composition_is_the_stock_form(activation, dtype):
-    """A codec with no fused kernel: the op has the bits and the peak of
-    the stock activation on one matmul times the other. That is the peak
-    of the activation on an input made in the same eval, plus the other
-    output. Where the activation runs compiled, that is two outputs with
-    nn.silu, which writes into its input, and three with nn.gelu_approx,
-    which does not. As separate ops (MLX_DISABLE_COMPILE) it is one more."""
+    """A codec with no fused kernel: the op has the bits of the stock
+    activation on one matmul times the other, and the peak of nn.silu, two
+    outputs, as the compiled activation writes into its input. On the GPU
+    gelu_tanh is one kernel at its shape and peaks at two outputs too, where
+    shapeless nn.gelu_approx runs three kernels and holds two temporaries."""
     n, k, m = 2048, 1024, 1100
     (wg, _), (wu, _) = _weights("q3_k", n, k)
     x = _x([m, k], dtype, 47)
@@ -308,7 +307,14 @@ def test_glu_composition_is_the_stock_form(activation, dtype):
         lambda: kq.quantized_matmul_glu(x, wg, wu, "q3_k", activation), out_bytes
     )
     stock = _peak_outputs(lambda: _composed(x, wg, wu, "q3_k", activation), out_bytes)
-    assert abs(op - stock) <= 0.05, (op, stock)
+    if (
+        activation == "gelu_tanh"
+        and mx.default_device() == mx.gpu
+        and compile_switch_on()
+    ):
+        assert op <= 2.05 and op <= stock - 1.95, (op, stock)
+    else:
+        assert abs(op - stock) <= 0.05, (op, stock)
     # On a materialized input nn.silu peaks at one output compiled or not,
     # so the input is made in the measured eval.
     act = nn.gelu_approx if activation == "gelu_tanh" else nn.silu
@@ -343,10 +349,33 @@ def test_glu_unfused_ops_follow_the_compile_switch(activation):
         y = kq.quantized_matmul_glu(x, wg, wu, "q4_k", activation)
         ref = _composed(x, wg, wu, "q4_k", activation)
         kinds = _node_kinds(y)
-        assert kinds == _node_kinds(ref), (on, kinds)
+        want = _node_kinds(ref)
+        if on and activation == "gelu_tanh" and mx.default_device() == mx.gpu:
+            # One kernel at its shape, where shapeless nn.gelu_approx is
+            # three. The trace broadcasts a constant outside it, a view.
+            want = sorted([k for k in want if k != "Compiled"] + ["Compiled"])
+            kinds = [k for k in kinds if k != "Broadcast"]
+            want = [k for k in want if k != "Broadcast"]
+        assert kinds == want, (on, kinds)
         assert ("Compiled" in kinds) == on, (on, kinds)
         mx.eval(y, ref)
         assert mx.array_equal(y, ref).item(), on
+
+
+@pytest.mark.usefixtures("compile_on")
+def test_glu_gelu_composition_keeps_its_bits_past_the_shape_cache():
+    """On the GPU each shape of the gelu_tanh activation is compiled on its
+    own, with a bounded number of shapes per thread. Past the bound the
+    shapes are compiled again, with the same bits and one kernel."""
+    (wg, _), (wu, _) = _weights("q4_k", 64, K)
+    for m in list(range(1, 81)) + [3, 1]:
+        x = _x([m, K], DTYPES[m % 2], 100 + m)
+        y = kq.quantized_matmul_glu(x, wg, wu, "q4_k", "gelu_tanh")
+        ref = _composed(x, wg, wu, "q4_k", "gelu_tanh")
+        if mx.default_device() == mx.gpu:
+            assert _node_kinds(y).count("Compiled") == 1, m
+        mx.eval(y, ref)
+        assert mx.array_equal(y, ref).item(), m
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])

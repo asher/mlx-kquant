@@ -15,13 +15,39 @@ Current API:
   * ``load_gguf`` - load a GGUF file's tensors + metadata (C++ mmap memcpy).
 """
 
+import re as _re
+
 # Import mlx.core first: it registers the nanobind type caster for
 # ``mlx.core.array``, which every op here accepts and returns. Without it, the
 # first array crossing the C++/Python boundary raises an opaque ``std::bad_cast``
 # instead of working - so make ``import mlx_kquant`` sufficient on its own.
 import mlx.core as _mx  # noqa: F401
 
-from ._ext import (  # noqa: F401
+from . import _ext as _ext_mod
+
+
+def _check_mlx_version(running: str) -> None:
+    """Raise ImportError unless ``running`` is the mlx release this was built
+    against, with no dev, rc or local suffix.
+
+    The extension compiles mlx's struct layouts in, so another mlx build
+    would be misread instead of failing.
+    """
+    built = ".".join(str(v) for v in _ext_mod._mlx_build_version())
+    if running == built:
+        return
+    fix = f"Install mlx=={built}"
+    if _re.fullmatch(r"\d+\.\d+\.\d+", running):
+        fix += f", or rebuild mlx-kquant against mlx {running}"
+    raise ImportError(
+        f"mlx_kquant was built against mlx {built}, but mlx {running} is "
+        f"installed. {fix}."
+    )
+
+
+_check_mlx_version(_mx.__version__)
+
+from ._ext import (  # noqa: E402, F401
     add_rmsnorm,
     add_rmsnorm_norm,
     arena_alloc,
@@ -36,6 +62,9 @@ from ._ext import (  # noqa: F401
     buffer_id,
     cb_commit_mark,
     cb_commit_marks,
+    cb_probe,
+    cb_probe_log,
+    clear_thread_cb_caps,
     codec_has_matmul,
     codec_has_moe_glu,
     codecs,
@@ -178,6 +207,7 @@ from ._ext import (  # noqa: F401
     seg_nax_enabled,
     seg_tile_rows,
     set_cb_caps,
+    set_thread_cb_caps,
     shared_event_create,
     shared_event_destroy,
     shared_event_read,
@@ -192,9 +222,9 @@ from ._ext import (  # noqa: F401
     vsa_block_sparse,
     zero_copy_view_count,
 )
-from ._version import __version__
-from .kvarn import KVARN_RECORD_VERSION, kvarn_rotate  # noqa: F401
-from .vsa import VSAGeometry, vsa_attention  # noqa: F401
+from ._version import __version__  # noqa: E402
+from .kvarn import KVARN_RECORD_VERSION, kvarn_rotate  # noqa: E402, F401
+from .vsa import VSAGeometry, vsa_attention  # noqa: E402, F401
 
 # Capability flag for callers that pass the optional LoRA operands
 # (lora_a / lora_b / ...) to quantized_matmul, quantized_matmul_qmv_bias,
@@ -346,8 +376,12 @@ __all__ = [
     "sdpa_qk8_inputs",
     "sdpa_vector",
     "set_cb_caps",
+    "set_thread_cb_caps",
+    "clear_thread_cb_caps",
     "cb_commit_mark",
     "cb_commit_marks",
+    "cb_probe",
+    "cb_probe_log",
     "fuse_graph",
     "fused_call",
     "fused_info",

@@ -2,6 +2,7 @@
 // ported from FastVideo). GPU only, on tensor-op (NAX) hardware; the op
 // refuses a CPU stream and any other GPU when the call is built.
 // FastVideo is Apache-2.0: see mlx_kquant/licenses/FastVideo-LICENSE.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -190,7 +191,8 @@ void KQuantVSATileSums::eval_gpu(
   const int reduce_ndim = 1;
   const size_t non_col_reductions = 1;
   auto& ce = mx::metal::get_command_encoder(s);
-  const bool large = static_cast<int64_t>(x.size()) > kInt32Max;
+  const bool large = static_cast<int64_t>(x.size()) > kInt32Max ||
+      static_cast<int64_t>(x.data_size()) > kInt32Max;
   ce.set_compute_pipeline_state(kq_get_kernel(
       d,
       large ? "kq_vsa_tile_sums_large_bfloat16" : "kq_vsa_tile_sums_bfloat16"));
@@ -205,10 +207,21 @@ void KQuantVSATileSums::eval_gpu(
   ce.set_vector_bytes(reduce_strides, 8);
   ce.set_bytes(reduce_ndim, 9);
   ce.set_bytes(non_col_reductions, 10);
-  // 256 threads per 32 columns (BN), as MLX dispatches col_reduce_looped.
+  // 256 threads per 32 columns (BN), in slices of at most the groups one
+  // dispatch holds, each told the first column it covers (buffer 11), as
+  // MLX dispatches col_reduce_looped (dispatch_threadgroups_in_slices).
   constexpr int64_t kBN = 32;
-  MTL::Size grid_dims(256 * ((reduction_stride + kBN - 1) / kBN), n_tiles, 1);
-  ce.dispatch_threads(grid_dims, MTL::Size(256, 1, 1));
+  constexpr int64_t kGroup = 256;
+  const int64_t n_groups = (reduction_stride + kBN - 1) / kBN;
+  const int64_t max_groups =
+      static_cast<int64_t>(UINT32_MAX / kGroup) & ~int64_t(15);
+  for (int64_t start = 0; start < n_groups; start += max_groups) {
+    const int64_t groups = std::min(max_groups, n_groups - start);
+    const int64_t column_offset = start * kBN;
+    ce.set_bytes(column_offset, 11);
+    ce.dispatch_threads(
+        MTL::Size(groups * kGroup, n_tiles, 1), MTL::Size(kGroup, 1, 1));
+  }
 }
 
 #else // !_METAL_

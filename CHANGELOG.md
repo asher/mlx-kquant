@@ -6,6 +6,41 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0]
+
+### Added
+- `set_thread_cb_caps` sets command-buffer caps for the calling thread alone, over the global caps;
+  `clear_thread_cb_caps` drops them.
+- `cb_probe` and `cb_probe_log` count the command buffers a thread commits between its probes, so a
+  test can count the commits of an eval.
+
+### Changed
+- Requires mlx 0.32.5 (was 0.32.3) and builds against nanobind 3.1.0 (was 3.0.1). Environments
+  pinned to mlx 0.32.3 stay on mlx-kquant 0.5.x.
+- `set_cb_caps` sets mlx's global caps, and `get_cb_caps` returns the caps the calling thread
+  encodes with. `cb_commit_mark` reads the same caps.
+- Importing mlx_kquant beside an mlx other than the release it was built against, a dev, rc or
+  local build of that release included, raises ImportError naming both versions. A source build
+  without NDEBUG fails to compile.
+- A CMake configure with no build type builds Release, as a pip build does.
+- `quantized_matmul_glu` with `gelu_tanh`, where it runs no fused kernel, has the bits of mlx
+  0.32.5's `nn.gelu_approx`, and on the GPU runs the activation as one kernel with half the peak.
+
+### Fixed
+- `quantized_matmul_residual` on a q6_k weight without a gate no longer returns, in some calls, the
+  residual alone for a few outputs in the last N mod 64 columns (M5, from 1024 rows).
+- A direct replay no longer gives the bits of an earlier mlx config after `mx.config` changes
+  TF32 or an SDPA or conv key, for the process or for one thread: the record learns again.
+- `vsa_attention` follows `MLX_ENABLE_TF32` set through `mx.config` for the process or one thread,
+  instead of scoring every call as the setting of its first call asked. A compiled call keeps the
+  setting it was traced under.
+- `load_gguf` zero-copy tensors are wired under a raised `mx.set_wired_limit` again, as on mlx
+  0.32.3; mlx 0.32.5 left them out of its residency sets and wired none of them.
+- A direct replay or bound call that fails because mlx refuses a pool buffer no longer leaves its
+  counters held in the pool until the pool closes.
+- A direct record called in one bound session after another no longer keeps an entry for each
+  closed session for its whole life.
+
 ## [0.5.22]
 
 ### Added

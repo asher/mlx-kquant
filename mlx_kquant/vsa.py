@@ -11,18 +11,20 @@ prefix tiles are MLX ops in FastVideo's order.
 
 The routing scores, pooled q against pooled k, are float32 products, as in
 FastVideo's PyTorch backend, which defines the trained routing. MLX
-multiplies float32 at TF32 on M5 and later GPUs unless MLX_ENABLE_TF32=0.
-A device counts as TF32 where a 64x64 float32 product differs from the
-CPU's by 1e-3 or more. Each device is measured once a process, at the first
-call that scores on it. On a TF32 device each pooled operand x is split
-into h, the bits of x AND 0xFFFFE000, which a TF32 product reads exactly,
-and l = x - h. The scores are then (qh @ kh.T + (qh @ kl.T + ql @ kh.T)) /
-sqrt(D), D the head dim: the two cross products are summed first, that sum
-is added to the high product, and the total is divided once by sqrt(D).
-ql @ kl.T is left out. Elsewhere the scores are (q @ k.T) / sqrt(D). Where
-the GPU multiplies float32 at float32, the call equals FastVideo's MLX call
-bit for bit. Where it multiplies at TF32, FastVideo's MLX call scores at
-TF32 and can route a few rows differently.
+multiplies float32 at TF32 on M5 and later GPUs unless the mlx config
+MLX_ENABLE_TF32 is 0, and it reads that config at each product. A device
+counts as TF32 where a 64x64 float32 product differs from the CPU's by 1e-3
+or more. Each device is measured once a process for each setting of the
+switch, at the first call that scores under it. On a TF32 device each
+pooled operand x is split into h, the bits of x AND 0xFFFFE000, which a
+TF32 product reads exactly, and l = x - h. The scores are then
+(qh @ kh.T + (qh @ kl.T + ql @ kh.T)) / sqrt(D), D the head dim: the two
+cross products are summed first, that sum is added to the high product,
+and the total is divided once by sqrt(D). ql @ kl.T is left out.
+Elsewhere the scores are (q @ k.T) / sqrt(D). Where the GPU multiplies
+float32 at float32, the call equals FastVideo's MLX call bit for bit.
+Where it multiplies at TF32, FastVideo's MLX call scores at TF32 and can
+route a few rows differently.
 
 Ported from FastVideo (https://github.com/hao-ai-lab/FastVideo),
 fastvideo/mlx_runtime/minimax_h3_vsa.py, licensed under the Apache License,
@@ -78,18 +80,22 @@ def _inverts(gather, untile, n_slots):
 
 # A TF32 operand keeps the high 10 of the 23 mantissa bits of a float32.
 _TF32_HIGH = 0xFFFFE000
-_F32_EXACT: dict[str, bool] = {}
+_F32_EXACT: dict[tuple[str, bool], bool] = {}
 
 
 def _f32_products_exact(device=None):
     """Whether device (the default device) multiplies float32 matrices at
     float32 precision. MLX multiplies them at TF32 on M5 and later GPUs
-    unless MLX_ENABLE_TF32=0 is set before the first product of the process,
-    and it reads the switch once. Each device is measured at its first use,
-    once, one 64x64 product against the CPU's. The product reads only
-    constants, so a first use inside an mx.compile trace evaluates it there."""
+    unless the mlx config MLX_ENABLE_TF32 is 0, which it reads at each
+    product, for the process (mx.config.update) or the thread
+    (mx.config.scoped_update). Each device is measured once for each setting
+    of the switch, at its first use under it, one 64x64 product against the
+    CPU's. The product reads only constants, so a first use inside an
+    mx.compile trace evaluates it there."""
     device = mx.default_device() if device is None else device
-    key = str(device)
+    # The default MLX reads the switch with, so this read stores what MLX's
+    # own first read would.
+    key = (str(device), bool(mx.config.get("MLX_ENABLE_TF32", 1)))
     hit = _F32_EXACT.get(key)
     if hit is None:
         a = mx.random.normal((64, 64), key=mx.random.key(0))
@@ -420,13 +426,16 @@ def vsa_attention(
     the gate term when a gate is given.
 
     A device whose 64x64 float32 product differs from the CPU's by 1e-3 or
-    more multiplies at TF32. Each device is measured once a process, at the
-    first call that scores on it. On a TF32 device each pooled operand x is
-    split into h, its bits AND 0xFFFFE000, and l = x - h. The scores are
-    (qh @ kh.T + (qh @ kl.T + ql @ kh.T)) / sqrt(128), divided once after
-    the sum, without ql @ kl.T. Elsewhere they are (q @ k.T) / sqrt(128).
-    Where the GPU multiplies float32 at float32, the call equals FastVideo's
-    call bit for bit.
+    more multiplies at TF32, unless the mlx config MLX_ENABLE_TF32 is 0 for
+    the call. Each device is measured once a process for each setting of
+    the switch, at the first call that scores under it. On a TF32 device
+    each pooled operand x is split into h, its bits AND 0xFFFFE000, and
+    l = x - h. The scores are (qh @ kh.T + (qh @ kl.T + ql @ kh.T)) /
+    sqrt(128), divided once after the sum, without ql @ kl.T. Elsewhere they
+    are (q @ k.T) / sqrt(128). Where the GPU multiplies float32 at float32,
+    the call equals FastVideo's call bit for bit. The call reads the switch
+    when it builds its graph and MLX reads it again at the eval, so evaluate
+    the result under the setting the call was made under.
 
     Args:
         q (array): packed queries [S, heads, 128], bfloat16.
@@ -455,9 +464,10 @@ def vsa_attention(
     function holds the geometry it traced, and MLX reuses a trace for every
     call at the same input shapes, so two geometries of one length, such as
     a landscape and a portrait grid, would share a trace. Compile one
-    function per geometry. A function compiled with shapeless=True would
-    replay the traced geometry at other shapes too, so it cannot hold the
-    call: it raises ValueError.
+    function per geometry. A trace keeps the scores of the TF32 setting it
+    was traced under, so compile one function per setting too. A function
+    compiled with shapeless=True would replay the traced geometry at other
+    shapes too, so it cannot hold the call: it raises ValueError.
     """
     arrays = (q, k, v) if gate is None else (q, k, v, gate)
     if (

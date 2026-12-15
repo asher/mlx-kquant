@@ -8,6 +8,17 @@
 // decode-only qmv/qmv_fast kernels are the exception (see KQuantQmvBias).
 #pragma once
 
+// The mlx wheel is built with NDEBUG, which leaves debug-only members out of
+// CommandEncoder and the allocator. Without it this extension would read
+// those structs at the wrong offsets. mlx.extension.CMakeBuild configures a
+// Debug build when DEBUG is set to a nonzero value in the environment or
+// build_ext runs with --debug. A CMake configure with no build type on a
+// single-config generator builds Release (CMakeLists.txt).
+#ifndef NDEBUG
+#error \
+    "mlx_kquant must be built with NDEBUG (a Release build), as mlx is. This build has no NDEBUG: DEBUG=1 in the environment or build_ext --debug, or a CMake build whose CMAKE_BUILD_TYPE is Debug or empty, or the Debug configuration of a multi-config generator. Unset DEBUG and drop --debug, or configure with -DCMAKE_BUILD_TYPE=Release (build with --config Release on a multi-config generator), then build again."
+#endif
+
 #ifdef _METAL_
 
 #include <algorithm>

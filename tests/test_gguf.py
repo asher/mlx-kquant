@@ -13,6 +13,7 @@ Runs under pytest; skipped automatically when the extension is unavailable.
 from __future__ import annotations
 
 import gc
+import json
 import os
 import subprocess
 import sys
@@ -671,10 +672,10 @@ def _until(check):
 
 def test_load_gguf_untracked_view(tmp_path):
     """A tensor named in untracked loads as a no-copy view over the mapping
-    whose Metal buffer MLX's allocator never tracks. MLX adds a no-copy
-    buffer to its residency sets and to its active-memory count in one step,
-    so a load that leaves the count flat left the residency sets alone too;
-    the tracked load first shows the count sees a wrap of this size. Rows
+    whose Metal buffer MLX's allocator never tracks: MLX's active-memory
+    count stays flat, where the tracked load first shows the count sees a
+    wrap of this size. The residency sets are checked by
+    test_untracked_views_join_no_residency_set. Rows
     gathered from the view on a CPU stream, as a streamed table reads them,
     and on the GPU match a copy of the same bytes. Freeing the view, after
     its gathers or while they are queued, gives back nothing it did not
@@ -769,3 +770,177 @@ def test_load_gguf_untracked_names(tmp_path):
     assert np.array_equal(np.array(arrays[_TABLE]), wire)
     arrays, codecs, _, _ = kq.load_gguf(path, True, [_TABLE], untracked=[_TABLE])
     assert _TABLE not in arrays and codecs[_TABLE] == "iq4_nl"
+
+
+_MIB = 1 << 20
+
+
+def _write_f32(path, n, mib):
+    """n float32 tensors of `mib` MiB each, tensor i filled with i + 1."""
+    rows = mib * _MIB // (4 * 1024)
+    tensors = [
+        (f"blk.{i}.w", np.full((rows, 1024), i + 1, dtype=np.float32), GT.F32)
+        for i in range(n)
+    ]
+    _write_gguf(path, tensors)
+    return [t[0] for t in tensors], n * mib * _MIB
+
+
+def _residency_or_skip():
+    if os.environ.get("KQUANT_FORCE_CPU") or not mx.metal.is_available():
+        pytest.skip("residency sets are a Metal path")
+    from mlx_kquant._ext import _mlx_residency
+
+    if _mlx_residency()[0] < 0:
+        pytest.skip("MLX keeps no residency sets on this GPU or OS")
+    limit = mx.get_active_memory() + (1 << 30)
+    if limit > mx.device_info()["max_recommended_working_set_size"]:
+        pytest.skip("no room for a raised wired limit")
+    return _mlx_residency, limit
+
+
+# A zero-copy load in a fresh process under a wired limit with 1 GiB of room,
+# as a server loads a model. Prints the bytes in MLX's residency sets by MLX's
+# count and by Metal's, before the load, once it is evaluated, and once it is
+# freed, and the number of MLX's residency sets. Metal counts a buffer once
+# the set it was added to is committed. With "untracked" the tensors are
+# listed there, and a tracked load of the same file follows as a control.
+_WIRED_CHILD = """
+import gc, json, sys, time
+import mlx.core as mx
+import mlx_kquant as kq
+from mlx_kquant._ext import _mlx_residency
+
+path, mode = sys.argv[1], sys.argv[2]
+names = sys.argv[3:]
+
+
+def counts():
+    wired, _, _, metal = _mlx_residency()
+    return wired, metal
+
+
+def load(untracked):
+    arrays = kq.load_gguf(path, untracked=untracked)[0]
+    mx.eval(*arrays.values())
+    return arrays
+
+
+def free(arrays):
+    # The last reference to a freed view can sit in a stream's completion
+    # callback for a moment after mx.eval returns.
+    arrays.clear()
+    deadline = time.monotonic() + 10
+    while kq.zero_copy_view_count() and time.monotonic() < deadline:
+        gc.collect()
+        time.sleep(0.01)
+    mx.synchronize()
+    mx.clear_cache()
+
+
+mx.set_wired_limit(mx.get_active_memory() + (1 << 30))
+mx.eval(mx.add(mx.array(1.0), 1.0, stream=mx.gpu))
+sets = _mlx_residency()[1]
+seen = [counts()]
+arrays = load(names if mode == "untracked" else [])
+seen.append(counts())
+free(arrays)
+seen.append(counts())
+if mode == "untracked":
+    arrays = load([])
+    seen.append(counts())
+    free(arrays)
+mlx, metal = (list(c) for c in zip(*seen))
+print(json.dumps({"mlx": mlx, "metal": metal, "sets": sets}))
+"""
+
+
+@pytest.fixture(scope="module")
+def wired_gguf(tmp_path_factory):
+    """Two 16 MiB tensors."""
+    path = str(tmp_path_factory.mktemp("wired") / "w.gguf")
+    names, nbytes = _write_f32(path, 2, 16)
+    return path, names, nbytes
+
+
+def _wired_in_child(wired_gguf, mode):
+    _residency_or_skip()
+    path, names, nbytes = wired_gguf
+    r = subprocess.run(
+        [sys.executable, "-c", _WIRED_CHILD, path, mode, *names],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    # MLX keeps set 0 from its start, so a check that a load is in no set
+    # means something.
+    assert out["sets"] >= 1
+    return out["mlx"], out["metal"], nbytes
+
+
+# The tests below raise the wired limit and wire what they load, so under
+# xdist they run one after another on one worker.
+_residency_group = pytest.mark.xdist_group("residency")
+
+
+@_residency_group
+def test_zero_copy_views_join_mlx_residency_sets(wired_gguf):
+    """Under a raised wired limit a zero-copy load's buffers join MLX's
+    residency sets, as MLX's own buffers do: MLX counts them as wired, and
+    Metal's committed sets hold them. Freed, they leave the sets."""
+    mlx, metal, nbytes = _wired_in_child(wired_gguf, "tracked")
+    # Each tensor is its own buffer over a page window.
+    assert nbytes <= mlx[1] - mlx[0] < nbytes + _MIB
+    assert nbytes <= metal[1] - metal[0] < nbytes + _MIB
+    assert abs(mlx[2] - mlx[0]) < _MIB
+    assert abs(metal[2] - metal[0]) < _MIB
+
+
+@_residency_group
+def test_untracked_views_join_no_residency_set(wired_gguf):
+    """Tensors named in untracked stay out of MLX's residency sets under the
+    same raised limit, so nothing of them is wired, where a tracked load of
+    the same file after them joins the sets."""
+    mlx, metal, nbytes = _wired_in_child(wired_gguf, "untracked")
+    assert abs(mlx[1] - mlx[0]) < _MIB
+    assert abs(metal[1] - metal[0]) < _MIB
+    assert abs(mlx[2] - mlx[0]) < _MIB
+    assert nbytes <= mlx[3] - mlx[0] < nbytes + _MIB
+    assert nbytes <= metal[3] - metal[0] < nbytes + _MIB
+
+
+@_residency_group
+def test_zero_copy_views_fill_new_residency_sets(tmp_path):
+    """A view too large for any residency set at the per-set cap gets a set of
+    its own, which kq adds as MLX would, and the GPU reads it with the set
+    attached. Freed, the views leave their sets."""
+    residency, limit = _residency_or_skip()
+    path = str(tmp_path / "w.gguf")
+    names, nbytes = _write_f32(path, 3, 8)
+    views = kq.zero_copy_view_count()
+    old = mx.set_wired_limit(limit)
+    cap = residency(4 * _MIB)[2]  # each 8 MiB window needs its own set
+    try:
+        w0, sets, _, m0 = residency()
+        assert sets >= 1
+        arrays = kq.load_gguf(path)[0]
+        mx.eval(*arrays.values())
+        wired, sets, _, metal = residency()
+        assert nbytes <= wired - w0 < nbytes + _MIB
+        assert nbytes <= metal - m0 < nbytes + _MIB
+        # Set 0 and one set for each window, unless at Metal's limit of 32.
+        assert sets >= 4 or sets == 32
+        for i, name in enumerate(names):
+            assert mx.min(arrays[name], stream=mx.gpu).item() == i + 1
+        del arrays
+        assert _until(lambda: kq.zero_copy_view_count() == views)
+        mx.synchronize()
+        mx.clear_cache()
+        wired, _, _, metal = residency()
+        assert abs(wired - w0) < _MIB
+        assert abs(metal - m0) < _MIB
+    finally:
+        residency(cap)
+        mx.set_wired_limit(old)

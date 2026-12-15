@@ -9,14 +9,20 @@ a dtype round trip and a residual between them, at 1 and 8 rows.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
+import textwrap
+import threading
 import time
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 import pytest
-from qmm_probe import force_cpu
+from qmm_probe import no_metal
 
 import mlx_kquant as kq
 
@@ -195,7 +201,7 @@ def test_cpu_stream(mix, m):
             kq.fuse_release(handle)
 
 
-@pytest.mark.skipif(force_cpu(), reason="the serial encoder is a Metal lever")
+@pytest.mark.skipif(no_metal(), reason="the serial encoder is a Metal lever")
 @pytest.mark.parametrize("m", ROWS)
 def test_serial_encoder_bits(m):
     c1, c2 = "iq4_xs", "q6_k"
@@ -212,7 +218,7 @@ def test_serial_encoder_bits(m):
         kq.fuse_release(handle)
 
 
-@pytest.mark.skipif(force_cpu(), reason="needs two devices")
+@pytest.mark.skipif(no_metal(), reason="needs two devices")
 def test_a_graph_on_two_streams_is_refused():
     x = _x(8, mx.float32, 0)
     a = mx.add(x, x, stream=mx.cpu)
@@ -224,7 +230,7 @@ def test_a_graph_on_two_streams_is_refused():
 # Direct replay: a record made with direct=True writes down the Metal calls
 # of its primitives on its first eval and replays them from the second.
 
-metal = pytest.mark.skipif(force_cpu(), reason="direct replay is a Metal path")
+metal = pytest.mark.skipif(no_metal(), reason="direct replay is a Metal path")
 
 
 @pytest.fixture
@@ -570,6 +576,536 @@ def test_direct_learns_again_after_a_lever_cache_call(lever_cache):
         kq.fuse_release(handle)
 
 
+# mlx config a listed primitive reads each time it is encoded: a replay
+# learned under one value must not stand in for the kernels of another.
+# Each graph returns (build, inputs_of, fuse_graph keywords).
+
+
+def _cfg_matmul():
+    # float32: TF32 picks the kernel.
+    w = mx.random.normal((K, 256), key=mx.random.key(3))
+    mx.eval(w)
+
+    def inputs_of(seed):
+        x = mx.random.normal((64, K), key=mx.random.key(seed))
+        mx.eval(x)
+        return [x]
+
+    return (lambda x: [x @ w]), inputs_of, {}
+
+
+def _cfg_sdpa():
+    # One query, four query heads a KV head, 4096 keys: the two-pass vector
+    # kernel on any GPU, whose partial count MLX_SDPA_BLOCKS sets.
+    k = mx.random.normal((1, 2, 4096, 128), key=mx.random.key(4)).astype(mx.float16)
+    v = mx.random.normal((1, 2, 4096, 128), key=mx.random.key(5)).astype(mx.float16)
+    mx.eval(k, v)
+
+    def inputs_of(seed):
+        q = mx.random.normal((1, 8, 1, 128), key=mx.random.key(seed))
+        q = q.astype(mx.float16)
+        mx.eval(q)
+        return [q]
+
+    def build(q):
+        return [mx.fast.scaled_dot_product_attention(q, k, v, scale=128**-0.5)]
+
+    return build, inputs_of, {}
+
+
+def _cfg_sdpa_pad():
+    # Full attention of head dim 80 in half precision: on NAX, padded to 96
+    # while MLX_SDPA_PAD_HEAD_DIM is 1. Its default for 16 queries is 0.
+    k = mx.random.normal((1, 4, 64, 80), key=mx.random.key(7)).astype(mx.float16)
+    v = mx.random.normal((1, 4, 64, 80), key=mx.random.key(8)).astype(mx.float16)
+    mx.eval(k, v)
+
+    def inputs_of(seed):
+        q = mx.random.normal((1, 4, 16, 80), key=mx.random.key(seed))
+        q = q.astype(mx.float16)
+        mx.eval(q)
+        return [q]
+
+    def build(q):
+        return [mx.fast.scaled_dot_product_attention(q, k, v, scale=80**-0.5)]
+
+    return build, inputs_of, {}
+
+
+def _cfg_conv():
+    # A 3x3 conv of stride one over 64x64 with 128 channels in and out: the
+    # Winograd path while MLX_CONV_WINOGRAD allows it.
+    w = mx.random.normal((128, 3, 3, 128), key=mx.random.key(6)) * 0.05
+    w = w.astype(mx.float16)
+    mx.eval(w)
+
+    def inputs_of(seed):
+        x = mx.random.normal((1, 64, 64, 128), key=mx.random.key(seed))
+        x = x.astype(mx.float16)
+        mx.eval(x)
+        return [x]
+
+    return (lambda x: [mx.conv2d(x, w, padding=1)]), inputs_of, {"bound": True}
+
+
+@metal
+@pytest.mark.parametrize(
+    ("key", "default", "other", "graph", "name"),
+    [
+        ("MLX_ENABLE_TF32", 1, 0, _cfg_matmul, "Matmul"),
+        ("MLX_SDPA_BLOCKS", 0, 96, _cfg_sdpa, "ScaledDotProductAttention"),
+        pytest.param(
+            "MLX_SDPA_PAD_HEAD_DIM",
+            0,
+            1,
+            _cfg_sdpa_pad,
+            "ScaledDotProductAttention",
+            marks=pytest.mark.skipif(
+                no_metal() or not kq.nax_available(),
+                reason="mlx pads head dims on NAX GPUs only",
+            ),
+        ),
+        ("MLX_CONV_WINOGRAD", 1, 0, _cfg_conv, "Convolution"),
+    ],
+    ids=["tf32", "sdpa", "sdpa-pad", "conv"],
+)
+def test_direct_follows_an_mlx_config_change(
+    key, default, other, graph, name, lever_cache
+):
+    if key == _PAD_KEY:
+        # mlx stores the first value it reads for this key, whose default
+        # depends on the call: a fresh process keeps that out of this one
+        # (test_mlx_keeps_the_first_default_of_the_sdpa_pad_key).
+        _in_child(
+            f"t._follow_config({key!r}, {default}, {other}, t.{graph.__name__},"
+            f" {name!r})"
+        )
+        return
+    _follow_config(key, default, other, graph, name)
+
+
+def _follow_config(key, default, other, graph, name):
+    build, inputs_of, kw = graph()
+    was = mx.config.get(key, default)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True, **kw)
+    try:
+        assert name in kq.fused_info(handle)[0]
+        for value in (default, other, default):
+            mx.config.update(key, value)
+            for seed in (1, 2, 3):
+                again = inputs_of(seed)
+                got = kq.fused_call(handle, again)
+                assert _same(got[0], build(*again)[0]), (value, seed)
+            assert kq.fused_direct_info(handle)["state"] == "replay"
+    finally:
+        mx.config.update(key, was)
+        kq.fuse_release(handle)
+
+
+_PAD_KEY = "MLX_SDPA_PAD_HEAD_DIM"
+
+
+def _in_child(code):
+    """stdout of `code` run in a fresh process, with this module as t and
+    the lever cache on, for mlx config a run would leave stored here."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    prelude = (
+        f"import sys; sys.path.insert(0, {here!r})\n"
+        "import json\nimport mlx.core as mx\nimport mlx_kquant as kq\n"
+        "import test_fused_graph as t\nkq.env_cache(True)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != _PAD_KEY}
+    r = subprocess.run(
+        [sys.executable, "-c", prelude + textwrap.dedent(code)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert r.returncode == 0, r.stderr[-4000:]
+    return r.stdout
+
+
+@metal
+@pytest.mark.skipif(
+    no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+)
+@pytest.mark.parametrize(("q_len", "k_len", "first"), [(16, 64, 0), (512, 512, 1)])
+def test_mlx_keeps_the_first_default_of_the_sdpa_pad_key(q_len, k_len, first):
+    # mlx 0.32.5 reads the key for full attention of head dim 72 or 80 in
+    # half precision on NAX, with a default of 1 for long unmasked calls and
+    # 0 for others, and stores the first value it reads: the key then reads
+    # that value for every later call, whatever its own default.
+    out = _in_child(
+        f"""
+        def qkv(n, seed):
+            x = mx.random.normal((1, 4, n, 80), key=mx.random.key(seed))
+            return x.astype(mx.float16)
+
+        q, k, v = qkv({q_len}, 1), qkv({k_len}, 2), qkv({k_len}, 3)
+        mx.eval(mx.fast.scaled_dot_product_attention(q, k, v, scale=80**-0.5))
+        print(json.dumps([mx.config.get({_PAD_KEY!r}, d) for d in (0, 1)]))
+        """
+    )
+    assert json.loads(out.strip().splitlines()[-1]) == [first, first]
+
+
+@metal
+def test_an_mlx_config_scope_stays_on_its_thread(lever_cache):
+    # A ScopedUpdate holds on its own thread: a replay learned there under
+    # TF32 off is not what another thread replays, nor the reverse.
+    s = mx.new_thread_unsafe_stream(mx.gpu)
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    with mx.stream(s):
+        ins = inputs_of(0)
+        handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    learned, main_done = threading.Event(), threading.Event()
+    errors = []
+
+    def calls(seeds):
+        with mx.stream(s):
+            for seed in seeds:
+                again = inputs_of(seed)
+                got = kq.fused_call(handle, again)
+                assert _same(got[0], build(*again)[0]), seed
+            assert kq.fused_direct_info(handle)["state"] == "replay"
+            mx.synchronize(s)
+
+    def scoped():
+        try:
+            with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+                calls((3, 4, 5))
+                learned.set()
+                assert main_done.wait(timeout=120)
+                calls((8, 9))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+            learned.set()
+
+    try:
+        calls((1, 2))
+        worker = threading.Thread(target=scoped)
+        worker.start()
+        try:
+            assert learned.wait(timeout=120)
+            # The worker holds its scope: this thread still reads TF32 on.
+            if not errors:
+                calls((6, 7))
+        finally:
+            main_done.set()
+            worker.join(timeout=120)
+        assert not errors, errors
+        calls((10, 11))
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_bound_replays_follow_an_mlx_config_change(lever_cache):
+    # fused_bind and bound_call take the program only under the mlx config
+    # it was learned under; fused_call learns it again.
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    ses = kq.bound_session()
+
+    def bound(x):
+        got = kq.bound_call(ses, handle, x)
+        if isinstance(got, list):
+            assert kq.bound_commit(ses)
+            kq.bound_wait(ses)
+        return got
+
+    try:
+        mx.eval(kq.fused_call(handle, inputs_of(1)))
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        x = inputs_of(5)
+        assert _same(bound(x)[0], build(*x)[0])
+        binding, _ = kq.fused_bind(handle, x)
+        kq.fused_unbind(binding)
+        mx.config.update("MLX_ENABLE_TF32", 0)
+        assert bound(x) == 4
+        with pytest.raises(RuntimeError, match="no program"):
+            kq.fused_bind(handle, x)
+        for seed in (6, 7):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        assert _same(bound(x)[0], build(*x)[0])
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+def _keeps_or_learns(build, inputs_of, key, default, other, **kw):
+    # Replays before and after a change of `key`: True when the program
+    # learned before the change still replays after it.
+    was = mx.config.get(key, default)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True, **kw)
+    try:
+        mx.config.update(key, default)
+        for seed in (1, 2, 3):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        before = kq.fused_direct_info(handle)["replays"]
+        mx.config.update(key, other)
+        again = inputs_of(4)
+        assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        return kq.fused_direct_info(handle)["replays"] == before + 1
+    finally:
+        mx.config.update(key, was)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_direct_keys_only_the_config_a_node_reads(lever_cache):
+    # A key whose value cannot change a node's kernels does not drop its
+    # program: TF32 on a bfloat16 matmul, Winograd on a 1-D conv, the SDPA
+    # partial count on attention of more than 8 queries. A key it reads
+    # still does.
+    w = (mx.random.normal((K, 256), key=mx.random.key(3)) * 0.05).astype(mx.bfloat16)
+    wc = (mx.random.normal((24, 3, 6), key=mx.random.key(4)) * 0.2).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, 64, 128), key=mx.random.key(5)).astype(mx.bfloat16)
+    mx.eval(w, wc, k)
+
+    def rows(shape):
+        def inputs_of(seed):
+            x = mx.random.normal(shape, key=mx.random.key(seed)).astype(mx.bfloat16)
+            mx.eval(x)
+            return [x]
+
+        return inputs_of
+
+    matmul = (lambda x: [x @ w]), rows((64, K))
+    conv1d = (lambda x: [mx.conv1d(x, wc, padding=1)]), rows((1, 40, 6))
+    sdpa = (
+        (lambda q: [mx.fast.scaled_dot_product_attention(q, k, k, scale=0.1)]),
+        rows((1, 2, 16, 128)),
+    )
+    assert _keeps_or_learns(*matmul, "MLX_ENABLE_TF32", 1, 0)
+    assert _keeps_or_learns(*conv1d, "MLX_CONV_WINOGRAD", 1, 0, bound=True)
+    assert not _keeps_or_learns(*conv1d, "MLX_CONV_UNFOLD_TILE_ROWS", 0, 7, bound=True)
+    assert _keeps_or_learns(*sdpa, "MLX_SDPA_BLOCKS", 0, 96)
+
+
+@metal
+def test_a_bound_chain_reads_the_mlx_config_it_runs_under(lever_cache):
+    # A chain reads the config once for its steps, and refuses a program
+    # learned under another value as a single bound call does.
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True, bound=True)
+    ses = kq.bound_session()
+    try:
+        for seed in (1, 2):
+            mx.eval(kq.fused_call(handle, inputs_of(seed)))
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+        x = inputs_of(5)
+        want = build(*x)[0]
+        # [64, K] @ [K, 256]: one step, as the output is not the input's shape.
+        done, rc, _, extras = kq.bound_call_chain(ses, [handle], x, [[]], [0], [])
+        assert (done, rc) == (1, 0)
+        assert kq.bound_commit(ses)
+        kq.bound_wait(ses)
+        assert _same(extras[0][0], want)
+        mx.config.update("MLX_ENABLE_TF32", 0)
+        done, rc, _, _ = kq.bound_call_chain(ses, [handle], x, [[]], [0], [])
+        assert (done, rc) == (0, 4)
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.bound_session_close(ses)
+        kq.fuse_release(handle)
+
+
+@metal
+def test_direct_info_under_another_mlx_config_changes_nothing(lever_cache):
+    # fused_direct_info reads a record as a call on this thread would find
+    # it and leaves it as it was: under another config it reads new, and
+    # the program learned under the first config still replays after.
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    ins = inputs_of(0)
+    handle = kq.fuse_graph(ins, build(*ins), direct=True)
+    try:
+        for seed in (1, 2):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay"
+        assert info["program_bytes"] > 0
+        with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+            stale = kq.fused_direct_info(handle)
+            assert stale["state"] == "new"
+            # The program still holds its memory until a call drops it.
+            for k in ("program_bytes", "kept_bytes", "scratch_bytes"):
+                assert stale[k] == info[k], k
+        after = kq.fused_direct_info(handle)
+        assert after["state"] == "replay"
+        assert after["replays"] == info["replays"]
+        x = inputs_of(3)
+        assert _same(kq.fused_call(handle, x)[0], build(*x)[0])
+        assert kq.fused_direct_info(handle)["replays"] == info["replays"] + 1
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.fuse_release(handle)
+
+
+def _pad_key_after_first_call(direct):
+    # Two attentions that read the pad key with different defaults: one
+    # over x (1) and a causal one over x * 0.5 (0). The walk meets the
+    # causal one first; barrier groups run the other first, since it reads
+    # nothing written in the eval. A plain run stores the first default it
+    # reads, and a direct call reads the key as the plain run does.
+    return _in_child(
+        f"""
+        def qkv(seed):
+            x = mx.random.normal((1, 4, 512, 80), key=mx.random.key(seed))
+            return x.astype(mx.float16)
+
+        k, v = qkv(2), qkv(3)
+        mx.eval(k, v)
+
+        def build(x):
+            causal = mx.fast.scaled_dot_product_attention(
+                x * 0.5, k, v, scale=80**-0.5, mask="causal")
+            plain = mx.fast.scaled_dot_product_attention(x, k, v, scale=80**-0.5)
+            return [causal, plain]
+
+        x = qkv(1)
+        mx.eval(x)
+        handle = kq.fuse_graph([x], build(x), direct={direct}, level=2)
+        nodes = kq.fused_info(handle)[0]
+        mx.eval(kq.fused_call(handle, [qkv(4)]))
+        print(json.dumps([nodes, [mx.config.get({_PAD_KEY!r}, d) for d in (0, 1)]]))
+        """
+    )
+
+
+@metal
+@pytest.mark.skipif(
+    no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+)
+def test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run():
+    plain_nodes, plain = json.loads(
+        _pad_key_after_first_call(False).strip().splitlines()[-1]
+    )
+    direct_nodes, direct = json.loads(
+        _pad_key_after_first_call(True).strip().splitlines()[-1]
+    )
+    assert direct_nodes == plain_nodes
+    attn = [n for n in plain_nodes if n == "ScaledDotProductAttention"]
+    assert len(attn) == 2, plain_nodes
+    # The unmasked attention runs first and stores its default.
+    assert plain == [1, 1]
+    assert direct == plain
+
+
+@metal
+@pytest.mark.skipif(
+    no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
+)
+@pytest.mark.parametrize(
+    ("cache_on", "ask"),
+    [
+        (True, "info"),
+        (False, "info"),
+        (True, "bind"),
+        (False, "bind"),
+        (True, "bound"),
+        (False, "bound"),
+        (True, "call"),
+    ],
+)
+def test_asking_a_record_before_its_first_call_leaves_the_pad_key_unset(cache_on, ask):
+    # Code that pins the pad key only while nobody has set it reads it with
+    # a default no run stores, as gmlx does. A call reads the key, and
+    # stores its default 1.
+    out = _in_child(
+        f"""
+        kq.env_cache({cache_on})
+        x = mx.random.normal((1, 4, 512, 80), key=mx.random.key(1))
+        x = x.astype(mx.float16)
+        mx.eval(x)
+        out = mx.fast.scaled_dot_product_attention(x, x, x, scale=80**-0.5)
+        handle = kq.fuse_graph([x], [out], direct=True)
+        if {ask!r} == "bind":
+            try:
+                kq.fused_bind(handle, [x])
+                raise AssertionError("bound a record with no program")
+            except RuntimeError:
+                pass
+        elif {ask!r} == "bound":
+            assert kq.bound_call(kq.bound_session(), handle, [x]) == 4
+        elif {ask!r} == "call":
+            mx.eval(kq.fused_call(handle, [x]))
+        state = kq.fused_direct_info(handle)["state"]
+        print(json.dumps([state, mx.config.get({_PAD_KEY!r}, 2)]))
+        """
+    )
+    state, held = json.loads(out.strip().splitlines()[-1])
+    if ask == "call":
+        assert held == 1
+        return
+    assert state == ("new" if cache_on else "waiting")
+    assert held == 2
+
+
+@metal
+def test_programs_dropped_at_config_switches_leave_the_pool(lever_cache):
+    # A record called by turns under two configs learns again at each
+    # switch and drops the program it held. A dropped program leaves the
+    # buffer pool of its thread and stream as it goes, so the pool holds the
+    # live program and at most one still held by a replay in flight.
+    from mlx_kquant._ext import _direct_pool_programs
+
+    s = mx.new_stream(mx.gpu)
+    build, inputs_of, _ = _cfg_matmul()
+    was = mx.config.get("MLX_ENABLE_TF32", 1)
+
+    def learn(handle, first):
+        # A recording, then a replay.
+        for seed in (first, first + 1):
+            again = inputs_of(seed)
+            assert _same(kq.fused_call(handle, again)[0], build(*again)[0])
+        assert kq.fused_direct_info(handle)["replays"] == 1
+        mx.synchronize(s)
+
+    with mx.stream(s):
+        ins = inputs_of(0)
+        handle = kq.fuse_graph(ins, build(*ins), direct=True)
+        other = kq.fuse_graph(ins, build(*ins), direct=True)
+    try:
+        with mx.stream(s):
+            for turn in range(8):
+                mx.config.update("MLX_ENABLE_TF32", turn % 2)
+                learn(handle, 2 * turn + 1)
+                assert _direct_pool_programs(s)[0] <= 2, turn
+            kq.fuse_release(handle)
+            # Metal's completion handler of the last replay holds its
+            # program until it has run.
+            deadline = time.monotonic() + 10
+            while _direct_pool_programs(s)[1] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert _direct_pool_programs(s) == (0, 0)
+            learn(other, 30)
+            assert _direct_pool_programs(s) == (1, 1)
+    finally:
+        mx.config.update("MLX_ENABLE_TF32", was)
+        kq.fuse_release(handle)
+        kq.fuse_release(other)
+
+
 @metal
 def test_direct_check_lever_compares_two_recordings(monkeypatch):
     monkeypatch.setenv("KQ_FUSED_DIRECT_CHECK", "1")
@@ -782,13 +1318,13 @@ def test_a_held_array_given_as_an_input_runs_plain(lever_cache, held):
         kq.fuse_release(plain)
 
 
-def _calls_of(build, inputs_of, seeds):
+def _calls_of(build, inputs_of, seeds, **kw):
     """The call list of one record per seed, each made and learned on its
     own inputs."""
     lists = []
     for seed in seeds:
         ins = inputs_of(seed)
-        handle = kq.fuse_graph(ins, build(*ins), direct=True)
+        handle = kq.fuse_graph(ins, build(*ins), direct=True, **kw)
         try:
             for k in (0, 1):
                 again = inputs_of(1000 + 7 * seed + k)
@@ -884,6 +1420,133 @@ def test_direct_call_list_of_the_listed_mlx_types(m, lever_cache, compile_on):
     assert lists[0]
     for other in lists[1:]:
         assert other == lists[0]
+
+
+@metal
+@pytest.mark.parametrize("m", [8, 64])
+def test_direct_records_of_a_matmul_carry_the_same_bytes(m, lever_cache):
+    # mlx binds its GEMM parameters with the struct's tail padding unset, so
+    # two evals of one key pass different bytes there. A record zeroes them.
+    w = _GLUE_W.astype(mx.bfloat16)
+    mx.eval(w)
+
+    def inputs_of(seed):
+        return [_x(m, mx.bfloat16, seed)]
+
+    lists = _calls_of(lambda x: [x @ w], inputs_of, range(16))
+    for other in lists[1:]:
+        assert other == lists[0]
+    for c in lists[0]:
+        h = c.split()[-1]
+        if " Matmul bytes 4 " in c and len(h) == 2 * 72:
+            # steel::GEMMParams: 68 bytes of fields, then 4 of padding.
+            assert h[2 * 68 :] == "00000000"
+
+
+# The padding of MLXConvParams<1>, <2> and <3> by struct length: the byte
+# ranges no field holds.
+_CONV_PADDING = {120: [(117, 120)], 176: [(68, 72), (173, 176)], 224: [(221, 224)]}
+
+
+def _other_kernels(i):
+    # Evals between two records, so mlx builds the next record's parameters
+    # over other values.
+    rng = np.random.default_rng(500 + i)
+    a = mx.array(rng.standard_normal((2, 9, 8)).astype(np.float32))
+    b = mx.array(rng.standard_normal((8, 3, 8)).astype(np.float32))
+    c = mx.array(rng.standard_normal((33, 70)).astype(np.float16))
+    mx.eval(mx.conv1d(a, b, padding=1), c @ c.T, mx.softmax(c, axis=-1))
+
+
+@metal
+@pytest.mark.parametrize(
+    ("x_shape", "w_shape", "conv", "size"),
+    [
+        # explicit GEMM: MLXConvParams<1> at buffer 2
+        ((1, 20, 6), (5, 3, 6), lambda x, w: mx.conv1d(x, w), 120),
+        # depthwise, dilated: MLXConvParams<2> at buffer 3
+        (
+            (1, 7, 16),
+            (16, 3, 1),
+            lambda x, w: mx.conv1d(x, w, dilation=2, groups=16),
+            176,
+        ),
+        # implicit GEMM: MLXConvParams<2> at buffer 3
+        ((1, 9, 9, 16), (16, 3, 3, 16), lambda x, w: mx.conv2d(x, w, stride=2), 176),
+        # implicit GEMM, two batches (one would run per-frame 2D convs):
+        # MLXConvParams<3> at buffer 3
+        ((2, 4, 6, 6, 16), (16, 3, 3, 3, 16), lambda x, w: mx.conv3d(x, w), 224),
+    ],
+    ids=["conv1d", "conv1d-depthwise", "conv2d", "conv3d"],
+)
+def test_direct_records_of_a_conv_carry_the_same_bytes(
+    x_shape, w_shape, conv, size, lever_cache
+):
+    w = mx.random.normal(w_shape, key=mx.random.key(9)) * 0.2
+    mx.eval(w)
+
+    def inputs_of(seed):
+        x = mx.random.normal(x_shape, key=mx.random.key(seed))
+        mx.eval(x)
+        return [x]
+
+    lists = []
+    for seed in range(8):
+        _other_kernels(seed)
+        lists += _calls_of(lambda x: [conv(x, w)], inputs_of, [seed], bound=True)
+    for other in lists[1:]:
+        assert other == lists[0]
+    seen = 0
+    for c in lists[0]:
+        h = c.split()[-1]
+        if " Convolution bytes " in c and len(h) // 2 in _CONV_PADDING:
+            for lo, hi in _CONV_PADDING[len(h) // 2]:
+                assert h[2 * lo : 2 * hi] == "00" * (hi - lo), c
+            seen += len(h) // 2 == size
+    assert seen, lists[0]
+
+
+@metal
+@pytest.mark.skipif(
+    no_metal() or kq.nax_available(),
+    reason="mlx runs the blocked attention on GPUs without NAX only",
+)
+def test_direct_records_of_blocked_attention_carry_the_same_bytes(lever_cache):
+    # Causal attention of head dim 512 over 1024 queries in half precision:
+    # mlx runs it as blocks of two steel GEMMs each, which bind
+    # steel::GEMMParams at buffer 4 under ScaledDotProductAttention.
+    def inputs_of(seed):
+        q, k, v = (
+            mx.random.normal((1, 2, 1024, 512), key=mx.random.key(seed + i)).astype(
+                mx.bfloat16
+            )
+            for i in range(3)
+        )
+        mx.eval(q, k, v)
+        return [q, k, v]
+
+    def build(q, k, v):
+        return [
+            mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=512**-0.5, mask="causal"
+            )
+        ]
+
+    lists = []
+    for seed in range(4):
+        _other_kernels(seed)
+        lists += _calls_of(build, inputs_of, [10 * seed])
+    for other in lists[1:]:
+        assert other == lists[0]
+    gemm = [
+        c.split()[-1]
+        for c in lists[0]
+        if " ScaledDotProductAttention bytes 4 " in c and len(c.split()[-1]) == 2 * 72
+    ]
+    assert gemm, lists[0]
+    for h in gemm:
+        # steel::GEMMParams: 68 bytes of fields, then 4 of padding.
+        assert h[2 * 68 :] == "00000000"
 
 
 @metal
@@ -1682,7 +2345,7 @@ def test_param_block_offset_of_rope(dtype, monkeypatch):
 def test_an_evaluated_output_is_returned_as_itself(direct, lever_cache):
     # An output the walk does not enter (an evaluated array that is not an
     # input) is held as a constant, numbered apart from the node outputs.
-    if direct and force_cpu():
+    if direct and no_metal():
         pytest.skip("direct replay is a Metal path")
     held = mx.arange(7, dtype=mx.float32) * 3.0
     x0 = _x(2, mx.bfloat16, 0)
@@ -2184,6 +2847,7 @@ def test_a_bound_buffer_open_at_a_failure_is_still_committed(lever_cache):
 _NOT_REVIEWED = "not reviewed for direct replay"
 DIRECT_EXCLUDED = {
     "KQuantCbCommitMark": "a commit boundary of the command buffer",
+    "KQuantCbProbe": "logs the evaluating thread's commits on the host at its eval",
     "KQuantEventSignal": "ends the encoder and encodes an event signal",
     "KQuantEventWait": "ends the encoder and encodes an event wait",
     "KQuantFileRows": "reads file rows on the host",

@@ -8,8 +8,18 @@
 // [N] (g_stride N or 0), all in the dtype of x. With gated false there is
 // no g and y = r + x @ W^T. A threadgroup owns one [BM, BN] tile of y in
 // batch tid.z. It walks K as the plain kernel does into one f32
-// accumulator, then reads its tile of r and its columns of g and stores
-// r + g * acc, rounded once.
+// accumulator and stores r + g * acc, rounded once. Without a gate its
+// tile of r is the start value of the accumulator, so the store follows
+// the K walk with no load between them. With a gate it reads its tile of
+// r and its columns of g after the walk.
+//
+// Seen on M5 when this kernel read r after the walk: the q6_k kernel
+// without a gate, on the tile with the last columns of an N off the column
+// tile, returned r alone for a few elements of the last accumulator
+// fragment in about one call in ten at 16384 rows, more often under other
+// GPU load. Starting the accumulator at r removed it. The gated kernels and
+// the other kernels that load after a K walk showed no such call under the
+// same stress.
 #include "mlx/backend/metal/kernels/kq_quantized_nax.h"
 
 template <
@@ -84,9 +94,24 @@ METAL_FUNC void kq_qmm_t_nax_resid_impl(
   Dtile.clear();
 
   x += tm * K;
+  const device T* rs = r + tm * N + tn;
+  device T* ys = y + tm * N + tn;
 
   dispatch_bool(!is_unaligned_sm, [&](auto kAlignedM) {
     dispatch_bool(aligned_N || !is_unaligned_bn, [&](auto kAlignedN) {
+      const bool full = (kAlignedM.value && kAlignedN.value) ||
+          (kAlignedM.value && sgp_sn == SN);
+
+      if constexpr (!gated) {
+        if (sg_live) {
+          if (full) {
+            Dtile.load(rs, N);
+          } else {
+            Dtile.load_safe(rs, N, short2(sgp_sn, sgp_sm));
+          }
+        }
+      }
+
       for (int k = 0; k < K; k += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if constexpr (kAlignedN.value) {
@@ -128,22 +153,17 @@ METAL_FUNC void kq_qmm_t_nax_resid_impl(
         return;
       }
 
-      const device T* rs = r + tm * N + tn;
-      device T* ys = y + tm * N + tn;
-      const bool full = (kAlignedM.value && kAlignedN.value) ||
-          (kAlignedM.value && sgp_sn == SN);
-
-      // The residual tile, and the gate as a tile whose rows all read
-      // the same columns (a row stride of 0).
-      NAXTile<float, TM, TN> Rtile;
-      if (full) {
-        Rtile.load(rs, N);
-      } else {
-        Rtile.load_safe(rs, N, short2(sgp_sn, sgp_sm));
-      }
-      constexpr short NE = decltype(Dtile)::kElemsPerFrag;
-      constexpr short NF = decltype(Dtile)::kNumFrags;
       if constexpr (gated) {
+        // The residual tile, and the gate as a tile whose rows all read
+        // the same columns (a row stride of 0).
+        NAXTile<float, TM, TN> Rtile;
+        if (full) {
+          Rtile.load(rs, N);
+        } else {
+          Rtile.load_safe(rs, N, short2(sgp_sn, sgp_sm));
+        }
+        constexpr short NE = decltype(Dtile)::kElemsPerFrag;
+        constexpr short NF = decltype(Dtile)::kNumFrags;
         NAXTile<float, TM, TN> Gtile;
         if (full) {
           Gtile.load(g + tn, 0);
@@ -156,14 +176,6 @@ METAL_FUNC void kq_qmm_t_nax_resid_impl(
           for (short e = 0; e < NE; ++e) {
             Dtile.val_frags[f][e] = Rtile.val_frags[f][e] +
                 Gtile.val_frags[f][e] * Dtile.val_frags[f][e];
-          }
-        }
-      } else {
-        STEEL_PRAGMA_UNROLL
-        for (short f = 0; f < NF; ++f) {
-          STEEL_PRAGMA_UNROLL
-          for (short e = 0; e < NE; ++e) {
-            Dtile.val_frags[f][e] += Rtile.val_frags[f][e];
           }
         }
       }
