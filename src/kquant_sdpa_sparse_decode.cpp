@@ -134,13 +134,13 @@ void KQSdpaSparseDecode::eval_gpu(
   const int total = W + N;
 
   // Tensor-op GPUs run a 512 latent, with or without the score-only tail,
-  // on the NAX tile kernel: 32-head strips, 16-key tiles. A packed pool
-  // and the other head dims stay on the simdgroup kernel, as does every
-  // call under KQ_SDPA_SPARSE_NAX=0 (read at each call).
+  // or a packed FP4 pool without tail, on the NAX tile kernel: 32-head
+  // strips, 16-key tiles. Other head dims stay on the simdgroup kernel, as
+  // does every call under KQ_SDPA_SPARSE_NAX=0 (read at each call).
   // A band node exists only where sdpa_sparse_prefill found the NAX kernel
   // fit, and has no other kernel.
   const bool use_nax = band_ > 0 ||
-      (!packed_ && D - score_tail_ == 512 &&
+      ((!packed_ || score_tail_ == 0) && D - score_tail_ == 512 &&
        (score_tail_ == 0 || score_tail_ == 64) && kq_is_nax_available() &&
        q.strides(1) <= std::numeric_limits<int>::max() &&
        kq_env_flag("KQ_SDPA_SPARSE_NAX", -1) != 0);
@@ -272,7 +272,7 @@ void KQSdpaSparseDecode::eval_gpu(
   const std::string is = idx.dtype() == mx::int32 ? "i32" : "u32";
   const std::string dtag = "_d" + std::to_string(D);
   const std::string split_name = use_nax ? "kq_sdpa_sparse_decode_nax_" + ts +
-          "_" + is + "_t" + std::to_string(score_tail_)
+          "_" + is + "_t" + std::to_string(score_tail_) + (packed_ ? "_pk" : "")
                                          : "kq_sdpa_sparse_decode_split_" + ts +
           "_" + is + dtag + "_hg" + std::to_string(hg) + (packed_ ? "_pk" : "");
   auto split_kernel = kq_get_kernel(d, split_name);
@@ -823,8 +823,8 @@ mx::array sdpa_sparse_prefill(
   // sdpa_sparse_decode, the band in place of its window, and its merge:
   // the inputs are the ones that node reads. KQ_SDPA_SPARSE_NAX=0 keeps
   // the simdgroup kernel.
-  if (!pool_scales.has_value() && D - score_tail == 512 && L <= kMaxQueries &&
-      s.device == mx::Device::gpu && nax_available() &&
+  if ((!pool_scales.has_value() || score_tail == 0) && D - score_tail == 512 &&
+      L <= kMaxQueries && s.device == mx::Device::gpu && nax_available() &&
       kq_env_flag("KQ_SDPA_SPARSE_NAX", -1) != 0) {
     return mx::array(
         std::move(out_shape),
@@ -836,7 +836,7 @@ mx::array sdpa_sparse_prefill(
             sinks.has_value(),
             false,
             sel_mask.has_value(),
-            false,
+            pool_scales.has_value(),
             score_tail,
             band),
         std::move(inputs));

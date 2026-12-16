@@ -64,9 +64,10 @@ int check_streams(const mx::array& x, const char* op, const char* what) {
         std::string(op) + " " + what + " must be [..., 4, D].");
   }
   int D = x.shape(-1);
-  if (D % 8 != 0 || D > 8 * 1024) {
+  if (D <= 0 || D % 8 != 0 || D > 8 * 1024) {
     throw std::invalid_argument(
-        std::string(op) + " D must be a multiple of 8 and at most 8192.");
+        std::string(op) +
+        " D must be a positive multiple of 8 and at most 8192.");
   }
   return D;
 }
@@ -136,18 +137,17 @@ kq_hc_threads(K kernel, const std::string& kname, int want, int least) {
   return nt;
 }
 
-// The four kernels that reduce in f32 (the two fronts and the two
-// collapses) must launch the same width as each other, not just a width
-// their own pipeline supports. Their threadgroup reductions sum in
-// simdgroup order, so a kernel that launches narrower sums in a
-// different order and its last ulp moves, which breaks the bit-identity
-// hc_front_expand_reduce claims against hc_front_reduce and
-// hc_front_expand_collapse claims against the split pair. Register
-// pressure differs per kernel, so the caps can differ on one GPU. Take
-// the smallest cap in the family and give it to all four. hc_expand
-// reduces nothing and keeps its own width. The collapse gives one
-// simdgroup to the sinkhorn and the others to the columns, so the family
-// needs two simdgroups.
+// The five kernels that reduce in f32 (the fronts, collapses and fused cycle)
+// must launch the same width as each other, not just a width their own
+// pipeline supports. Their threadgroup reductions sum in simdgroup order, so
+// a kernel that launches narrower sums in a different order and its last ulp
+// moves, which breaks the bit-identity hc_front_expand_reduce claims against
+// hc_front_reduce and hc_front_expand_collapse claims against the split pair.
+// Register pressure differs per kernel, so the caps can differ on one GPU.
+// Take the smallest cap in the family and give it to all five. hc_expand
+// reduces nothing and keeps its own width. The collapse gives one simdgroup
+// to the sinkhorn and the others to the columns, so the family needs two
+// simdgroups.
 inline int kq_hc_family_threads(mx::metal::Device& d, const std::string& t) {
   static std::mutex mu;
   static std::map<std::string, int> cached;
@@ -160,6 +160,7 @@ inline int kq_hc_family_threads(mx::metal::Device& d, const std::string& t) {
       "kq_hc_front_reduce_",
       "kq_hc_front_expand_reduce_",
       "kq_hc_sinkhorn_collapse_",
+      "kq_hc_sinkhorn_collapse_lag_",
       "kq_hc_front_expand_collapse_"};
   int nt = kHcThreads;
   for (const char* base : family) {
@@ -187,6 +188,9 @@ void KQuantHcFrontReduce::eval_gpu(
   const mx::array fn = hc_vec(inputs[1], s, "hc_front_reduce fn");
   int D = x.shape(-1);
   int rows = int(x.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
 
   std::string kname = "kq_hc_front_reduce_" + kq_type_string(x.dtype());
   auto kernel = kq_get_kernel(d, kname);
@@ -215,6 +219,9 @@ void KQuantHcFrontExpandReduce::eval_gpu(
   const mx::array fn = hc_vec(inputs[4], s, "hc_front_expand_reduce fn");
   int D = resid.shape(-1);
   int rows = int(resid.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
 
   std::string kname =
       "kq_hc_front_expand_reduce_" + kq_type_string(resid.dtype());
@@ -248,6 +255,9 @@ void KQuantHcSinkhornCollapse::eval_gpu(
   const mx::array base = hc_vec(inputs[4], s, "hc_sinkhorn_collapse base");
   int D = x.shape(-1);
   int rows = int(x.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
 
   std::string kname = "kq_hc_sinkhorn_collapse_" + kq_type_string(x.dtype());
   auto kernel = kq_get_kernel(d, kname);
@@ -270,6 +280,48 @@ void KQuantHcSinkhornCollapse::eval_gpu(
   ce.dispatch_threadgroups(MTL::Size(rows, 1, 1), MTL::Size(nt, 1, 1));
 }
 
+void KQuantHcSinkhornCollapseLag::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  for (auto& out : outputs) {
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+  }
+  const mx::array x = hc_vec(inputs[0], s, "hc_sinkhorn_collapse_lag x");
+  const mx::array mixes =
+      hc_vec(inputs[1], s, "hc_sinkhorn_collapse_lag mixes");
+  const mx::array base = hc_vec(inputs[4], s, "hc_sinkhorn_collapse_lag base");
+  int D = x.shape(-1);
+  int rows = int(x.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
+
+  std::string kname =
+      "kq_hc_sinkhorn_collapse_lag_" + kq_type_string(x.dtype());
+  auto kernel = kq_get_kernel(d, kname);
+  auto& ce = mx::metal::get_command_encoder(s);
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x, 0);
+  ce.set_input_array(mixes, 1);
+  ce.set_input_array(inputs[2], 2);
+  ce.set_input_array(inputs[3], 3);
+  ce.set_input_array(base, 4);
+  ce.set_input_array(inputs[5], 5);
+  ce.set_input_array(inputs[6], 6);
+  ce.set_output_array(outputs[0], 7);
+  ce.set_output_array(outputs[1], 8);
+  ce.set_output_array(outputs[2], 9);
+  ce.set_output_array(outputs[3], 10);
+  ce.set_bytes(D, 11);
+  ce.set_bytes(iters_, 12);
+  ce.set_bytes(hc_eps_, 13);
+  ce.set_bytes(norm_eps_, 14);
+  const int nt = kq_hc_family_threads(d, kq_type_string(x.dtype()));
+  ce.dispatch_threadgroups(MTL::Size(rows, 1, 1), MTL::Size(nt, 1, 1));
+}
+
 void KQuantHcFrontExpandCollapse::eval_gpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
@@ -286,14 +338,10 @@ void KQuantHcFrontExpandCollapse::eval_gpu(
   const mx::array base = hc_vec(inputs[6], s, "hc_front_expand_collapse base");
   int D = resid.shape(-1);
   int rows = int(resid.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
 
-  // Scratch the split route passes between its two dispatches, plus one
-  // arrival counter per row. A fresh counter per dispatch is what makes
-  // the lifecycle safe: the buffer comes from an allocator that never
-  // hands back memory an in-flight batch still references, add_temporary
-  // retains it until this batch completes, and a command buffer that
-  // fails leaves a buffer that is simply dropped rather than one that has
-  // to be reset from the CPU under a partial value.
   mx::array mixes_raw({rows, MIX}, mx::float32, nullptr, {});
   mx::array sumsq({rows, 1}, mx::float32, nullptr, {});
   mx::array arrive({rows}, mx::uint32, nullptr, {});
@@ -306,6 +354,7 @@ void KQuantHcFrontExpandCollapse::eval_gpu(
   ce.add_temporary(mixes_raw);
   ce.add_temporary(sumsq);
   ce.add_temporary(arrive);
+  kq_direct_counter(arrive);
 
   std::string kname =
       "kq_hc_front_expand_collapse_" + kq_type_string(resid.dtype());
@@ -335,6 +384,94 @@ void KQuantHcFrontExpandCollapse::eval_gpu(
       MTL::Size(rows * (MIX + 1), 1, 1), MTL::Size(nt, 1, 1));
 }
 
+void KQuantHcFrontExpandCollapseLag::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  auto& s = stream();
+  auto& d = mx::metal::device(s.device);
+  for (auto& out : outputs) {
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+  }
+  const mx::array x_sub =
+      hc_vec(inputs[0], s, "hc_front_expand_collapse_lag x_sub");
+  const mx::array resid =
+      hc_vec(inputs[1], s, "hc_front_expand_collapse_lag resid");
+  const mx::array fn = hc_vec(inputs[4], s, "hc_front_expand_collapse_lag fn");
+  const mx::array base =
+      hc_vec(inputs[6], s, "hc_front_expand_collapse_lag base");
+  const mx::array w = hc_vec(inputs[7], s, "hc_front_expand_collapse_lag w");
+  int D = resid.shape(-1);
+  int rows = int(resid.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
+
+  const int D4 = D / 4;
+  const int cores = gpu_core_count();
+  const bool wide_gpu = cores > kq_tuned_cores;
+  const int want_nt = (wide_gpu && D >= 2048) ? 128 : kHcExpandThreads;
+  std::string kname =
+      "kq_hc_front_expand_collapse_lag_" + kq_type_string(resid.dtype());
+  auto kernel = kq_get_kernel(d, kname);
+  const int nt = kq_hc_threads(kernel, kname, want_nt, 64);
+
+  // Split K across threadgroups on low-row calls so wide GPUs saturate DRAM
+  // bandwidth on fn ([24, 4*D] f32), capped so every thread has work.
+  int splits = 1;
+  if (wide_gpu) {
+    if (rows == 1 && D >= 4096) {
+      splits = 8;
+    } else if (rows == 1 && D >= 1024) {
+      splits = 4;
+    } else if (rows <= 8 && D >= 4096) {
+      splits = 2;
+    }
+    splits = std::min(splits, std::max(1, D4 / nt));
+  } else if (rows == 1 && D >= 1024) {
+    splits = 2;
+  }
+
+  mx::array col_tmp({rows, D}, mx::float32, nullptr, {});
+  mx::array parts({rows, MIX + 2, splits}, mx::float32, nullptr, {});
+  mx::array arrive({rows}, mx::uint32, nullptr, {});
+  col_tmp.set_data(mx::allocator::malloc(col_tmp.nbytes()));
+  parts.set_data(mx::allocator::malloc(parts.nbytes()));
+  arrive.set_data(mx::allocator::malloc(arrive.nbytes()));
+  std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
+
+  auto& ce = mx::metal::get_command_encoder(s);
+  ce.add_temporary(col_tmp);
+  ce.add_temporary(parts);
+  ce.add_temporary(arrive);
+  kq_direct_counter(arrive);
+
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(x_sub, 0);
+  ce.set_input_array(resid, 1);
+  ce.set_input_array(inputs[2], 2);
+  ce.set_input_array(inputs[3], 3);
+  ce.set_input_array(fn, 4);
+  ce.set_input_array(inputs[5], 5);
+  ce.set_input_array(base, 6);
+  ce.set_input_array(w, 7);
+  ce.set_input_array(inputs[8], 8);
+  ce.set_output_array(outputs[0], 9);
+  ce.set_output_array(col_tmp, 10);
+  ce.set_output_array(parts, 11);
+  ce.set_output_array(arrive, 12);
+  ce.set_output_array(outputs[1], 13);
+  ce.set_output_array(outputs[2], 14);
+  ce.set_output_array(outputs[3], 15);
+  ce.set_output_array(outputs[4], 16);
+  ce.set_bytes(D, 17);
+  ce.set_bytes(iters_, 18);
+  ce.set_bytes(hc_eps_, 19);
+  ce.set_bytes(norm_eps_, 20);
+  ce.set_bytes(splits, 21);
+  ce.dispatch_threadgroups(
+      MTL::Size(rows * (MIX + 1) * splits, 1, 1), MTL::Size(nt, 1, 1));
+}
+
 void KQuantHcExpand::eval_gpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
@@ -346,6 +483,9 @@ void KQuantHcExpand::eval_gpu(
   const mx::array resid = hc_vec(inputs[1], s, "hc_expand resid");
   int D = resid.shape(-1);
   int rows = int(resid.size() / (HC * D));
+  if (rows == 0) {
+    return;
+  }
 
   std::string kname = "kq_hc_expand_" + kq_type_string(resid.dtype());
   auto kernel = kq_get_kernel(d, kname);
@@ -389,6 +529,20 @@ void KQuantHcFrontExpandCollapse::eval_gpu(
       "[mlx_kquant.hc_front_expand_collapse] requires Metal.");
 }
 
+void KQuantHcSinkhornCollapseLag::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.hc_sinkhorn_collapse_lag] requires Metal.");
+}
+
+void KQuantHcFrontExpandCollapseLag::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.hc_front_expand_collapse_lag] requires Metal.");
+}
+
 void KQuantHcExpand::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
@@ -425,6 +579,20 @@ void KQuantHcFrontExpandCollapse::eval_cpu(
       "[mlx_kquant.hc_front_expand_collapse] has no CPU implementation.");
 }
 
+void KQuantHcSinkhornCollapseLag::eval_cpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.hc_sinkhorn_collapse_lag] has no CPU implementation.");
+}
+
+void KQuantHcFrontExpandCollapseLag::eval_cpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.hc_front_expand_collapse_lag] has no CPU implementation.");
+}
+
 void KQuantHcExpand::eval_cpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
@@ -439,6 +607,18 @@ bool KQuantHcSinkhornCollapse::is_equivalent(const mx::Primitive& other) const {
 bool KQuantHcFrontExpandCollapse::is_equivalent(
     const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantHcFrontExpandCollapse&>(other);
+  return iters_ == o.iters_ && hc_eps_ == o.hc_eps_ && norm_eps_ == o.norm_eps_;
+}
+
+bool KQuantHcSinkhornCollapseLag::is_equivalent(
+    const mx::Primitive& other) const {
+  const auto& o = static_cast<const KQuantHcSinkhornCollapseLag&>(other);
+  return iters_ == o.iters_ && hc_eps_ == o.hc_eps_ && norm_eps_ == o.norm_eps_;
+}
+
+bool KQuantHcFrontExpandCollapseLag::is_equivalent(
+    const mx::Primitive& other) const {
+  const auto& o = static_cast<const KQuantHcFrontExpandCollapseLag&>(other);
   return iters_ == o.iters_ && hc_eps_ == o.hc_eps_ && norm_eps_ == o.norm_eps_;
 }
 
@@ -476,7 +656,8 @@ std::vector<mx::array> hc_front_expand_reduce(
   const char* op = "[mlx_kquant.hc_front_expand_reduce]";
   int D = check_streams(resid, op, "resid");
   check_fn(fn, D, op);
-  if (x_sub.shape(-1) != D || x_sub.size() != resid.size() / HC) {
+  if (x_sub.ndim() < 1 || x_sub.shape(-1) != D ||
+      x_sub.size() != resid.size() / HC) {
     throw std::invalid_argument(
         std::string(op) + " x_sub must be [..., D] matching resid.");
   }
@@ -592,7 +773,8 @@ std::vector<mx::array> hc_front_expand_collapse(
   int D = check_streams(resid, op, "resid");
   check_fn(fn, D, op);
   int64_t rows = resid.size() / (int64_t(HC) * D);
-  if (x_sub.shape(-1) != D || x_sub.size() != resid.size() / HC) {
+  if (x_sub.ndim() < 1 || x_sub.shape(-1) != D ||
+      x_sub.size() != resid.size() / HC) {
     throw std::invalid_argument(
         std::string(op) + " x_sub must be [..., D] matching resid.");
   }
@@ -652,6 +834,166 @@ std::vector<mx::array> hc_front_expand_collapse(
        std::move(w_c)});
 }
 
+std::vector<mx::array> hc_sinkhorn_collapse_lag(
+    mx::array x,
+    mx::array mixes_raw,
+    mx::array sumsq,
+    mx::array scale,
+    mx::array base,
+    mx::array w,
+    mx::array pre_in,
+    int iters,
+    float hc_eps,
+    float norm_eps,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const char* op = "[mlx_kquant.hc_sinkhorn_collapse_lag]";
+  int D = check_streams(x, op, "x");
+  int64_t rows = x.size() / (int64_t(HC) * D);
+  if (int64_t(mixes_raw.size()) != rows * MIX ||
+      int64_t(sumsq.size()) != rows) {
+    throw std::invalid_argument(
+        std::string(op) + " mixes_raw/sumsq must be [..., 24] / [..., 1].");
+  }
+  if (scale.size() != 3 || int(base.size()) != MIX) {
+    throw std::invalid_argument(
+        std::string(op) + " scale must be [3] and base [24].");
+  }
+  if (w.ndim() != 1 || w.shape(0) != D || w.dtype() != x.dtype()) {
+    throw std::invalid_argument(
+        std::string(op) + " w must be [D] in the activation dtype.");
+  }
+  if (int64_t(pre_in.size()) != rows * HC) {
+    throw std::invalid_argument(
+        std::string(op) + " pre_in must be [..., 4] float32.");
+  }
+  if (iters < 1) {
+    throw std::invalid_argument(std::string(op) + " iters must be >= 1.");
+  }
+  auto x_c = prep_hc_act(x, op, "x", s);
+  auto m_c = prep_hc_f32(mixes_raw, op, "mixes_raw", s);
+  auto q_c = prep_hc_f32(sumsq, op, "sumsq", s);
+  auto sc_c = prep_hc_f32(scale, op, "scale", s);
+  auto b_c = prep_hc_f32(base, op, "base", s);
+  auto w_c = kq_row_major_weight(w, s);
+  auto pi_c = prep_hc_f32(pre_in, op, "pre_in", s);
+
+  auto lead = x.shape();
+  lead.pop_back();
+  lead.pop_back();
+  auto col_shape = lead;
+  col_shape.push_back(D);
+  auto pre_shape = lead;
+  pre_shape.push_back(HC);
+  auto post_shape = pre_shape;
+  auto comb_shape = lead;
+  comb_shape.push_back(HC);
+  comb_shape.push_back(HC);
+  return mx::array::make_arrays(
+      {std::move(col_shape),
+       std::move(pre_shape),
+       std::move(post_shape),
+       std::move(comb_shape)},
+      {x.dtype(), mx::float32, mx::float32, mx::float32},
+      std::make_shared<KQuantHcSinkhornCollapseLag>(s, iters, hc_eps, norm_eps),
+      {std::move(x_c),
+       std::move(m_c),
+       std::move(q_c),
+       std::move(sc_c),
+       std::move(b_c),
+       std::move(w_c),
+       std::move(pi_c)});
+}
+
+std::vector<mx::array> hc_front_expand_collapse_lag(
+    mx::array x_sub,
+    mx::array resid,
+    mx::array post,
+    mx::array comb,
+    mx::array fn,
+    mx::array scale,
+    mx::array base,
+    mx::array w,
+    mx::array pre_in,
+    int iters,
+    float hc_eps,
+    float norm_eps,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const char* op = "[mlx_kquant.hc_front_expand_collapse_lag]";
+  int D = check_streams(resid, op, "resid");
+  check_fn(fn, D, op);
+  int64_t rows = resid.size() / (int64_t(HC) * D);
+  if (x_sub.ndim() < 1 || x_sub.shape(-1) != D ||
+      x_sub.size() != resid.size() / HC) {
+    throw std::invalid_argument(
+        std::string(op) + " x_sub must be [..., D] matching resid.");
+  }
+  if (x_sub.dtype() != resid.dtype()) {
+    throw std::invalid_argument(
+        std::string(op) + " x_sub and resid dtypes must match.");
+  }
+  if (int64_t(post.size()) != rows * HC ||
+      int64_t(comb.size()) != rows * HC * HC) {
+    throw std::invalid_argument(
+        std::string(op) + " post/comb must be [..., 4] / [..., 4, 4].");
+  }
+  if (scale.size() != 3 || int(base.size()) != MIX) {
+    throw std::invalid_argument(
+        std::string(op) + " scale must be [3] and base [24].");
+  }
+  if (w.ndim() != 1 || w.shape(0) != D || w.dtype() != resid.dtype()) {
+    throw std::invalid_argument(
+        std::string(op) + " w must be [D] in the activation dtype.");
+  }
+  if (int64_t(pre_in.size()) != rows * HC) {
+    throw std::invalid_argument(
+        std::string(op) + " pre_in must be [..., 4] float32.");
+  }
+  if (iters < 1) {
+    throw std::invalid_argument(std::string(op) + " iters must be >= 1.");
+  }
+  auto xs_c = prep_hc_act(x_sub, op, "x_sub", s);
+  auto r_c = prep_hc_act(resid, op, "resid", s);
+  auto p_c = prep_hc_f32(post, op, "post", s);
+  auto c_c = prep_hc_f32(comb, op, "comb", s);
+  auto fn_c = prep_hc_f32(fn, op, "fn", s);
+  auto sc_c = prep_hc_f32(scale, op, "scale", s);
+  auto b_c = prep_hc_f32(base, op, "base", s);
+  auto w_c = kq_row_major_weight(w, s);
+  auto pi_c = prep_hc_f32(pre_in, op, "pre_in", s);
+
+  auto lead = resid.shape();
+  lead.pop_back();
+  lead.pop_back();
+  auto col_shape = lead;
+  col_shape.push_back(D);
+  auto pre_shape = lead;
+  pre_shape.push_back(HC);
+  auto post_shape = pre_shape;
+  auto comb_shape = lead;
+  comb_shape.push_back(HC);
+  comb_shape.push_back(HC);
+  return mx::array::make_arrays(
+      {resid.shape(),
+       std::move(col_shape),
+       std::move(pre_shape),
+       std::move(post_shape),
+       std::move(comb_shape)},
+      {resid.dtype(), resid.dtype(), mx::float32, mx::float32, mx::float32},
+      std::make_shared<KQuantHcFrontExpandCollapseLag>(
+          s, iters, hc_eps, norm_eps),
+      {std::move(xs_c),
+       std::move(r_c),
+       std::move(p_c),
+       std::move(c_c),
+       std::move(fn_c),
+       std::move(sc_c),
+       std::move(b_c),
+       std::move(w_c),
+       std::move(pi_c)});
+}
+
 mx::array hc_expand(
     mx::array x,
     mx::array resid,
@@ -661,7 +1003,7 @@ mx::array hc_expand(
   auto s = mx::to_stream(s_);
   const char* op = "[mlx_kquant.hc_expand]";
   int D = check_streams(resid, op, "resid");
-  if (x.shape(-1) != D || x.size() != resid.size() / HC ||
+  if (x.ndim() < 1 || x.shape(-1) != D || x.size() != resid.size() / HC ||
       x.dtype() != resid.dtype()) {
     throw std::invalid_argument(
         std::string(op) + " x must be [..., D] matching resid.");

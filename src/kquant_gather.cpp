@@ -1070,11 +1070,21 @@ void KQuantGatherQMM::eval_gpu(
   const mx::array x = inputs[0].flags().row_contiguous
       ? kq_x_aligned_gpu(inputs[0], s, "gather_qmm x")
       : kq_strides_aligned_gpu(inputs[0], s, "gather_qmm x");
-  const auto& w = inputs[1];
+  kq_check_weight_base(inputs[1], kquant_type_, "gather_qmm");
+  mx::array w = inputs[1];
+  if (!w.flags().row_contiguous && w.size() > 0) {
+    const int align = kq_weight_base_align(kquant_type_);
+    const int nd = static_cast<int>(w.ndim());
+    for (int i = 0; i < nd - 2; ++i) {
+      if (w.shape(i) > 1 && (w.strides(i) % align) != 0) {
+        w = kq_dense_copy_gpu(w, s);
+        break;
+      }
+    }
+  }
   const auto& scales = inputs[2];
   const auto& lhs_indices = inputs[3];
   const auto& rhs_indices = inputs[4];
-  kq_check_weight_base(w, kquant_type_, "gather_qmm");
   out.set_data(mx::allocator::malloc(out.nbytes()));
   KqOutScale os;
   if (out_scale_mode_ != 0) {
@@ -1145,6 +1155,25 @@ void KQuantGatherQMM::eval_gpu(
           kquant_type_,
           os);
     }
+    return;
+  }
+
+  if (!os &&
+      kq_gather_rows_nax(
+          x,
+          w,
+          scales,
+          lhs_indices,
+          rhs_indices,
+          out,
+          transpose_,
+          M,
+          N,
+          K,
+          B,
+          d,
+          s,
+          kquant_type_)) {
     return;
   }
 

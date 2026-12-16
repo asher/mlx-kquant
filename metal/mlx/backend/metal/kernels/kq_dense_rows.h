@@ -49,6 +49,12 @@ constant bool kq_rows_multi =
 constant int kq_rows_split_fc [[function_constant(45)]];
 constant int kq_rows_split =
     is_function_constant_defined(kq_rows_split_fc) ? kq_rows_split_fc : 1;
+// Batched gather_qmm over B slices in grid.z (function constant 47):
+// slice tid.z indexes x[lhs_idx[tid.z * lhs_istride] * x_bstride] and
+// w[rhs_idx[tid.z * rhs_istride] * w_bstride] and writes y[tid.z * M * N].
+constant bool kq_rows_batch_fc [[function_constant(47)]];
+constant bool kq_rows_batch =
+    is_function_constant_defined(kq_rows_batch_fc) && kq_rows_batch_fc;
 
 // Left elements 0..3 of step s for a codec of kq_verify_nax.h, from the
 // unit at kb of the lane's row (xstep's order). Under kq_vnax_x16 the even
@@ -514,6 +520,8 @@ METAL_FUNC void kq_rows_gen1_impl(
   TYPE NAME [[buffer(SLOT), function_constant(kq_rows_multi)]]
 #define KQ_RMS_BUF(TYPE, NAME, SLOT) \
   TYPE NAME [[buffer(SLOT), function_constant(kq_rms_epi)]]
+#define KQ_ROWS_BATCH_BUF(TYPE, NAME, SLOT) \
+  TYPE NAME [[buffer(SLOT), function_constant(kq_rows_batch)]]
 #define KQ_RMS_ARG_0
 #define KQ_RMS_ARG_1                               \
   , KQ_RMS_BUF(const device T*, nw, 17),           \
@@ -552,16 +560,33 @@ METAL_FUNC void kq_rows_gen1_impl(
       KQ_ROWS_MULTI_BUF(const constant int4&, tg_end, 14),                     \
       KQ_ROWS_MULTI_BUF(const constant int4&, nsgs, 15),                       \
       KQ_RMS_BUF(kq_rms_cptr, yc, 16),                                         \
+      KQ_ROWS_BATCH_BUF(const device uint32_t*, lhs_idx, 20),                  \
+      KQ_ROWS_BATCH_BUF(const device uint32_t*, rhs_idx, 21),                  \
+      KQ_ROWS_BATCH_BUF(const constant int64_t&, x_bstride, 22),               \
+      KQ_ROWS_BATCH_BUF(const constant int64_t&, w_bstride, 23),               \
+      KQ_ROWS_BATCH_BUF(const constant int64_t&, lhs_istride, 24),             \
+      KQ_ROWS_BATCH_BUF(const constant int64_t&, rhs_istride, 25),             \
       threadgroup float* red [[threadgroup(0)]],                               \
       uint3 tid [[threadgroup_position_in_grid]],                              \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid                                                            \
       [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS KQ_RMS_ARG_##EPI) {         \
     if (!kq_rows_multi) {                                                      \
+      const device uint8_t* wb = w0;                                           \
+      const device T* xb = x;                                                  \
+      device T* yb = y0;                                                       \
+      if (kq_rows_batch) {                                                     \
+        const int64_t b = static_cast<int64_t>(tid.z);                         \
+        const int64_t li = static_cast<int64_t>(lhs_idx[b * lhs_istride]);     \
+        const int64_t ri = static_cast<int64_t>(rhs_idx[b * rhs_istride]);     \
+        xb += li * x_bstride;                                                  \
+        wb += ri * w_bstride;                                                  \
+        yb += b * static_cast<int64_t>(M) * N0;                                \
+      }                                                                        \
       IMPL<T, __VA_ARGS__>(                                                    \
-          w0,                                                                  \
-          x,                                                                   \
-          y0,                                                                  \
+          wb,                                                                  \
+          xb,                                                                  \
+          yb,                                                                  \
           yc,                                                                  \
           K,                                                                   \
           N0,                                                                  \

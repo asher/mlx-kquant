@@ -328,14 +328,11 @@ template <typename T>
       partial);
 }
 
-// Shared body of kq_hc_sinkhorn_collapse, also run by the collapsing
-// threadgroup of the fused kernel. The first nt - 32 threads collapse
-// the streams with the pre gates, which every thread derives on its own
-// from the mixes, while the last simdgroup runs the sinkhorn (post and
-// comb). ssq_shared is [KQ_HC_NSG_MAX] and inv_shared [1] of threadgroup
-// scratch. The fused kernel reads x, mixes_raw and sumsq through
-// coherent(device) pointers (C).
-template <typename T, bool C>
+// Shared body of kq_hc_sinkhorn_collapse and kq_hc_sinkhorn_collapse_lag,
+// also run by the collapsing threadgroup of the fused kernels. When LAG is
+// true, the sinkhorn writes this sublayer's pre to pre_out and the collapse
+// uses pre_in (the previous sublayer's pre).
+template <typename T, bool C, bool LAG = false>
 inline void kq_hc_sinkhorn_collapse_body(
     typename kq_hc_ptr<T, C>::ctype x,
     typename kq_hc_ptr<float, C>::ctype mixes_raw,
@@ -354,7 +351,9 @@ inline void kq_hc_sinkhorn_collapse_body(
     uint tid,
     uint nt,
     threadgroup float* ssq_shared,
-    threadgroup float* inv_shared) {
+    threadgroup float* inv_shared,
+    const device float* pre_in = nullptr,
+    device float* pre_out = nullptr) {
   const uint NSG = nt / 32;
   const uint NC = nt - 32;
   const uint lane = tid % 32;
@@ -385,15 +384,24 @@ inline void kq_hc_sinkhorn_collapse_body(
   const uint D4 = (uint)D / 4;
   const uint chunks = (D4 + NC - 1) / NC;
 
-  const float pre_scale = scale[0] * factor;
-  const float p0 =
-      1.0f / (1.0f + metal::fast::exp(-(mix[0] * pre_scale + base[0]))) + EPS;
-  const float p1 =
-      1.0f / (1.0f + metal::fast::exp(-(mix[1] * pre_scale + base[1]))) + EPS;
-  const float p2 =
-      1.0f / (1.0f + metal::fast::exp(-(mix[2] * pre_scale + base[2]))) + EPS;
-  const float p3 =
-      1.0f / (1.0f + metal::fast::exp(-(mix[3] * pre_scale + base[3]))) + EPS;
+  float p0, p1, p2, p3;
+  if constexpr (LAG) {
+    const uint pb = row * KQ_HC;
+    p0 = pre_in[pb + 0];
+    p1 = pre_in[pb + 1];
+    p2 = pre_in[pb + 2];
+    p3 = pre_in[pb + 3];
+  } else {
+    const float pre_scale = scale[0] * factor;
+    p0 =
+        1.0f / (1.0f + metal::fast::exp(-(mix[0] * pre_scale + base[0]))) + EPS;
+    p1 =
+        1.0f / (1.0f + metal::fast::exp(-(mix[1] * pre_scale + base[1]))) + EPS;
+    p2 =
+        1.0f / (1.0f + metal::fast::exp(-(mix[2] * pre_scale + base[2]))) + EPS;
+    p3 =
+        1.0f / (1.0f + metal::fast::exp(-(mix[3] * pre_scale + base[3]))) + EPS;
+  }
 
   if (spare) {
     const float post_scale = scale[1] * factor;
@@ -401,6 +409,15 @@ inline void kq_hc_sinkhorn_collapse_body(
 
     const float active = (lane < (uint)KQ_HC) ? 1.0f : 0.0f;
     const uint llane = metal::min(lane, (uint)(KQ_HC - 1));
+
+    if constexpr (LAG) {
+      const float pre_scale = scale[0] * factor;
+      float pre_z = mix[llane] * pre_scale + base[llane];
+      float pre_v = 1.0f / (1.0f + metal::fast::exp(-pre_z)) + EPS;
+      if (lane < (uint)KQ_HC) {
+        pre_out[row * KQ_HC + lane] = pre_v;
+      }
+    }
 
     float post_z = mix[KQ_HC + llane] * post_scale + base[KQ_HC + llane];
     float post_v = 2.0f / (1.0f + metal::fast::exp(-post_z));
@@ -527,18 +544,148 @@ template <typename T>
       inv_shared);
 }
 
-// The two-dispatch front cycle as one dispatch. Every threadgroup of a
-// row runs the expand_reduce body, publishes its device writes and
-// increments the row's arrival counter; the threadgroup whose increment
-// completes the count of KQ_HC_MIX + 1 continues into the collapse body
-// over the mixes and h the others published. Nothing waits, so the grid
-// needs no co-residency and any row count works; the counter is zero on
-// entry (the host clears a fresh one per dispatch) and is left at
-// KQ_HC_MIX + 1. h, the mixes and the sum of squares pass between
-// threadgroups through coherent(device) pointers (MSL spec 4.8): a plain
-// device store is visible only within its own threadgroup, which on a GPU
-// of two dies can leave the collapse reading stale values. Every thread
-// fences at device scope after it publishes and before it reads.
+template <typename T>
+[[kernel]] void kq_hc_sinkhorn_collapse_lag(
+    const device T* x [[buffer(0)]],
+    const device float* mixes_raw [[buffer(1)]],
+    const device float* sumsq [[buffer(2)]],
+    const device float* scale [[buffer(3)]],
+    const device float* base [[buffer(4)]],
+    const device T* w [[buffer(5)]],
+    const device float* pre_in [[buffer(6)]],
+    device T* collapsed [[buffer(7)]],
+    device float* pre_out [[buffer(8)]],
+    device float* post [[buffer(9)]],
+    device float* comb [[buffer(10)]],
+    const constant int& D [[buffer(11)]],
+    const constant int& iters [[buffer(12)]],
+    const constant float& hc_eps [[buffer(13)]],
+    const constant float& norm_eps [[buffer(14)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]]) {
+  threadgroup float ssq_shared[KQ_HC_NSG_MAX];
+  threadgroup float inv_shared[1];
+  kq_hc_sinkhorn_collapse_body<T, false, true>(
+      x,
+      mixes_raw,
+      sumsq,
+      scale,
+      base,
+      w,
+      collapsed,
+      post,
+      comb,
+      D,
+      iters,
+      hc_eps,
+      norm_eps,
+      row,
+      tid,
+      nt,
+      ssq_shared,
+      inv_shared,
+      pre_in,
+      pre_out);
+}
+
+// Shared body of kq_hc_front_expand_collapse and its lagged variant.
+// Every threadgroup of a row runs expand_reduce, publishes coherent stores,
+// and arrives at arrive[row]. The last arriving threadgroup resets arrive[row]
+// to zero (for direct Metal replay) and runs the collapse body.
+template <typename T, bool LAG>
+inline void kq_hc_front_expand_collapse_impl(
+    const device T* x_sub,
+    const device T* resid,
+    const device float* post_in,
+    const device float* comb_in,
+    const device float* fn,
+    const device float* scale,
+    const device float* base,
+    const device T* w,
+    const device float* pre_in,
+    device coherent(device) T* h_out,
+    device coherent(device) float* mixes_raw,
+    device coherent(device) float* sumsq,
+    device atomic_uint* arrive,
+    device T* collapsed,
+    device float* pre_out,
+    device float* post_out,
+    device float* comb_out,
+    const int D,
+    const int iters,
+    const float hc_eps,
+    const float norm_eps,
+    uint tg,
+    uint tid,
+    uint nt,
+    threadgroup float* partial,
+    threadgroup float* ssq_shared,
+    threadgroup float* inv_shared,
+    threadgroup uint* last_flag) {
+  const uint row = tg / (KQ_HC_MIX + 1);
+  const uint m = tg % (KQ_HC_MIX + 1);
+
+  kq_hc_front_expand_reduce_body<T, true>(
+      x_sub,
+      resid,
+      post_in,
+      comb_in,
+      fn,
+      h_out,
+      mixes_raw,
+      sumsq,
+      D,
+      row,
+      m,
+      tid,
+      nt,
+      partial);
+
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0) {
+    atomic_thread_fence(
+        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    uint prev =
+        atomic_fetch_add_explicit(arrive + row, 1u, memory_order_relaxed);
+    const uint last = (prev == (uint)KQ_HC_MIX) ? 1u : 0u;
+    if (last != 0u) {
+      atomic_thread_fence(
+          mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      // Every threadgroup of this row has arrived. Return counter to zero for
+      // direct replay.
+      atomic_store_explicit(arrive + row, 0u, memory_order_relaxed);
+    }
+    last_flag[0] = last;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (last_flag[0] == 0u) {
+    return;
+  }
+
+  kq_hc_sinkhorn_collapse_body<T, true, LAG>(
+      h_out,
+      mixes_raw,
+      sumsq,
+      scale,
+      base,
+      w,
+      collapsed,
+      post_out,
+      comb_out,
+      D,
+      iters,
+      hc_eps,
+      norm_eps,
+      row,
+      tid,
+      nt,
+      ssq_shared,
+      inv_shared,
+      pre_in,
+      pre_out);
+}
+
 template <typename T>
 [[kernel]] void kq_hc_front_expand_collapse(
     const device T* x_sub [[buffer(0)]],
@@ -566,46 +713,264 @@ template <typename T>
   threadgroup float partial[KQ_HC_NSG_MAX];
   threadgroup float ssq_shared[KQ_HC_NSG_MAX];
   threadgroup float inv_shared[1];
-  // An array, which tid 0 writes before the barrier that precedes every
-  // read: as a scalar the compiler sees the paths that skip the write.
   threadgroup uint last_flag[1];
-
-  const uint row = tg / (KQ_HC_MIX + 1);
-  const uint m = tg % (KQ_HC_MIX + 1);
-
-  kq_hc_front_expand_reduce_body<T, true>(
+  kq_hc_front_expand_collapse_impl<T, false>(
       x_sub,
       resid,
       post_in,
       comb_in,
       fn,
+      scale,
+      base,
+      w,
+      nullptr,
       h_out,
       mixes_raw,
       sumsq,
+      arrive,
+      collapsed,
+      nullptr,
+      post_out,
+      comb_out,
       D,
-      row,
-      m,
+      iters,
+      hc_eps,
+      norm_eps,
+      tg,
       tid,
       nt,
-      partial);
+      partial,
+      ssq_shared,
+      inv_shared,
+      last_flag);
+}
 
-  // Publish this threadgroup's mix dot (or h and sumsq), then arrive.
-  // A seq_cst fence is a release and an acquire fence (MSL spec 6.16.3);
-  // the acquire and release orders on a fence need Metal 4.1 (6.16.1).
-  // The barrier orders every thread's stores before tid 0, which fences
-  // before its fetch_add (release). The tid 0 of the last group fences
-  // after the fetch_add (acquire), and the barrier carries that to the
-  // other threads before they read.
+// Sinkhorn pass for one row of kq_hc_front_expand_collapse_lag, executed by
+// one simdgroup on the last arriving threadgroup of the row chunk.
+inline void kq_hc_lag_sinkhorn_row(
+    device coherent(device) float* parts,
+    const device float* scale,
+    const device float* base,
+    device float* pre_out,
+    device float* post_out,
+    device float* comb_out,
+    const uint row,
+    const uint sp_cnt,
+    const int KTOT,
+    const int iters,
+    const float hc_eps,
+    const float norm_eps,
+    const uint lane) {
+  const uint pb = row * (uint)KQ_HC;
+  const uint cb = row * (uint)(KQ_HC * KQ_HC);
+  device coherent(device) float* rp =
+      parts + (int64_t)row * (KQ_HC_MIX + 2) * sp_cnt;
+  float ssq_tot = 0.0f;
+  for (uint s = 0; s < sp_cnt; ++s) {
+    ssq_tot += rp[KQ_HC_MIX * sp_cnt + s];
+  }
+  const float factor = metal::rsqrt(ssq_tot / (float)KTOT + norm_eps);
+  float mix_v = 0.0f;
+  if (lane < (uint)KQ_HC_MIX) {
+    for (uint s = 0; s < sp_cnt; ++s) {
+      mix_v += rp[lane * sp_cnt + s];
+    }
+  }
+  const float s0 = scale[0] * factor;
+  const float s1 = scale[1] * factor;
+  const float s2 = scale[2] * factor;
+  if (lane < (uint)KQ_HC) {
+    pre_out[pb + lane] =
+        1.0f / (1.0f + metal::fast::exp(-(mix_v * s0 + base[lane]))) + hc_eps;
+  } else if (lane < (uint)(2 * KQ_HC)) {
+    post_out[pb + (lane - (uint)KQ_HC)] =
+        2.0f / (1.0f + metal::fast::exp(-(mix_v * s1 + base[lane])));
+  }
+  const uint llane = metal::min(lane, (uint)(KQ_HC - 1));
+  const float active = (lane < (uint)KQ_HC) ? 1.0f : 0.0f;
+  const uint boff = 2u * (uint)KQ_HC + llane * (uint)KQ_HC;
+  float4 mv = float4(
+      simd_shuffle(mix_v, boff + 0u),
+      simd_shuffle(mix_v, boff + 1u),
+      simd_shuffle(mix_v, boff + 2u),
+      simd_shuffle(mix_v, boff + 3u));
+  float4 bv = *(const device float4*)(base + boff);
+  float4 tv = (mv * s2 + bv) * active;
+  float rmax = metal::max(metal::max(tv.x, tv.y), metal::max(tv.z, tv.w));
+  float4 e = metal::fast::exp(tv - rmax) * active;
+  float4 r = e * (1.0f / (e.x + e.y + e.z + e.w + hc_eps)) + hc_eps * active;
+  float4 ci = 1.0f /
+      (float4(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) +
+       hc_eps);
+  r *= ci;
+  for (int iter = 1; iter < iters; ++iter) {
+    r *= (1.0f / (r.x + r.y + r.z + r.w + hc_eps)) * active;
+    ci = 1.0f /
+        (float4(simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) +
+         hc_eps);
+    r *= ci;
+  }
+  if (lane < (uint)KQ_HC) {
+    *(device float4*)(comb_out + cb + lane * (uint)KQ_HC) = r;
+  }
+}
+
+// Single-dispatch lagged hyper-connection cycle with K-splitting across
+// threadgroups and in-register collapse. Because pre_in is known ahead of
+// the expand, the sumsq threadgroups (m == KQ_HC_MIX) compute the collapsed
+// vector and its sum-of-squares while writing h_out, avoiding the double
+// read of 4 * D in the collapse phase. The last arriving threadgroup runs
+// Sinkhorn on its spare simdgroup in parallel with RMSNorm scaling on the
+// remaining simdgroups.
+template <typename T>
+[[kernel]] void kq_hc_front_expand_collapse_lag(
+    const device T* x_sub [[buffer(0)]],
+    const device T* resid [[buffer(1)]],
+    const device float* post_in [[buffer(2)]],
+    const device float* comb_in [[buffer(3)]],
+    const device float* fn [[buffer(4)]],
+    const device float* scale [[buffer(5)]],
+    const device float* base [[buffer(6)]],
+    const device T* w [[buffer(7)]],
+    const device float* pre_in [[buffer(8)]],
+    device T* h_out [[buffer(9)]],
+    device coherent(device) float* col_tmp [[buffer(10)]],
+    device coherent(device) float* parts [[buffer(11)]],
+    device atomic_uint* arrive [[buffer(12)]],
+    device T* collapsed [[buffer(13)]],
+    device float* pre_out [[buffer(14)]],
+    device float* post_out [[buffer(15)]],
+    device float* comb_out [[buffer(16)]],
+    const constant int& D [[buffer(17)]],
+    const constant int& iters [[buffer(18)]],
+    const constant float& hc_eps [[buffer(19)]],
+    const constant float& norm_eps [[buffer(20)]],
+    const constant int& splits [[buffer(21)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]]) {
+  const uint lane = tid % 32u;
+  const uint sg = tid / 32u;
+  const uint nsg = nt / 32u;
+  const uint sp_cnt = (uint)splits;
+  const uint n_tgs = (uint)(KQ_HC_MIX + 1) * sp_cnt;
+  const uint row = tg / n_tgs;
+  const uint loc = tg % n_tgs;
+  const uint m = loc / sp_cnt;
+  const uint sp = loc % sp_cnt;
+
+  const int KTOT = KQ_HC * D;
+  const uint D4 = (uint)D / 4u;
+  const uint c0 = (sp * D4) / sp_cnt;
+  const uint c1 = ((sp + 1u) * D4) / sp_cnt;
+
+  using T4 = vec<T, 4>;
+  const device T4* xs4 = (const device T4*)(x_sub + (int64_t)row * D);
+  const device T4* rr4 = (const device T4*)(resid + (int64_t)row * KTOT);
+  device T4* h4 = (device T4*)(h_out + (int64_t)row * KTOT);
+  device coherent(device) float4* col4 =
+      (device coherent(device) float4*)(col_tmp + (int64_t)row * D);
+  const device float4* f4 = (const device float4*)(fn + (int64_t)m * KTOT);
+
+  const uint pb = row * (uint)KQ_HC;
+  const uint cb = row * (uint)(KQ_HC * KQ_HC);
+  const float p0 = post_in[pb + 0], p1 = post_in[pb + 1];
+  const float p2 = post_in[pb + 2], p3 = post_in[pb + 3];
+  const float pr0 = pre_in[pb + 0], pr1 = pre_in[pb + 1];
+  const float pr2 = pre_in[pb + 2], pr3 = pre_in[pb + 3];
+  float c[16];
+  for (int j = 0; j < 16; ++j) {
+    c[j] = comb_in[cb + j];
+  }
+
+  float acc = 0.0f;
+  float cssq = 0.0f;
+  for (uint d4 = c0 + tid; d4 < c1; d4 += nt) {
+    float4 xv = float4(xs4[d4]);
+    float4 r0 = float4(rr4[0 * D4 + d4]);
+    float4 r1 = float4(rr4[1 * D4 + d4]);
+    float4 r2 = float4(rr4[2 * D4 + d4]);
+    float4 r3 = float4(rr4[3 * D4 + d4]);
+    T4 hv0 = T4(fma(
+        float4(p0),
+        xv,
+        fma(float4(c[0]),
+            r0,
+            fma(float4(c[4]), r1, fma(float4(c[8]), r2, float4(c[12]) * r3)))));
+    T4 hv1 = T4(fma(
+        float4(p1),
+        xv,
+        fma(float4(c[1]),
+            r0,
+            fma(float4(c[5]), r1, fma(float4(c[9]), r2, float4(c[13]) * r3)))));
+    T4 hv2 = T4(
+        fma(float4(p2),
+            xv,
+            fma(float4(c[2]),
+                r0,
+                fma(float4(c[6]),
+                    r1,
+                    fma(float4(c[10]), r2, float4(c[14]) * r3)))));
+    T4 hv3 = T4(
+        fma(float4(p3),
+            xv,
+            fma(float4(c[3]),
+                r0,
+                fma(float4(c[7]),
+                    r1,
+                    fma(float4(c[11]), r2, float4(c[15]) * r3)))));
+    float4 h0 = float4(hv0), h1 = float4(hv1);
+    float4 h2 = float4(hv2), h3 = float4(hv3);
+    if (m < (uint)KQ_HC_MIX) {
+      float4 f0 = f4[0 * D4 + d4];
+      float4 f1 = f4[1 * D4 + d4];
+      float4 f2 = f4[2 * D4 + d4];
+      float4 f3 = f4[3 * D4 + d4];
+      KQ_HC_DOT16(acc, h0, h1, h2, h3, f0, f1, f2, f3)
+    } else {
+      h4[0 * D4 + d4] = hv0;
+      h4[1 * D4 + d4] = hv1;
+      h4[2 * D4 + d4] = hv2;
+      h4[3 * D4 + d4] = hv3;
+      KQ_HC_DOT16(acc, h0, h1, h2, h3, h0, h1, h2, h3)
+      float4 cv =
+          fma(float4(pr0),
+              h0,
+              fma(float4(pr1), h1, fma(float4(pr2), h2, float4(pr3) * h3)));
+      col4[d4] = cv;
+      cssq += cv.x * cv.x + cv.y * cv.y + cv.z * cv.z + cv.w * cv.w;
+    }
+  }
+
+  threadgroup float partial[KQ_HC_NSG_MAX];
+  device coherent(device) float* rp =
+      parts + (int64_t)row * (KQ_HC_MIX + 2) * sp_cnt;
+  float v = kq_hc_tg_sum(acc, lane, sg, nsg, partial);
+  if (sg == 0 && lane == 0) {
+    rp[m * sp_cnt + sp] = v;
+  }
+  if (m == (uint)KQ_HC_MIX) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float cv_sum = kq_hc_tg_sum(cssq, lane, sg, nsg, partial);
+    if (sg == 0 && lane == 0) {
+      rp[(KQ_HC_MIX + 1) * sp_cnt + sp] = cv_sum;
+    }
+  }
+
   threadgroup_barrier(mem_flags::mem_device);
+  threadgroup uint last_flag[1];
   if (tid == 0) {
     atomic_thread_fence(
         mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     uint prev =
         atomic_fetch_add_explicit(arrive + row, 1u, memory_order_relaxed);
-    const uint last = (prev == (uint)KQ_HC_MIX) ? 1u : 0u;
+    const uint last = (prev == n_tgs - 1u) ? 1u : 0u;
     if (last != 0u) {
       atomic_thread_fence(
           mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      // Every threadgroup of this row has arrived. Return counter to zero for
+      // direct replay.
+      atomic_store_explicit(arrive + row, 0u, memory_order_relaxed);
     }
     last_flag[0] = last;
   }
@@ -614,25 +979,34 @@ template <typename T>
     return;
   }
 
-  kq_hc_sinkhorn_collapse_body<T, true>(
-      h_out,
-      mixes_raw,
-      sumsq,
-      scale,
-      base,
-      w,
-      collapsed,
-      post_out,
-      comb_out,
-      D,
-      iters,
-      hc_eps,
-      norm_eps,
-      row,
-      tid,
-      nt,
-      ssq_shared,
-      inv_shared);
+  if (sg == nsg - 1u) {
+    kq_hc_lag_sinkhorn_row(
+        parts,
+        scale,
+        base,
+        pre_out,
+        post_out,
+        comb_out,
+        row,
+        sp_cnt,
+        KTOT,
+        iters,
+        hc_eps,
+        norm_eps,
+        lane);
+  } else {
+    float ctot = 0.0f;
+    for (uint s = 0; s < sp_cnt; ++s) {
+      ctot += rp[(KQ_HC_MIX + 1) * sp_cnt + s];
+    }
+    const float inv = metal::rsqrt(ctot / (float)D + norm_eps);
+    const uint nc = nt - 32u;
+    const device T4* w4 = (const device T4*)w;
+    device T4* out4 = (device T4*)(collapsed + (int64_t)row * D);
+    for (uint d4 = tid; d4 < D4; d4 += nc) {
+      out4[d4] = T4(col4[d4] * inv * float4(w4[d4]));
+    }
+  }
 }
 
 template <typename T>

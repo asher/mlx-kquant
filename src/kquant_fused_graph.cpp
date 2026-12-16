@@ -907,7 +907,13 @@ Class direct_proxy_class() {
 //     KQuantPlanarInt8MoeGlu, KQuantPlanarInt8GatherMix,
 //     KQuantPlanarInt8GatherSeg, KQuantPlanarInt8GatherSegGlu,
 //     KQuantMoePackTiles and KQuantGatherMix (route by shape, scale layout,
-//     alignment and levers; expert ids and tile counts stay on the GPU).
+//     alignment and levers, with expert ids and tile counts staying on GPU),
+//     KQuantHcFrontReduce, KQuantHcFrontExpandReduce, KQuantHcSinkhornCollapse,
+//     KQuantHcSinkhornCollapseLag, KQuantHcFrontExpandCollapse,
+//     KQuantHcFrontExpandCollapseLag, KQuantHcExpand (route by shape, dtype
+//     and cached family thread count, with arrival counters via
+//     kq_direct_counter), KQDsaKvQat and KQDsaIndexerQat (route by shape, dtype
+//     and op flags).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -946,6 +952,13 @@ bool direct_listed(const std::string& name, bool bound) {
       "ScaledDotProductAttention",
       "KQuantMatmul",
       "KQuantMatmulMulti",
+      "KQuantHcFrontReduce",
+      "KQuantHcFrontExpandReduce",
+      "KQuantHcSinkhornCollapse",
+      "KQuantHcSinkhornCollapseLag",
+      "KQuantHcFrontExpandCollapse",
+      "KQuantHcFrontExpandCollapseLag",
+      "KQuantHcExpand",
       "KQuantHcLowrankMix",
       "KQuantSkinnyMV",
       "KQuantMoERouterTopK",
@@ -957,6 +970,8 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantGatherQMM",
       "KQuantMoeStoreGLU",
       "KQuantMoeStoreDown",
+      "KQDsaIndexerQat",
+      "KQDsaKvQat",
       "KQDsaIndexerScoreDecode",
       "KQDsaTopKIndices",
       "KQuantSDPAPagedRows",

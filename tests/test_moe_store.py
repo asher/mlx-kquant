@@ -414,3 +414,64 @@ def test_any_slot_with_the_high_bit_set_reads_in_place(codec, T):
         outs.append(res)
     for a, b in zip(*outs, strict=True):
         assert mx.array_equal(a, b).item()
+
+
+def test_store_glu_iq3_c32_partner_matches_in_place():
+    # KQ_MOE_C32=1 with a dedupe partner (T=2 shared experts or T=1 duplicate
+    # expert slots) must keep both partner outputs identical to the in-place op.
+    code = f"""
+import sys
+sys.path.insert(0, {HERE!r})
+import mlx.core as mx
+import numpy as np
+import mlx_kquant as kq
+from kqref import synth_wire
+
+E, N, K = 16, 128, 512
+rng = np.random.default_rng(73)
+def wire(shape):
+    rows = int(np.prod(shape[:-1]))
+    b = synth_wire(rng, "iq3_xxs", 98, rows * (shape[-1] // 256))
+    return mx.array(b.reshape(*shape[:-1], -1))
+
+gw, uw = wire((E, N, K)), wire((E, N, K))
+sg, su = wire((N, K)), wire((N, K))
+ids_np = np.array([1, 3, 4, 8, 9, 11], dtype=np.uint32)
+ids = mx.array(ids_np)
+slots_np = np.full((E,), 0x80000000, dtype=np.uint32)
+slots_np[ids_np] = np.arange(len(ids_np), dtype=np.uint32)
+slots = mx.array(slots_np)
+gp = kq.moe_store_pack(gw, "iq3_xxs", K, ids)
+up = kq.moe_store_pack(uw, "iq3_xxs", K, ids)
+mx.eval(gw, uw, sg, su, slots, gp, up)
+
+for T, inds_list in (
+    (2, [[1, 3, 4, 8], [1, 9, 11, 3]]),
+    (1, [[1, 1, 3, 4]]),
+):
+    x = mx.array(
+        (rng.standard_normal((T, K)) * 0.5).astype(np.float32)
+    ).astype(mx.bfloat16)
+    inds = mx.array(inds_list, dtype=mx.uint32)
+    got = kq.moe_store_glu(x, gw, uw, sg, su, "iq3_xxs", inds, slots, gp, up)
+    ref = kq.moe_glu_gather_shexp_kq(
+        x, gw, uw, sg, su, "iq3_xxs", inds, act="silu"
+    )
+    mx.eval(got, ref)
+    g = np.array(got.astype(mx.float32))
+    r = np.array(ref.astype(mx.float32))
+    np.testing.assert_allclose(g, r, rtol=1e-2, atol=2e-2)
+    partner_out = g[1, 0] if T == 2 else g[0, 1]
+    peak = float(np.abs(partner_out).max())
+    assert peak > 1e-3, (T, peak)
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env["KQ_MOE_C32"] = "1"
+    r = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r.returncode == 0, r.stderr[-4000:]

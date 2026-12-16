@@ -92,23 +92,30 @@ def _kernels(funcs, prefix):
 
 def test_fused_handoff_is_device_coherent(defines):
     # Both the stores that publish and the loads of the collapse.
-    for name in _kernels(defines, "kq_hc_front_expand_collapse"):
-        body = _reach(defines, name)
-        assert "@air.store.device_coherent." in body, name
-        assert "@air.load.device_coherent." in body, name
+    for prefix in ("kq_hc_front_expand_collapse", "kq_hc_front_expand_collapse_lag"):
+        for name in _kernels(defines, prefix):
+            body = _reach(defines, name)
+            assert "@air.store.device_coherent." in body, name
+            assert "@air.load.device_coherent." in body, name
 
 
 def test_fused_handoff_has_no_bfloat_coherent_access(defines):
     # Every coherent access of h is a bitcast to uint2, for every T.
-    for name in _kernels(defines, "kq_hc_front_expand_collapse"):
-        body = _reach(defines, name)
-        bad = set(_COHERENT_BF16.findall(body))
-        assert not bad, (name, sorted(bad))
+    for prefix in ("kq_hc_front_expand_collapse", "kq_hc_front_expand_collapse_lag"):
+        for name in _kernels(defines, prefix):
+            body = _reach(defines, name)
+            bad = set(_COHERENT_BF16.findall(body))
+            assert not bad, (name, sorted(bad))
 
 
 @pytest.mark.parametrize(
     "prefix",
-    ["kq_hc_front_reduce", "kq_hc_front_expand_reduce", "kq_hc_sinkhorn_collapse"],
+    [
+        "kq_hc_front_reduce",
+        "kq_hc_front_expand_reduce",
+        "kq_hc_sinkhorn_collapse",
+        "kq_hc_sinkhorn_collapse_lag",
+    ],
 )
 def test_split_kernels_stay_plain(defines, prefix):
     for name in _kernels(defines, prefix):

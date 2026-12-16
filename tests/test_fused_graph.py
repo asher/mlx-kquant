@@ -2852,20 +2852,14 @@ DIRECT_EXCLUDED = {
     "KQuantEventWait": "ends the encoder and encodes an event wait",
     "KQuantFileRows": "reads file rows on the host",
     "KQuantFusedGraph": "a record itself",
-    "KQuantHcFrontExpandCollapse": (
-        "a host-zeroed arrival counter its kernel does not return to zero; "
-        "listing it needs kq_direct_counter and a kernel that does"
-    ),
     **{
         n: _NOT_REVIEWED
         for n in (
-            "KQDsaIndexerQat",
             "KQDsaIndexerQatPack",
             "KQDsaIndexerQatQuant",
             "KQDsaIndexerScores",
             "KQDsaIndexerScoresQ",
             "KQDsaIndexerTopK",
-            "KQDsaKvQat",
             "KQDsaSparseAttention",
             "KQKvarnDequant",
             "KQKvarnQuantize",
@@ -2886,13 +2880,9 @@ DIRECT_EXCLUDED = {
             "KQuantGdnChunk",
             "KQuantGluHadamard",
             "KQuantHadamard",
-            "KQuantHcExpand",
-            "KQuantHcFrontExpandReduce",
-            "KQuantHcFrontReduce",
             "KQuantHcLowrankEpilogue",
             "KQuantHcLowrankFront",
             "KQuantHcLowrankNorm",
-            "KQuantHcSinkhornCollapse",
             "KQuantInt8Matmul",
             "KQuantInt8QuantizeRows",
             "KQuantKdaChunk",

@@ -20,7 +20,7 @@ import pytest
 import mlx_kquant as kq
 
 pytestmark = pytest.mark.skipif(
-    bool(os.environ.get("KQUANT_FORCE_CPU")),
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
     reason="the router kernels are Metal-only; no CPU path.",
 )
 
@@ -133,9 +133,12 @@ def test_router_matmul_topk_vs_float32_matmul(T, dtype):
     assert clear >= (T + 1) // 2
 
 
-@pytest.mark.parametrize("T", [1, 8])
-def test_router_matmul_topk_is_two_dispatches(T):
+@pytest.mark.parametrize("T", [1, 8, 16])
+def test_router_matmul_topk_dispatch_count(T, monkeypatch):
+    """Single-dispatch MMA fusion when KQ_SKINNY_MMA is active and K % 8 == 0;
+    two dispatches when KQ_SKINNY_MMA=0 or K % 8 != 0."""
     _, x, w = _mk(41, T, 2048, 256, 1, mx.bfloat16)
+    monkeypatch.setenv("KQ_SKINNY_MMA", "1")
     mx.eval(kq.moe_router_matmul_topk(x, w, 8, True))
     out = kq.moe_router_matmul_topk(x, w, 8, True)
     mx.synchronize()
@@ -144,7 +147,73 @@ def test_router_matmul_topk_is_two_dispatches(T):
     lines = kq.encoder_trace_end()
     mx.eval(out)
     kinds = [line.split()[0] for line in lines]
-    assert kinds.count("groups") + kinds.count("threads") == 2, lines
+    assert kinds.count("groups") + kinds.count("threads") == 1, lines
+
+    monkeypatch.setenv("KQ_SKINNY_MMA", "0")
+    mx.eval(kq.moe_router_matmul_topk(x, w, 8, True))
+    out2 = kq.moe_router_matmul_topk(x, w, 8, True)
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    mx.async_eval(out2)
+    lines2 = kq.encoder_trace_end()
+    mx.eval(out2)
+    kinds2 = [line.split()[0] for line in lines2]
+    assert kinds2.count("groups") + kinds2.count("threads") == 2, lines2
+
+    monkeypatch.setenv("KQ_SKINNY_MMA", "1")
+    _, x_col, w_col = _mk(43, T, 1028, 64, 1, mx.bfloat16)
+    mx.eval(kq.moe_router_matmul_topk(x_col, w_col, 4, True))
+    out3 = kq.moe_router_matmul_topk(x_col, w_col, 4, True)
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    mx.async_eval(out3)
+    lines3 = kq.encoder_trace_end()
+    mx.eval(out3)
+    kinds3 = [line.split()[0] for line in lines3]
+    assert kinds3.count("groups") + kinds3.count("threads") == 2, lines3
+
+
+@pytest.mark.parametrize("T", [1, 5, 16])
+def test_router_matmul_topk_direct_replay(T, monkeypatch):
+    """Single-dispatch MMA router resets its arrival counter for direct Metal
+    graph replay and matches eager bit for bit across repeated calls."""
+    if not hasattr(kq, "fuse_graph"):
+        pytest.skip("fuse_graph required")
+    monkeypatch.setenv("KQ_SKINNY_MMA", "1")
+    _, x, w = _mk(71 + T, T, 2048, 384, 0, mx.bfloat16)
+    bias = mx.random.normal((384,), key=mx.random.key(9)) * 0.1
+    mx.eval(bias)
+    kq.env_cache(True)
+    tape = None
+    try:
+        outs = kq.moe_router_matmul_topk(
+            x, w, 6, True, shared_gate=False, bias=bias, scoring="sigmoid", scale=2.5
+        )
+        tape = kq.fuse_graph([x], list(outs), direct=True, level=1)
+        for i in range(6):
+            xi = (mx.random.normal((T, 2048), key=mx.random.key(80 + i)) * 0.5).astype(
+                mx.bfloat16
+            )
+            mx.eval(xi)
+            got = kq.fused_call(tape, [xi])
+            ref = kq.moe_router_matmul_topk(
+                xi,
+                w,
+                6,
+                True,
+                shared_gate=False,
+                bias=bias,
+                scoring="sigmoid",
+                scale=2.5,
+            )
+            mx.eval(*got, *ref)
+            assert _same(got[0], ref[0]) and _same(got[1], ref[1]), i
+        info = kq.fused_direct_info(tape)
+        assert info.get("state") == "replay", info
+    finally:
+        if tape is not None:
+            kq.fuse_release(tape)
+        kq.env_cache(False)
 
 
 def test_router_matmul_topk_operand_views():

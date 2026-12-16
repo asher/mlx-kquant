@@ -1282,3 +1282,108 @@ def test_gdn_decode_slotted_direct(dtype, ping_pong, lever_cache):
         return _evaled(ins)
 
     _check_inplace(build, inputs_of, "KQuantGdnDecodeSlotted")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+def test_hc_glue_ops_direct(dtype, lever_cache):
+    """Direct replay of all seven hyper-connection glue primitives, including
+    multi-replay arrival counter reset on the fused expand+collapse ops."""
+    HC, MIX, D = 4, 24, 512
+    rng_w = np.random.default_rng(901)
+    fn = _normal(rng_w, (MIX, HC * D), mx.float32, 0.02)
+    scale = mx.array([1.1, 0.9, 1.3], dtype=mx.float32)
+    base = _normal(rng_w, (MIX,), mx.float32, 0.1)
+    w = mx.array((rng_w.standard_normal((D,)) * 0.1 + 1.0).astype(np.float32)).astype(
+        dtype
+    )
+    mx.eval(fn, scale, base, w)
+
+    def _hc_in(seed):
+        rng = np.random.default_rng(seed)
+        x_sub = _normal(rng, (1, 2, D), dtype, 0.1)
+        resid = _normal(rng, (1, 2, HC, D), dtype, 0.1)
+        pre_in = _normal(rng, (1, 2, HC), mx.float32, 0.2) + 0.5
+        post = _normal(rng, (1, 2, HC), mx.float32, 0.2) + 0.5
+        comb = _normal(rng, (1, 2, HC, HC), mx.float32, 0.1) + 0.25
+        return _evaled([x_sub, resid, pre_in, post, comb])
+
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: [
+            kq.hc_expand(x_sub, resid, post, comb)
+        ],
+        _hc_in,
+        "KQuantHcExpand",
+    )
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: list(kq.hc_front_reduce(resid, fn)),
+        _hc_in,
+        "KQuantHcFrontReduce",
+    )
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: list(
+            kq.hc_front_expand_reduce(x_sub, resid, post, comb, fn)
+        ),
+        _hc_in,
+        "KQuantHcFrontExpandReduce",
+    )
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: list(
+            kq.hc_sinkhorn_collapse(
+                resid, *kq.hc_front_reduce(resid, fn), scale, base, w, 20, 1e-6, 1e-6
+            )
+        ),
+        _hc_in,
+        "KQuantHcSinkhornCollapse",
+    )
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: list(
+            kq.hc_sinkhorn_collapse_lag(
+                resid,
+                *kq.hc_front_reduce(resid, fn),
+                scale,
+                base,
+                w,
+                pre_in,
+                20,
+                1e-6,
+                1e-6,
+            )
+        ),
+        _hc_in,
+        "KQuantHcSinkhornCollapseLag",
+    )
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: list(
+            kq.hc_front_expand_collapse(
+                x_sub, resid, post, comb, fn, scale, base, w, 20, 1e-6, 1e-6
+            )
+        ),
+        _hc_in,
+        "KQuantHcFrontExpandCollapse",
+    )
+    _check(
+        lambda x_sub, resid, pre_in, post, comb: list(
+            kq.hc_front_expand_collapse_lag(
+                x_sub, resid, post, comb, fn, scale, base, w, pre_in, 20, 1e-6, 1e-6
+            )
+        ),
+        _hc_in,
+        "KQuantHcFrontExpandCollapseLag",
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+def test_dsa_qat_ops_direct(dtype, lever_cache):
+    """Direct replay of KQDsaIndexerQat and KQDsaKvQat."""
+
+    def idx_in(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (1, 4, 128), dtype, 0.5)])
+
+    _check(lambda x: [kq.dsa_indexer_qat(x)], idx_in, "KQDsaIndexerQat")
+
+    def kv_in(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled([_normal(rng, (1, 4, 576), dtype, 0.5)])
+
+    _check(lambda x: [kq.dsa_kv_qat(x, 64)], kv_in, "KQDsaKvQat")

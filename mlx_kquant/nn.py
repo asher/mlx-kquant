@@ -211,8 +211,11 @@ class KQuantSwitchLinear(nn.Module):
     # __call__ takes x_rows: x unsorted, row i of the sorted call is
     # x[x_rows[i]].
     takes_x_rows = True
+    # __call__ accepts tile_maps: a per-call dict caching (E, tile_rows) ->
+    # expert_tile_map(indices, E, tile_rows) across gate, up and down.
+    takes_tile_maps = True
 
-    def __call__(self, x, indices, sorted_indices=False, x_rows=None):
+    def __call__(self, x, indices, sorted_indices=False, x_rows=None, tile_maps=None):
         # Prefill-shaped sorted calls (mlx-lm SwitchGLU's _gather_sort layout:
         # x [B,1,K], indices [B] ascending) run one GEMM per expert segment
         # instead of gather_qmm (its rhs GEMM, or its per-row matvec under 4
@@ -226,7 +229,11 @@ class KQuantSwitchLinear(nn.Module):
                 if self._seg_arm(indices.size, xf.shape[-1]) and not (
                     self._nax_gather_preferred(indices.size, xf.shape[-1])
                 ):
-                    y = self._sorted_expert_gemm(xf, indices, x_rows)
+                    y = (
+                        self._sorted_expert_gemm(xf, indices, x_rows)
+                        if tile_maps is None
+                        else self._sorted_expert_gemm(xf, indices, x_rows, tile_maps)
+                    )
                     if "bias" in self:
                         y = y + mx.expand_dims(self["bias"][indices], -2)
                     return y
@@ -241,7 +248,11 @@ class KQuantSwitchLinear(nn.Module):
             if self._seg_arm(indices.size, x.shape[-1]) and not (
                 self._nax_gather_preferred(indices.size, x.shape[-1])
             ):
-                y = self._sorted_expert_gemm(x, indices)
+                y = (
+                    self._sorted_expert_gemm(x, indices)
+                    if tile_maps is None
+                    else self._sorted_expert_gemm(x, indices, None, tile_maps)
+                )
                 if "bias" in self:
                     y = y + mx.expand_dims(self["bias"][indices], -2)
                 return y
@@ -293,7 +304,7 @@ class KQuantSwitchLinear(nn.Module):
             return False
         return k % 64 == 0 and rows >= 16 and rows >= 4 * self.weight.shape[0]
 
-    def _sorted_expert_gemm(self, x, indices, x_rows=None):
+    def _sorted_expert_gemm(self, x, indices, x_rows=None, tile_maps=None):
         xf = x.reshape(indices.size if x_rows is None else -1, x.shape[-1])
         w, s, codec = self["weight"], self["scales"], self.kquant_type
         os_ = self.get("out_scale")
@@ -309,7 +320,12 @@ class KQuantSwitchLinear(nn.Module):
             if indices.dtype != mx.uint32:
                 indices = indices.astype(mx.uint32)
             tr = kq.seg_tile_rows(indices.size, w.shape[0], xf.shape[-1], codec)
-            maps = kq.expert_tile_map(indices, w.shape[0], tile_rows=tr)
+            key = (w.shape[0], tr)
+            maps = tile_maps.get(key) if tile_maps is not None else None
+            if maps is None:
+                maps = kq.expert_tile_map(indices, w.shape[0], tile_rows=tr)
+                if tile_maps is not None:
+                    tile_maps[key] = maps
             y = kq.gather_qmm_seg(
                 xf, w, s, codec, *maps, tile_rows=tr, x_rows=x_rows, out_scale=os_
             )
@@ -379,15 +395,65 @@ class KQuantMultiLinear(nn.Module):
         self.scales = mx.zeros((1,), dtype=mx.uint8)
         self.freeze()
 
+    def call_folded(self, xf, transpose: bool = True):
+        """Project a pre-folded activation ``xf`` of shape ``(num_heads, M, D)``
+        or ``(1, M, D)`` without transposing on entry, returning
+        ``(num_heads, M, out_dim)``."""
+        if xf.ndim != 3:
+            raise ValueError(
+                f"KQuantMultiLinear.call_folded expects 3D input (H, M, D), "
+                f"got shape {xf.shape}"
+            )
+        nh = self.num_heads
+        Hx = xf.shape[0]
+        if Hx != nh and Hx != 1:
+            raise ValueError(
+                f"KQuantMultiLinear.call_folded: head axis {Hx} is neither 1 "
+                f"nor num_heads={nh} (xf.shape={xf.shape})"
+            )
+        cached = getattr(self, "_gather_idx_fold", None)
+        if cached is not None and cached[0] == Hx:
+            lhs, rhs = cached[1], cached[2]
+        else:
+            rhs = mx.arange(nh, dtype=mx.uint32)
+            lhs = rhs if Hx == nh else mx.zeros((nh,), dtype=mx.uint32)
+            mx.eval(lhs, rhs)
+            self._gather_idx_fold = (Hx, lhs, rhs)
+        return kq.gather_qmm(
+            xf,
+            self["weight"],
+            self["scales"],
+            self.kquant_type,
+            lhs_indices=lhs,
+            rhs_indices=rhs,
+            transpose=transpose,
+        )
+
     def __call__(self, x, transpose: bool = True):
         # x: (B, Hx, L, D) where Hx is num_heads (per-head activation) or 1
         # (a head-shared activation broadcast across heads, transpose=False).
+        # At B > 1, fold (B, L) into M = B * L per head so each head weight
+        # matrix is read once across the batch instead of B times.
+        nh = self.num_heads
+        B, Hx = x.shape[0], x.shape[1]
+        if B > 1 and x.ndim == 4:
+            L, D = x.shape[2], x.shape[3]
+            if Hx == nh:
+                xf = mx.contiguous(x.transpose(1, 0, 2, 3)).reshape(nh, B * L, D)
+            elif Hx == 1:
+                xf = mx.contiguous(x).reshape(1, B * L, D)
+            else:
+                raise ValueError(
+                    f"KQuantMultiLinear: head axis {Hx} is neither 1 nor "
+                    f"num_heads={nh} (x.shape={x.shape})"
+                )
+            out = self.call_folded(xf, transpose=transpose)
+            return out.reshape(nh, B, L, out.shape[-1]).transpose(1, 0, 2, 3)
+
         # The gather index arrays depend only on (B, Hx); memoize them so a
         # decode loop reuses one constant pair instead of rebuilding
         # arange/broadcast graph nodes every layer every token (underscored
         # attr: excluded from Module parameters).
-        nh = self.num_heads
-        B, Hx = x.shape[0], x.shape[1]
         cached = getattr(self, "_gather_idx", None)
         if cached is not None and cached[0] == (B, Hx):
             lhs, rhs = cached[1], cached[2]

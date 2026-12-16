@@ -249,7 +249,8 @@ ROUTES = [
     (512, 0, False, "0", False),
     (256, 0, False, None, False),
     (128, 0, False, None, False),
-    (512, 0, True, None, False),
+    (512, 0, True, None, True),
+    (512, 0, True, "0", False),
 ]
 
 

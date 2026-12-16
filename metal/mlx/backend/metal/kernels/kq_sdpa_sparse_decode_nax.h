@@ -29,10 +29,11 @@
 // array, pos = koff + l, in place of the whole window and its mask.
 #pragma once
 
+#include "mlx/backend/metal/kernels/kq_latent_fp4.h"
 #include "mlx/backend/metal/kernels/kq_sdpa_nax.h"
 #include "mlx/backend/metal/kernels/kq_sdpa_sparse_decode_params.h"
 
-template <typename T, typename IdxT, int TAIL>
+template <typename T, typename IdxT, int TAIL, bool PK = false>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 kq_sdpa_sparse_decode_nax(
     const device T* Q [[buffer(0)]],
@@ -47,6 +48,7 @@ kq_sdpa_sparse_decode_nax(
     const constant KQSdpaSparseDecodeParams* p [[buffer(9)]],
     const device T* Sinks [[buffer(10)]],
     device T* O [[buffer(11)]],
+    const device uchar* PoolScales [[buffer(12)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
@@ -100,6 +102,10 @@ kq_sdpa_sparse_decode_nax(
   const int k1 = metal::min(total, k0 + p->keys_per_split);
   const device T* win_b = Win + size_t(b) * p->win_strides[0];
   const device T* pool_b = Pool + size_t(b) * p->pool_strides[0];
+  const device uchar* pool_c = reinterpret_cast<const device uchar*>(Pool) +
+      size_t(b) * (p->pool_strides[0] / 2);
+  const device uchar* pool_s =
+      PoolScales + size_t(b) * (p->pool_strides[0] / 16);
   const device IdxT* idx_bl =
       Idx + size_t(b) * p->idx_strides[0] + size_t(l) * p->idx_strides[1];
   const device bool* wm = p->has_win_mask
@@ -161,9 +167,17 @@ kq_sdpa_sparse_decode_nax(
   }
   const float scale2 = p->scale_log2;
 
-  // The row of key slot j, and whether it counts.
-  auto slot_row = [&](int j, thread bool& ok) -> const device T* {
+  // The row of key slot j, whether it counts, and (under PK) its packed code
+  // and scale pointers when it comes from the pool.
+  auto slot_row = [&](int j,
+                      thread bool& ok,
+                      thread bool& is_pk,
+                      thread const device uchar*& crow,
+                      thread const device uchar*& srow) -> const device T* {
     ok = j < k1;
+    is_pk = false;
+    crow = pool_c;
+    srow = pool_s;
     const device T* row = safe_row;
     if (ok) {
       if (j < W) {
@@ -173,10 +187,30 @@ kq_sdpa_sparse_decode_nax(
         const int n = j - W;
         const int64_t r = int64_t(idx_bl[n]);
         ok = ((sm_ == nullptr) || sm_[n]) && r >= 0 && r < int64_t(p->P);
-        row = ok ? pool_b + size_t(r) * p->pool_strides[1] : safe_row;
+        if (PK) {
+          is_pk = true;
+          if (ok) {
+            crow = pool_c + size_t(r) * (p->pool_strides[1] / 2) + col0 / 2;
+            srow = pool_s + size_t(r) * (p->pool_strides[1] / 16) + part * TDE;
+          }
+        } else {
+          row = ok ? pool_b + size_t(r) * p->pool_strides[1] : safe_row;
+        }
       }
     }
     return row;
+  };
+
+  auto slot_valid = [&](int j) -> bool {
+    if (j >= k1) {
+      return false;
+    }
+    if (j < W) {
+      return (wm == nullptr) || wm[j];
+    }
+    const int n = j - W;
+    const int64_t r = int64_t(idx_bl[n]);
+    return ((sm_ == nullptr) || sm_[n]) && r >= 0 && r < int64_t(p->P);
   };
 
   // A tile in registers: this lane's two fragment rows (keys sm and sm + 8
@@ -189,20 +223,37 @@ kq_sdpa_sparse_decode_nax(
   };
   auto load_tile = [&](int kt, thread Tile& t) {
     const device T* rows[2];
+    const device uchar* crows[2];
+    const device uchar* srows[2];
     bool rok[2];
+    bool rpk[2];
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < 2; i++) {
-      rows[i] = slot_row(kt + sm + i * 8, rok[i]) + col0;
+      rows[i] =
+          slot_row(kt + sm + i * 8, rok[i], rpk[i], crows[i], srows[i]) + col0;
     }
     STEEL_PRAGMA_UNROLL
     for (short jj = 0; jj < 4; jj++) {
-      slot_row(kt + sn + jj, t.cv[jj]);
+      t.cv[jj] = slot_valid(kt + sn + jj);
     }
     STEEL_PRAGMA_UNROLL
     for (short dd = 0; dd < TDE; dd++) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < 2; i++) {
-        const T4 v = rok[i] ? *((const device T4*)(rows[i] + dd * kU)) : T4(0);
+        T4 v = T4(0);
+        if (rok[i]) {
+          if (PK && rpk[i]) {
+            const ushort c16 = *reinterpret_cast<const device ushort*>(
+                crows[i] + dd * (kU / 2));
+            const float sc = kq_fp4_e4m3_decode(uint(srows[i][dd]));
+            STEEL_PRAGMA_UNROLL
+            for (short k = 0; k < 4; k++) {
+              v[k] = T(kq_fp4_e2m1_val[(c16 >> (4 * k)) & 15u] * sc);
+            }
+          } else {
+            v = *((const device T4*)(rows[i] + dd * kU));
+          }
+        }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++) {
           t.kf[dd][i * 4 + j] = v[j];

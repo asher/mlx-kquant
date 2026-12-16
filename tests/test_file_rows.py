@@ -141,3 +141,52 @@ def test_the_cache_is_off_by_default(table):
     got = kq.file_rows(mx.array(ids), path, OFFSET, ROW_BYTES, ROWS)
     assert np.array_equal(np.array(got), data[ids])
     assert kq.file_rows_cache_stats() == before
+
+
+def test_duplicate_adjacent_and_bad_rows_scatter_correctly(table):
+    path, data = table
+    before = kq.file_rows_failures()
+    # Adjacent rows coalesce across block boundaries. Duplicates scatter to all
+    # output positions. Repeated invalid ids are zeroed and counted each time.
+    ids = np.array(
+        [
+            40,
+            41,
+            42,
+            40,
+            -1,
+            4999,
+            4998,
+            4999,
+            ROWS,
+            ROWS,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            42,
+            -5,
+            41,
+            0,
+        ]
+    )
+    got = np.array(kq.file_rows(mx.array(ids), path, OFFSET, ROW_BYTES, ROWS))
+    valid = (ids >= 0) & (ids < ROWS)
+    assert np.array_equal(got[valid], data[ids[valid]])
+    assert not got[~valid].any()
+    assert kq.file_rows_failures() == before + int((~valid).sum())
+
+
+def test_wide_rows_past_coalesce_buffer(tmp_path):
+    rows, rb, off = 6, 70000, 13
+    rng = np.random.default_rng(9)
+    data = rng.integers(0, 256, (rows, rb), dtype=np.uint8)
+    path = tmp_path / "wide.bin"
+    with open(path, "wb") as f:
+        f.write(b"\x33" * off)
+        f.write(data.tobytes())
+    ids = np.array([5, 0, 5, 2, 1, 2])
+    got = np.array(kq.file_rows(mx.array(ids), str(path), off, rb, rows))
+    assert np.array_equal(got, data[ids])

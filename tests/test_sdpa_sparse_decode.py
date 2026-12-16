@@ -274,10 +274,9 @@ def _on_grid_pool(pool):
 
 @pytest.mark.parametrize("D", [128, 512])
 @pytest.mark.parametrize("B,L,splits", [(1, 1, 0), (2, 3, 4), (1, 40, 1)])
-def test_packed_pool_matches_fp16_pool(D, B, L, splits, monkeypatch):
-    # A packed pool runs the simdgroup kernel, so the fp16 pool it is held
-    # to bit for bit runs it too.
-    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", "0")
+@pytest.mark.parametrize("nax", ["0", "1"])
+def test_packed_pool_matches_fp16_pool(D, B, L, splits, nax, monkeypatch):
+    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", nax)
     args, _ = _case(
         B,
         16,
@@ -317,6 +316,43 @@ def test_packed_pool_matches_fp16_pool(D, B, L, splits, monkeypatch):
         **kw,
     )
     assert mx.array_equal(got, want).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("idtype", [np.int32, np.uint32])
+def test_packed_pool_nax_prefill_matches_unpacked(dtype, idtype, monkeypatch):
+    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", "1")
+    args, _ = _case(
+        1,
+        64,
+        64,
+        512,
+        96,
+        300,
+        128,
+        dtype,
+        idtype,
+        sinks=True,
+        masks=False,
+        pad=True,
+        seed=31,
+    )
+    q, win, pool, idx, scale, kw = args
+    pool = _on_grid_pool(pool).astype(dtype)
+    codes, scales = kq.latent_fp4_pack(pool)
+    unpacked = kq.latent_fp4_unpack(codes, scales, dtype)
+    want = kq.sdpa_sparse_prefill(
+        q, win, unpacked, idx, scale, band=32, sinks=kw["sinks"]
+    )
+    got = kq.sdpa_sparse_prefill(
+        q, win, codes, idx, scale, band=32, sinks=kw["sinks"], pool_scales=scales
+    )
+    assert mx.array_equal(got, want).item()
+    if kq.nax_available():
+        ts = "float16_t" if dtype == mx.float16 else "bfloat16_t"
+        is_ = "i32" if idtype == np.int32 else "u32"
+        want_key = f"kq_sdpa_sparse_decode_nax_{ts}_{is_}_t0_pk"
+        assert want_key in kq.kernel_keys(), kq.kernel_keys()
 
 
 def test_packed_pool_without_window_rows():

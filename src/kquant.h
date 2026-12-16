@@ -1416,6 +1416,42 @@ std::vector<mx::array> hc_front_expand_collapse(
     float norm_eps,
     mx::StreamOrDevice s = {});
 
+// Lagged sinkhorn+collapse (DeepSeek-V4.1): writes this sublayer's pre
+// and collapses x using pre_in from the previous sublayer. Returns
+// {collapsed [..., D], pre f32 [..., 4], post f32 [..., 4],
+// comb f32 [..., 4, 4]}.
+std::vector<mx::array> hc_sinkhorn_collapse_lag(
+    mx::array x,
+    mx::array mixes_raw,
+    mx::array sumsq,
+    mx::array scale,
+    mx::array base,
+    mx::array w,
+    mx::array pre_in,
+    int iters,
+    float hc_eps,
+    float norm_eps,
+    mx::StreamOrDevice s = {});
+
+// hc_front_expand_reduce and hc_sinkhorn_collapse_lag as one dispatch.
+// Returns {h [..., 4, D], collapsed [..., D], pre f32 [..., 4],
+// post f32 [..., 4], comb f32 [..., 4, 4]}, numerically equivalent to the
+// split pair (floating-point reduction order differs).
+std::vector<mx::array> hc_front_expand_collapse_lag(
+    mx::array x_sub,
+    mx::array resid,
+    mx::array post,
+    mx::array comb,
+    mx::array fn,
+    mx::array scale,
+    mx::array base,
+    mx::array w,
+    mx::array pre_in,
+    int iters,
+    float hc_eps,
+    float norm_eps,
+    mx::StreamOrDevice s = {});
+
 // Expand the sublayer output x [..., D] back over resid [..., 4, D] with
 // the pre/comb coefficients. Returns [..., 4, D].
 mx::array hc_expand(
@@ -4758,6 +4794,66 @@ class KQuantHcFrontExpandCollapse : public mx::Primitive {
   float norm_eps_;
 };
 
+class KQuantHcSinkhornCollapseLag : public mx::Primitive {
+ public:
+  explicit KQuantHcSinkhornCollapseLag(
+      mx::Stream stream,
+      int iters,
+      float hc_eps,
+      float norm_eps)
+      : mx::Primitive(stream),
+        iters_(iters),
+        hc_eps_(hc_eps),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantHcSinkhornCollapseLag";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  int iters_;
+  float hc_eps_;
+  float norm_eps_;
+};
+
+class KQuantHcFrontExpandCollapseLag : public mx::Primitive {
+ public:
+  explicit KQuantHcFrontExpandCollapseLag(
+      mx::Stream stream,
+      int iters,
+      float hc_eps,
+      float norm_eps)
+      : mx::Primitive(stream),
+        iters_(iters),
+        hc_eps_(hc_eps),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantHcFrontExpandCollapseLag";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  int iters_;
+  float hc_eps_;
+  float norm_eps_;
+};
+
 class KQuantHcExpand : public mx::Primitive {
  public:
   explicit KQuantHcExpand(mx::Stream stream) : mx::Primitive(stream) {}
@@ -5078,6 +5174,7 @@ class KQuantFileRows : public mx::Primitive {
   struct Fd {
     int fd = -1;
     int64_t size = 0;
+    int64_t align = 0;
     // The table's row cache (KQ_FILE_ROWS_CACHE), or null.
     std::shared_ptr<void> cache;
     ~Fd();
