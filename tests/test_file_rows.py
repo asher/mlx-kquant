@@ -218,3 +218,70 @@ def test_merged_read_failure_only_zeroes_bad_row(tmp_path):
     assert not got[rows - 1].any()
     assert not got[rows + 1].any()
     assert kq.file_rows_failures() == before + 2
+
+
+_CACHE_TRUNC_CHILD = r"""
+import os
+import sys
+import mlx.core as mx
+import numpy as np
+import mlx_kquant as kq
+
+path = sys.argv[1]
+rows, rb = 64, 16384
+rng = np.random.default_rng(12)
+data = rng.integers(1, 256, (rows, rb), dtype=np.uint8)
+with open(path, "wb") as f:
+    f.write(data.tobytes())
+
+ids1 = np.array(list(range(rows)) + [rows - 2, rows - 1], dtype=np.int64)
+ids2 = np.array([rows - 4, rows - 3, rows - 2, rows - 1], dtype=np.int64)
+lazy1 = kq.file_rows(mx.array(ids1), path, 0, rb, rows)
+lazy2 = kq.file_rows(mx.array(ids2), path, 0, rb, rows)
+
+os.truncate(path, (rows - 1) * rb + 100)
+
+got1 = np.array(lazy1)
+assert np.array_equal(got1[: rows - 1], data[: rows - 1])
+assert np.array_equal(got1[rows], data[rows - 2])
+assert not got1[rows - 1].any() and not got1[rows + 1].any()
+assert kq.file_rows_failures() == 2
+hits1, misses1, held1 = kq.file_rows_cache_stats()
+assert (hits1, misses1, held1) == (1, rows - 1, (rows - 1) * rb), (
+    hits1,
+    misses1,
+    held1,
+)
+
+# Second read hits the cache for retried intact rows and still fails on the bad row.
+got2 = np.array(lazy2)
+assert np.array_equal(got2[:3], data[rows - 4 : rows - 1])
+assert not got2[3].any()
+assert kq.file_rows_failures() == 3
+hits2, misses2, held2 = kq.file_rows_cache_stats()
+assert (hits2, misses2, held2) == (4, rows - 1, (rows - 1) * rb), (
+    hits2,
+    misses2,
+    held2,
+)
+print("ok", hits2, misses2, held2)
+"""
+
+
+def test_merged_read_failure_caches_only_intact_rows(tmp_path):
+    """Under KQ_FILE_ROWS_CACHE, retried intact rows from a failed merged read
+    populate the cache while the failed row is never cached."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["KQ_FILE_ROWS_CACHE"] = "64"
+    out = subprocess.run(
+        [sys.executable, "-c", _CACHE_TRUNC_CHILD, str(tmp_path / "trunc_cache.bin")],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.startswith("ok")
