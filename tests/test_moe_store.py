@@ -419,6 +419,10 @@ def test_any_slot_with_the_high_bit_set_reads_in_place(codec, T):
 def test_store_glu_iq3_c32_partner_matches_in_place():
     # KQ_MOE_C32=1 with a dedupe partner (T=2 shared experts or T=1 duplicate
     # expert slots) must keep both partner outputs identical to the in-place op.
+    import mlx_kquant as kq
+
+    if not kq.moe_store_supported("iq3_xxs", "iq3_xxs"):
+        pytest.skip("no tensor-op units on this GPU")
     code = f"""
 import sys
 sys.path.insert(0, {HERE!r})
