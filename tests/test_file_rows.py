@@ -190,3 +190,31 @@ def test_wide_rows_past_coalesce_buffer(tmp_path):
     ids = np.array([5, 0, 5, 2, 1, 2])
     got = np.array(kq.file_rows(mx.array(ids), str(path), off, rb, rows))
     assert np.array_equal(got, data[ids])
+
+
+def test_merged_read_failure_only_zeroes_bad_row(tmp_path):
+    """If a coalesced pread fails (e.g., file truncated inside the last row
+    after opening), good rows in the same merged range are retried individually
+    and returned intact; only the failing row is zeroed and counted."""
+    import os
+
+    rows, rb = 64, 16384
+    rng = np.random.default_rng(11)
+    data = rng.integers(1, 256, (rows, rb), dtype=np.uint8)
+    path = tmp_path / "trunc.bin"
+    path.write_bytes(data.tobytes())
+
+    ids = np.array(list(range(rows)) + [rows - 2, rows - 1], dtype=np.int64)
+    before = kq.file_rows_failures()
+    lazy = kq.file_rows(mx.array(ids), str(path), 0, rb, rows)
+
+    # Truncate inside the last row before evaluation so the last worker chunk's
+    # merged pread fails while rows 0..rows-2 remain completely intact on disk.
+    os.truncate(path, (rows - 1) * rb + 100)
+
+    got = np.array(lazy)
+    assert np.array_equal(got[: rows - 1], data[: rows - 1])
+    assert np.array_equal(got[rows], data[rows - 2])
+    assert not got[rows - 1].any()
+    assert not got[rows + 1].any()
+    assert kq.file_rows_failures() == before + 2

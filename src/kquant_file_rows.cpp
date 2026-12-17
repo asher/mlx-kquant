@@ -331,6 +331,29 @@ void read_runs(const RowJob& j, int64_t lo, int64_t hi) {
         .runs[j.cache != nullptr ? misses[static_cast<size_t>(mi)] : (lo + mi)];
   };
 
+  auto publish_row = [&](const RowRun& r, const uint8_t* src) {
+    scatter_row(j, r, src);
+    if (j.cache != nullptr) {
+      RowCache& c = *j.cache;
+      const size_t k = static_cast<size_t>(r.id % c.slots);
+      uint8_t* slot = c.data + k * rb;
+      {
+        std::lock_guard<std::mutex> lock(c.mtx[k & (RowCache::kStripes - 1)]);
+        if (c.ids[k] < 0) {
+          g_cache_bytes.fetch_add(
+              static_cast<uint64_t>(j.row_bytes), std::memory_order_relaxed);
+        }
+        c.ids[k] = r.id;
+        std::memcpy(slot, src, rb);
+      }
+      g_cache_misses.fetch_add(1, std::memory_order_relaxed);
+      if (r.count > 1) {
+        g_cache_hits.fetch_add(
+            static_cast<uint64_t>(r.count - 1), std::memory_order_relaxed);
+      }
+    }
+  };
+
   int64_t mi = 0;
   while (mi < n_miss) {
     const RowRun& r0 = run_at(mi);
@@ -361,39 +384,34 @@ void read_runs(const RowJob& j, int64_t lo, int64_t hi) {
     if (ok) {
       for (int64_t k_idx = mi; k_idx < mj; k_idx++) {
         const RowRun& r = run_at(k_idx);
-        const uint8_t* src = bounce + (j.offset + r.id * j.row_bytes - a0);
-        scatter_row(j, r, src);
-        if (j.cache != nullptr) {
-          RowCache& c = *j.cache;
-          const size_t k = static_cast<size_t>(r.id % c.slots);
-          uint8_t* slot = c.data + k * rb;
-          {
-            std::lock_guard<std::mutex> lock(
-                c.mtx[k & (RowCache::kStripes - 1)]);
-            if (c.ids[k] < 0) {
-              g_cache_bytes.fetch_add(
-                  static_cast<uint64_t>(j.row_bytes),
-                  std::memory_order_relaxed);
-            }
-            c.ids[k] = r.id;
-            std::memcpy(slot, src, rb);
-          }
-          g_cache_misses.fetch_add(1, std::memory_order_relaxed);
-          if (r.count > 1) {
-            g_cache_hits.fetch_add(
-                static_cast<uint64_t>(r.count - 1), std::memory_order_relaxed);
-          }
-        }
+        publish_row(r, bounce + (j.offset + r.id * j.row_bytes - a0));
       }
+    } else if (mj - mi == 1) {
+      const RowRun& r = run_at(mi);
+      zero_run(j, r);
+      g_failures.fetch_add(
+          static_cast<uint64_t>(r.count), std::memory_order_relaxed);
     } else {
+      // Retry each row with its own aligned pread so one bad region does not
+      // zero intact neighbors in the same coalesced read.
       int64_t failed = 0;
       for (int64_t k_idx = mi; k_idx < mj; k_idx++) {
         const RowRun& r = run_at(k_idx);
-        zero_run(j, r);
-        failed += r.count;
+        const int64_t off = j.offset + r.id * j.row_bytes;
+        const int64_t a = off & mask;
+        const int64_t b =
+            std::min((off + j.row_bytes + j.align - 1) & mask, j.file_size);
+        if (pread_full(j.fd, bounce, b - a, a)) {
+          publish_row(r, bounce + (off - a));
+        } else {
+          zero_run(j, r);
+          failed += r.count;
+        }
       }
-      g_failures.fetch_add(
-          static_cast<uint64_t>(failed), std::memory_order_relaxed);
+      if (failed > 0) {
+        g_failures.fetch_add(
+            static_cast<uint64_t>(failed), std::memory_order_relaxed);
+      }
     }
     mi = mj;
   }
