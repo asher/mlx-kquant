@@ -113,7 +113,13 @@ instantiate_kq_sdpa_window_cb_nax(float16_t)
   instantiate_kernel(                                                   \
       "kq_sdpa_sparse_decode_nax_" #type "_" #iname "_t" #tail,         \
       kq_sdpa_sparse_decode_nax,                                        \
-      type, itype, tail)
+      type, itype, tail, false)
+
+#define instantiate_kq_sdpa_sparse_decode_nax_pk(type, iname, itype)    \
+  instantiate_kernel(                                                   \
+      "kq_sdpa_sparse_decode_nax_" #type "_" #iname "_t0_pk",           \
+      kq_sdpa_sparse_decode_nax,                                        \
+      type, itype, 0, true)
 
 #define instantiate_kq_sdpa_sparse_decode_nax_tail(tail)                    \
   instantiate_kq_sdpa_sparse_decode_nax(bfloat16_t, i32, int32_t, tail)     \
@@ -123,3 +129,7 @@ instantiate_kq_sdpa_window_cb_nax(float16_t)
 
 instantiate_kq_sdpa_sparse_decode_nax_tail(0)
 instantiate_kq_sdpa_sparse_decode_nax_tail(64)
+instantiate_kq_sdpa_sparse_decode_nax_pk(bfloat16_t, i32, int32_t)
+instantiate_kq_sdpa_sparse_decode_nax_pk(bfloat16_t, u32, uint32_t)
+instantiate_kq_sdpa_sparse_decode_nax_pk(float16_t, i32, int32_t)
+instantiate_kq_sdpa_sparse_decode_nax_pk(float16_t, u32, uint32_t)

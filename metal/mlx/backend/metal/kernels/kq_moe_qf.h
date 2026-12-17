@@ -606,12 +606,9 @@ template <typename T, typename C, typename SC, int ACT>
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_SHEXP_GLU) {
   constexpr int RPS = C::rps;
-  const int n_route = int(tpg.y) - NS;
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   const int row0 = tid.x * 2 * RPS + simd_gid * RPS;
   x += (int64_t)tid.z * K;
   float g[RPS] = {0};
@@ -628,7 +625,7 @@ template <typename T, typename C, typename SC, int ACT>
     C::template rows<T, RPS>(uw + off, x, K, N, tid.x, simd_gid, simd_lid, u);
   }
   if (simd_lid == 0) {
-    out += ((int64_t)tid.z * tpg.y + tid.y) * N + row0;
+    out += ((int64_t)tid.z * slots + tid.y) * N + row0;
     for (int i = 0; i < RPS; i++) {
       KQ_MOE_DO(const float sg_ = shared_slot
                     ? kq_moe_shexp_scale(shexp_scale)
@@ -874,13 +871,9 @@ template <typename T, typename C, typename SC, int ACT>
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]] KQ_MOE_ARGS_SHEXP_GLU) {
   constexpr int RPS = C::rps;
-  const int slots = int(tpg.y);
-  const int n_route = slots - NS;
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   const int row0 = tid.x * 2 * RPS + simd_gid * RPS;
   const int p = int(tid.z) * n_route + int(tid.y);
   int cnt = 1;

@@ -466,9 +466,9 @@ inline int kq_moe_fit_sg(K kernel, int sg) {
   return sg;
 }
 
-inline int kq_moe_pick_sg(const std::string& codec, int N, int nx) {
+inline int kq_moe_pick_sg(const std::string& /* codec */, int N, int nx) {
   const int rps = 32 / nx;
-  int sg = codec == "iq2_xs" ? 8 : 2;
+  int sg = 2;
   static const bool has_env = kq_getenv("KQ_MOE_SG") != nullptr;
   if (has_env) {
     const char* e = kq_getenv("KQ_MOE_SG");
@@ -685,31 +685,25 @@ inline void kq_moe_bind_scales(
 // before their products. The bits do not depend on it. Only the kernels
 // that compile the step take 2 (KqExtStep in kq_moe_glu_kq.h): the
 // slot-parallel, loop and grouped Ext downs with no shared expert on q6_k,
-// q5_k, q8_0, iq3_xxs and iq2_xxs, and the plain and dedupe Ext GLU of
-// q8_0 on one codec. Every other kernel takes 1 at any setting, so no
-// pipeline is built with a step it ignores. On those kernels
-// KQ_MOE_STEP=<n> pins it for the downs and KQ_MOE_GLU_STEP=<n> for the
-// GLU, 1 for off (levers, read per call). Unset, 2 runs at the row counts
-// timed faster on an 80-core M5 Ultra at the Hy4-flash expert shapes (512
-// of 1536 x 1536, top 16), us at 1 and 2 a call:
+// q5_k and q8_0, and the plain and dedupe Ext GLU of q8_0 on one codec.
+// Every other kernel takes 1 at any setting, so no pipeline is built with a
+// step it ignores. On those kernels KQ_MOE_STEP=<n> pins it for the downs
+// and KQ_MOE_GLU_STEP=<n> for the GLU, 1 for off (levers, read per call).
+// Unset, 2 runs at the row counts timed faster on an 80-core M5 Ultra at the
+// Hy4-flash expert shapes (512 of 1536 x 1536, top 16), us at 1 and 2 a call:
 //   slot-parallel and loop down: q6_k at 1 to 4 rows 37.1 35.2, 56.8 54.3,
-//     87.2 79.0, 108.2 99.2; iq3_xxs at 2 to 4 rows 40.6 36.6, 59.2 52.7,
-//     72.0 64.5; iq2_xxs 34.2 32.7, 49.0 48.6, 60.4 59.6; q5_k at 1 and 2
-//     rows 36.5 35.0, 55.5 53.4 (at 3 and 4 rows 78.0 79.6, 95.0 96.9);
-//     q8_0 at 2 to 4 rows 1.6 to 2.6% slower.
+//     87.2 79.0, 108.2 99.2; q5_k at 1 and 2 rows 36.5 35.0, 55.5 53.4 (at 3
+//     and 4 rows 78.0 79.6, 95.0 96.9); q8_0 at 2 to 4 rows 1.6 to 2.6% slower.
 //   grouped down at 5 and 6 rows: q5_k 101.8 99.6, 121.4 119.9; q8_0 132.6
-//     131.0, 161.4 160.1; iq3_xxs 78.9 78.0, 91.8 90.8; iq2_xxs 78.2 77.8,
-//     91.4 89.7; q6_k 108.6 114.8, 121.0 130.4.
+//     131.0, 161.4 160.1; q6_k 108.6 114.8, 121.0 130.4.
 //   GLU, plain (16 K-lanes) and dedupe forms: q8_0 at 1 to 4 rows 74.6
-//     73.8, 126.2 122.8, 179.1 174.7, 222.8 220.0; q6_k, q5_k, iq3_xxs and
-//     iq2_xxs flat or slower. The grouped GLU was slower at 2 on every
-//     codec, and has no step.
+//     73.8, 126.2 122.8, 179.1 174.7, 222.8 220.0; q6_k and q5_k flat or
+//     slower. The grouped GLU was slower at 2 on every codec, and has no step.
 // Other row counts were not timed and take 1. Step 4 ran slower than 2 on
 // every codec. The qf kernels and the c32 and c64 steps have no
 // decode-ahead form.
 inline bool kq_moe_step_codec(const std::string& t) {
-  return t == "q6_k" || t == "q5_k" || t == "q8_0" || t == "iq3_xxs" ||
-      t == "iq2_xxs";
+  return t == "q6_k" || t == "q5_k" || t == "q8_0";
 }
 
 enum KqStepForm { KQ_STEP_ROWS, KQ_STEP_GRP };
@@ -728,9 +722,7 @@ inline int kq_moe_step(const std::string& t, int T, KqStepForm form) {
   if (form == KQ_STEP_GRP) {
     return t != "q6_k" && T >= 5 && T <= 6 ? 2 : 1;
   }
-  const bool iq = t == "iq3_xxs" || t == "iq2_xxs";
-  const bool on = (t == "q6_k" && T <= 4) || (iq && T >= 2 && T <= 4) ||
-      (t == "q5_k" && T <= 2);
+  const bool on = (t == "q6_k" && T <= 4) || (t == "q5_k" && T <= 2);
   return on ? 2 : 1;
 }
 
@@ -1124,8 +1116,11 @@ constexpr int KQ_GRP_QF = 2;
 // the plain kernel's time there and 1.3 to 2.3 times with rows on their
 // own experts (concurrent decode); q4_0, q4_1, q5_0 and q5_1 took 1.2 to
 // 2.6 times and 1.0 to 1.3.
-inline bool kq_qf_grp(const std::string& t) {
-  return t == "iq4_xs" || t == "iq4_nl";
+constexpr int64_t KQ_MOE_LARGE_ELEMS = 8LL << 20;
+
+inline bool kq_qf_grp(const std::string& t, int N = 0, int K = 0) {
+  return t == "iq4_xs" || t == "iq4_nl" ||
+      (t == "mxfp4" && (int64_t)N * K >= KQ_MOE_LARGE_ELEMS);
 }
 
 inline int kq_moe_group_form(
@@ -1146,7 +1141,7 @@ inline int kq_moe_group_form(
   if (lever == 0) {
     return KQ_GRP_EXT;
   }
-  if (lever < 0 && !kq_qf_grp(t)) {
+  if (lever < 0 && !kq_qf_grp(t, N, K)) {
     return KQ_GRP_NONE;
   }
   return KQ_GRP_QF;
@@ -1202,7 +1197,10 @@ inline bool kq_moe_shexp_dense(
         kq_qf_shexp_ok(t, st, K) && kq_qf_half16(t, K, T)) {
       return false;
     }
-    return T >= KQ_GRP_DENSE_OFF_MIN_T;
+    const int min_t = (int64_t)N * K >= KQ_MOE_LARGE_ELEMS
+        ? KQ_GRP_GLU_MIN_T
+        : KQ_GRP_DENSE_OFF_MIN_T;
+    return T >= min_t;
   }
   if (unset && T >= KQ_GRP_DENSE_OFF_MIN_T && !kq_moe_c64_grp_off(t) &&
       (mix ? kq_moe_group_mix(T) : kq_moe_group_glu(T)) &&
@@ -2075,8 +2073,9 @@ void KQuantMoEGLUShexpKQ::eval_gpu(
           ? kq_moe_pick_sg_h(N, nx)
           : (tuned ? 2 : kq_moe_pick_sg_glu(kquant_type_, up_type_, N, nx)));
   const int tile = qf ? 2 * kq_qf_rps(kt) : sg * 32 / nx;
+  const int grid_y = (out_scale_bits_ & KQ_MOE_SHEXP_PRE) ? R : (R + NS);
   MTL::Size group_dims(32, sg, 1);
-  MTL::Size grid_dims(N / tile, R + NS, T);
+  MTL::Size grid_dims(N / tile, grid_y, T);
   kq_log_dispatch(kname, x, out, grid_dims, group_dims);
   ce.dispatch_threadgroups(grid_dims, group_dims);
   if (!(out_scale_bits_ & KQ_MOE_SHEXP_PRE)) {
@@ -2651,6 +2650,81 @@ void KQuantMoERouterTopK::eval_gpu(
   auto& scores = outputs[1];
   indices.set_data(mx::allocator::malloc(indices.nbytes()));
   scores.set_data(mx::allocator::malloc(scores.nbytes()));
+
+  int SHARED = shared_ ? 1 : 0;
+  int HAS_PES = has_pes_ ? 1 : 0;
+  int HAS_BIAS = has_bias_ ? 1 : 0;
+  int SCORING = scoring_;
+  float SCALE = scale_;
+  int R = top_k_;
+  int NORM = norm_ ? 1 : 0;
+
+  // Single-dispatch fused MMA matmul + top-k when skinny_matmul uses the
+  // MMA form (same reduction order, so outputs stay bit-identical to
+  // moe_router_topk(skinny_matmul(x, w)) while eliminating the 2nd dispatch).
+  if (matmul_ && kq_skinny_use_mma(inputs[0].shape(1))) {
+    const int T = inputs[0].shape(0);
+    const int N = inputs[1].shape(0);
+    const int E = N - SHARED;
+    const int frags = T <= 8 ? 1 : 2;
+    std::string kname = "kq_moe_router_matmul_topk_f" + std::to_string(frags) +
+        "_" + kq_type_string(inputs[0].dtype());
+    auto kernel = kq_get_kernel_shaped(
+        d, kname, {E, R, NORM, SHARED, HAS_PES, HAS_BIAS, SCORING});
+    if (int(kernel->maxTotalThreadsPerThreadgroup()) >= 256) {
+      const mx::array x =
+          kq_x_aligned_gpu(inputs[0], s, "moe_router_matmul_topk x");
+      const mx::array w =
+          kq_x_aligned_gpu(inputs[1], s, "moe_router_matmul_topk weight");
+      const int K = x.shape(1);
+      const int n_tgs = (N + 7) / 8;
+      mx::array logits({T, N}, mx::float32, nullptr, {});
+      mx::array arrive({1}, mx::uint32, nullptr, {});
+      logits.set_data(mx::allocator::malloc(logits.nbytes()));
+      arrive.set_data(mx::allocator::malloc(arrive.nbytes()));
+      std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
+
+      const auto& pes = has_pes_ ? inputs[2] : logits;
+      const auto& bias = has_bias_ ? inputs[2 + (has_pes_ ? 1 : 0)] : logits;
+      const int list_cap = std::max((E + 3) & ~3, 32);
+      const size_t tg_bytes = std::max<size_t>(
+          (size_t)(8 * frags * 32) * 2 * sizeof(float),
+          3 * (size_t)list_cap * sizeof(uint32_t));
+
+      kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
+      auto& ce = mx::metal::get_command_encoder(s);
+      ce.add_temporary(logits);
+      ce.add_temporary(arrive);
+      kq_direct_counter(arrive);
+      ce.set_compute_pipeline_state(kernel);
+      ce.set_threadgroup_memory_length(tg_bytes, 0);
+      ce.set_input_array(x, 0);
+      ce.set_input_array(w, 1);
+      ce.set_output_array(logits, 2);
+      ce.set_output_array(arrive, 3);
+      ce.set_output_array(indices, 4);
+      ce.set_output_array(scores, 5);
+      ce.set_bytes(T, 6);
+      ce.set_bytes(K, 7);
+      ce.set_bytes(E, 8);
+      ce.set_bytes(R, 9);
+      ce.set_bytes(NORM, 10);
+      ce.set_bytes(SHARED, 11);
+      ce.set_input_array(pes, 12);
+      ce.set_bytes(HAS_PES, 13);
+      ce.set_input_array(bias, 14);
+      ce.set_bytes(HAS_BIAS, 15);
+      ce.set_bytes(SCORING, 16);
+      ce.set_bytes(SCALE, 17);
+      ce.set_bytes(list_cap, 18);
+      MTL::Size group_dims(256, 1, 1);
+      MTL::Size grid_dims(n_tgs, 1, 1);
+      kq_log_dispatch(kname, x, scores, grid_dims, group_dims);
+      ce.dispatch_threadgroups(grid_dims, group_dims);
+      return;
+    }
+  }
+
   // The kernel reads logits as dense rows: a view with other strides is
   // copied first. With matmul the skinny matmul kernels write them.
   const mx::array logits = [&] {
@@ -2668,15 +2742,8 @@ void KQuantMoERouterTopK::eval_gpu(
     return l;
   }();
 
-  int SHARED = shared_ ? 1 : 0;
-  int HAS_PES = has_pes_ ? 1 : 0;
-  int HAS_BIAS = has_bias_ ? 1 : 0;
-  int SCORING = scoring_;
-  float SCALE = scale_;
   int T = logits.shape(0);
   int E = logits.shape(1) - SHARED;
-  int R = top_k_;
-  int NORM = norm_ ? 1 : 0;
   // pes/bias must be bound buffers even when unused; logits stands in.
   const int first = matmul_ ? 2 : 1;
   const auto& pes = has_pes_ ? inputs[first] : logits;
@@ -4841,7 +4908,7 @@ void KQuantMoeStore::eval_gpu(
       // The in-place pair form on the planes (kq_st_glu_dd_iq3): the
       // in-place op's lanes, simdgroups and sums.
       const std::string kname = "kq_store_glu_dd_iq3_xxs_sx_" + st +
-          (kq_moe_c32(kquant_type_, T) ? "_c32_" : "_") + type;
+          (T == 1 && kq_moe_c32(kquant_type_, T) ? "_c32_" : "_") + type;
       auto kernel = kq_get_kernel(d, kname);
       ce.set_compute_pipeline_state(kernel);
       for (int i = 0; i < 4; ++i) {

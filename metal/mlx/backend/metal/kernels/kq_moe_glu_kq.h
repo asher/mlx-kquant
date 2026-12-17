@@ -404,12 +404,9 @@ template <typename T, int ACT>
   const int l0 = 4 * il;
   const int is = 8 * ip + l0 / 16;
 
-  const int n_route = tpg.y - NS;
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   const int expert = shared_slot ? int(tid.y) - n_route
                                  : int(indices[tid.z * n_route + tid.y]);
   const device uint8_t* gsrc = shared_slot ? sgw : gw;
@@ -421,7 +418,7 @@ template <typename T, int ACT>
   const int64_t row0 = (int64_t)expert * N + out_row;
 
   x += (int64_t)tid.z * K;
-  out += ((int64_t)tid.z * tpg.y + tid.y) * N + out_row;
+  out += ((int64_t)tid.z * slots + tid.y) * N + out_row;
 
   for (int ib = ix; ib < nb; ib += 2) {
     const int x_base = ib * KQ_Q6_K_SUPERBLOCK + 128 * ip + l0;
@@ -769,12 +766,9 @@ template <typename T, int ACT>
   thread U rg[results_per_simdgroup] = {0};
   thread U ru[results_per_simdgroup] = {0};
 
-  const int n_route = tpg.y - NS;
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   const int expert = shared_slot ? int(tid.y) - n_route
                                  : int(indices[tid.z * n_route + tid.y]);
   const device uint8_t* gsrc = shared_slot ? sgw : gw;
@@ -786,7 +780,7 @@ template <typename T, int ACT>
   const int lane_k_offset = simd_lid * values_per_thread;
 
   x += (int64_t)tid.z * K;
-  out += ((int64_t)tid.z * tpg.y + tid.y) * N + out_row;
+  out += ((int64_t)tid.z * slots + tid.y) * N + out_row;
 
   for (int k = 0; k < K; k += block_size) {
     const int k_global = k + lane_k_offset;
@@ -1250,16 +1244,6 @@ struct KqExtStep<KqQ8_0Ext> {
   MLX_MTL_CONST bool down = true;
   MLX_MTL_CONST bool glu = true;
 };
-template <>
-struct KqExtStep<KqIq3_xxsExt> {
-  MLX_MTL_CONST bool down = true;
-  MLX_MTL_CONST bool glu = false;
-};
-template <>
-struct KqExtStep<KqIq2_xxsExt> {
-  MLX_MTL_CONST bool down = true;
-  MLX_MTL_CONST bool glu = false;
-};
 
 // Chunks ich, ich + NX, ... of weight row w_row against rows xs[0..NR),
 // two at a time, while two remain; returns the first chunk left.
@@ -1384,6 +1368,19 @@ METAL_FUNC float kq_ext_span_partial(
     }
     return acc;
   }
+  if (C32 && KqExtStream<Codec>::ok) {
+    constexpr short gpb = Codec::superblock / 32;
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      const device T* xp = x + ig * 32;
+      const array<const device T*, 4> xa = {xp, xp, xp, xp};
+      acc += KqExtStream<Codec>::template dot_group32s<T, 1>(
+                 w_row + (int64_t)(ig / gpb) * Codec::block_bytes,
+                 short(ig % gpb),
+                 xa)
+                 .x;
+    }
+    return acc;
+  }
   if (C32 && KqExtC32<Codec>::ok) {
     constexpr short gpb = Codec::superblock / 32;
     for (int ig = tx; 32 * ig < K; ig += nx) {
@@ -1395,6 +1392,18 @@ METAL_FUNC float kq_ext_span_partial(
           l1,
           luts);
       acc += kq_ext_dot32(l0, l1, sc, x + ig * 32);
+    }
+    return acc;
+  }
+  if (KqExtStream<Codec>::ok) {
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const device T* xp = x + ich * 16;
+      const array<const device T*, 4> xa = {xp, xp, xp, xp};
+      acc += KqExtStream<Codec>::template dot_chunk16s<T, 1>(
+                 w_row + (int64_t)(ich / chpb) * Codec::block_bytes,
+                 short(ich % chpb),
+                 xa)
+                 .x;
     }
     return acc;
   }
@@ -1498,6 +1507,19 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
     }
     return acc;
   }
+  if constexpr (C32 && metal::is_same_v<G, U> && KqExtStream<G>::ok) {
+    constexpr short gpb = G::superblock / 32;
+    float4 ag = float4(0.0f);
+    float4 au = float4(0.0f);
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      const int64_t boff = (int64_t)(ig / gpb) * G::block_bytes;
+      const device T* xp = x + ig * 32;
+      const array<const device T*, 4> xa = {xp, xp, xp, xp};
+      KqExtStream<G>::template dot_glu32s<T, 1>(
+          g_row + boff, u_row + boff, short(ig % gpb), xa, ag, au);
+    }
+    return float2(ag.x, au.x);
+  }
   if (C32 && (KqExtC32<G>::ok || KqExtC32<U>::ok)) {
     for (int ig = tx; 32 * ig < K; ig += nx) {
       const device T* xp = x + ig * 32;
@@ -1523,6 +1545,18 @@ METAL_FUNC float2 kq_ext_glu_row_partial(
                dot(l1[3], a[7]));
     }
     return acc;
+  }
+  if constexpr (metal::is_same_v<G, U> && KqExtStream<G>::ok) {
+    float4 ag = float4(0.0f);
+    float4 au = float4(0.0f);
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const int64_t boff = (int64_t)(ich / gch) * G::block_bytes;
+      const device T* xp = x + ich * 16;
+      const array<const device T*, 4> xa = {xp, xp, xp, xp};
+      KqExtStream<G>::template dot_glu16s<T, 1>(
+          g_row + boff, u_row + boff, short(ich % gch), xa, ag, au);
+    }
+    return float2(ag.x, au.x);
   }
   if constexpr (KqExtAffine<G>::ok && KqExtAffine<U>::ok) {
     for (int ich = tx; 16 * ich < K; ich += nx) {
@@ -1964,16 +1998,13 @@ template <
   const int RPS = 32 / nx;
   const short tx = short(simd_lid % nx);
   const short ty = short(simd_lid / nx);
-  const int n_route = tpg.y - NS;
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
 
   x += (int64_t)tid.z * K;
-  out += ((int64_t)tid.z * tpg.y + tid.y) * N;
+  out += ((int64_t)tid.z * slots + tid.y) * N;
 
   KQ_EXT_STAGE_LUTS(Codec, kq_luts)
   KQ_EXT_STAGE_LUTS(SCodec, kq_sluts)
@@ -2422,7 +2453,12 @@ kq_dd_partner(const device uint32_t* indices, int p, int P, uint32_t e) {
   return -1; // sole owner
 }
 
-template <typename T, typename Codec, int NX, bool Step = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool Step = false,
+    bool C32 = false>
 METAL_FUNC float2 kq_ext_span_partial_pair(
     const device uint8_t* w_row,
     const device T* x0,
@@ -2438,6 +2474,47 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
       const int o = ic * 64;
       acc += kq_ext_dot64_rows<T, Codec, 2>(
                  w_row, ic, x0 + o, x1 + o, x0 + o, x0 + o, luts)
+                 .xy;
+    }
+    return acc;
+  }
+  if (C32 && KqExtStream<Codec>::ok) {
+    constexpr short gpb = Codec::superblock / 32;
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      const int o = ig * 32;
+      const array<const device T*, 4> xa = {x0 + o, x1 + o, x0 + o, x0 + o};
+      acc += KqExtStream<Codec>::template dot_group32s<T, 2>(
+                 w_row + (int64_t)(ig / gpb) * Codec::block_bytes,
+                 short(ig % gpb),
+                 xa)
+                 .xy;
+    }
+    return acc;
+  }
+  if (C32 && KqExtC32<Codec>::ok) {
+    constexpr short gpb = Codec::superblock / 32;
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      float4x4 l0, l1;
+      const float2 sc = KqExtC32<Codec>::deq_group32s(
+          w_row + (int64_t)(ig / gpb) * Codec::block_bytes,
+          short(ig % gpb),
+          l0,
+          l1,
+          luts);
+      const int o = ig * 32;
+      acc.x += kq_ext_dot32(l0, l1, sc, x0 + o);
+      acc.y += kq_ext_dot32(l0, l1, sc, x1 + o);
+    }
+    return acc;
+  }
+  if (KqExtStream<Codec>::ok) {
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const int o = ich * 16;
+      const array<const device T*, 4> xa = {x0 + o, x1 + o, x0 + o, x0 + o};
+      acc += KqExtStream<Codec>::template dot_chunk16s<T, 2>(
+                 w_row + (int64_t)(ich / chpb) * Codec::block_bytes,
+                 short(ich % chpb),
+                 xa)
                  .xy;
     }
     return acc;
@@ -2467,7 +2544,12 @@ METAL_FUNC float2 kq_ext_span_partial_pair(
   return acc;
 }
 
-template <typename T, typename Codec, int NX, bool Step = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool Step = false,
+    bool C32 = false>
 METAL_FUNC float2 kq_ext_row_partial_pair(
     const device uint8_t* w,
     const device T* x0,
@@ -2477,7 +2559,7 @@ METAL_FUNC float2 kq_ext_row_partial_pair(
     short tx,
     const threadgroup uint8_t* luts) {
   const int nb = K / Codec::superblock;
-  return kq_ext_span_partial_pair<T, Codec, NX, Step>(
+  return kq_ext_span_partial_pair<T, Codec, NX, Step, C32>(
       w + row * (int64_t)nb * Codec::block_bytes, x0, x1, K, tx, luts);
 }
 
@@ -2506,7 +2588,12 @@ METAL_FUNC float2 kq_ext_piece_partial_pair(
 }
 
 // GLU pair form: (gate, up) for row x0 in .xy and for row x1 in .zw.
-template <typename T, typename Codec, int NX, bool Step = false>
+template <
+    typename T,
+    typename Codec,
+    int NX,
+    bool Step = false,
+    bool C32 = false>
 METAL_FUNC float4 kq_ext_glu_row_partial_pair(
     const device uint8_t* gw,
     const device uint8_t* uw,
@@ -2586,6 +2673,44 @@ METAL_FUNC float4 kq_ext_glu_row_partial_pair(
           ml * xsum1;
     }
     return acc;
+  }
+  if constexpr (C32 && metal::is_same_v<G, U> && KqExtStream<G>::ok) {
+    constexpr short gpb = G::superblock / 32;
+    float4 ag = float4(0.0f);
+    float4 au = float4(0.0f);
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      const int64_t boff = (int64_t)(ig / gpb) * G::block_bytes;
+      const int o = ig * 32;
+      const array<const device T*, 4> xa = {x0 + o, x1 + o, x0 + o, x0 + o};
+      KqExtStream<G>::template dot_glu32s<T, 2>(
+          g_row + boff, u_row + boff, short(ig % gpb), xa, ag, au);
+    }
+    return float4(ag.x, au.x, ag.y, au.y);
+  }
+  if (C32 && (KqExtC32<G>::ok || KqExtC32<U>::ok)) {
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      float4x4 l0, l1;
+      const int o = ig * 32;
+      const float2 sg = kq_ext_deq32<G>(g_row, ig, l0, l1, luts);
+      acc.x += kq_ext_dot32(l0, l1, sg, x0 + o);
+      acc.z += kq_ext_dot32(l0, l1, sg, x1 + o);
+      const float2 su = kq_ext_deq32<U>(u_row, ig, l0, l1, uluts);
+      acc.y += kq_ext_dot32(l0, l1, su, x0 + o);
+      acc.w += kq_ext_dot32(l0, l1, su, x1 + o);
+    }
+    return acc;
+  }
+  if constexpr (metal::is_same_v<G, U> && KqExtStream<G>::ok) {
+    float4 ag = float4(0.0f);
+    float4 au = float4(0.0f);
+    for (int ich = tx; 16 * ich < K; ich += nx) {
+      const int64_t boff = (int64_t)(ich / gch) * G::block_bytes;
+      const int o = ich * 16;
+      const array<const device T*, 4> xa = {x0 + o, x1 + o, x0 + o, x0 + o};
+      KqExtStream<G>::template dot_glu16s<T, 2>(
+          g_row + boff, u_row + boff, short(ich % gch), xa, ag, au);
+    }
+    return float4(ag.x, au.x, ag.y, au.y);
   }
   int ich0 = tx;
   if (Step && KqExtStep<Codec>::glu && kq_ext_step) {
@@ -2725,16 +2850,13 @@ template <
   const int RPS = 32 / nx;
   const short tx = short(simd_lid % nx);
   const short ty = short(simd_lid / nx);
-  const int n_route = tpg.y - NS;
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
   const int T_ = int(tpg.z);
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
-  // Output rows are (row, slot) over tpg.y slots; partner q is the other
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
+  // Output rows are (row, slot) over `slots` slots. Partner q is the other
   // output row served by this threadgroup (-1: none, -2: served elsewhere).
-  const int p = int(tid.z) * int(tpg.y) + int(tid.y);
+  const int p = int(tid.z) * slots + int(tid.y);
   int q = -1;
   int q_row = 0;
   uint32_t expert = 0;
@@ -2744,7 +2866,7 @@ template <
     }
     if (int(tid.z) + 1 < T_) {
       q_row = int(tid.z) + 1;
-      q = q_row * int(tpg.y) + int(tid.y);
+      q = q_row * slots + int(tid.y);
     }
   } else {
     const int pr = int(tid.z) * n_route + int(tid.y);
@@ -2755,7 +2877,7 @@ template <
     }
     if (qr >= 0) {
       q_row = qr / n_route;
-      q = q_row * int(tpg.y) + (qr % n_route);
+      q = q_row * slots + (qr % n_route);
     }
   }
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
@@ -3090,6 +3212,36 @@ METAL_FUNC float4 kq_ext_row_partial_quad(
     }
     return acc;
   }
+  if (KqExtStream<Codec>::ok) {
+    constexpr short gpb = Codec::superblock / 32;
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      const int o = ig * 32;
+      const array<const device T*, 4> xa = {x0 + o, x1 + o, x2 + o, x3 + o};
+      acc += KqExtStream<Codec>::template dot_group32s<T, 4>(
+          w_row + (int64_t)(ig / gpb) * Codec::block_bytes,
+          short(ig % gpb),
+          xa);
+    }
+    return acc;
+  }
+  if (KqExtC32<Codec>::ok) {
+    constexpr short gpb = Codec::superblock / 32;
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      float4x4 l0, l1;
+      const float2 sc = KqExtC32<Codec>::deq_group32s(
+          w_row + (int64_t)(ig / gpb) * Codec::block_bytes,
+          short(ig % gpb),
+          l0,
+          l1,
+          luts);
+      const int o = ig * 32;
+      acc.x += kq_ext_dot32(l0, l1, sc, x0 + o);
+      acc.y += kq_ext_dot32(l0, l1, sc, x1 + o);
+      acc.z += kq_ext_dot32(l0, l1, sc, x2 + o);
+      acc.w += kq_ext_dot32(l0, l1, sc, x3 + o);
+    }
+    return acc;
+  }
   int ich0 = tx;
   if (Step && KqExtStep<Codec>::down && kq_ext_step) {
     const array<const device T*, 4> xa = {x0, x1, x2, x3};
@@ -3178,6 +3330,34 @@ METAL_FUNC void kq_ext_glu_row_partial_quad(
     }
     return;
   }
+  if constexpr (metal::is_same_v<G, U> && KqExtStream<G>::ok) {
+    constexpr short gpb = G::superblock / 32;
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      const int64_t boff = (int64_t)(ig / gpb) * G::block_bytes;
+      const int o = ig * 32;
+      const array<const device T*, 4> xa = {x0 + o, x1 + o, x2 + o, x3 + o};
+      KqExtStream<G>::template dot_glu32s<T, 4>(
+          g_row + boff, u_row + boff, short(ig % gpb), xa, ag, au);
+    }
+    return;
+  }
+  if (KqExtC32<G>::ok || KqExtC32<U>::ok) {
+    for (int ig = tx; 32 * ig < K; ig += nx) {
+      float4x4 l0, l1;
+      const int o = ig * 32;
+      const float2 sg = kq_ext_deq32<G>(g_row, ig, l0, l1, luts);
+      ag.x += kq_ext_dot32(l0, l1, sg, x0 + o);
+      ag.y += kq_ext_dot32(l0, l1, sg, x1 + o);
+      ag.z += kq_ext_dot32(l0, l1, sg, x2 + o);
+      ag.w += kq_ext_dot32(l0, l1, sg, x3 + o);
+      const float2 su = kq_ext_deq32<U>(u_row, ig, l0, l1, uluts);
+      au.x += kq_ext_dot32(l0, l1, su, x0 + o);
+      au.y += kq_ext_dot32(l0, l1, su, x1 + o);
+      au.z += kq_ext_dot32(l0, l1, su, x2 + o);
+      au.w += kq_ext_dot32(l0, l1, su, x3 + o);
+    }
+    return;
+  }
   for (int ich = tx; 16 * ich < K; ich += nx) {
     const int o = ich * 16;
     float4x4 lw;
@@ -3221,12 +3401,12 @@ METAL_FUNC void kq_ext_glu_row_partial_grp(
     thread float4& ag,
     thread float4& au) {
   if (cnt == 1) {
-    const float2 gu = kq_ext_glu_row_partial<T, Codec, NX>(
+    const float2 gu = kq_ext_glu_row_partial<T, Codec, NX, true>(
         gw, uw, x + xo.x, row, K, tx, luts);
     ag = float4(gu.x);
     au = float4(gu.y);
   } else if (cnt == 2) {
-    const float4 gu = kq_ext_glu_row_partial_pair<T, Codec, NX>(
+    const float4 gu = kq_ext_glu_row_partial_pair<T, Codec, NX, false, true>(
         gw, uw, x + xo.x, x + xo.y, row, K, tx, luts);
     ag = gu.xzxx;
     au = gu.ywyy;
@@ -3258,11 +3438,11 @@ METAL_FUNC float4 kq_ext_row_partial_grp(
     short tx,
     const threadgroup uint8_t* luts) {
   if (cnt == 1) {
-    return float4(kq_ext_row_partial<T, Codec, NX, false, Step>(
+    return float4(kq_ext_row_partial<T, Codec, NX, true, Step>(
         w, x + xo.x, row, K, tx, luts));
   }
   if (cnt == 2) {
-    return kq_ext_row_partial_pair<T, Codec, NX, Step>(
+    return kq_ext_row_partial_pair<T, Codec, NX, Step, true>(
                w, x + xo.x, x + xo.y, row, K, tx, luts)
         .xyxx;
   }
@@ -3298,14 +3478,10 @@ template <
   const int RPS = 32 / nx;
   const short tx = short(simd_lid % nx);
   const short ty = short(simd_lid / nx);
-  const int slots = int(tpg.y);
-  const int n_route = slots - NS;
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
   const int T_ = int(tpg.z);
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   // The group: rows tid.z on of the shared slot, or the pairs of the run
   // this pair leads.
   int cnt;
@@ -3778,54 +3954,49 @@ METAL_FUNC float kq_router_jth(const thread float* v, int n, int J, uint lid) {
   return cur;
 }
 
+template <typename T, bool COHERENT>
+struct kq_router_ptr {
+  typedef const device T* ctype;
+};
 template <typename T>
-[[kernel]] void kq_moe_router_topk(
-    const device T* logits [[buffer(0)]],
-    device uint32_t* indices [[buffer(1)]],
-    device float* scores [[buffer(2)]],
-    const constant int& E_rt [[buffer(3)]],
-    const constant int& R_rt [[buffer(4)]],
-    const constant int& NORM_rt [[buffer(5)]],
-    const constant int& SHARED_rt [[buffer(6)]],
-    const device float* pes [[buffer(7)]],
-    const constant int& HAS_PES_rt [[buffer(8)]],
-    const device float* bias [[buffer(9)]],
-    const constant int& HAS_BIAS_rt [[buffer(10)]],
-    const constant int& SCORING_rt [[buffer(11)]],
-    const constant float& SCALE [[buffer(12)]],
-    uint tid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+struct kq_router_ptr<T, true> {
+  typedef const device coherent(device) T* ctype;
+};
+
+template <typename T, bool COHERENT>
+inline void kq_moe_router_topk_row(
+    typename kq_router_ptr<T, COHERENT>::ctype lrow,
+    device uint32_t* indices,
+    device float* scores,
+    const int E,
+    const int R,
+    const int NORM,
+    const int SHARED,
+    const device float* pes,
+    const int HAS_PES,
+    const device float* bias,
+    const int HAS_BIAS,
+    const int SCORING,
+    const float SCALE,
+    const uint tid,
+    const uint lid,
+    const uint simd_gid,
+    const uint simd_lid,
+    threadgroup float* red_m,
+    threadgroup float* red_s,
+    threadgroup float* sg_t,
+    threadgroup float4* mem_v4,
+    threadgroup uint4* mem_i4,
+    threadgroup float* mem_p,
+    threadgroup atomic_uint* n_mem,
+    threadgroup atomic_uint* eqm,
+    threadgroup float* win_v,
+    threadgroup uint* win_i) {
   constexpr int NT = 256;
   constexpr int NSG = NT / 32;
   constexpr int OWN = KQ_ROUTER_MAX_E / NT;
-  // The router's shape is the model's: the host gives it at pipeline build.
-  const int E = KQ_SHAPE(0, E_rt);
-  const int R = KQ_SHAPE(1, R_rt);
-  const int NORM = KQ_SHAPE(2, NORM_rt);
-  const int SHARED = KQ_SHAPE(3, SHARED_rt);
-  const int HAS_PES = KQ_SHAPE(4, HAS_PES_rt);
-  const int HAS_BIAS = KQ_SHAPE(5, HAS_BIAS_rt);
-  const int SCORING = KQ_SHAPE(6, SCORING_rt);
   constexpr uint NEG_INF = 0xff800000u;
   constexpr uint NONE = 0xffffffffu;
-  threadgroup float red_m[NSG];
-  threadgroup float red_s[NSG];
-  // The list (ranking value, expert, score): each simdgroup's top R in
-  // turn, or the entries over the row's bound, with each simdgroup's bound,
-  // the list's length (one counter a pass) and the bits of the entries at
-  // the bound.
-  threadgroup float sg_t[NSG];
-  threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];
-  threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];
-  threadgroup float mem_p[KQ_ROUTER_MAX_E];
-  threadgroup atomic_uint n_mem[2];
-  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
-  threadgroup float win_v[KQ_ROUTER_MAX_R];
-  threadgroup uint win_i[KQ_ROUTER_MAX_R];
-
-  const device T* lrow = logits + (int64_t)tid * (E + SHARED);
 
   // This thread's experts are lid, lid + NT, ...: their scores stay in
   // registers. SCORING is threadgroup-uniform, so the barrier inside the
@@ -4110,6 +4281,289 @@ template <typename T>
   }
 }
 
+template <typename T>
+[[kernel]] void kq_moe_router_topk(
+    const device T* logits [[buffer(0)]],
+    device uint32_t* indices [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    const constant int& E_rt [[buffer(3)]],
+    const constant int& R_rt [[buffer(4)]],
+    const constant int& NORM_rt [[buffer(5)]],
+    const constant int& SHARED_rt [[buffer(6)]],
+    const device float* pes [[buffer(7)]],
+    const constant int& HAS_PES_rt [[buffer(8)]],
+    const device float* bias [[buffer(9)]],
+    const constant int& HAS_BIAS_rt [[buffer(10)]],
+    const constant int& SCORING_rt [[buffer(11)]],
+    const constant float& SCALE [[buffer(12)]],
+    uint tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int NT = 256;
+  constexpr int NSG = NT / 32;
+  const int E = KQ_SHAPE(0, E_rt);
+  const int R = KQ_SHAPE(1, R_rt);
+  const int NORM = KQ_SHAPE(2, NORM_rt);
+  const int SHARED = KQ_SHAPE(3, SHARED_rt);
+  const int HAS_PES = KQ_SHAPE(4, HAS_PES_rt);
+  const int HAS_BIAS = KQ_SHAPE(5, HAS_BIAS_rt);
+  const int SCORING = KQ_SHAPE(6, SCORING_rt);
+  threadgroup float red_m[NSG];
+  threadgroup float red_s[NSG];
+  threadgroup float sg_t[NSG];
+  threadgroup float4 mem_v4[KQ_ROUTER_MAX_E / 4];
+  threadgroup uint4 mem_i4[KQ_ROUTER_MAX_E / 4];
+  threadgroup float mem_p[KQ_ROUTER_MAX_E];
+  threadgroup atomic_uint n_mem[2];
+  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
+  threadgroup float win_v[KQ_ROUTER_MAX_R];
+  threadgroup uint win_i[KQ_ROUTER_MAX_R];
+
+  const device T* lrow = logits + (int64_t)tid * (E + SHARED);
+  kq_moe_router_topk_row<T, false>(
+      lrow,
+      indices,
+      scores,
+      E,
+      R,
+      NORM,
+      SHARED,
+      pes,
+      HAS_PES,
+      bias,
+      HAS_BIAS,
+      SCORING,
+      SCALE,
+      tid,
+      lid,
+      simd_gid,
+      simd_lid,
+      red_m,
+      red_s,
+      sg_t,
+      mem_v4,
+      mem_i4,
+      mem_p,
+      n_mem,
+      eqm,
+      win_v,
+      win_i);
+}
+
+template <typename U>
+struct KqRouterRun8 {
+  float4 lo;
+  float4 hi;
+  static METAL_FUNC KqRouterRun8 load(const device U* p, bool inside) {
+    if (!inside) {
+      return {float4(0.0f), float4(0.0f)};
+    }
+    return {kq_ld4(p), kq_ld4(p + 4)};
+  }
+  METAL_FUNC float operator[](int i) const thread {
+    return i < 4 ? lo[i] : hi[i - 4];
+  }
+};
+
+// Single-dispatch fused router MMA matmul + top-k for T <= 8 * F rows and
+// float32 weight [E + SHARED, K] with K % 8 == 0. Phase 1 runs the exact
+// kq_skinny_mma 8x8 simdgroup MMA matmul (8 output columns per threadgroup,
+// 8 simdgroups splitting K), writing device-coherent float logits. The last
+// arriving threadgroup resets arrive[0] to zero (direct replay) and runs
+// kq_moe_router_topk_row for each token row using dynamic threadgroup memory.
+template <typename XT, int F>
+[[kernel]] void kq_moe_router_matmul_topk(
+    const device XT* x [[buffer(0)]],
+    const device float* w [[buffer(1)]],
+    device coherent(device) float* logits [[buffer(2)]],
+    device atomic_uint* arrive [[buffer(3)]],
+    device uint32_t* indices [[buffer(4)]],
+    device float* scores [[buffer(5)]],
+    const constant int& T [[buffer(6)]],
+    const constant int& K [[buffer(7)]],
+    const constant int& E_rt [[buffer(8)]],
+    const constant int& R_rt [[buffer(9)]],
+    const constant int& NORM_rt [[buffer(10)]],
+    const constant int& SHARED_rt [[buffer(11)]],
+    const device float* pes [[buffer(12)]],
+    const constant int& HAS_PES_rt [[buffer(13)]],
+    const device float* bias [[buffer(14)]],
+    const constant int& HAS_BIAS_rt [[buffer(15)]],
+    const constant int& SCORING_rt [[buffer(16)]],
+    const constant float& SCALE [[buffer(17)]],
+    const constant int& list_cap [[buffer(18)]],
+    threadgroup uint* scratch [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int NSG = 8;
+  const int E = KQ_SHAPE(0, E_rt);
+  const int R = KQ_SHAPE(1, R_rt);
+  const int NORM = KQ_SHAPE(2, NORM_rt);
+  const int SHARED = KQ_SHAPE(3, SHARED_rt);
+  const int HAS_PES = KQ_SHAPE(4, HAS_PES_rt);
+  const int HAS_BIAS = KQ_SHAPE(5, HAS_BIAS_rt);
+  const int SCORING = KQ_SHAPE(6, SCORING_rt);
+  const int N = E + SHARED;
+  const int n_tgs = (N + 7) / 8;
+
+  threadgroup float2* parts = reinterpret_cast<threadgroup float2*>(scratch);
+  const short qid = short(simd_lid / 4);
+  const short fm = (qid & 4) + short((simd_lid / 2) % 4);
+  const short fn = (qid & 2) * 2 + short(simd_lid % 2) * 2;
+  const int runs = K / 8;
+  const int steps = (K + 63) / 64;
+  const int first = int(simd_gid) * steps / NSG;
+  const int last_step = (int(simd_gid) + 1) * steps / NSG;
+  const int col = int(tg) * 8 + fn;
+  const device float* w0 = w + (int64_t)min(col, N - 1) * K;
+  const device float* w1 = w + (int64_t)min(col + 1, N - 1) * K;
+
+  simdgroup_float8x8 acc[F][2];
+#pragma unroll
+  for (int f = 0; f < F; ++f) {
+    acc[f][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc[f][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+  KqRouterRun8<float> nb0;
+  KqRouterRun8<float> nb1;
+  {
+    const int run = first * 8 + fm;
+    nb0 = KqRouterRun8<float>::load(
+        w0 + run * 8, first < last_step && run < runs);
+    nb1 = KqRouterRun8<float>::load(
+        w1 + run * 8, first < last_step && run < runs);
+  }
+  for (int step = first; step < last_step; ++step) {
+    const KqRouterRun8<float> b0 = nb0;
+    const KqRouterRun8<float> b1 = nb1;
+    if (step + 1 < last_step) {
+      const int run = (step + 1) * 8 + fm;
+      nb0 = KqRouterRun8<float>::load(w0 + run * 8, run < runs);
+      nb1 = KqRouterRun8<float>::load(w1 + run * 8, run < runs);
+    }
+    const int run = step * 8 + fn;
+#pragma unroll
+    for (int f = 0; f < F; ++f) {
+      if (f * 8 >= T) {
+        continue;
+      }
+      const int row = f * 8 + fm;
+      const device XT* xr = x + (int64_t)min(row, T - 1) * K + run * 8;
+      const KqRouterRun8<XT> a0 =
+          KqRouterRun8<XT>::load(xr, row < T && run < runs);
+      const KqRouterRun8<XT> a1 =
+          KqRouterRun8<XT>::load(xr + 8, row < T && run + 1 < runs);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        simdgroup_float8x8 a;
+        simdgroup_float8x8 b;
+        a.thread_elements()[0] = a0[j];
+        a.thread_elements()[1] = a1[j];
+        b.thread_elements()[0] = b0[j];
+        b.thread_elements()[1] = b1[j];
+        simdgroup_multiply_accumulate(acc[f][j % 2], a, b, acc[f][j % 2]);
+      }
+    }
+  }
+#pragma unroll
+  for (int f = 0; f < F; ++f) {
+    const float2 e0 =
+        float2(acc[f][0].thread_elements()[0], acc[f][0].thread_elements()[1]);
+    const float2 e1 =
+        float2(acc[f][1].thread_elements()[0], acc[f][1].thread_elements()[1]);
+    parts[(simd_gid * F + f) * 32 + simd_lid] = e0 + e1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  {
+    const int f = int(simd_gid);
+    const int row = f * 8 + fm;
+    if (f < F && row < T) {
+      float2 total = float2(0.0f);
+      for (int s = 0; s < NSG; ++s) {
+        total += parts[(s * F + f) * 32 + simd_lid];
+      }
+      device coherent(device) float* orow = logits + (int64_t)row * N;
+      if (col < N) {
+        orow[col] = total.x;
+      }
+      if (col + 1 < N) {
+        orow[col + 1] = total.y;
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup uint last_flag[1];
+  if (lid == 0u) {
+    atomic_thread_fence(
+        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint prev =
+        atomic_fetch_add_explicit(arrive, 1u, memory_order_relaxed);
+    const uint last = (prev == uint(n_tgs - 1)) ? 1u : 0u;
+    if (last != 0u) {
+      atomic_thread_fence(
+          mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      // Every column tile has landed. Reset counter for direct Metal replay.
+      atomic_store_explicit(arrive, 0u, memory_order_relaxed);
+    }
+    last_flag[0] = last;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (last_flag[0] == 0u) {
+    return;
+  }
+
+  threadgroup float red_m[NSG];
+  threadgroup float red_s[NSG];
+  threadgroup float sg_t[NSG];
+  threadgroup atomic_uint n_mem[2];
+  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
+  threadgroup float win_v[KQ_ROUTER_MAX_R];
+  threadgroup uint win_i[KQ_ROUTER_MAX_R];
+  threadgroup float4* mem_v4 = reinterpret_cast<threadgroup float4*>(scratch);
+  threadgroup uint4* mem_i4 =
+      reinterpret_cast<threadgroup uint4*>(scratch + list_cap);
+  threadgroup float* mem_p =
+      reinterpret_cast<threadgroup float*>(scratch + 2 * list_cap);
+
+  for (int t = 0; t < T; ++t) {
+    if (t > 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    kq_moe_router_topk_row<float, true>(
+        logits + (int64_t)t * N,
+        indices,
+        scores,
+        E,
+        R,
+        NORM,
+        SHARED,
+        pes,
+        HAS_PES,
+        bias,
+        HAS_BIAS,
+        SCORING,
+        SCALE,
+        uint(t),
+        lid,
+        simd_gid,
+        simd_lid,
+        red_m,
+        red_s,
+        sg_t,
+        mem_v4,
+        mem_i4,
+        mem_p,
+        n_mem,
+        eqm,
+        win_v,
+        win_i);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Half-dot Ext gathers (KQ_MOE_HALF=1, grid codecs only; see KqTgLutsH).
 // Same thread mapping and launch shape as the Ext kernels above. Three
@@ -4323,18 +4777,15 @@ template <
   const int RPS = 32 / nx;
   const short tx = short(simd_lid % nx);
   const short ty = short(simd_lid / nx);
-  const int n_route = tpg.y - NS;
-  const bool shared_slot = int(tid.y) >= n_route;
-  // The dense route computed the shared slots (kq_moe_shexp_glu_pre).
-  if (kq_shexp_pre && shared_slot) {
-    return;
-  }
+  const int n_route = kq_shexp_pre ? int(tpg.y) : int(tpg.y) - NS;
+  const int slots = n_route + NS;
+  const bool shared_slot = !kq_shexp_pre && int(tid.y) >= n_route;
   const int out_row = tid.x * int(tptg.y) * RPS + int(simd_gid) * RPS + ty;
   const ushort lin = ushort(simd_gid * 32 + simd_lid);
   const ushort nth = ushort(32 * tptg.y);
 
   x += (int64_t)tid.z * K;
-  out += ((int64_t)tid.z * tpg.y + tid.y) * N;
+  out += ((int64_t)tid.z * slots + tid.y) * N;
 
   KQ_EXT_STAGE_LUTS_H(Codec, kq_luts)
   KQ_EXT_STAGE_LUTS(SCodec, kq_sluts)

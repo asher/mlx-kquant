@@ -2,6 +2,7 @@
 // qmv and qmm kernels. Decode math derives from ggml (llama.cpp, MIT); the
 // qmv/qmm kernel structure is adapted from MLX (MIT). See mlx_kquant/licenses/.
 // Included from kq_quantized.h after the shared machinery; not standalone.
+#include "mlx/backend/metal/kernels/kq_quantized_iq_h4_tables.h"
 // IQ4_XS: 136 bytes/256 weights. [fp16 d][u16 scales_h][u8
 // scales_l[4]][qs[128]]. Symmetric (no min), signed 6-bit per-32 scale (ls -
 // 32), kvalues LUT.
@@ -200,14 +201,6 @@ METAL_FUNC float4 kq_grid_i8x4(uint32_t g) {
 // Negates lane j where bit j of s (low 4 bits) is set.
 METAL_FUNC float4 kq_grid_sign4(float4 v, uint s) {
   return select(v, -v, bool4(s & 1, s & 2, s & 4, s & 8));
-}
-METAL_FUNC void kq_grid_u64_signed(
-    uint64_t ge,
-    uint signs,
-    thread float4& lo,
-    thread float4& hi) {
-  lo = kq_grid_sign4(kq_grid_u8x4(uint32_t(ge)), signs);
-  hi = kq_grid_sign4(kq_grid_u8x4(uint32_t(ge >> 32)), signs >> 4);
 }
 
 // iq3_xxs flat-with-M verify mat-vec: kq_mv_ext_impl + chunk dequant. Mirrors
@@ -5027,13 +5020,9 @@ template <typename T, int group_size, int bits, bool batched>
       w, x, y, in_vec_size, out_vec_size, tid, simd_gid, simd_lid);
 }
 
-// Threadgroup-staged decode LUTs. The iq2/iq3_xxs chunk dequant reads the
-// constant-address grid and sign tables with a data-dependent index per
-// weight byte, and at gather-MoE occupancy those scattered constant-cache
-// reads bound the kernel ahead of DRAM. Staging the tables into threadgroup
-// memory once per threadgroup removes that latency; kmask_iq2xs is 1 << j
-// and folds away. Codecs without LUTs keep bytes = 0 and the passthrough
-// three-argument deq.
+// Threadgroup-staged decode LUTs. Codecs whose tables stay in constant memory
+// (including the pre-expanded half4 IQ2/IQ3 tables) keep bytes = 0 and an
+// empty stage, avoiding staging overhead and threadgroup-memory occupancy caps.
 //
 // deq_chunk16s writes the weights sign-applied without the block scale
 // and returns the scale for the caller to fold once per chunk dot.
@@ -5059,48 +5048,35 @@ struct KqTgLuts {
   }
 };
 
+METAL_FUNC float kq_f4_hsum(float4 p) {
+  return (p.x + p.y) + (p.z + p.w);
+}
+
 template <>
 struct KqTgLuts<KqIq2_xxsExt> {
-  MLX_MTL_CONST int bytes = 2048 + 128; // u64 grid[256] | ksigns[128]
-  static METAL_FUNC void
-  stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
-    threadgroup uint32_t* d32 = reinterpret_cast<threadgroup uint32_t*>(dst);
-    const constant uint32_t* grid32 =
-        reinterpret_cast<const constant uint32_t*>(iq2xxs_grid);
-    for (int i = lin; i < 512; i += n_threads) {
-      d32[i] = grid32[i];
-    }
-    const constant uint32_t* signs32 =
-        reinterpret_cast<const constant uint32_t*>(ksigns_iq2xs);
-    for (int i = lin; i < 32; i += n_threads) {
-      d32[512 + i] = signs32[i];
-    }
-  }
+  MLX_MTL_CONST int bytes = 0;
+  static METAL_FUNC void stage(threadgroup uint8_t*, ushort, ushort) {}
   static METAL_FUNC void deq_chunk16s(
       const device uint8_t* block,
       short il,
       thread float4x4& reg,
-      const threadgroup uint8_t* luts,
+      const threadgroup uint8_t*,
       thread float& scale) {
-    const threadgroup uint64_t* grid =
-        reinterpret_cast<const threadgroup uint64_t*>(luts);
-    const threadgroup uint8_t* ksigns = luts + 2048;
     const int ib32 = il / 2;
     const int lbase = (il & 1) * 2;
     const float d = float(*(const device half*)block);
-    const device uint8_t* qs = block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8;
-    // 66-byte blocks keep qs 2-byte aligned: two 16-bit sign-word loads.
-    const device uint16_t* qs16 = reinterpret_cast<const device uint16_t*>(qs);
-    const uint32_t signbits = uint32_t(qs16[2]) | (uint32_t(qs16[3]) << 16);
-    scale = d * (0.5f + float(signbits >> 28)) * 0.25f;
+    const packed_ushort4 qv = *(
+        const device packed_ushort4*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint32_t sb = uint32_t(qv.z) | (uint32_t(qv.w) << 16);
+    scale = d * (0.5f + float(sb >> 28)) * 0.25f;
+    const uint q16 = lbase == 0 ? uint(qv.x) : uint(qv.y);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-      const int l = lbase + t;
-      kq_grid_u64_signed(
-          grid[qs[l]],
-          ksigns[(signbits >> (7 * l)) & 127],
-          reg[2 * t],
-          reg[2 * t + 1]);
+      const uint qi = (q16 >> (8 * t)) & 0xFFu;
+      const uint4 w8 = kq_iq2xxs_grid_h[qi] ^
+          kq_ksigns_hmask[(sb >> (7 * (lbase + t))) & 127];
+      reg[2 * t] = float4(as_type<half4>(w8.xy));
+      reg[2 * t + 1] = float4(as_type<half4>(w8.zw));
     }
   }
   static METAL_FUNC void deq_chunk16(
@@ -5119,44 +5095,30 @@ struct KqTgLuts<KqIq2_xxsExt> {
 
 template <>
 struct KqTgLuts<KqIq3_xxsExt> {
-  MLX_MTL_CONST int bytes = 1024 + 128; // u32 grid[256] | ksigns[128]
-  static METAL_FUNC void
-  stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
-    threadgroup uint32_t* d32 = reinterpret_cast<threadgroup uint32_t*>(dst);
-    for (int i = lin; i < 256; i += n_threads) {
-      d32[i] = iq3xxs_grid[i];
-    }
-    const constant uint32_t* signs32 =
-        reinterpret_cast<const constant uint32_t*>(ksigns_iq2xs);
-    for (int i = lin; i < 32; i += n_threads) {
-      d32[256 + i] = signs32[i];
-    }
-  }
+  MLX_MTL_CONST int bytes = 0;
+  static METAL_FUNC void stage(threadgroup uint8_t*, ushort, ushort) {}
   static METAL_FUNC void deq_chunk16s(
       const device uint8_t* block,
       short il,
       thread float4x4& reg,
-      const threadgroup uint8_t* luts,
+      const threadgroup uint8_t*,
       thread float& scale) {
-    const threadgroup uint32_t* grid =
-        reinterpret_cast<const threadgroup uint32_t*>(luts);
-    const threadgroup uint8_t* ksigns = luts + 1024;
     const int ib32 = il / 2;
     const int lbase = (il & 1) * 2;
     const float d = float(*(const device half*)block);
-    const device uint8_t* qs = block + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8;
-    // 98-byte blocks keep gas 2-byte aligned: two 16-bit loads.
-    const device uint16_t* gas = reinterpret_cast<const device uint16_t*>(
-        block + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
-    const uint32_t aux32 = uint32_t(gas[0]) | (uint32_t(gas[1]) << 16);
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ3_XXS_QS_OFFSET +
+                                        ib32 * 8 + lbase * 2);
+    const packed_ushort2 gv = *(
+        const device packed_ushort2*)(block + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const uint32_t aux32 = uint32_t(gv.x) | (uint32_t(gv.y) << 16);
     scale = d * (0.5f + float(aux32 >> 28)) * 0.5f;
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-      const int l = lbase + t;
-      const uint signs = ksigns[(aux32 >> (7 * l)) & 127];
-      reg[2 * t] = kq_grid_sign4(kq_grid_u8x4(grid[qs[2 * l]]), signs);
-      reg[2 * t + 1] =
-          kq_grid_sign4(kq_grid_u8x4(grid[qs[2 * l + 1]]), signs >> 4);
+      const uint q = uint(qv[t]);
+      const uint4 m = kq_ksigns_hmask[(aux32 >> (7 * (lbase + t))) & 127];
+      reg[2 * t] = float4(as_type<half4>(kq_iq3xxs_grid_h[q & 0xFFu] ^ m.xy));
+      reg[2 * t + 1] = float4(as_type<half4>(kq_iq3xxs_grid_h[q >> 8] ^ m.zw));
     }
   }
   static METAL_FUNC void deq_chunk16(
@@ -5175,44 +5137,29 @@ struct KqTgLuts<KqIq3_xxsExt> {
 
 template <>
 struct KqTgLuts<KqIq2_xsExt> {
-  MLX_MTL_CONST int bytes = 4096 + 128; // u64 grid[512] | ksigns[128]
-  static METAL_FUNC void
-  stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
-    threadgroup uint32_t* d32 = reinterpret_cast<threadgroup uint32_t*>(dst);
-    const constant uint32_t* grid32 =
-        reinterpret_cast<const constant uint32_t*>(iq2xs_grid);
-    for (int i = lin; i < 1024; i += n_threads) {
-      d32[i] = grid32[i];
-    }
-    const constant uint32_t* signs32 =
-        reinterpret_cast<const constant uint32_t*>(ksigns_iq2xs);
-    for (int i = lin; i < 32; i += n_threads) {
-      d32[1024 + i] = signs32[i];
-    }
-  }
+  MLX_MTL_CONST int bytes = 0;
+  static METAL_FUNC void stage(threadgroup uint8_t*, ushort, ushort) {}
   static METAL_FUNC void deq_chunk16s(
       const device uint8_t* block,
       short il,
       thread float4x4& reg,
-      const threadgroup uint8_t* luts,
+      const threadgroup uint8_t*,
       thread float& scale) {
-    const threadgroup uint64_t* grid =
-        reinterpret_cast<const threadgroup uint64_t*>(luts);
-    const threadgroup uint8_t* ksigns = luts + 4096;
     const int ib32 = il / 2;
     const int lbase = (il & 1) * 2;
     const float d = float(*(const device half*)block);
     const uint8_t sc = block[KQ_IQ2_XS_SCALES_OFFSET + ib32];
     const int sc_nib = (lbase < 2) ? (sc & 0xf) : (sc >> 4);
     scale = d * (0.5f + float(sc_nib)) * 0.25f;
-    // 74-byte blocks keep qs 2-byte aligned: one 16-bit load per grid index.
-    const device uint16_t* qp = reinterpret_cast<const device uint16_t*>(
-        block + KQ_IQ2_XS_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ2_XS_QS_OFFSET + ib32 * 8 +
+                                        lbase * 2);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-      const uint q = uint(qp[lbase + t]);
-      kq_grid_u64_signed(
-          grid[q & 511], ksigns[q >> 9], reg[2 * t], reg[2 * t + 1]);
+      const uint q = uint(qv[t]);
+      const uint4 w8 = kq_iq2xs_grid_h[q & 511u] ^ kq_ksigns_hmask[q >> 9];
+      reg[2 * t] = float4(as_type<half4>(w8.xy));
+      reg[2 * t + 1] = float4(as_type<half4>(w8.zw));
     }
   }
   static METAL_FUNC void deq_chunk16(
@@ -5231,40 +5178,37 @@ struct KqTgLuts<KqIq2_xsExt> {
 
 template <>
 struct KqTgLuts<KqIq3_sExt> {
-  MLX_MTL_CONST int bytes = 2048; // u32 grid[512], signs live in the block
-  static METAL_FUNC void
-  stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
-    threadgroup uint32_t* d32 = reinterpret_cast<threadgroup uint32_t*>(dst);
-    for (int i = lin; i < 512; i += n_threads) {
-      d32[i] = iq3s_grid[i];
-    }
-  }
+  MLX_MTL_CONST int bytes = 0;
+  static METAL_FUNC void stage(threadgroup uint8_t*, ushort, ushort) {}
   static METAL_FUNC void deq_chunk16s(
       const device uint8_t* block,
       short il,
       thread float4x4& reg,
-      const threadgroup uint8_t* luts,
+      const threadgroup uint8_t*,
       thread float& scale) {
-    const threadgroup uint32_t* grid =
-        reinterpret_cast<const threadgroup uint32_t*>(luts);
     const int s = il / 2;
     const int lbase = (il & 1) * 2;
     const float d = float(*(const device half*)block);
-    const device uint8_t* qs = block + KQ_IQ3_S_QS_OFFSET + s * 8;
-    const device uint8_t* signs = block + KQ_IQ3_S_SIGNS_OFFSET + s * 4;
-    const device uint8_t* scales = block + KQ_IQ3_S_SCALES_OFFSET;
-    const int sc_nib = (scales[s / 2] >> (4 * (s & 1))) & 0xf;
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ3_S_QS_OFFSET + s * 8 +
+                                        lbase * 2);
+    const uint sb16 = uint(
+        *(const device ushort*)(block + KQ_IQ3_S_SIGNS_OFFSET + s * 4 + lbase));
+    const int sc_nib =
+        (block[KQ_IQ3_S_SCALES_OFFSET + s / 2] >> (4 * (s & 1))) & 0xf;
     scale = d * float(1 + 2 * sc_nib);
-    const int qhb = int(block[KQ_IQ3_S_QH_OFFSET + s]);
+    const uint qhb = uint(block[KQ_IQ3_S_QH_OFFSET + s]);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
       const int l = lbase + t;
-      const int hi0 = (qhb << (8 - 2 * l)) & 256;
-      const int hi1 = (qhb << (7 - 2 * l)) & 256;
-      const uint sb = signs[l];
-      reg[2 * t] = kq_grid_sign4(kq_grid_u8x4(grid[int(qs[2 * l]) | hi0]), sb);
-      reg[2 * t + 1] =
-          kq_grid_sign4(kq_grid_u8x4(grid[int(qs[2 * l + 1]) | hi1]), sb >> 4);
+      const uint q = uint(qv[t]);
+      const uint hi0 = (qhb << (8 - 2 * l)) & 256u;
+      const uint hi1 = (qhb << (7 - 2 * l)) & 256u;
+      const uint sb = (sb16 >> (8 * t)) & 0xFFu;
+      reg[2 * t] = float4(as_type<half4>(
+          kq_iq3s_grid_h[(q & 0xFFu) | hi0] ^ kq_nib_hmask[sb & 15u]));
+      reg[2 * t + 1] = float4(as_type<half4>(
+          kq_iq3s_grid_h[(q >> 8) | hi1] ^ kq_nib_hmask[sb >> 4]));
     }
   }
   static METAL_FUNC void deq_chunk16(
@@ -5281,8 +5225,6 @@ struct KqTgLuts<KqIq3_sExt> {
   }
 };
 
-// iq2_s keeps its 8 KB grid in constant memory (staging it would cost
-// occupancy) and hoists only the scale.
 template <>
 struct KqTgLuts<KqIq2_sExt> {
   MLX_MTL_CONST int bytes = 0;
@@ -5296,18 +5238,24 @@ struct KqTgLuts<KqIq2_sExt> {
     const int ib32 = il / 2;
     const int lbase = (il & 1) * 2;
     const float d = float(*(const device half*)block);
-    const device uint8_t* qs = block + KQ_IQ2_S_QS_OFFSET;
-    const device uint8_t* signs = block + KQ_IQ2_S_SIGNS_OFFSET;
     const uint8_t sc = block[KQ_IQ2_S_SCALES_OFFSET + ib32];
     const int sc_nib = (lbase < 2) ? (sc & 0xf) : (sc >> 4);
     scale = d * (0.5f + float(sc_nib)) * 0.25f;
-    const int qhb = int(block[KQ_IQ2_S_QH_OFFSET + ib32]);
+    const uint qhb = uint(block[KQ_IQ2_S_QH_OFFSET + ib32]);
+    const uint q16 = uint(
+        *(const device ushort*)(block + KQ_IQ2_S_QS_OFFSET + ib32 * 4 + lbase));
+    const uint s16 =
+        uint(*(const device ushort*)(block + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4 +
+                                     lbase));
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
       const int l = lbase + t;
-      const int qi = int(qs[ib32 * 4 + l]) | ((qhb << (8 - 2 * l)) & 0x300);
-      kq_grid_u64_signed(
-          iq2s_grid[qi], signs[ib32 * 4 + l], reg[2 * t], reg[2 * t + 1]);
+      const uint qi =
+          ((q16 >> (8 * t)) & 0xFFu) | ((qhb << (8 - 2 * l)) & 0x300u);
+      const uint4 g = kq_iq2s_grid_h[qi];
+      const uint sb = (s16 >> (8 * t)) & 0xFFu;
+      reg[2 * t] = float4(as_type<half4>(g.xy ^ kq_nib_hmask[sb & 15u]));
+      reg[2 * t + 1] = float4(as_type<half4>(g.zw ^ kq_nib_hmask[sb >> 4]));
     }
   }
   static METAL_FUNC void deq_chunk16(
@@ -5331,27 +5279,6 @@ struct KqTgLuts<KqIq2_sExt> {
 // unscaled; the return value holds their two scales. `luts` is the codec's
 // KqTgLuts block. Codecs without a 32-weight decode keep ok = false and
 // never reach these kernels.
-// Two u32 grid entries (8 weights) from a ushort of two 8-bit indices.
-METAL_FUNC void kq_c32_u32_pair(
-    const threadgroup uint32_t* grid,
-    uint q,
-    uint s,
-    thread float4& lo,
-    thread float4& hi) {
-  lo = kq_grid_sign4(kq_grid_u8x4(grid[q & 0xFF]), s);
-  hi = kq_grid_sign4(kq_grid_u8x4(grid[(q >> 8) & 0xFF]), s >> 4);
-}
-// Two u32 grid entries (8 weights) at indices i0 and i1.
-METAL_FUNC void kq_c32_u32_idx(
-    const threadgroup uint32_t* grid,
-    uint i0,
-    uint i1,
-    uint s,
-    thread float4& lo,
-    thread float4& hi) {
-  lo = kq_grid_sign4(kq_grid_u8x4(grid[i0]), s);
-  hi = kq_grid_sign4(kq_grid_u8x4(grid[i1]), s >> 4);
-}
 // One signed u64 grid entry (8 weights) plus delta, unscaled.
 METAL_FUNC void kq_c32_i8_delta(
     uint64_t ge,
@@ -5387,22 +5314,22 @@ struct KqExtC32<KqIq2_sExt> {
     const float d = float(*(const device half*)block);
     const uint sc = block[KQ_IQ2_S_SCALES_OFFSET + ib32];
     const uint qhb = block[KQ_IQ2_S_QH_OFFSET + ib32];
-    const device ushort* qp =
-        (const device ushort*)(block + KQ_IQ2_S_QS_OFFSET + ib32 * 4);
-    const device ushort* sp =
-        (const device ushort*)(block + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4);
-    const uint q01 = qp[0];
-    const uint q23 = qp[1];
-    const uint s01 = sp[0];
-    const uint s23 = sp[1];
-    kq_grid_u64_signed(
-        iq2s_grid[(q01 & 0xFF) | ((qhb << 8) & 0x300)], s01, r0[0], r0[1]);
-    kq_grid_u64_signed(
-        iq2s_grid[(q01 >> 8) | ((qhb << 6) & 0x300)], s01 >> 8, r0[2], r0[3]);
-    kq_grid_u64_signed(
-        iq2s_grid[(q23 & 0xFF) | ((qhb << 4) & 0x300)], s23, r1[0], r1[1]);
-    kq_grid_u64_signed(
-        iq2s_grid[(q23 >> 8) | ((qhb << 2) & 0x300)], s23 >> 8, r1[2], r1[3]);
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ2_S_QS_OFFSET + ib32 * 4);
+    const packed_ushort2 sv = *(
+        const device packed_ushort2*)(block + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4);
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint qb =
+          ((l < 2 ? uint(qv.x) : uint(qv.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint qi = qb | ((qhb << (8 - 2 * l)) & 0x300u);
+      const uint sb =
+          ((l < 2 ? uint(sv.x) : uint(sv.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint4 g = kq_iq2s_grid_h[qi];
+      thread float4x4& r = l < 2 ? r0 : r1;
+      r[2 * (l & 1)] = float4(as_type<half4>(g.xy ^ kq_nib_hmask[sb & 15u]));
+      r[2 * (l & 1) + 1] = float4(as_type<half4>(g.zw ^ kq_nib_hmask[sb >> 4]));
+    }
     return d * (0.5f + float2(float(sc & 0xf), float(sc >> 4))) * 0.25f;
   }
 };
@@ -5415,21 +5342,24 @@ struct KqExtC32<KqIq2_xxsExt> {
       short ib32,
       thread float4x4& r0,
       thread float4x4& r1,
-      const threadgroup uint8_t* luts) {
-    const threadgroup uint64_t* grid =
-        reinterpret_cast<const threadgroup uint64_t*>(luts);
-    const threadgroup uint8_t* ksigns = luts + 2048;
+      const threadgroup uint8_t*) {
     const float d = float(*(const device half*)block);
-    const device ushort* qp =
-        (const device ushort*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
-    const uint q01 = qp[0];
-    const uint q23 = qp[1];
-    const uint sb = uint(qp[2]) | (uint(qp[3]) << 16);
-    kq_grid_u64_signed(grid[q01 & 0xFF], ksigns[sb & 127], r0[0], r0[1]);
-    kq_grid_u64_signed(grid[q01 >> 8], ksigns[(sb >> 7) & 127], r0[2], r0[3]);
-    kq_grid_u64_signed(
-        grid[q23 & 0xFF], ksigns[(sb >> 14) & 127], r1[0], r1[1]);
-    kq_grid_u64_signed(grid[q23 >> 8], ksigns[(sb >> 21) & 127], r1[2], r1[3]);
+    const packed_ushort4 qv = *(
+        const device packed_ushort4*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint sb = uint(qv.z) | (uint(qv.w) << 16);
+    const uint qi[4] = {
+        uint(qv.x) & 0xFFu,
+        uint(qv.x) >> 8,
+        uint(qv.y) & 0xFFu,
+        uint(qv.y) >> 8};
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint4 w8 =
+          kq_iq2xxs_grid_h[qi[l]] ^ kq_ksigns_hmask[(sb >> (7 * l)) & 127];
+      thread float4x4& r = l < 2 ? r0 : r1;
+      r[2 * (l & 1)] = float4(as_type<half4>(w8.xy));
+      r[2 * (l & 1) + 1] = float4(as_type<half4>(w8.zw));
+    }
     return float2(d * (0.5f + float(sb >> 28)) * 0.25f);
   }
 };
@@ -5442,22 +5372,19 @@ struct KqExtC32<KqIq2_xsExt> {
       short ib32,
       thread float4x4& r0,
       thread float4x4& r1,
-      const threadgroup uint8_t* luts) {
-    const threadgroup uint64_t* grid =
-        reinterpret_cast<const threadgroup uint64_t*>(luts);
-    const threadgroup uint8_t* ksigns = luts + 4096;
+      const threadgroup uint8_t*) {
     const float d = float(*(const device half*)block);
     const uint sc = block[KQ_IQ2_XS_SCALES_OFFSET + ib32];
-    const device ushort* qp =
-        (const device ushort*)(block + KQ_IQ2_XS_QS_OFFSET + ib32 * 8);
-    const uint q0 = qp[0];
-    const uint q1 = qp[1];
-    const uint q2 = qp[2];
-    const uint q3 = qp[3];
-    kq_grid_u64_signed(grid[q0 & 511], ksigns[q0 >> 9], r0[0], r0[1]);
-    kq_grid_u64_signed(grid[q1 & 511], ksigns[q1 >> 9], r0[2], r0[3]);
-    kq_grid_u64_signed(grid[q2 & 511], ksigns[q2 >> 9], r1[0], r1[1]);
-    kq_grid_u64_signed(grid[q3 & 511], ksigns[q3 >> 9], r1[2], r1[3]);
+    const packed_ushort4 qv =
+        *(const device packed_ushort4*)(block + KQ_IQ2_XS_QS_OFFSET + ib32 * 8);
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint q = uint(qv[l]);
+      const uint4 w8 = kq_iq2xs_grid_h[q & 511u] ^ kq_ksigns_hmask[q >> 9];
+      thread float4x4& r = l < 2 ? r0 : r1;
+      r[2 * (l & 1)] = float4(as_type<half4>(w8.xy));
+      r[2 * (l & 1) + 1] = float4(as_type<half4>(w8.zw));
+    }
     return d * (0.5f + float2(float(sc & 0xf), float(sc >> 4))) * 0.25f;
   }
 };
@@ -5470,20 +5397,23 @@ struct KqExtC32<KqIq3_xxsExt> {
       short ib32,
       thread float4x4& r0,
       thread float4x4& r1,
-      const threadgroup uint8_t* luts) {
-    const threadgroup uint32_t* grid =
-        reinterpret_cast<const threadgroup uint32_t*>(luts);
-    const threadgroup uint8_t* ksigns = luts + 1024;
+      const threadgroup uint8_t*) {
     const float d = float(*(const device half*)block);
-    const device ushort* qp =
-        (const device ushort*)(block + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8);
-    const device ushort* gas =
-        (const device ushort*)(block + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
-    const uint aux = uint(gas[0]) | (uint(gas[1]) << 16);
-    kq_c32_u32_pair(grid, qp[0], ksigns[aux & 127], r0[0], r0[1]);
-    kq_c32_u32_pair(grid, qp[1], ksigns[(aux >> 7) & 127], r0[2], r0[3]);
-    kq_c32_u32_pair(grid, qp[2], ksigns[(aux >> 14) & 127], r1[0], r1[1]);
-    kq_c32_u32_pair(grid, qp[3], ksigns[(aux >> 21) & 127], r1[2], r1[3]);
+    const packed_ushort4 qv = *(
+        const device packed_ushort4*)(block + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 gv = *(
+        const device packed_ushort2*)(block + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const uint aux = uint(gv.x) | (uint(gv.y) << 16);
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint q = uint(qv[l]);
+      const uint4 m = kq_ksigns_hmask[(aux >> (7 * l)) & 127];
+      thread float4x4& r = l < 2 ? r0 : r1;
+      r[2 * (l & 1)] =
+          float4(as_type<half4>(kq_iq3xxs_grid_h[q & 0xFFu] ^ m.xy));
+      r[2 * (l & 1) + 1] =
+          float4(as_type<half4>(kq_iq3xxs_grid_h[q >> 8] ^ m.zw));
+    }
     return float2(d * (0.5f + float(aux >> 28)) * 0.5f);
   }
 };
@@ -5496,53 +5426,1141 @@ struct KqExtC32<KqIq3_sExt> {
       short ib32,
       thread float4x4& r0,
       thread float4x4& r1,
-      const threadgroup uint8_t* luts) {
-    const threadgroup uint32_t* grid =
-        reinterpret_cast<const threadgroup uint32_t*>(luts);
+      const threadgroup uint8_t*) {
     const float d = float(*(const device half*)block);
-    const device ushort* qp =
-        (const device ushort*)(block + KQ_IQ3_S_QS_OFFSET + ib32 * 8);
-    const device ushort* sp =
-        (const device ushort*)(block + KQ_IQ3_S_SIGNS_OFFSET + ib32 * 4);
+    const packed_ushort4 qv =
+        *(const device packed_ushort4*)(block + KQ_IQ3_S_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 sv = *(
+        const device packed_ushort2*)(block + KQ_IQ3_S_SIGNS_OFFSET + ib32 * 4);
     const uint qhb = block[KQ_IQ3_S_QH_OFFSET + ib32];
     const uint sc =
         (block[KQ_IQ3_S_SCALES_OFFSET + ib32 / 2] >> (4 * (ib32 & 1))) & 0xf;
-    const uint s01 = sp[0];
-    const uint s23 = sp[1];
-    const uint q01 = qp[0];
-    const uint q23 = qp[1];
-    const uint q45 = qp[2];
-    const uint q67 = qp[3];
-    // bit i of qh is bit 8 of grid index i
-    kq_c32_u32_idx(
-        grid,
-        (q01 & 0xFF) | ((qhb << 8) & 256),
-        (q01 >> 8) | ((qhb << 7) & 256),
-        s01,
-        r0[0],
-        r0[1]);
-    kq_c32_u32_idx(
-        grid,
-        (q23 & 0xFF) | ((qhb << 6) & 256),
-        (q23 >> 8) | ((qhb << 5) & 256),
-        s01 >> 8,
-        r0[2],
-        r0[3]);
-    kq_c32_u32_idx(
-        grid,
-        (q45 & 0xFF) | ((qhb << 4) & 256),
-        (q45 >> 8) | ((qhb << 3) & 256),
-        s23,
-        r1[0],
-        r1[1]);
-    kq_c32_u32_idx(
-        grid,
-        (q67 & 0xFF) | ((qhb << 2) & 256),
-        (q67 >> 8) | ((qhb << 1) & 256),
-        s23 >> 8,
-        r1[2],
-        r1[3]);
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint q = uint(qv[l]);
+      const uint hi0 = (qhb << (8 - 2 * l)) & 256u;
+      const uint hi1 = (qhb << (7 - 2 * l)) & 256u;
+      const uint sb =
+          ((l < 2 ? uint(sv.x) : uint(sv.y)) >> (8 * (l & 1))) & 0xFFu;
+      thread float4x4& r = l < 2 ? r0 : r1;
+      r[2 * (l & 1)] = float4(as_type<half4>(
+          kq_iq3s_grid_h[(q & 0xFFu) | hi0] ^ kq_nib_hmask[sb & 15u]));
+      r[2 * (l & 1) + 1] = float4(as_type<half4>(
+          kq_iq3s_grid_h[(q >> 8) | hi1] ^ kq_nib_hmask[sb >> 4]));
+    }
     return float2(d * float(1 + 2 * sc));
+  }
+};
+
+// Streaming 8-weight dot helpers for the IQ2/IQ3 codecs: decode 8 signed
+// half weights at a time from constant tables and accumulate directly into
+// float4 lanes without materializing float4x4 weight registers or staging
+// activation arrays. Per-row arithmetic is identical across NR = 1, 2, 4.
+template <typename Codec>
+struct KqExtStream {
+  MLX_MTL_CONST bool ok = false;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t*,
+      short,
+      const thread array<const device T*, 4>&) {
+    return float4(0.0f);
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t*,
+      const device uint8_t*,
+      short,
+      const thread array<const device T*, 4>&,
+      thread float4&,
+      thread float4&) {}
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t*,
+      short,
+      const thread array<const device T*, 4>&) {
+    return float4(0.0f);
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t*,
+      const device uint8_t*,
+      short,
+      const thread array<const device T*, 4>&,
+      thread float4&,
+      thread float4&) {}
+};
+
+template <>
+struct KqExtStream<KqIq2_xxsExt> {
+  MLX_MTL_CONST bool ok = true;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t* block,
+      short il,
+      const thread array<const device T*, 4>& xs) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float d = float(*(const device half*)block);
+    const packed_ushort4 qv = *(
+        const device packed_ushort4*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint sb = uint(qv.z) | (uint(qv.w) << 16);
+    const float sc = d * (0.5f + float(sb >> 28)) * 0.25f;
+    const uint q16 = lbase == 0 ? uint(qv.x) : uint(qv.y);
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const uint4 w8 = kq_iq2xxs_grid_h[(q16 >> (8 * t)) & 0xFFu] ^
+          kq_ksigns_hmask[(sb >> (7 * (lbase + t))) & 127];
+      const half4 w0 = as_type<half4>(w8.xy);
+      const half4 w1 = as_type<half4>(w8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = sc * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short il,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const packed_ushort4 gq =
+        *(const device packed_ushort4*)(gb + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const packed_ushort4 uq =
+        *(const device packed_ushort4*)(ub + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint gsb = uint(gq.z) | (uint(gq.w) << 16);
+    const uint usb = uint(uq.z) | (uint(uq.w) << 16);
+    const uint gq16 = lbase == 0 ? uint(gq.x) : uint(gq.y);
+    const uint uq16 = lbase == 0 ? uint(uq.x) : uint(uq.y);
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const uint4 gw8 = kq_iq2xxs_grid_h[(gq16 >> (8 * t)) & 0xFFu] ^
+          kq_ksigns_hmask[(gsb >> (7 * (lbase + t))) & 127];
+      const uint4 uw8 = kq_iq2xxs_grid_h[(uq16 >> (8 * t)) & 0xFFu] ^
+          kq_ksigns_hmask[(usb >> (7 * (lbase + t))) & 127];
+      const half4 gw0 = as_type<half4>(gw8.xy);
+      const half4 gw1 = as_type<half4>(gw8.zw);
+      const half4 uw0 = as_type<half4>(uw8.xy);
+      const half4 uw1 = as_type<half4>(uw8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gsc = gd * (0.5f + float(gsb >> 28)) * 0.25f;
+    const float usc = ud * (0.5f + float(usb >> 28)) * 0.25f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gsc, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(usc, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t* block,
+      short ib32,
+      const thread array<const device T*, 4>& xs) {
+    const float d = float(*(const device half*)block);
+    const packed_ushort4 qv = *(
+        const device packed_ushort4*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint sb = uint(qv.z) | (uint(qv.w) << 16);
+    const float sc = d * (0.5f + float(sb >> 28)) * 0.25f;
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint qi =
+          ((l < 2 ? uint(qv.x) : uint(qv.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint4 w8 =
+          kq_iq2xxs_grid_h[qi] ^ kq_ksigns_hmask[(sb >> (7 * l)) & 127];
+      const half4 w0 = as_type<half4>(w8.xy);
+      const half4 w1 = as_type<half4>(w8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = sc * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short ib32,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const packed_ushort4 gq =
+        *(const device packed_ushort4*)(gb + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const packed_ushort4 uq =
+        *(const device packed_ushort4*)(ub + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
+    const uint gsb = uint(gq.z) | (uint(gq.w) << 16);
+    const uint usb = uint(uq.z) | (uint(uq.w) << 16);
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint gqi =
+          ((l < 2 ? uint(gq.x) : uint(gq.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint uqi =
+          ((l < 2 ? uint(uq.x) : uint(uq.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint4 gw8 =
+          kq_iq2xxs_grid_h[gqi] ^ kq_ksigns_hmask[(gsb >> (7 * l)) & 127];
+      const uint4 uw8 =
+          kq_iq2xxs_grid_h[uqi] ^ kq_ksigns_hmask[(usb >> (7 * l)) & 127];
+      const half4 gw0 = as_type<half4>(gw8.xy);
+      const half4 gw1 = as_type<half4>(gw8.zw);
+      const half4 uw0 = as_type<half4>(uw8.xy);
+      const half4 uw1 = as_type<half4>(uw8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gsc = gd * (0.5f + float(gsb >> 28)) * 0.25f;
+    const float usc = ud * (0.5f + float(usb >> 28)) * 0.25f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gsc, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(usc, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+};
+
+template <>
+struct KqExtStream<KqIq3_xxsExt> {
+  MLX_MTL_CONST bool ok = true;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t* block,
+      short il,
+      const thread array<const device T*, 4>& xs) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float d = float(*(const device half*)block);
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ3_XXS_QS_OFFSET +
+                                        ib32 * 8 + lbase * 2);
+    const packed_ushort2 gv = *(
+        const device packed_ushort2*)(block + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const uint aux = uint(gv.x) | (uint(gv.y) << 16);
+    const float sc = d * (0.5f + float(aux >> 28)) * 0.5f;
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const uint q = uint(qv[t]);
+      const uint4 m = kq_ksigns_hmask[(aux >> (7 * (lbase + t))) & 127];
+      const half4 w0 = as_type<half4>(kq_iq3xxs_grid_h[q & 0xFFu] ^ m.xy);
+      const half4 w1 = as_type<half4>(kq_iq3xxs_grid_h[q >> 8] ^ m.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = sc * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short il,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const packed_ushort2 gq =
+        *(const device packed_ushort2*)(gb + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8 +
+                                        lbase * 2);
+    const packed_ushort2 uq =
+        *(const device packed_ushort2*)(ub + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8 +
+                                        lbase * 2);
+    const packed_ushort2 gg =
+        *(const device packed_ushort2*)(gb + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const packed_ushort2 ug =
+        *(const device packed_ushort2*)(ub + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const uint gaux = uint(gg.x) | (uint(gg.y) << 16);
+    const uint uaux = uint(ug.x) | (uint(ug.y) << 16);
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const uint gqt = uint(gq[t]);
+      const uint uqt = uint(uq[t]);
+      const uint4 gm = kq_ksigns_hmask[(gaux >> (7 * (lbase + t))) & 127];
+      const uint4 um = kq_ksigns_hmask[(uaux >> (7 * (lbase + t))) & 127];
+      const half4 gw0 = as_type<half4>(kq_iq3xxs_grid_h[gqt & 0xFFu] ^ gm.xy);
+      const half4 gw1 = as_type<half4>(kq_iq3xxs_grid_h[gqt >> 8] ^ gm.zw);
+      const half4 uw0 = as_type<half4>(kq_iq3xxs_grid_h[uqt & 0xFFu] ^ um.xy);
+      const half4 uw1 = as_type<half4>(kq_iq3xxs_grid_h[uqt >> 8] ^ um.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gsc = gd * (0.5f + float(gaux >> 28)) * 0.5f;
+    const float usc = ud * (0.5f + float(uaux >> 28)) * 0.5f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gsc, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(usc, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t* block,
+      short ib32,
+      const thread array<const device T*, 4>& xs) {
+    const float d = float(*(const device half*)block);
+    const packed_ushort4 qv = *(
+        const device packed_ushort4*)(block + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 gv = *(
+        const device packed_ushort2*)(block + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const uint aux = uint(gv.x) | (uint(gv.y) << 16);
+    const float sc = d * (0.5f + float(aux >> 28)) * 0.5f;
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint q = uint(qv[l]);
+      const uint4 m = kq_ksigns_hmask[(aux >> (7 * l)) & 127];
+      const half4 w0 = as_type<half4>(kq_iq3xxs_grid_h[q & 0xFFu] ^ m.xy);
+      const half4 w1 = as_type<half4>(kq_iq3xxs_grid_h[q >> 8] ^ m.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = sc * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short ib32,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const packed_ushort4 gq =
+        *(const device packed_ushort4*)(gb + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8);
+    const packed_ushort4 uq =
+        *(const device packed_ushort4*)(ub + KQ_IQ3_XXS_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 gg =
+        *(const device packed_ushort2*)(gb + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const packed_ushort2 ug =
+        *(const device packed_ushort2*)(ub + KQ_IQ3_XXS_GAS_OFFSET + ib32 * 4);
+    const uint gaux = uint(gg.x) | (uint(gg.y) << 16);
+    const uint uaux = uint(ug.x) | (uint(ug.y) << 16);
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint gql = uint(gq[l]);
+      const uint uql = uint(uq[l]);
+      const uint4 gm = kq_ksigns_hmask[(gaux >> (7 * l)) & 127];
+      const uint4 um = kq_ksigns_hmask[(uaux >> (7 * l)) & 127];
+      const half4 gw0 = as_type<half4>(kq_iq3xxs_grid_h[gql & 0xFFu] ^ gm.xy);
+      const half4 gw1 = as_type<half4>(kq_iq3xxs_grid_h[gql >> 8] ^ gm.zw);
+      const half4 uw0 = as_type<half4>(kq_iq3xxs_grid_h[uql & 0xFFu] ^ um.xy);
+      const half4 uw1 = as_type<half4>(kq_iq3xxs_grid_h[uql >> 8] ^ um.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gsc = gd * (0.5f + float(gaux >> 28)) * 0.5f;
+    const float usc = ud * (0.5f + float(uaux >> 28)) * 0.5f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gsc, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(usc, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+};
+
+template <>
+struct KqExtStream<KqIq2_xsExt> {
+  MLX_MTL_CONST bool ok = true;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t* block,
+      short il,
+      const thread array<const device T*, 4>& xs) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float d = float(*(const device half*)block);
+    const uint sc = block[KQ_IQ2_XS_SCALES_OFFSET + ib32];
+    const float scale =
+        d * (0.5f + float(lbase < 2 ? (sc & 0xf) : (sc >> 4))) * 0.25f;
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ2_XS_QS_OFFSET + ib32 * 8 +
+                                        lbase * 2);
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const uint q = uint(qv[t]);
+      const uint4 w8 = kq_iq2xs_grid_h[q & 511u] ^ kq_ksigns_hmask[q >> 9];
+      const half4 w0 = as_type<half4>(w8.xy);
+      const half4 w1 = as_type<half4>(w8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = scale * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short il,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const uint gsc = gb[KQ_IQ2_XS_SCALES_OFFSET + ib32];
+    const uint usc = ub[KQ_IQ2_XS_SCALES_OFFSET + ib32];
+    const packed_ushort2 gq =
+        *(const device packed_ushort2*)(gb + KQ_IQ2_XS_QS_OFFSET + ib32 * 8 +
+                                        lbase * 2);
+    const packed_ushort2 uq =
+        *(const device packed_ushort2*)(ub + KQ_IQ2_XS_QS_OFFSET + ib32 * 8 +
+                                        lbase * 2);
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const uint gqt = uint(gq[t]);
+      const uint uqt = uint(uq[t]);
+      const uint4 gw8 = kq_iq2xs_grid_h[gqt & 511u] ^ kq_ksigns_hmask[gqt >> 9];
+      const uint4 uw8 = kq_iq2xs_grid_h[uqt & 511u] ^ kq_ksigns_hmask[uqt >> 9];
+      const half4 gw0 = as_type<half4>(gw8.xy);
+      const half4 gw1 = as_type<half4>(gw8.zw);
+      const half4 uw0 = as_type<half4>(uw8.xy);
+      const half4 uw1 = as_type<half4>(uw8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gscale =
+        gd * (0.5f + float(lbase < 2 ? (gsc & 0xf) : (gsc >> 4))) * 0.25f;
+    const float uscale =
+        ud * (0.5f + float(lbase < 2 ? (usc & 0xf) : (usc >> 4))) * 0.25f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gscale, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(uscale, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t* block,
+      short ib32,
+      const thread array<const device T*, 4>& xs) {
+    const float d = float(*(const device half*)block);
+    const uint sc = block[KQ_IQ2_XS_SCALES_OFFSET + ib32];
+    const packed_ushort4 qv =
+        *(const device packed_ushort4*)(block + KQ_IQ2_XS_QS_OFFSET + ib32 * 8);
+    float4 p0[NR], p1[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p0[r] = float4(0.0f);
+      p1[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint q = uint(qv[l]);
+      const uint4 w8 = kq_iq2xs_grid_h[q & 511u] ^ kq_ksigns_hmask[q >> 9];
+      const half4 w0 = as_type<half4>(w8.xy);
+      const half4 w1 = as_type<half4>(w8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        if (l < 2) {
+          p0[r] = fma(float4(w0), a0, p0[r]);
+          p0[r] = fma(float4(w1), a1, p0[r]);
+        } else {
+          p1[r] = fma(float4(w0), a0, p1[r]);
+          p1[r] = fma(float4(w1), a1, p1[r]);
+        }
+      }
+    }
+    const float2 sc2 =
+        d * (0.5f + float2(float(sc & 0xf), float(sc >> 4))) * 0.25f;
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = fma(sc2.x, kq_f4_hsum(p0[r]), sc2.y * kq_f4_hsum(p1[r]));
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short ib32,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const uint gsc = gb[KQ_IQ2_XS_SCALES_OFFSET + ib32];
+    const uint usc = ub[KQ_IQ2_XS_SCALES_OFFSET + ib32];
+    const packed_ushort4 gq =
+        *(const device packed_ushort4*)(gb + KQ_IQ2_XS_QS_OFFSET + ib32 * 8);
+    const packed_ushort4 uq =
+        *(const device packed_ushort4*)(ub + KQ_IQ2_XS_QS_OFFSET + ib32 * 8);
+    float4 pg0[NR], pg1[NR], pu0[NR], pu1[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg0[r] = float4(0.0f);
+      pg1[r] = float4(0.0f);
+      pu0[r] = float4(0.0f);
+      pu1[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint gql = uint(gq[l]);
+      const uint uql = uint(uq[l]);
+      const uint4 gw8 = kq_iq2xs_grid_h[gql & 511u] ^ kq_ksigns_hmask[gql >> 9];
+      const uint4 uw8 = kq_iq2xs_grid_h[uql & 511u] ^ kq_ksigns_hmask[uql >> 9];
+      const half4 gw0 = as_type<half4>(gw8.xy);
+      const half4 gw1 = as_type<half4>(gw8.zw);
+      const half4 uw0 = as_type<half4>(uw8.xy);
+      const half4 uw1 = as_type<half4>(uw8.zw);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        if (l < 2) {
+          pg0[r] = fma(float4(gw0), a0, pg0[r]);
+          pg0[r] = fma(float4(gw1), a1, pg0[r]);
+          pu0[r] = fma(float4(uw0), a0, pu0[r]);
+          pu0[r] = fma(float4(uw1), a1, pu0[r]);
+        } else {
+          pg1[r] = fma(float4(gw0), a0, pg1[r]);
+          pg1[r] = fma(float4(gw1), a1, pg1[r]);
+          pu1[r] = fma(float4(uw0), a0, pu1[r]);
+          pu1[r] = fma(float4(uw1), a1, pu1[r]);
+        }
+      }
+    }
+    const float2 gsc2 =
+        gd * (0.5f + float2(float(gsc & 0xf), float(gsc >> 4))) * 0.25f;
+    const float2 usc2 =
+        ud * (0.5f + float2(float(usc & 0xf), float(usc >> 4))) * 0.25f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(
+          gsc2.x, kq_f4_hsum(pg0[r]), fma(gsc2.y, kq_f4_hsum(pg1[r]), ag[r]));
+      au[r] = fma(
+          usc2.x, kq_f4_hsum(pu0[r]), fma(usc2.y, kq_f4_hsum(pu1[r]), au[r]));
+    }
+  }
+};
+
+template <>
+struct KqExtStream<KqIq3_sExt> {
+  MLX_MTL_CONST bool ok = true;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t* block,
+      short il,
+      const thread array<const device T*, 4>& xs) {
+    const int s = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float d = float(*(const device half*)block);
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ3_S_QS_OFFSET + s * 8 +
+                                        lbase * 2);
+    const uint sb16 = uint(
+        *(const device ushort*)(block + KQ_IQ3_S_SIGNS_OFFSET + s * 4 + lbase));
+    const int sc_nib =
+        (block[KQ_IQ3_S_SCALES_OFFSET + s / 2] >> (4 * (s & 1))) & 0xf;
+    const float sc = d * float(1 + 2 * sc_nib);
+    const uint qhb = uint(block[KQ_IQ3_S_QH_OFFSET + s]);
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const int l = lbase + t;
+      const uint q = uint(qv[t]);
+      const uint hi0 = (qhb << (8 - 2 * l)) & 256u;
+      const uint hi1 = (qhb << (7 - 2 * l)) & 256u;
+      const uint sb = (sb16 >> (8 * t)) & 0xFFu;
+      const half4 w0 = as_type<half4>(
+          kq_iq3s_grid_h[(q & 0xFFu) | hi0] ^ kq_nib_hmask[sb & 15u]);
+      const half4 w1 = as_type<half4>(
+          kq_iq3s_grid_h[(q >> 8) | hi1] ^ kq_nib_hmask[sb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = sc * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short il,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const int s = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const packed_ushort2 gq =
+        *(const device packed_ushort2*)(gb + KQ_IQ3_S_QS_OFFSET + s * 8 +
+                                        lbase * 2);
+    const packed_ushort2 uq =
+        *(const device packed_ushort2*)(ub + KQ_IQ3_S_QS_OFFSET + s * 8 +
+                                        lbase * 2);
+    const uint gsb16 = uint(
+        *(const device ushort*)(gb + KQ_IQ3_S_SIGNS_OFFSET + s * 4 + lbase));
+    const uint usb16 = uint(
+        *(const device ushort*)(ub + KQ_IQ3_S_SIGNS_OFFSET + s * 4 + lbase));
+    const uint gqh = uint(gb[KQ_IQ3_S_QH_OFFSET + s]);
+    const uint uqh = uint(ub[KQ_IQ3_S_QH_OFFSET + s]);
+    const int gsc_n =
+        (gb[KQ_IQ3_S_SCALES_OFFSET + s / 2] >> (4 * (s & 1))) & 0xf;
+    const int usc_n =
+        (ub[KQ_IQ3_S_SCALES_OFFSET + s / 2] >> (4 * (s & 1))) & 0xf;
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const int l = lbase + t;
+      const uint gqt = uint(gq[t]);
+      const uint uqt = uint(uq[t]);
+      const uint gsb = (gsb16 >> (8 * t)) & 0xFFu;
+      const uint usb = (usb16 >> (8 * t)) & 0xFFu;
+      const half4 gw0 = as_type<half4>(
+          kq_iq3s_grid_h[(gqt & 0xFFu) | ((gqh << (8 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[gsb & 15u]);
+      const half4 gw1 = as_type<half4>(
+          kq_iq3s_grid_h[(gqt >> 8) | ((gqh << (7 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[gsb >> 4]);
+      const half4 uw0 = as_type<half4>(
+          kq_iq3s_grid_h[(uqt & 0xFFu) | ((uqh << (8 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[usb & 15u]);
+      const half4 uw1 = as_type<half4>(
+          kq_iq3s_grid_h[(uqt >> 8) | ((uqh << (7 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[usb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gsc = gd * float(1 + 2 * gsc_n);
+    const float usc = ud * float(1 + 2 * usc_n);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gsc, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(usc, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t* block,
+      short ib32,
+      const thread array<const device T*, 4>& xs) {
+    const float d = float(*(const device half*)block);
+    const packed_ushort4 qv =
+        *(const device packed_ushort4*)(block + KQ_IQ3_S_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 sv = *(
+        const device packed_ushort2*)(block + KQ_IQ3_S_SIGNS_OFFSET + ib32 * 4);
+    const uint qhb = block[KQ_IQ3_S_QH_OFFSET + ib32];
+    const uint sc_n =
+        (block[KQ_IQ3_S_SCALES_OFFSET + ib32 / 2] >> (4 * (ib32 & 1))) & 0xf;
+    const float sc = d * float(1 + 2 * sc_n);
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint q = uint(qv[l]);
+      const uint hi0 = (qhb << (8 - 2 * l)) & 256u;
+      const uint hi1 = (qhb << (7 - 2 * l)) & 256u;
+      const uint sb =
+          ((l < 2 ? uint(sv.x) : uint(sv.y)) >> (8 * (l & 1))) & 0xFFu;
+      const half4 w0 = as_type<half4>(
+          kq_iq3s_grid_h[(q & 0xFFu) | hi0] ^ kq_nib_hmask[sb & 15u]);
+      const half4 w1 = as_type<half4>(
+          kq_iq3s_grid_h[(q >> 8) | hi1] ^ kq_nib_hmask[sb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = sc * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short ib32,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const packed_ushort4 gq =
+        *(const device packed_ushort4*)(gb + KQ_IQ3_S_QS_OFFSET + ib32 * 8);
+    const packed_ushort4 uq =
+        *(const device packed_ushort4*)(ub + KQ_IQ3_S_QS_OFFSET + ib32 * 8);
+    const packed_ushort2 gs =
+        *(const device packed_ushort2*)(gb + KQ_IQ3_S_SIGNS_OFFSET + ib32 * 4);
+    const packed_ushort2 us =
+        *(const device packed_ushort2*)(ub + KQ_IQ3_S_SIGNS_OFFSET + ib32 * 4);
+    const uint gqh = gb[KQ_IQ3_S_QH_OFFSET + ib32];
+    const uint uqh = ub[KQ_IQ3_S_QH_OFFSET + ib32];
+    const uint gsc_n =
+        (gb[KQ_IQ3_S_SCALES_OFFSET + ib32 / 2] >> (4 * (ib32 & 1))) & 0xf;
+    const uint usc_n =
+        (ub[KQ_IQ3_S_SCALES_OFFSET + ib32 / 2] >> (4 * (ib32 & 1))) & 0xf;
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint gql = uint(gq[l]);
+      const uint uql = uint(uq[l]);
+      const uint gsb =
+          ((l < 2 ? uint(gs.x) : uint(gs.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint usb =
+          ((l < 2 ? uint(us.x) : uint(us.y)) >> (8 * (l & 1))) & 0xFFu;
+      const half4 gw0 = as_type<half4>(
+          kq_iq3s_grid_h[(gql & 0xFFu) | ((gqh << (8 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[gsb & 15u]);
+      const half4 gw1 = as_type<half4>(
+          kq_iq3s_grid_h[(gql >> 8) | ((gqh << (7 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[gsb >> 4]);
+      const half4 uw0 = as_type<half4>(
+          kq_iq3s_grid_h[(uql & 0xFFu) | ((uqh << (8 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[usb & 15u]);
+      const half4 uw1 = as_type<half4>(
+          kq_iq3s_grid_h[(uql >> 8) | ((uqh << (7 - 2 * l)) & 256u)] ^
+          kq_nib_hmask[usb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gsc = gd * float(1 + 2 * gsc_n);
+    const float usc = ud * float(1 + 2 * usc_n);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gsc, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(usc, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+};
+
+template <>
+struct KqExtStream<KqIq2_sExt> {
+  MLX_MTL_CONST bool ok = true;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t* block,
+      short il,
+      const thread array<const device T*, 4>& xs) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float d = float(*(const device half*)block);
+    const uint sc = block[KQ_IQ2_S_SCALES_OFFSET + ib32];
+    const float scale =
+        d * (0.5f + float(lbase < 2 ? (sc & 0xf) : (sc >> 4))) * 0.25f;
+    const uint qhb = uint(block[KQ_IQ2_S_QH_OFFSET + ib32]);
+    const uint q16 = uint(
+        *(const device ushort*)(block + KQ_IQ2_S_QS_OFFSET + ib32 * 4 + lbase));
+    const uint s16 =
+        uint(*(const device ushort*)(block + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4 +
+                                     lbase));
+    float4 p[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const int l = lbase + t;
+      const uint qi =
+          ((q16 >> (8 * t)) & 0xFFu) | ((qhb << (8 - 2 * l)) & 0x300u);
+      const uint4 g = kq_iq2s_grid_h[qi];
+      const uint sb = (s16 >> (8 * t)) & 0xFFu;
+      const half4 w0 = as_type<half4>(g.xy ^ kq_nib_hmask[sb & 15u]);
+      const half4 w1 = as_type<half4>(g.zw ^ kq_nib_hmask[sb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        p[r] = fma(float4(w0), a0, p[r]);
+        p[r] = fma(float4(w1), a1, p[r]);
+      }
+    }
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = scale * kq_f4_hsum(p[r]);
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short il,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const int ib32 = il / 2;
+    const int lbase = (il & 1) * 2;
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const uint gsc = gb[KQ_IQ2_S_SCALES_OFFSET + ib32];
+    const uint usc = ub[KQ_IQ2_S_SCALES_OFFSET + ib32];
+    const uint gqh = uint(gb[KQ_IQ2_S_QH_OFFSET + ib32]);
+    const uint uqh = uint(ub[KQ_IQ2_S_QH_OFFSET + ib32]);
+    const uint gq16 = uint(
+        *(const device ushort*)(gb + KQ_IQ2_S_QS_OFFSET + ib32 * 4 + lbase));
+    const uint uq16 = uint(
+        *(const device ushort*)(ub + KQ_IQ2_S_QS_OFFSET + ib32 * 4 + lbase));
+    const uint gs16 = uint(
+        *(const device ushort*)(gb + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4 + lbase));
+    const uint us16 = uint(
+        *(const device ushort*)(ub + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4 + lbase));
+    float4 pg[NR], pu[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg[r] = float4(0.0f);
+      pu[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const int l = lbase + t;
+      const uint gqi =
+          ((gq16 >> (8 * t)) & 0xFFu) | ((gqh << (8 - 2 * l)) & 0x300u);
+      const uint uqi =
+          ((uq16 >> (8 * t)) & 0xFFu) | ((uqh << (8 - 2 * l)) & 0x300u);
+      const uint gsb = (gs16 >> (8 * t)) & 0xFFu;
+      const uint usb = (us16 >> (8 * t)) & 0xFFu;
+      const uint4 gg = kq_iq2s_grid_h[gqi];
+      const uint4 ug = kq_iq2s_grid_h[uqi];
+      const half4 gw0 = as_type<half4>(gg.xy ^ kq_nib_hmask[gsb & 15u]);
+      const half4 gw1 = as_type<half4>(gg.zw ^ kq_nib_hmask[gsb >> 4]);
+      const half4 uw0 = as_type<half4>(ug.xy ^ kq_nib_hmask[usb & 15u]);
+      const half4 uw1 = as_type<half4>(ug.zw ^ kq_nib_hmask[usb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * t, a0, a1);
+        pg[r] = fma(float4(gw0), a0, pg[r]);
+        pg[r] = fma(float4(gw1), a1, pg[r]);
+        pu[r] = fma(float4(uw0), a0, pu[r]);
+        pu[r] = fma(float4(uw1), a1, pu[r]);
+      }
+    }
+    const float gscale =
+        gd * (0.5f + float(lbase < 2 ? (gsc & 0xf) : (gsc >> 4))) * 0.25f;
+    const float uscale =
+        ud * (0.5f + float(lbase < 2 ? (usc & 0xf) : (usc >> 4))) * 0.25f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(gscale, kq_f4_hsum(pg[r]), ag[r]);
+      au[r] = fma(uscale, kq_f4_hsum(pu[r]), au[r]);
+    }
+  }
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t* block,
+      short ib32,
+      const thread array<const device T*, 4>& xs) {
+    const float d = float(*(const device half*)block);
+    const uint sc = block[KQ_IQ2_S_SCALES_OFFSET + ib32];
+    const uint qhb = block[KQ_IQ2_S_QH_OFFSET + ib32];
+    const packed_ushort2 qv =
+        *(const device packed_ushort2*)(block + KQ_IQ2_S_QS_OFFSET + ib32 * 4);
+    const packed_ushort2 sv = *(
+        const device packed_ushort2*)(block + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4);
+    float4 p0[NR], p1[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      p0[r] = float4(0.0f);
+      p1[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint qb =
+          ((l < 2 ? uint(qv.x) : uint(qv.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint qi = qb | ((qhb << (8 - 2 * l)) & 0x300u);
+      const uint sb =
+          ((l < 2 ? uint(sv.x) : uint(sv.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint4 g = kq_iq2s_grid_h[qi];
+      const half4 w0 = as_type<half4>(g.xy ^ kq_nib_hmask[sb & 15u]);
+      const half4 w1 = as_type<half4>(g.zw ^ kq_nib_hmask[sb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        if (l < 2) {
+          p0[r] = fma(float4(w0), a0, p0[r]);
+          p0[r] = fma(float4(w1), a1, p0[r]);
+        } else {
+          p1[r] = fma(float4(w0), a0, p1[r]);
+          p1[r] = fma(float4(w1), a1, p1[r]);
+        }
+      }
+    }
+    const float2 sc2 =
+        d * (0.5f + float2(float(sc & 0xf), float(sc >> 4))) * 0.25f;
+    float4 out = float4(0.0f);
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      out[r] = fma(sc2.x, kq_f4_hsum(p0[r]), sc2.y * kq_f4_hsum(p1[r]));
+    }
+    return out;
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short ib32,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    const float gd = float(*(const device half*)gb);
+    const float ud = float(*(const device half*)ub);
+    const uint gsc = gb[KQ_IQ2_S_SCALES_OFFSET + ib32];
+    const uint usc = ub[KQ_IQ2_S_SCALES_OFFSET + ib32];
+    const uint gqh = gb[KQ_IQ2_S_QH_OFFSET + ib32];
+    const uint uqh = ub[KQ_IQ2_S_QH_OFFSET + ib32];
+    const packed_ushort2 gq =
+        *(const device packed_ushort2*)(gb + KQ_IQ2_S_QS_OFFSET + ib32 * 4);
+    const packed_ushort2 gs =
+        *(const device packed_ushort2*)(gb + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4);
+    const packed_ushort2 uq =
+        *(const device packed_ushort2*)(ub + KQ_IQ2_S_QS_OFFSET + ib32 * 4);
+    const packed_ushort2 us =
+        *(const device packed_ushort2*)(ub + KQ_IQ2_S_SIGNS_OFFSET + ib32 * 4);
+    float4 pg0[NR], pg1[NR], pu0[NR], pu1[NR];
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      pg0[r] = float4(0.0f);
+      pg1[r] = float4(0.0f);
+      pu0[r] = float4(0.0f);
+      pu1[r] = float4(0.0f);
+    }
+#pragma unroll
+    for (short l = 0; l < 4; ++l) {
+      const uint gqb =
+          ((l < 2 ? uint(gq.x) : uint(gq.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint uqb =
+          ((l < 2 ? uint(uq.x) : uint(uq.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint gqi = gqb | ((gqh << (8 - 2 * l)) & 0x300u);
+      const uint uqi = uqb | ((uqh << (8 - 2 * l)) & 0x300u);
+      const uint gsb =
+          ((l < 2 ? uint(gs.x) : uint(gs.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint usb =
+          ((l < 2 ? uint(us.x) : uint(us.y)) >> (8 * (l & 1))) & 0xFFu;
+      const uint4 gg = kq_iq2s_grid_h[gqi];
+      const uint4 ug = kq_iq2s_grid_h[uqi];
+      const half4 gw0 = as_type<half4>(gg.xy ^ kq_nib_hmask[gsb & 15u]);
+      const half4 gw1 = as_type<half4>(gg.zw ^ kq_nib_hmask[gsb >> 4]);
+      const half4 uw0 = as_type<half4>(ug.xy ^ kq_nib_hmask[usb & 15u]);
+      const half4 uw1 = as_type<half4>(ug.zw ^ kq_nib_hmask[usb >> 4]);
+#pragma unroll
+      for (short r = 0; r < NR; ++r) {
+        float4 a0, a1;
+        kq_ld8_f4(xs[r] + 8 * l, a0, a1);
+        if (l < 2) {
+          pg0[r] = fma(float4(gw0), a0, pg0[r]);
+          pg0[r] = fma(float4(gw1), a1, pg0[r]);
+          pu0[r] = fma(float4(uw0), a0, pu0[r]);
+          pu0[r] = fma(float4(uw1), a1, pu0[r]);
+        } else {
+          pg1[r] = fma(float4(gw0), a0, pg1[r]);
+          pg1[r] = fma(float4(gw1), a1, pg1[r]);
+          pu1[r] = fma(float4(uw0), a0, pu1[r]);
+          pu1[r] = fma(float4(uw1), a1, pu1[r]);
+        }
+      }
+    }
+    const float2 gsc2 =
+        gd * (0.5f + float2(float(gsc & 0xf), float(gsc >> 4))) * 0.25f;
+    const float2 usc2 =
+        ud * (0.5f + float2(float(usc & 0xf), float(usc >> 4))) * 0.25f;
+#pragma unroll
+    for (short r = 0; r < NR; ++r) {
+      ag[r] = fma(
+          gsc2.x, kq_f4_hsum(pg0[r]), fma(gsc2.y, kq_f4_hsum(pg1[r]), ag[r]));
+      au[r] = fma(
+          usc2.x, kq_f4_hsum(pu0[r]), fma(usc2.y, kq_f4_hsum(pu1[r]), au[r]));
+    }
   }
 };
 
@@ -5799,18 +6817,10 @@ struct KqTgLutsH<KqIq2_xxsC32Ext> {
 template <>
 struct KqTgLuts<KqIq2_xxsC32Ext> {
   typedef KqTgLuts<KqIq2_xxsExt> B;
-  // u64 grid[256] | ksigns[128] | u64 byte masks[128]
-  MLX_MTL_CONST int bytes = 2048 + 128 + 1024;
+  MLX_MTL_CONST int bytes = B::bytes;
   static METAL_FUNC void
   stage(threadgroup uint8_t* dst, ushort lin, ushort n_threads) {
     B::stage(dst, lin, n_threads);
-    threadgroup uint32_t* m32 =
-        reinterpret_cast<threadgroup uint32_t*>(dst + 2048 + 128);
-    for (int i = lin; i < 256; i += n_threads) {
-      const uint b = ksigns_iq2xs[i >> 1] >> (4 * (i & 1));
-      m32[i] = ((b & 1) ? 0xFFu : 0u) | ((b & 2) ? 0xFF00u : 0u) |
-          ((b & 4) ? 0xFF0000u : 0u) | ((b & 8) ? 0xFF000000u : 0u);
-    }
   }
   static METAL_FUNC void deq_chunk16s(
       const device uint8_t* block,
@@ -5829,12 +6839,6 @@ struct KqTgLuts<KqIq2_xxsC32Ext> {
   }
 };
 
-// Four grid bytes g (each 1 to 127) signed by byte mask m, as floats: a
-// masked byte is (g ^ 0xFF) + 1 = 256 - g, which carries into no other byte.
-METAL_FUNC float4 kq_grid_masked4(uint g, uint m) {
-  return float4(as_type<char4>((g ^ m) + (m & 0x01010101u)));
-}
-
 template <>
 struct KqExtC32<KqIq2_xxsC32Ext> {
   MLX_MTL_CONST bool ok = true;
@@ -5844,26 +6848,47 @@ struct KqExtC32<KqIq2_xxsC32Ext> {
       thread float4x4& r0,
       thread float4x4& r1,
       const threadgroup uint8_t* luts) {
-    const threadgroup uint2* grid =
-        reinterpret_cast<const threadgroup uint2*>(luts);
-    const threadgroup uint2* masks =
-        reinterpret_cast<const threadgroup uint2*>(luts + 2048 + 128);
-    const float d = float(*(const device half*)block);
-    const device ushort* qp =
-        (const device ushort*)(block + KQ_IQ2_XXS_QS_OFFSET + ib32 * 8);
-    const uint q01 = qp[0];
-    const uint q23 = qp[1];
-    const uint sb = uint(qp[2]) | (uint(qp[3]) << 16);
-    const uint qi[4] = {q01 & 0xFF, q01 >> 8, q23 & 0xFF, q23 >> 8};
-#pragma unroll
-    for (short l = 0; l < 4; ++l) {
-      const uint2 g = grid[qi[l]];
-      const uint2 m = masks[(sb >> (7 * l)) & 127];
-      thread float4x4& r = l < 2 ? r0 : r1;
-      r[2 * (l & 1)] = kq_grid_masked4(g.x, m.x);
-      r[2 * (l & 1) + 1] = kq_grid_masked4(g.y, m.y);
-    }
-    return float2(d * (0.5f + float(sb >> 28)) * 0.25f);
+    return KqExtC32<KqIq2_xxsExt>::deq_group32s(block, ib32, r0, r1, luts);
+  }
+};
+
+template <>
+struct KqExtStream<KqIq2_xxsC32Ext> {
+  typedef KqExtStream<KqIq2_xxsExt> B;
+  MLX_MTL_CONST bool ok = true;
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_chunk16s(
+      const device uint8_t* block,
+      short il,
+      const thread array<const device T*, 4>& xs) {
+    return B::template dot_chunk16s<T, NR>(block, il, xs);
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu16s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short il,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    B::template dot_glu16s<T, NR>(gb, ub, il, xs, ag, au);
+  }
+  template <typename T, int NR>
+  static METAL_FUNC float4 dot_group32s(
+      const device uint8_t* block,
+      short ib32,
+      const thread array<const device T*, 4>& xs) {
+    return B::template dot_group32s<T, NR>(block, ib32, xs);
+  }
+  template <typename T, int NR>
+  static METAL_FUNC void dot_glu32s(
+      const device uint8_t* gb,
+      const device uint8_t* ub,
+      short ib32,
+      const thread array<const device T*, 4>& xs,
+      thread float4& ag,
+      thread float4& au) {
+    B::template dot_glu32s<T, NR>(gb, ub, ib32, xs, ag, au);
   }
 };
 

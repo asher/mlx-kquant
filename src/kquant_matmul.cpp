@@ -672,12 +672,19 @@ static KqNaxSmallM kq_nax_small_m(const std::string& t) {
     // mv_ext ran 1.17-1.29x faster (kq_nax_qmv_max_m).
     return {{6, 3, 2, 2}, 2, 6};
   }
+  if (t == "mxfp4") {
+    // Fitted across N 256 to 128000, K 2048 to 8192, bf16 and f16: per-row
+    // qmv beats mv_ext through M 8 at N <= 512, M 6 at N <= 1024, M 5 at
+    // N <= 2048 and M 2 above (except vocab heads, kq_nax_qmv_max_m), while
+    // NAX split-K takes M >= 7 at N <= 1024 and M >= 6 above.
+    return {{8, 6, 5, 2}, 7, 6};
+  }
   return {{1, 1, 1, 1}, 0, 0};
 }
 
 // Widest M per-row qmv serves by default on NAX GPUs.
 static int kq_nax_qmv_max_m(const std::string& t, int N) {
-  if (t == "nvfp4" && N >= 100000) {
+  if ((t == "nvfp4" || t == "mxfp4") && N >= 100000) {
     return 1;
   }
   const int b = N <= 512 ? 0 : N <= 1024 ? 1 : N <= 2048 ? 2 : 3;
@@ -779,8 +786,8 @@ static bool kq_nax_bm32_fill(int M, int N, const std::string& t) {
 // KQ_NAX_<codec>_BK128 (KQ_NAX_Q6K_BK128, KQ_NAX_Q4_0_BK128,
 // KQ_NAX_IQ3_S_BK128, ...): K tile of the codec on the BM=64 and BM=128
 // tiles, 1 = 128, 0 = 64, unset = the codec's default. Codecs not listed
-// keep BK=64: q8_0, q5_1, iq4_xs, iq2_xxs, iq1_s and iq1_m measured slower
-// on BK=128 at diffusion model rows.
+// keep BK=64: q8_0, q5_1, iq4_xs, iq1_s and iq1_m measured slower on
+// BK=128 at diffusion model rows.
 struct KqBk128Lever {
   const char* type;
   const char* env;
@@ -798,6 +805,7 @@ static constexpr KqBk128Lever kq_nax_bk128_levers[] = {
     {"mxfp4", "KQ_NAX_MXFP4_BK128", 1},
     {"iq3_xxs", "KQ_NAX_IQ3_XXS_BK128", 1},
     {"iq3_s", "KQ_NAX_IQ3_S_BK128", 1},
+    {"iq2_xxs", "KQ_NAX_IQ2_XXS_BK128", 1},
     {"iq2_xs", "KQ_NAX_IQ2_XS_BK128", 1},
     {"iq2_s", "KQ_NAX_IQ2_S_BK128", 1},
 };
@@ -2315,6 +2323,13 @@ static int kq_rows_nsg(
   if (past && takes && units % 4 == 0 && !(best == 3 && tgs <= 384)) {
     return 4;
   }
+  // Wide grids with small unit counts (N >= 16384, e.g. K = 1024..2560):
+  // 1280 / tgs falls to 1 simdgroup per threadgroup, starving memory-level
+  // parallelism on >40-core GPUs. Two simdgroups saturate occupancy without
+  // the threadgroup reduction cost of 4 to 8.
+  if (past && split == 1 && best == 1 && tgs >= 512 && units >= 4) {
+    return 2;
+  }
   // Starved grids (above), on every GPU.
   if (cap == 8 && tgs <= (units == 9 ? 232 : 256) && best * tgs < 960) {
     const int lim = std::min({cap, units, std::max(1, 2048 / tgs)});
@@ -2340,10 +2355,12 @@ struct KqRowsPipes {
       int nsg,
       int multi = 1,
       int split = 1,
-      bool rms = false) const {
+      bool rms = false,
+      bool batch = false) const {
     bool r = rows16;
     bool x = x16;
     bool e = rms;
+    bool b = batch;
     mx::metal::MTLFCList fc = {
         {&x, MTL::DataType::DataTypeBool, 40},
         {&r, MTL::DataType::DataTypeBool, 41},
@@ -2366,19 +2383,23 @@ struct KqRowsPipes {
       fc.emplace_back(&e, MTL::DataType::DataTypeBool, kq_fc_rms_epi);
       name += "_rms";
     }
+    if (batch) {
+      fc.emplace_back(&b, MTL::DataType::DataTypeBool, kq_fc_rows_batch);
+      name += "_bat";
+    }
     return std::make_pair(kq_get_kernel(d, kname, name, fc), name);
   }
 
   // The device's thread limit bounds nsg. Both row classes take the nsg
   // that fits both of their pipelines at the call's K split, so the sum
   // order, and with it a row's bits, stays the same on either side of 8
-  // rows. Cached per kernel, requested nsg and split.
-  int fit(int nsg, int split = 1) const {
+  // rows. Cached per kernel, requested nsg, split and batch mode.
+  int fit(int nsg, int split = 1, bool batch = false) const {
     static std::mutex fit_mu;
     static std::unordered_map<std::string, int> fits;
     const std::string key = kname + (x16 ? "_x16_" : "_x8_") +
         std::to_string(nsg) + "_" + std::to_string(os ? os.mode : -1) + "_ks" +
-        std::to_string(split);
+        std::to_string(split) + (batch ? "_bat" : "");
     std::lock_guard<std::mutex> lk(fit_mu);
     auto it = fits.find(key);
     if (it != fits.end()) {
@@ -2386,10 +2407,10 @@ struct KqRowsPipes {
     }
     while (nsg > 1) {
       const int lim = std::min(
-          static_cast<int>(
-              get(false, nsg, 1, split).first->maxTotalThreadsPerThreadgroup()),
-          static_cast<int>(
-              get(true, nsg, 1, split).first->maxTotalThreadsPerThreadgroup()));
+          static_cast<int>(get(false, nsg, 1, split, false, batch)
+                               .first->maxTotalThreadsPerThreadgroup()),
+          static_cast<int>(get(true, nsg, 1, split, false, batch)
+                               .first->maxTotalThreadsPerThreadgroup()));
       if (lim >= 32 * nsg) {
         break;
       }
@@ -2518,16 +2539,161 @@ void dense_rows(
   dense_rows_run(x, w, scales, out, M, N, K, d, s, kquant_type, os, nullptr);
 }
 
-// KQ_DENSE_ROWS_MULTI, read live: 1 runs the weights of a
-// quantized_matmul_multi call the row-class kernel serves in one dispatch
-// per four weights (dense_rows_multi), 0 or unset one dispatch a weight.
-// Off by default: on M5 Max the GDN qkv and z projections of
-// Qwen3.8-Flash-Next (q6_k, K 2560, N 10240 and 6144) took 2.94 ms over 36
-// layers in one dispatch against 2.75 in two at 8 rows, and 2.85 to 2.87
-// against 2.82 with both weights on one nsg. Two dispatches overlap on the
-// GPU, and one threadgroup size has to serve both weights.
-static bool kq_dense_rows_multi_on() {
-  return kq_env_int("KQ_DENSE_ROWS_MULTI", 0) != 0;
+bool gather_rows_nax_impl(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& lhs_indices,
+    const array& rhs_indices,
+    array& out,
+    bool transpose,
+    int M,
+    int N,
+    int K,
+    int B,
+    Device& d,
+    const Stream& s,
+    const std::string& kquant_type) {
+  if (!transpose || !kq_is_nax_available() || !kq_dense_rows_on() ||
+      !codec_has_nax(kquant_type) ||
+      kq_env_flag("KQ_GATHER_DENSE_ROWS", 1) == 0 ||
+      kq_env_flag("KQ_GATHER_SPLITK", -1) >= 0 ||
+      kq_env_flag("KQ_GATHER_ROWS", -1) >= 0) {
+    return false;
+  }
+  if (M < 2 || M > 16 || B < 1 || N < 1 || x.dtype() == mx::float32 ||
+      kquant_type == "nvfp4" ||
+      (kquant_type == "mxfp4" && x.dtype() != mx::bfloat16)) {
+    return false;
+  }
+  // Keep gather_qmv_rows for tiny-K q8_0 shapes (e.g. MLA absorbed K=128).
+  if (kquant_type == "q8_0" && K < qmv_fast_k_align() && M <= 8) {
+    return false;
+  }
+  if (lhs_indices.dtype() != mx::uint32 || rhs_indices.dtype() != mx::uint32) {
+    return false;
+  }
+  // Require flat batch stride for x and w (row-contiguous, or matrix-dense
+  // with at most one non-unit batch axis, e.g. sliced gate_up weights).
+  int64_t x_bstride = 0;
+  if (x.flags().row_contiguous) {
+    x_bstride = static_cast<int64_t>(M) * K;
+  } else {
+    if (x.strides(-1) != 1 || (M > 1 && x.strides(-2) != K)) {
+      return false;
+    }
+    int non_unit = 0;
+    for (int i = 0; i < x.ndim() - 2; ++i) {
+      if (x.shape(i) > 1) {
+        if (++non_unit > 1) {
+          return false;
+        }
+        x_bstride = x.strides(i);
+      }
+    }
+  }
+  if (x_bstride < 0) {
+    return false;
+  }
+  const uintptr_t x_base = reinterpret_cast<uintptr_t>(x.data<char>());
+  const int64_t x_bbytes = x_bstride * static_cast<int64_t>(x.itemsize());
+  if ((x_base % 8) != 0 || (x_bbytes % 8) != 0) {
+    return false;
+  }
+  const int64_t w_row_bytes = w.shape(-1);
+  int64_t w_bstride = 0;
+  if (w.flags().row_contiguous) {
+    w_bstride = static_cast<int64_t>(N) * w_row_bytes;
+  } else {
+    if (w.strides(-1) != 1 || (N > 1 && w.strides(-2) != w_row_bytes)) {
+      return false;
+    }
+    int non_unit = 0;
+    for (int i = 0; i < w.ndim() - 2; ++i) {
+      if (w.shape(i) > 1) {
+        if (++non_unit > 1) {
+          return false;
+        }
+        w_bstride = w.strides(i);
+      }
+    }
+  }
+  if (w_bstride < 0) {
+    return false;
+  }
+  // Single-axis collapsed index strides handle contiguous, broadcast, and
+  // 1-D strided indices without an N-D index walk.
+  auto [idx_shape, idx_strides] = kq_collapse_contiguous_dims(
+      lhs_indices.shape(), {lhs_indices.strides(), rhs_indices.strides()});
+  if (idx_shape.size() > 1) {
+    return false;
+  }
+  const int64_t lhs_istride = idx_shape.empty() ? 0 : idx_strides[0][0];
+  const int64_t rhs_istride = idx_shape.empty() ? 0 : idx_strides[1][0];
+
+  const KqRowsKernel rk = kq_rows_kernel(w, kquant_type, N, K);
+  if (rk.name.empty() || rk.unit <= 0) {
+    return false;
+  }
+  const uintptr_t base_align =
+      static_cast<uintptr_t>(kq_weight_base_align(kquant_type));
+  if (base_align > 1 && (static_cast<uintptr_t>(w_bstride) % base_align) != 0) {
+    return false;
+  }
+  // Verify that every batched weight slice preserves the alignment required
+  // by the verify_nax rows form (when that form was selected over _gen).
+  if (rk.name == kq_verify_nax_prefix(kquant_type, rk.unit) + "rows_") {
+    const bool kq = kquant_type == "q4_k" || kquant_type == "q5_k";
+    const bool half_word = kquant_type == "q6_k" || kquant_type == "q3_k";
+    const uintptr_t w_align = kq  ? 15
+        : half_word               ? 1
+        : kquant_type == "iq4_xs" ? 7
+                                  : 3;
+    if ((static_cast<uintptr_t>(w_bstride) & w_align) != 0) {
+      return false;
+    }
+  }
+
+  const bool x16 =
+      (x_base % 16) == 0 && (x_bbytes % 16) == 0 && kq_vnax_x16_enabled();
+  const KqRowsPipes pipes{d, rk.name + kq_type_string(x.dtype()), x16, {}};
+  const int units = K / rk.unit;
+  const int64_t grid_tgs = static_cast<int64_t>((N + 31) / 32) * B;
+  const int eff_n =
+      static_cast<int>(std::min<int64_t>(grid_tgs * 32, 1LL << 28));
+  const int nsg = pipes.fit(
+      kq_rows_nsg(kquant_type, eff_n, units, rk.unit, false, 1), 1, true);
+  auto [kernel, vname] = pipes.get(M > 8, nsg, 1, 1, false, true);
+  auto& ce = mx::metal::get_command_encoder(s);
+  ce.set_compute_pipeline_state(kernel);
+  ce.set_input_array(w, 0);
+  ce.set_input_array(scales, 1);
+  ce.set_input_array(x, 2);
+  ce.set_output_array(out, 3);
+  ce.set_bytes(K, 4);
+  ce.set_bytes(N, 5);
+  ce.set_bytes(M, 6);
+  ce.set_input_array(lhs_indices, 20);
+  ce.set_input_array(rhs_indices, 21);
+  ce.set_bytes(x_bstride, 22);
+  ce.set_bytes(w_bstride, 23);
+  ce.set_bytes(lhs_istride, 24);
+  ce.set_bytes(rhs_istride, 25);
+  ce.set_threadgroup_memory_length(
+      static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
+  MTL::Size group_dims(32 * nsg, 1, 1);
+  MTL::Size grid_dims((N + 31) / 32, 1, B);
+  kq_log_dispatch(vname, x, out, grid_dims, group_dims);
+  ce.dispatch_threadgroups(grid_dims, group_dims);
+  return true;
+}
+
+// KQ_DENSE_ROWS_MULTI, read live: 1 forces one dispatch per four weights
+// (dense_rows_multi), 0 forces one dispatch per weight, unset (-1) runs one
+// dispatch automatically only when all weights share the same nsg and each
+// single weight underfills the GPU (tgs < cores, e.g. paired shexp gate/up).
+static int kq_dense_rows_multi_mode() {
+  return kq_env_flag("KQ_DENSE_ROWS_MULTI", -1);
 }
 
 // The row-class kernel over two to four weights that share x, in one
@@ -2536,7 +2702,8 @@ static bool kq_dense_rows_multi_on() {
 // each output holds the bits of quantized_matmul on that weight. A
 // threadgroup launches the largest nsg of the dispatch. Returns false,
 // dispatching nothing, where the weights take different kernels, a
-// weight's single call splits K (kq_rows_split), or the pipeline does not
+// weight's single call splits K (kq_rows_split), auto_starved is set and
+// weights differ in nsg or already fill the GPU, or the pipeline does not
 // hold the threadgroup.
 bool dense_rows_multi(
     const array& x,
@@ -2547,19 +2714,22 @@ bool dense_rows_multi(
     int K,
     Device& d,
     const Stream& s,
-    const std::string& kquant_type) {
+    const std::string& kquant_type,
+    bool auto_starved = false) {
   const int n = static_cast<int>(ws.size());
   if (n < 2 || n > 4) {
     return false;
   }
   const KqRowsKernel rk = kq_rows_kernel(ws[0], kquant_type, ws[0].shape(0), K);
   const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, {});
+  const int cores = gpu_core_count();
   std::array<int, 4> n_rows{0, 0, 0, 0};
   std::array<int, 4> tg_end{0, 0, 0, 0};
   std::array<int, 4> nsgs{1, 1, 1, 1};
   int tgs = 0;
   int nsg_max = 1;
   bool same = true;
+  bool all_starved = true;
   for (int i = 0; i < 4; ++i) {
     if (i < n) {
       const int N = ws[i].shape(0);
@@ -2576,9 +2746,14 @@ bool dense_rows_multi(
           kq_rows_timed_form(rk, kquant_type, x)));
       nsg_max = std::max(nsg_max, nsgs[i]);
       same = same && nsgs[i] == nsgs[0];
-      tgs += (N + 31) / 32;
+      const int w_tgs = (N + 31) / 32;
+      all_starved = all_starved && (w_tgs < cores);
+      tgs += w_tgs;
     }
     tg_end[i] = tgs;
+  }
+  if (auto_starved && (!same || !all_starved)) {
+    return false;
   }
   auto [kernel, vname] = pipes.get(M > 8, same ? nsgs[0] : 0, n);
   if (static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) <
@@ -4238,8 +4413,10 @@ void KQuantMatmulMulti::eval_gpu(
     rows_all = rows_all && r && !sk;
   }
   multi = multi && !rows_any;
-  if (rows_all && n > 1 && out_scale_mode_ == 0 && kq_dense_rows_multi_on()) {
+  const int multi_mode = kq_dense_rows_multi_mode();
+  if (rows_all && n > 1 && out_scale_mode_ == 0 && multi_mode != 0) {
     const array x16 = kq_x_aligned_gpu(x, s, "quantized_matmul_multi x");
+    const bool auto_starved = multi_mode < 0;
     // A group the multi form does not take runs a dispatch per weight. The
     // first group falls through to the per-weight calls below.
     bool done = true;
@@ -4248,7 +4425,8 @@ void KQuantMatmulMulti::eval_gpu(
       std::vector<array> gw(ws.begin() + i, ws.begin() + e);
       std::vector<array> go(outputs.begin() + i, outputs.begin() + e);
       if (e - i > 1 &&
-          dense_rows_multi(x16, scales, gw, go, M, K, d, s, kquant_type_)) {
+          dense_rows_multi(
+              x16, scales, gw, go, M, K, d, s, kquant_type_, auto_starved)) {
         continue;
       }
       if (i == 0 && e - i > 1) {
@@ -4451,6 +4629,38 @@ bool kq_rows_q8_0_splitk(int M, int N, int K, mx::Dtype xt) {
   const int force_min_m = kq_force_qmm_min_m();
   return !kq_qmm_route_forced() && !(force_min_m > 0 && M >= force_min_m) &&
       kq_qmv_splitk_rows_takes("q8_0", M, N, K, xt);
+}
+
+bool kq_gather_rows_nax(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& lhs_indices,
+    const array& rhs_indices,
+    array& out,
+    bool transpose,
+    int M,
+    int N,
+    int K,
+    int B,
+    Device& d,
+    const Stream& s,
+    const std::string& kquant_type) {
+  return gather_rows_nax_impl(
+      x,
+      w,
+      scales,
+      lhs_indices,
+      rhs_indices,
+      out,
+      transpose,
+      M,
+      N,
+      K,
+      B,
+      d,
+      s,
+      kquant_type);
 }
 
 void KQuantMatmul::eval_gpu(

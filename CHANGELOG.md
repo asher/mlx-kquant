@@ -6,6 +6,21 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `hc_sinkhorn_collapse_lag` and `hc_front_expand_collapse_lag` Metal ops for lagged hyper-connection collapse, enabled for direct graph replay alongside the hyper-connection glue, DSA QAT, and `sdpa_sparse_decode` ops.
+- Native FP4 packed pool and per-row `left_padding` support in `sdpa_sparse_prefill` on NAX and simdgroup Metal paths.
+- Batched row-class NAX path in `gather_qmm` (`2 <= M <= 16`) across NAX codecs, and `KQuantMultiLinear.call_folded` for pre-folded multi-head projections.
+- Opt-in W8A8 NAX prefill path in `KQuantLinear` (`KQ_NAX_PREFILL_A8=1`, off by default) using on-the-fly per-row `int8_matmul`.
+
+### Changed
+- Single-dispatch fused MMA router matmul and top-k in `moe_router_matmul_topk`, and automatic fusion in `quantized_matmul_multi` when equal-nsg weights underfill the GPU.
+- Faster NAX prefill block loaders for `iq2_xxs`, `q2_k`, `iq4_xs`, `iq1_s`, and `iq1_m`, plus compact threadgroup-SRAM IQ2/IQ3 LUTs (`BM >= 128`), 8-simdgroup `BM=128, BK=128` pair loaders, and lower `seg_tile_rows` 128-row floors for pair codecs and 128+ expert MoEs.
+- Faster IQ2/IQ3 dequantization and MoE GLU and down decode across small batch widths and large expert tables.
+- Faster `file_rows` reads through in-call deduplication, coalesced aligned reads, and a sharded row cache.
+
+### Fixed
+- Direct graph recording drains any pending encoder barrier onto the real compute encoder before installing the proxy, preventing spurious recording mismatches under `KQ_FUSED_DIRECT_CHECK=1`.
+
 ## [0.6.0]
 
 ### Added

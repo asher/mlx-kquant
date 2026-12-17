@@ -274,10 +274,9 @@ def _on_grid_pool(pool):
 
 @pytest.mark.parametrize("D", [128, 512])
 @pytest.mark.parametrize("B,L,splits", [(1, 1, 0), (2, 3, 4), (1, 40, 1)])
-def test_packed_pool_matches_fp16_pool(D, B, L, splits, monkeypatch):
-    # A packed pool runs the simdgroup kernel, so the fp16 pool it is held
-    # to bit for bit runs it too.
-    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", "0")
+@pytest.mark.parametrize("nax", ["0", "1"])
+def test_packed_pool_matches_fp16_pool(D, B, L, splits, nax, monkeypatch):
+    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", nax)
     args, _ = _case(
         B,
         16,
@@ -317,6 +316,43 @@ def test_packed_pool_matches_fp16_pool(D, B, L, splits, monkeypatch):
         **kw,
     )
     assert mx.array_equal(got, want).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("idtype", [np.int32, np.uint32])
+def test_packed_pool_nax_prefill_matches_unpacked(dtype, idtype, monkeypatch):
+    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", "1")
+    args, _ = _case(
+        1,
+        64,
+        64,
+        512,
+        96,
+        300,
+        128,
+        dtype,
+        idtype,
+        sinks=True,
+        masks=False,
+        pad=True,
+        seed=31,
+    )
+    q, win, pool, idx, scale, kw = args
+    pool = _on_grid_pool(pool).astype(dtype)
+    codes, scales = kq.latent_fp4_pack(pool)
+    unpacked = kq.latent_fp4_unpack(codes, scales, dtype)
+    want = kq.sdpa_sparse_prefill(
+        q, win, unpacked, idx, scale, band=32, sinks=kw["sinks"]
+    )
+    got = kq.sdpa_sparse_prefill(
+        q, win, codes, idx, scale, band=32, sinks=kw["sinks"], pool_scales=scales
+    )
+    assert mx.array_equal(got, want).item()
+    if kq.nax_available():
+        ts = "float16_t" if dtype == mx.float16 else "bfloat16_t"
+        is_ = "i32" if idtype == np.int32 else "u32"
+        want_key = f"kq_sdpa_sparse_decode_nax_{ts}_{is_}_t0_pk"
+        assert want_key in kq.kernel_keys(), kq.kernel_keys()
 
 
 def test_packed_pool_without_window_rows():
@@ -411,3 +447,178 @@ def test_score_tail_is_refused_at_other_widths():
         kq.sdpa_sparse_decode(q, win, pool, idx, scale, score_tail=64)
     with pytest.raises(ValueError):
         kq.sdpa_sparse_decode(q, win, pool, idx, scale, score_tail=32)
+
+
+def _prefill_lp_ref(q, win, pool, idx, scale, band, sinks, smask, left_padding):
+    B, H, L, D = q.shape
+    S, P, N = win.shape[2], pool.shape[1], idx.shape[2]
+    koff = S - L
+    out = np.zeros((B, H, L, D), np.float32)
+    for b in range(B):
+        lp = int(left_padding[b])
+        for l in range(L):
+            pos = koff + l
+            w0 = max(lp, pos - band + 1)
+            rows = []
+            for j in range(w0, pos + 1):
+                if 0 <= j < S:
+                    rows.append(win[b, 0, j])
+            for n in range(N):
+                if smask is not None and not smask[b % smask.shape[0], l, n]:
+                    continue
+                r = int(idx[b, l, n])
+                if r < 0 or r >= P:
+                    continue
+                rows.append(pool[b, r])
+            if not rows:
+                continue
+            keys = np.stack(rows, 0)
+            s = (q[b, :, l] * scale) @ keys.T
+            if sinks is not None:
+                s = np.concatenate([sinks[:, None], s], 1)
+            s = s - s.max(1, keepdims=True)
+            w = np.exp(s)
+            w = w / w.sum(1, keepdims=True)
+            if sinks is not None:
+                w = w[:, 1:]
+            out[b, :, l] = w @ keys
+    return out
+
+
+@pytest.mark.parametrize("nax", ["1", "0"])
+@pytest.mark.parametrize("D", [128, 512])
+@pytest.mark.parametrize("N,sinks", [(24, True), (24, False), (0, True), (0, False)])
+def test_prefill_left_padding_matches_reference(nax, D, N, sinks, monkeypatch):
+    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", nax)
+    rng = np.random.default_rng(101 + D + N + int(sinks))
+    B, H, L, S, P, band = 3, 16, 40, 72, 64, 24
+    # Row 0 has no left padding, row 1 has mid-window padding, and row 2 has
+    # queries before lp=60 with zero valid window keys (and zero keys at N=0).
+    lp = np.array([0, 20, 60], dtype=np.int32)
+    dtype = mx.bfloat16
+    q = mx.array(rng.standard_normal((B, H, L, D)).astype(np.float32)).astype(dtype)
+    win_np = rng.standard_normal((B, 1, S, D)).astype(np.float32)
+    # Place NaN/Inf in masked-out left-padded window positions to verify dead
+    # slots never leak poisoned values into live or all-masked outputs.
+    win_np[1, :, :20, :] = np.nan
+    win_np[2, :, :60, :] = np.inf
+    win = mx.array(win_np).astype(dtype)
+    pool = mx.array(rng.standard_normal((B, P, D)).astype(np.float32)).astype(dtype)
+    if N > 0:
+        idx = (
+            np.stack([rng.permutation(P)[:N] for _ in range(B * L)], 0)
+            .reshape(B, L, N)
+            .astype(np.int32)
+        )
+        sm = rng.random((B, L, N)) > 0.3
+        # Keep row 2's pre-padding queries with empty pool mask too so the
+        # all-masked normalization guard runs for N > 0 as well.
+        sm[2, :10, :] = False
+        idx_m = mx.array(idx)
+        sm_m = mx.array(sm)
+    else:
+        idx = np.zeros((B, L, 0), dtype=np.int32)
+        sm = None
+        idx_m = mx.zeros((B, L, 0), dtype=mx.int32)
+        sm_m = None
+    sk_m = (
+        mx.array(rng.standard_normal(H).astype(np.float32)).astype(dtype)
+        if sinks
+        else None
+    )
+    scale = D**-0.5
+    got = kq.sdpa_sparse_prefill(
+        q,
+        win,
+        pool,
+        idx_m,
+        scale,
+        band=band,
+        sinks=sk_m,
+        sel_mask=sm_m,
+        left_padding=mx.array(lp),
+    )
+    mx.eval(got)
+    g = np.array(got.astype(mx.float32))
+    assert np.isfinite(g).all()
+    win_clean = np.array(win.astype(mx.float32))
+    win_clean[1, :, :20, :] = 0.0
+    win_clean[2, :, :60, :] = 0.0
+    ref = _prefill_lp_ref(
+        np.array(q.astype(mx.float32)),
+        win_clean,
+        np.array(pool.astype(mx.float32)),
+        idx,
+        scale,
+        band,
+        np.array(sk_m.astype(mx.float32)) if sk_m is not None else None,
+        sm,
+        lp,
+    )
+    err = float(np.abs(g - ref).max())
+    assert err < 2.5e-2, f"nax={nax} D={D} N={N} sinks={sinks}: err={err}"
+
+
+def test_prefill_left_padding_nax_split_merge_all_masked(monkeypatch):
+    """Exercise the NAX split+merge path (n_splits > 1) with left_padding,
+    N > 0, sinks=False, and all-masked queries."""
+    monkeypatch.setenv("KQ_SDPA_SPARSE_NAX", "1")
+    rng = np.random.default_rng(209)
+    # Small B*L with large band+N forces n_splits > 1 on the NAX split+merge path.
+    B, H, L, S, P, band, N, D = 2, 16, 4, 256, 320, 256, 256, 512
+    lp = np.array([0, 254], dtype=np.int32)
+    dtype = mx.bfloat16
+    q = mx.array(rng.standard_normal((B, H, L, D)).astype(np.float32)).astype(dtype)
+    win = mx.array(rng.standard_normal((B, 1, S, D)).astype(np.float32)).astype(dtype)
+    pool = mx.array(rng.standard_normal((B, P, D)).astype(np.float32)).astype(dtype)
+    idx = (
+        np.stack([rng.permutation(P)[:N] for _ in range(B * L)], 0)
+        .reshape(B, L, N)
+        .astype(np.int32)
+    )
+    sm = rng.random((B, L, N)) > 0.25
+    sm[1, :2, :] = False  # pos 252, 253 < lp=254 and empty pool -> l_all == 0
+    scale = D**-0.5
+    got = kq.sdpa_sparse_prefill(
+        q,
+        win,
+        pool,
+        mx.array(idx),
+        scale,
+        band=band,
+        sinks=None,
+        sel_mask=mx.array(sm),
+        left_padding=mx.array(lp),
+    )
+    mx.eval(got)
+    g = np.array(got.astype(mx.float32))
+    assert np.isfinite(g).all()
+    ref = _prefill_lp_ref(
+        np.array(q.astype(mx.float32)),
+        np.array(win.astype(mx.float32)),
+        np.array(pool.astype(mx.float32)),
+        idx,
+        scale,
+        band,
+        None,
+        sm,
+        lp,
+    )
+    assert float(np.abs(g - ref).max()) < 2.5e-2
+
+
+def test_prefill_left_padding_guards():
+    B, H, L, S, D = 2, 8, 8, 16, 128
+    q = mx.zeros((B, H, L, D), dtype=mx.float16)
+    win = mx.zeros((B, 1, S, D), dtype=mx.float16)
+    pool = mx.zeros((B, 4, D), dtype=mx.float16)
+    idx = mx.zeros((B, L, 0), dtype=mx.int32)
+    scale = D**-0.5
+    for bad in (
+        mx.zeros((B,), dtype=mx.float32),
+        mx.zeros((B,), dtype=mx.int64),
+        mx.zeros((B, 1), dtype=mx.int32),
+        mx.zeros((B + 1,), dtype=mx.int32),
+    ):
+        with pytest.raises(ValueError, match="left_padding"):
+            kq.sdpa_sparse_prefill(q, win, pool, idx, scale, band=8, left_padding=bad)

@@ -2572,6 +2572,7 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "pool_scales"_a = nb::none(),
       "score_tail"_a = 0,
+      "left_padding"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         Prefill form of sdpa_sparse_decode: one threadgroup per query and
@@ -2605,6 +2606,11 @@ NB_MODULE(_ext, m) {
                 of each query and row count in the score only, as the
                 rope half of an absorbed MLA key does beside its 512
                 latent. Not with ``pool_scales``.
+            left_padding (array, optional): int32 [B] per-batch count of
+                masked leading window positions [0, lp[b]). Queries whose
+                window position falls below lp[b] attend to zero window
+                rows and return zero when all pool slots and sinks are
+                absent.
 
         Returns:
             array: [B, H, L, D - score_tail] in q's dtype. Metal-only.
@@ -4002,6 +4008,84 @@ NB_MODULE(_ext, m) {
         Returns:
             tuple: (h [..., 4, D], collapsed [..., D], post f32 [..., 4],
             comb f32 [..., 4, 4]); bit-identical to the split pair.
+      )");
+
+  m.def(
+      "hc_sinkhorn_collapse_lag",
+      &mlx_kquant::hc_sinkhorn_collapse_lag,
+      "x"_a,
+      "mixes_raw"_a,
+      "sumsq"_a,
+      "scale"_a,
+      "base"_a,
+      "w"_a,
+      "pre_in"_a,
+      "iters"_a,
+      "hc_eps"_a,
+      "norm_eps"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Lagged sinkhorn mix normalization plus stream collapse with folded
+        RMSNorm: emits this sublayer's pre and collapses x with pre_in.
+
+        Args:
+            x (array): [..., 4, D] streams, float16/bfloat16.
+            mixes_raw (array): [..., 24] float32 from the front reduction.
+            sumsq (array): [..., 1] float32 row sum of squares.
+            scale (array): [3] float32 pre/post/comb scales.
+            base (array): [24] float32 mix biases.
+            w (array): [D] sublayer norm weight, same dtype as x.
+            pre_in (array): [..., 4] float32 pre weights from the previous
+                sublayer.
+            iters (int): sinkhorn iterations.
+            hc_eps (float): sinkhorn epsilon.
+            norm_eps (float): rms_norm epsilon.
+
+        Returns:
+            tuple: (collapsed [..., D], pre f32 [..., 4], post f32 [..., 4],
+            comb f32 [..., 4, 4]).
+      )");
+
+  m.def(
+      "hc_front_expand_collapse_lag",
+      &mlx_kquant::hc_front_expand_collapse_lag,
+      "x_sub"_a,
+      "resid"_a,
+      "post"_a,
+      "comb"_a,
+      "fn"_a,
+      "scale"_a,
+      "base"_a,
+      "w"_a,
+      "pre_in"_a,
+      "iters"_a,
+      "hc_eps"_a,
+      "norm_eps"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        hc_front_expand_reduce and hc_sinkhorn_collapse_lag as one dispatch.
+
+        Args:
+            x_sub (array): [..., D] sublayer output.
+            resid (array): [..., 4, D] residual streams.
+            post (array): [..., 4] float32.
+            comb (array): [..., 4, 4] float32.
+            fn (array): [24, 4 * D] float32 mix matrix.
+            scale (array): [3] float32 pre/post/comb scales.
+            base (array): [24] float32 mix biases.
+            w (array): [D] sublayer norm weight, same dtype as resid.
+            pre_in (array): [..., 4] float32 pre weights from the previous
+                sublayer.
+            iters (int): sinkhorn iterations.
+            hc_eps (float): sinkhorn epsilon.
+            norm_eps (float): rms_norm epsilon.
+
+        Returns:
+            tuple: (h [..., 4, D], collapsed [..., D], pre f32 [..., 4],
+            post f32 [..., 4], comb f32 [..., 4, 4]); numerically equivalent
+            to the split pair (floating-point reduction order differs).
       )");
 
   m.def(

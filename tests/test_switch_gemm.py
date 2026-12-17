@@ -740,11 +740,63 @@ def test_seg_tile_rows_policy(monkeypatch):
     assert kq.seg_tile_rows(120 * 32, 32, 512, "q4_1") == (128 if nax else 64)
     # q4_k runs 128-deep K tiles, so k=512 keeps the 96-row floor.
     assert kq.seg_tile_rows(96 * 32, 32, 512, "q4_k") == (128 if nax else 64)
+    # IQ2/IQ3/MXFP4 pair codecs and large-expert (128+) MoEs switch at 64 rows/expert.
+    assert kq.seg_tile_rows(63 * 32, 32, 2048, "iq2_xxs") == 64
+    assert kq.seg_tile_rows(64 * 32, 32, 2048, "iq2_xxs") == (128 if nax else 64)
+    assert kq.seg_tile_rows(64 * 32, 32, 2048, "mxfp4") == (128 if nax else 64)
+    assert kq.seg_tile_rows(63 * 128, 128, 2048, "q4_k") == 64
+    assert kq.seg_tile_rows(64 * 128, 128, 2048, "q4_k") == (128 if nax else 64)
+    assert kq.seg_tile_rows(64 * 128, 128, 2048, "q8_0") == (128 if nax else 64)
     assert kq.seg_tile_rows(4096, 32, 2848, "q4_1") == 64  # k % 64 != 0
     monkeypatch.setenv("KQ_SEG_TILE_ROWS", "128")
     assert kq.seg_tile_rows(64, 32, 2048, "q4_1") == 128
     monkeypatch.setenv("KQ_SEG_TILE_ROWS", "64")
     assert kq.seg_tile_rows(96 * 32, 32, 2048, "q4_1") == 64
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="gather_qmm_seg is Metal-only.",
+)
+@pytest.mark.parametrize("codec", ["iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s"])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("n_out", [128, 96])
+def test_gather_qmm_seg_iq_pair_tile128_matches_tile64(
+    codec, dtype, n_out, monkeypatch
+):
+    """IQ2/IQ3 128-row tiles (compact TG-SRAM LUT + 8-SG BK=128 pair loader)
+    write the exact bits of the 64-row tile under both BK=64 and BK=128, for
+    aligned and unaligned N."""
+    import mlx_kquant as kq
+    from mlx_kquant.codec_geometry import CODEC_GEOMETRY, bytes_per_row
+
+    k = 1024
+    rng = np.random.default_rng(71)
+    bpb = CODEC_GEOMETRY[codec][2]
+    wire = rng.integers(0, 256, (E, n_out, bytes_per_row(codec, k)), dtype=np.uint8)
+    d = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8)
+    wire[..., 0::bpb] = d[0]
+    wire[..., 1::bpb] = d[1]
+    w = mx.array(wire)
+    s = mx.zeros((1,), dtype=mx.uint8)
+    counts = np.array([1, 0, 64, 96, 127, 128, 129, 32], dtype=np.int64)
+    idx = _counts_to_indices(counts)
+    x = mx.array(
+        (rng.standard_normal((int(counts.sum()), k)) * 0.1).astype(np.float32)
+    ).astype(dtype)
+    mx.eval(w, x)
+    monkeypatch.setenv("KQ_SEG_BK128", "0")
+    ref = kq.gather_qmm_seg(
+        x, w, s, codec, *kq.expert_tile_map(idx, E, tile_rows=64), tile_rows=64
+    )
+    mx.eval(ref)
+    for bk in ("0", "1"):
+        monkeypatch.setenv("KQ_SEG_BK128", bk)
+        got = kq.gather_qmm_seg(
+            x, w, s, codec, *kq.expert_tile_map(idx, E, tile_rows=128), tile_rows=128
+        )
+        mx.eval(got)
+        assert mx.array_equal(got, ref).item(), f"{codec} {dtype} bk128={bk}"
 
 
 def test_seg_arm_defers_to_nax_gather(monkeypatch):

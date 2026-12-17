@@ -4,9 +4,10 @@
 // parallel: a cold row is one SSD read, and a decode step wants tens of them.
 // Reads skip the page cache where the OS allows (F_NOCACHE): a prefill
 // touches one page per row, and a cache filled at drive speed makes the
-// kernel compress other memory. Such a read stays on the direct path only
-// when the file offset and the destination are both page-aligned, so each
-// row is read as the whole pages it sits in, into an aligned buffer.
+// kernel compress other memory. Such a read stays on the direct path when
+// the file offset and the destination are both aligned to the filesystem
+// block size (4 KB on APFS), so each coalesced run is read in whole blocks
+// into an aligned buffer.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -74,9 +75,10 @@ double stamp_now() {
 // lands in it, so the cache holds at most N rows a table and only the
 // rows it has seen. Read once; unset or 0, no cache.
 struct RowCache {
+  static constexpr size_t kStripes = 64;
   int64_t slots{0};
   int64_t row_bytes{0};
-  std::mutex mtx;
+  std::mutex mtx[kStripes];
   std::vector<int64_t> ids;
   uint8_t* data{nullptr};
   ~RowCache() {
@@ -107,11 +109,17 @@ int64_t cache_bytes_bound() {
   return n;
 }
 
-std::shared_ptr<RowCache> row_cache(int fd, int64_t offset, int64_t row_bytes) {
+std::shared_ptr<RowCache> row_cache(
+    const struct stat& st,
+    int64_t offset,
+    int64_t row_bytes,
+    int64_t rows) {
   const int64_t bound = cache_bytes_bound();
-  const int64_t n = bound > 0 ? bound / (row_bytes + 8) : cache_slots();
-  struct stat st;
-  if (n <= 0 || ::fstat(fd, &st) != 0) {
+  int64_t n = bound > 0 ? bound / (row_bytes + 8) : cache_slots();
+  if (rows > 0 && n > rows) {
+    n = rows;
+  }
+  if (n <= 0 || rows <= 0) {
     return nullptr;
   }
   static std::mutex mtx;
@@ -141,6 +149,17 @@ std::shared_ptr<RowCache> row_cache(int fd, int64_t offset, int64_t row_bytes) {
   return c;
 }
 
+struct OrderItem {
+  int64_t id;
+  int64_t idx;
+};
+
+struct RowRun {
+  int64_t id;
+  int64_t first;
+  int64_t count;
+};
+
 struct RowJob {
   RowCache* cache;
   int fd;
@@ -152,33 +171,66 @@ struct RowJob {
   int64_t rows;
   int64_t file_size;
   int64_t page;
+  int64_t align;
   int64_t chunk;
+  const OrderItem* order;
+  const RowRun* runs;
+  int64_t n_runs;
 };
 
-// Rows [lo, hi) of the job. A row that cannot be read is zeros and counts
-// as a failure: this runs on a scheduler thread, where a throw would end
-// the process.
-void read_rows(const RowJob& j, int64_t lo, int64_t hi) {
-  const int64_t mask = ~(j.page - 1);
-  const int64_t cap = ((j.row_bytes + j.page - 1) & mask) + j.page;
+void scatter_row(const RowJob& j, const RowRun& r, const uint8_t* src) {
+  const size_t rb = static_cast<size_t>(j.row_bytes);
+  for (int64_t m = 0; m < r.count; m++) {
+    std::memcpy(j.out + j.order[r.first + m].idx * j.row_bytes, src, rb);
+  }
+}
+
+void zero_run(const RowJob& j, const RowRun& r) {
+  const size_t rb = static_cast<size_t>(j.row_bytes);
+  for (int64_t m = 0; m < r.count; m++) {
+    std::memset(j.out + j.order[r.first + m].idx * j.row_bytes, 0, rb);
+  }
+}
+
+bool pread_full(int fd, uint8_t* dst, int64_t len, int64_t off) {
+  int64_t done = 0;
+  while (done < len) {
+    const ssize_t got = ::pread(
+        fd,
+        dst + done,
+        static_cast<size_t>(len - done),
+        static_cast<off_t>(off + done));
+    if (got > 0) {
+      done += got;
+    } else if (got == 0 || errno != EINTR) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Direct path for tiny calls (no sort overhead).
+void read_rows_direct(const RowJob& j, int64_t lo, int64_t hi) {
+  const int64_t mask = ~(j.align - 1);
+  const int64_t cap = ((j.row_bytes + j.align - 1) & mask) + j.align;
   void* mem = nullptr;
   if (::posix_memalign(
           &mem, static_cast<size_t>(j.page), static_cast<size_t>(cap)) != 0) {
     mem = nullptr;
   }
   uint8_t* bounce = static_cast<uint8_t*>(mem);
+  const size_t rb = static_cast<size_t>(j.row_bytes);
   for (int64_t i = lo; i < hi; i++) {
     uint8_t* dst = j.out + i * j.row_bytes;
     const int64_t id = j.ids[i];
     bool ok = bounce != nullptr && id >= 0 && id < j.rows;
-    uint8_t* slot = nullptr;
     if (ok && j.cache != nullptr) {
       RowCache& c = *j.cache;
       const size_t k = static_cast<size_t>(id % c.slots);
-      slot = c.data + k * static_cast<size_t>(j.row_bytes);
-      std::lock_guard<std::mutex> lock(c.mtx);
+      uint8_t* slot = c.data + k * rb;
+      std::lock_guard<std::mutex> lock(c.mtx[k & (RowCache::kStripes - 1)]);
       if (c.ids[k] == id) {
-        std::memcpy(dst, slot, static_cast<size_t>(j.row_bytes));
+        std::memcpy(dst, slot, rb);
         g_cache_hits.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
@@ -187,40 +239,181 @@ void read_rows(const RowJob& j, int64_t lo, int64_t hi) {
       const int64_t off = j.offset + id * j.row_bytes;
       const int64_t a = off & mask;
       const int64_t b =
-          std::min((off + j.row_bytes + j.page - 1) & mask, j.file_size);
-      int64_t done = 0;
-      while (ok && done < b - a) {
-        const ssize_t got = ::pread(
-            j.fd,
-            bounce + done,
-            static_cast<size_t>(b - a - done),
-            static_cast<off_t>(a + done));
-        if (got > 0) {
-          done += got;
-        } else if (got == 0 || errno != EINTR) {
-          ok = false;
-        }
-      }
+          std::min((off + j.row_bytes + j.align - 1) & mask, j.file_size);
+      ok = pread_full(j.fd, bounce, b - a, a);
       if (ok) {
-        std::memcpy(dst, bounce + (off - a), static_cast<size_t>(j.row_bytes));
-        if (slot != nullptr) {
+        std::memcpy(dst, bounce + (off - a), rb);
+        if (j.cache != nullptr) {
           RowCache& c = *j.cache;
           const size_t k = static_cast<size_t>(id % c.slots);
-          std::lock_guard<std::mutex> lock(c.mtx);
+          uint8_t* slot = c.data + k * rb;
+          std::lock_guard<std::mutex> lock(c.mtx[k & (RowCache::kStripes - 1)]);
           if (c.ids[k] < 0) {
             g_cache_bytes.fetch_add(
                 static_cast<uint64_t>(j.row_bytes), std::memory_order_relaxed);
           }
           c.ids[k] = id;
-          std::memcpy(slot, dst, static_cast<size_t>(j.row_bytes));
+          std::memcpy(slot, dst, rb);
           g_cache_misses.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
     if (!ok) {
-      std::memset(dst, 0, static_cast<size_t>(j.row_bytes));
+      std::memset(dst, 0, rb);
       g_failures.fetch_add(1, std::memory_order_relaxed);
     }
+  }
+  std::free(mem);
+}
+
+// Unique sorted runs [lo, hi): deduplicated rows read once, with overlapping
+// or adjacent block-aligned ranges coalesced into one pread.
+void read_runs(const RowJob& j, int64_t lo, int64_t hi) {
+  if (lo >= hi) {
+    return;
+  }
+  constexpr int64_t kCoalesceMax = 65536;
+  const int64_t mask = ~(j.align - 1);
+  const int64_t min_cap = ((j.row_bytes + j.align - 1) & mask) + j.align;
+  const int64_t cap = std::max<int64_t>(kCoalesceMax, min_cap);
+  void* mem = nullptr;
+  if (::posix_memalign(
+          &mem, static_cast<size_t>(j.page), static_cast<size_t>(cap)) != 0) {
+    mem = nullptr;
+  }
+  uint8_t* bounce = static_cast<uint8_t*>(mem);
+  if (bounce == nullptr) {
+    int64_t failed = 0;
+    for (int64_t ri = lo; ri < hi; ri++) {
+      zero_run(j, j.runs[ri]);
+      failed += j.runs[ri].count;
+    }
+    g_failures.fetch_add(
+        static_cast<uint64_t>(failed), std::memory_order_relaxed);
+    return;
+  }
+
+  const size_t rb = static_cast<size_t>(j.row_bytes);
+  std::vector<int64_t> misses;
+  if (j.cache != nullptr) {
+    RowCache& c = *j.cache;
+    misses.reserve(static_cast<size_t>(hi - lo));
+    for (int64_t ri = lo; ri < hi; ri++) {
+      const RowRun& r = j.runs[ri];
+      const size_t k = static_cast<size_t>(r.id % c.slots);
+      uint8_t* slot = c.data + k * rb;
+      uint8_t* first_dst = j.out + j.order[r.first].idx * j.row_bytes;
+      bool hit = false;
+      {
+        std::lock_guard<std::mutex> lock(c.mtx[k & (RowCache::kStripes - 1)]);
+        if (c.ids[k] == r.id) {
+          std::memcpy(first_dst, slot, rb);
+          hit = true;
+        }
+      }
+      if (hit) {
+        for (int64_t m = 1; m < r.count; m++) {
+          std::memcpy(
+              j.out + j.order[r.first + m].idx * j.row_bytes, first_dst, rb);
+        }
+        g_cache_hits.fetch_add(
+            static_cast<uint64_t>(r.count), std::memory_order_relaxed);
+      } else {
+        misses.push_back(ri);
+      }
+    }
+  }
+
+  const int64_t n_miss =
+      j.cache != nullptr ? static_cast<int64_t>(misses.size()) : (hi - lo);
+  auto run_at = [&](int64_t mi) -> const RowRun& {
+    return j
+        .runs[j.cache != nullptr ? misses[static_cast<size_t>(mi)] : (lo + mi)];
+  };
+
+  auto publish_row = [&](const RowRun& r, const uint8_t* src) {
+    scatter_row(j, r, src);
+    if (j.cache != nullptr) {
+      RowCache& c = *j.cache;
+      const size_t k = static_cast<size_t>(r.id % c.slots);
+      uint8_t* slot = c.data + k * rb;
+      {
+        std::lock_guard<std::mutex> lock(c.mtx[k & (RowCache::kStripes - 1)]);
+        if (c.ids[k] < 0) {
+          g_cache_bytes.fetch_add(
+              static_cast<uint64_t>(j.row_bytes), std::memory_order_relaxed);
+        }
+        c.ids[k] = r.id;
+        std::memcpy(slot, src, rb);
+      }
+      g_cache_misses.fetch_add(1, std::memory_order_relaxed);
+      if (r.count > 1) {
+        g_cache_hits.fetch_add(
+            static_cast<uint64_t>(r.count - 1), std::memory_order_relaxed);
+      }
+    }
+  };
+
+  int64_t mi = 0;
+  while (mi < n_miss) {
+    const RowRun& r0 = run_at(mi);
+    const int64_t off0 = j.offset + r0.id * j.row_bytes;
+    const int64_t a0 = off0 & mask;
+    int64_t b_end =
+        std::min((off0 + j.row_bytes + j.align - 1) & mask, j.file_size);
+    int64_t mj = mi + 1;
+    while (mj < n_miss) {
+      const RowRun& rn = run_at(mj);
+      const int64_t offn = j.offset + rn.id * j.row_bytes;
+      const int64_t an = offn & mask;
+      if (an > b_end) {
+        break;
+      }
+      const int64_t bn =
+          std::min((offn + j.row_bytes + j.align - 1) & mask, j.file_size);
+      if (bn - a0 > cap) {
+        break;
+      }
+      if (bn > b_end) {
+        b_end = bn;
+      }
+      mj++;
+    }
+
+    const bool ok = pread_full(j.fd, bounce, b_end - a0, a0);
+    if (ok) {
+      for (int64_t k_idx = mi; k_idx < mj; k_idx++) {
+        const RowRun& r = run_at(k_idx);
+        publish_row(r, bounce + (j.offset + r.id * j.row_bytes - a0));
+      }
+    } else if (mj - mi == 1) {
+      const RowRun& r = run_at(mi);
+      zero_run(j, r);
+      g_failures.fetch_add(
+          static_cast<uint64_t>(r.count), std::memory_order_relaxed);
+    } else {
+      // Retry each row with its own aligned pread so one bad region does not
+      // zero intact neighbors in the same coalesced read.
+      int64_t failed = 0;
+      for (int64_t k_idx = mi; k_idx < mj; k_idx++) {
+        const RowRun& r = run_at(k_idx);
+        const int64_t off = j.offset + r.id * j.row_bytes;
+        const int64_t a = off & mask;
+        const int64_t b =
+            std::min((off + j.row_bytes + j.align - 1) & mask, j.file_size);
+        if (pread_full(j.fd, bounce, b - a, a)) {
+          publish_row(r, bounce + (off - a));
+        } else {
+          zero_run(j, r);
+          failed += r.count;
+        }
+      }
+      if (failed > 0) {
+        g_failures.fetch_add(
+            static_cast<uint64_t>(failed), std::memory_order_relaxed);
+      }
+    }
+    mi = mj;
   }
   std::free(mem);
 }
@@ -228,19 +421,68 @@ void read_rows(const RowJob& j, int64_t lo, int64_t hi) {
 void read_chunk(void* ctx, size_t c) {
   const RowJob& j = *static_cast<const RowJob*>(ctx);
   const int64_t lo = static_cast<int64_t>(c) * j.chunk;
-  read_rows(j, lo, std::min(j.n, lo + j.chunk));
+  read_runs(j, lo, std::min(j.n_runs, lo + j.chunk));
 }
 
 void read_all(RowJob& j) {
-  // Reads wait on the SSD, not the CPU, so more of them are in flight
-  // than there are cores.
+  if (j.n < 4) {
+    read_rows_direct(j, 0, j.n);
+    return;
+  }
+
+  std::vector<OrderItem> order(static_cast<size_t>(j.n));
+  for (int64_t i = 0; i < j.n; i++) {
+    order[static_cast<size_t>(i)] = {j.ids[i], i};
+  }
+  std::sort(
+      order.begin(), order.end(), [](const OrderItem& a, const OrderItem& b) {
+        return a.id < b.id;
+      });
+
+  std::vector<RowRun> runs;
+  runs.reserve(static_cast<size_t>(j.n));
+  j.order = order.data();
+  int64_t bad_count = 0;
+  int64_t i = 0;
+  while (i < j.n) {
+    const int64_t id = order[static_cast<size_t>(i)].id;
+    int64_t end = i + 1;
+    while (end < j.n && order[static_cast<size_t>(end)].id == id) {
+      end++;
+    }
+    RowRun r{id, i, end - i};
+    if (id < 0 || id >= j.rows) {
+      zero_run(j, r);
+      bad_count += r.count;
+    } else {
+      runs.push_back(r);
+    }
+    i = end;
+  }
+  if (bad_count > 0) {
+    g_failures.fetch_add(
+        static_cast<uint64_t>(bad_count), std::memory_order_relaxed);
+  }
+  if (runs.empty()) {
+    return;
+  }
+
+  j.runs = runs.data();
+  j.n_runs = static_cast<int64_t>(runs.size());
+
+  // Reads wait on the SSD, not the CPU. Apple Silicon NVMe peaks around
+  // 16 concurrent direct preads.
+#ifdef __APPLE__
+  constexpr int64_t kMaxChunks = 16;
+#else
   constexpr int64_t kMaxChunks = 32;
+#endif
   constexpr int64_t kMinChunk = 2;
   const int64_t chunks =
-      std::max<int64_t>(1, std::min(kMaxChunks, j.n / kMinChunk));
-  j.chunk = (j.n + chunks - 1) / chunks;
+      std::max<int64_t>(1, std::min(kMaxChunks, j.n_runs / kMinChunk));
+  j.chunk = (j.n_runs + chunks - 1) / chunks;
   if (chunks == 1) {
-    read_rows(j, 0, j.n);
+    read_runs(j, 0, j.n_runs);
     return;
   }
 #ifdef __APPLE__
@@ -330,7 +572,18 @@ mx::array file_rows(
         std::to_string(rows) + " of " + std::to_string(row_bytes) +
         " bytes from offset " + std::to_string(offset) + ".");
   }
-  fd->cache = row_cache(fd->fd, offset, row_bytes);
+  const int64_t page = static_cast<int64_t>(::sysconf(_SC_PAGESIZE));
+  fd->align = page;
+  struct stat st;
+  if (::fstat(fd->fd, &st) == 0) {
+#ifdef __APPLE__
+    if (st.st_blksize >= 512 && (st.st_blksize & (st.st_blksize - 1)) == 0 &&
+        st.st_blksize < page) {
+      fd->align = static_cast<int64_t>(st.st_blksize);
+    }
+#endif
+    fd->cache = row_cache(st, offset, row_bytes, rows);
+  }
   auto shape = ids.shape();
   shape.push_back(static_cast<int>(row_bytes));
   auto flat = mx::contiguous(mx::astype(ids, mx::int64, s), false, s);
@@ -356,6 +609,7 @@ void KQuantFileRows::eval_cpu(
                     offset = offset_,
                     row_bytes = row_bytes_,
                     rows = rows_]() mutable {
+    const int64_t page = static_cast<int64_t>(::sysconf(_SC_PAGESIZE));
     RowJob j{
         static_cast<RowCache*>(fd->cache.get()),
         fd->fd,
@@ -366,7 +620,11 @@ void KQuantFileRows::eval_cpu(
         row_bytes,
         rows,
         fd->size,
-        static_cast<int64_t>(::sysconf(_SC_PAGESIZE)),
+        page,
+        fd->align > 0 ? fd->align : page,
+        0,
+        nullptr,
+        nullptr,
         0};
     FILE* stamps = stamp_file();
     const double t0 = stamps != nullptr ? stamp_now() : 0.0;

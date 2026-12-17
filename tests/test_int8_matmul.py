@@ -661,3 +661,134 @@ def test_limits_accept_their_bound():
 def test_refuses_without_nax():
     with pytest.raises(RuntimeError, match="NAX"):
         kq.int8_matmul(**_mm_args())
+
+
+@requires_nax
+def test_kquant_linear_optin_prefill_a8(monkeypatch):
+    """Opt-in W8A8 NAX prefill (KQ_NAX_PREFILL_A8=1) is off by default,
+    runs kq.int8_matmul when every host guard passes (fp16/bf16, bias,
+    non-contiguous), and falls back to quantized_matmul on each guard miss."""
+    from mlx_kquant.nn import KQuantLinear
+
+    M, K, N = 512, 1024, 1024
+    rng = np.random.default_rng(19)
+    wf = mx.array((rng.standard_normal((N, K)) * 0.1).astype(np.float32))
+    lin = KQuantLinear(K, N, bias=True, codec="q8_0")
+    lin.weight, lin.scales = kq.quantize(wf, "q8_0")
+    lin.bias = mx.array((rng.standard_normal((N,)) * 0.05).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    x_bf = mx.array((rng.standard_normal((1, M, K)) * 0.1).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    x_f16 = x_bf.astype(mx.float16)
+    x_f32 = x_bf.astype(mx.float32)
+    x_dec = x_bf[:, :1, :]
+    x_nc = mx.swapaxes(
+        mx.array((rng.standard_normal((1, K, M)) * 0.1).astype(np.float32)).astype(
+            mx.bfloat16
+        ),
+        1,
+        2,
+    )
+    mx.eval(lin.weight, lin.scales, lin.bias, x_bf, x_f16, x_f32, x_dec, x_nc)
+
+    calls = []
+    orig_mm = kq.int8_matmul
+
+    def _spy(*a, **kw):
+        calls.append(1)
+        return orig_mm(*a, **kw)
+
+    monkeypatch.setattr(kq, "int8_matmul", _spy)
+    monkeypatch.delenv("KQ_NAX_PREFILL_A8", raising=False)
+    monkeypatch.delenv("KQ_DISABLE_NAX", raising=False)
+
+    # Default off: zero int8_matmul calls and bit-exact with quantized_matmul.
+    y_off = lin(x_bf)
+    y_ref = (
+        kq.quantized_matmul(x_bf, lin.weight, lin.scales, "q8_0", transpose=True)
+        + lin.bias
+    )
+    mx.eval(y_off, y_ref)
+    assert not calls
+    assert mx.array_equal(y_off, y_ref).item()
+
+    # Opt-in on: fires for bf16, fp16, and non-contiguous inputs with bias.
+    monkeypatch.setenv("KQ_NAX_PREFILL_A8", "1")
+    y_on = lin(x_bf)
+    y_f16 = lin(x_f16)
+    y_nc = lin(x_nc)
+    mx.eval(y_on, y_f16, y_nc)
+    assert len(calls) == 3
+    rel = float(
+        mx.linalg.norm((y_on - y_ref).astype(mx.float32))
+        / mx.linalg.norm(y_ref.astype(mx.float32))
+    )
+    assert rel < 3e-2, f"W8A8 prefill rel error {rel:.4e}"
+    y_nc_ref = (
+        kq.quantized_matmul(x_nc, lin.weight, lin.scales, "q8_0", transpose=True)
+        + lin.bias
+    )
+    mx.eval(y_nc_ref)
+    rel_nc = float(
+        mx.linalg.norm((y_nc - y_nc_ref).astype(mx.float32))
+        / mx.linalg.norm(y_nc_ref.astype(mx.float32))
+    )
+    assert rel_nc < 3e-2, f"W8A8 non-contiguous rel error {rel_nc:.4e}"
+
+    # Every negative host guard falls back to quantized_matmul (0 new calls).
+    calls.clear()
+    # 1. Decode width M < 512
+    y_dec = lin(x_dec)
+    # 2. float32 input
+    y_f32 = lin(x_f32)
+    # 3. KQ_DISABLE_NAX=1
+    monkeypatch.setenv("KQ_DISABLE_NAX", "1")
+    y_nonax = lin(x_bf)
+    monkeypatch.delenv("KQ_DISABLE_NAX", raising=False)
+    # 4. lora kwarg present (not lkw guard)
+    lora_a = mx.zeros((K, 4), dtype=mx.bfloat16)
+    lora_b = mx.zeros((4, N), dtype=mx.bfloat16)
+    y_lora = lin(x_bf, lora=(lora_a, lora_b))
+    # 5. Small K (< 1024; M=1024 so x.size == 512*1024 passes the size fast-filter)
+    lin_sk = KQuantLinear(512, 1024, bias=False, codec="q8_0")
+    lin_sk.weight, lin_sk.scales = kq.quantize(mx.zeros((1024, 512)), "q8_0")
+    y_sk = lin_sk(mx.zeros((1, 1024, 512), dtype=mx.bfloat16))
+    # 6. Small N (< 1024)
+    lin_sn = KQuantLinear(1024, 512, bias=False, codec="q8_0")
+    lin_sn.weight, lin_sn.scales = kq.quantize(mx.zeros((512, 1024)), "q8_0")
+    y_sn = lin_sn(x_bf)
+    # 7-9. out_scale present, K % 32 != 0, and N * K > 128M (mock quantized_matmul
+    # so every guard miss is verified cleanly without nvfp4 encoding or 128M alloc).
+    orig_qmm = kq.quantized_matmul
+    monkeypatch.setattr(
+        kq,
+        "quantized_matmul",
+        lambda a, *_, **__: mx.zeros((*a.shape[:-1], N), dtype=a.dtype),
+    )
+    lin.out_scale = mx.array(0.5, dtype=mx.float32)
+    y_os = lin(x_bf)
+    del lin["out_scale"]
+    y_badk = lin(mx.zeros((1, 512, 1025), dtype=mx.bfloat16))
+    orig_w = lin["weight"]
+    lin["weight"] = mx.broadcast_to(orig_w[:1, :], (131073, orig_w.shape[1]))
+    y_big = lin(x_bf)
+    lin["weight"] = orig_w
+    monkeypatch.setattr(kq, "quantized_matmul", orig_qmm)
+    mx.eval(y_dec, y_f32, y_nonax, y_os, y_lora, y_sk, y_sn, y_badk, y_big)
+    assert not calls, f"unexpected int8_matmul calls on guard misses: {len(calls)}"
+    assert mx.array_equal(y_nonax, y_ref).item()
+
+    # CPU device default falls back cleanly without calling int8_matmul
+    # (x_bf has M=512, K=1024 so the size guard passes and device guard fires).
+    monkeypatch.setattr(
+        kq,
+        "quantized_matmul",
+        lambda a, *_, **__: mx.zeros((*a.shape[:-1], N), dtype=a.dtype),
+    )
+    with mx.stream(mx.cpu):
+        y_cpu = lin(x_bf)
+        mx.eval(y_cpu)
+    monkeypatch.setattr(kq, "quantized_matmul", orig_qmm)
+    assert not calls

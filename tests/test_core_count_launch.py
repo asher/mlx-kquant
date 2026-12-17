@@ -431,7 +431,7 @@ PINS = {
     "down_iq3_xxs_t2": {
         "40": [
             [
-                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t",
                 "groups 768x1x2 by 32x16x1",
             ]
         ],
@@ -445,7 +445,7 @@ PINS = {
         ],
         "80": [
             [
-                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t",
                 "groups 768x1x3 by 32x16x1",
             ]
         ],
@@ -459,7 +459,7 @@ PINS = {
         ],
         "80": [
             [
-                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t_st2",
+                "kq_iq3_xxs_gather_qmv_mix_ns_sp_bfloat16_t",
                 "groups 768x1x4 by 32x16x1",
             ]
         ],
@@ -935,16 +935,12 @@ PINS = {
         ],
         "80": [
             [
-                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8",
-                "groups 64x1x1 by 256x1x1",
-            ],
-            [
-                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8",
-                "groups 64x1x1 by 256x1x1",
+                "kquant_q6_k_rows_bfloat16_t_x16_r8_nsg8_multi2",
+                "groups 128x1x1 by 256x1x1",
             ],
             [
                 "kq_iq2_xxs_sx_q6_k_moe_glu_gather_shexp_grp_silu_nx16_bfloat16_t_os32",
-                "groups 512x9x8 by 32x2x1",
+                "groups 512x8x8 by 32x2x1",
             ],
             [
                 "kq_moe_shexp_glu_pre_silu_bfloat16_t",

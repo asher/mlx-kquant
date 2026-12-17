@@ -83,3 +83,22 @@ inline void kq_ld8(const device kq_x16* p, thread float* o) {
     o[j] = kq_x16_float(b[j]);
   }
 }
+
+// Eight activations from p as two float4 vectors, one 16-byte load for kq_x16.
+template <typename T>
+inline void kq_ld8_f4(const device T* p, thread float4& a0, thread float4& a1) {
+  a0 = kq_ld4(p);
+  a1 = kq_ld4(p + 4);
+}
+
+inline void
+kq_ld8_f4(const device kq_x16* p, thread float4& a0, thread float4& a1) {
+  const uint4 raw = *(const device uint4*)p;
+  if (kq_x_bf16) {
+    a0 = float4(as_type<bfloat4>(raw.xy));
+    a1 = float4(as_type<bfloat4>(raw.zw));
+  } else {
+    a0 = float4(as_type<half4>(raw.xy));
+    a1 = float4(as_type<half4>(raw.zw));
+  }
+}

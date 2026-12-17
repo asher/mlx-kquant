@@ -1900,7 +1900,7 @@ def test_nvfp4_fine_tiling_band(env, cases, monkeypatch):
 # limit per N bucket (N <= 512, 1024, 2048, larger), then the split-K
 # entries for N <= 1024 and above (99: none, which the table writes as 0).
 NAX_SMALL_M = {
-    "mxfp4": ((1, 1, 1, 1), 99, 99),
+    "mxfp4": ((8, 6, 5, 2), 7, 6),
     "q3_k": ((7, 3, 1, 1), 5, 5),
     "q2_k": ((8, 5, 3, 2), 2, 5),
     "pq2_0": ((8, 5, 3, 2), 9, 9),

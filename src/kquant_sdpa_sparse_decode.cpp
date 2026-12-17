@@ -119,6 +119,7 @@ void KQSdpaSparseDecode::eval_gpu(
   const mx::array* sinks = has_sinks_ ? &inputs[next++] : nullptr;
   const mx::array* wmask = has_win_mask_ ? &inputs[next++] : nullptr;
   const mx::array* smask = has_sel_mask_ ? &inputs[next++] : nullptr;
+  const mx::array* lpad = has_left_pad_ ? &inputs[next++] : nullptr;
   auto& o = outputs[0];
   o.set_data(mx::allocator::malloc(o.nbytes()));
 
@@ -134,13 +135,13 @@ void KQSdpaSparseDecode::eval_gpu(
   const int total = W + N;
 
   // Tensor-op GPUs run a 512 latent, with or without the score-only tail,
-  // on the NAX tile kernel: 32-head strips, 16-key tiles. A packed pool
-  // and the other head dims stay on the simdgroup kernel, as does every
-  // call under KQ_SDPA_SPARSE_NAX=0 (read at each call).
+  // or a packed FP4 pool without tail, on the NAX tile kernel: 32-head
+  // strips, 16-key tiles. Other head dims stay on the simdgroup kernel, as
+  // does every call under KQ_SDPA_SPARSE_NAX=0 (read at each call).
   // A band node exists only where sdpa_sparse_prefill found the NAX kernel
   // fit, and has no other kernel.
   const bool use_nax = band_ > 0 ||
-      (!packed_ && D - score_tail_ == 512 &&
+      ((!packed_ || score_tail_ == 0) && D - score_tail_ == 512 &&
        (score_tail_ == 0 || score_tail_ == 64) && kq_is_nax_available() &&
        q.strides(1) <= std::numeric_limits<int>::max() &&
        kq_env_flag("KQ_SDPA_SPARSE_NAX", -1) != 0);
@@ -244,6 +245,7 @@ void KQSdpaSparseDecode::eval_gpu(
   params.Do = D - score_tail_;
   params.band = band_;
   params.koff = S - L;
+  params.has_left_pad = lpad != nullptr;
   params.scale_log2 = scale_ * 1.4426950408889634f;
   params.q_strides[0] = q.strides(0);
   params.q_strides[1] = q.strides(1);
@@ -272,7 +274,7 @@ void KQSdpaSparseDecode::eval_gpu(
   const std::string is = idx.dtype() == mx::int32 ? "i32" : "u32";
   const std::string dtag = "_d" + std::to_string(D);
   const std::string split_name = use_nax ? "kq_sdpa_sparse_decode_nax_" + ts +
-          "_" + is + "_t" + std::to_string(score_tail_)
+          "_" + is + "_t" + std::to_string(score_tail_) + (packed_ ? "_pk" : "")
                                          : "kq_sdpa_sparse_decode_split_" + ts +
           "_" + is + dtag + "_hg" + std::to_string(hg) + (packed_ ? "_pk" : "");
   auto split_kernel = kq_get_kernel(d, split_name);
@@ -287,17 +289,22 @@ void KQSdpaSparseDecode::eval_gpu(
         std::to_string(split_kernel->maxTotalThreadsPerThreadgroup()) + ").");
   }
   ce.set_compute_pipeline_state(split_kernel);
+  // Absent optionals and zero-sized inputs bind q as a non-empty placeholder
+  // the kernel never reads, keeping direct replay off null buffer binds.
+  const mx::array& safe_ph = q;
   ce.set_input_array(q, 0);
-  ce.set_input_array(win, 1);
-  ce.set_input_array(pool, 2);
-  ce.set_input_array(idx, 3);
-  // Absent optionals bind a placeholder the kernel never reads.
-  ce.set_input_array(wmask ? *wmask : idx, 4);
-  ce.set_input_array(smask ? *smask : idx, 5);
+  ce.set_input_array(win.size() > 0 ? win : safe_ph, 1);
+  ce.set_input_array(pool.size() > 0 ? pool : safe_ph, 2);
+  ce.set_input_array(idx.size() > 0 ? idx : safe_ph, 3);
+  ce.set_input_array(wmask && wmask->size() > 0 ? *wmask : safe_ph, 4);
+  ce.set_input_array(smask && smask->size() > 0 ? *smask : safe_ph, 5);
   ce.set_bytes(params, 9);
-  ce.set_input_array(sinks ? *sinks : q, 10);
+  ce.set_input_array(sinks ? *sinks : safe_ph, 10);
   ce.set_output_array(o, 11);
-  ce.set_input_array(pscales ? *pscales : idx, 12);
+  ce.set_input_array(pscales && pscales->size() > 0 ? *pscales : safe_ph, 12);
+  if (use_nax) {
+    ce.set_input_array(lpad ? *lpad : safe_ph, 13);
+  }
   const MTL::Size split_grid(n_splits, hgroups, B * L);
   const MTL::Size split_group =
       use_nax ? MTL::Size(32, tg / 32, 1) : MTL::Size(tg, 1, 1);
@@ -371,7 +378,8 @@ bool KQSdpaSparseDecode::is_equivalent(const mx::Primitive& other) const {
   return scale_ == o.scale_ && splits_ == o.splits_ &&
       has_sinks_ == o.has_sinks_ && has_win_mask_ == o.has_win_mask_ &&
       has_sel_mask_ == o.has_sel_mask_ && packed_ == o.packed_ &&
-      score_tail_ == o.score_tail_ && band_ == o.band_;
+      score_tail_ == o.score_tail_ && band_ == o.band_ &&
+      has_left_pad_ == o.has_left_pad_;
 }
 
 namespace {
@@ -605,6 +613,7 @@ void KQSdpaSparsePrefill::eval_gpu(
   const mx::array* pscales = packed_ ? &rows.scales : nullptr;
   const mx::array* sinks = has_sinks_ ? &inputs[next++] : nullptr;
   const mx::array* smask = has_sel_mask_ ? &inputs[next++] : nullptr;
+  const mx::array* lpad = has_left_pad_ ? &inputs[next++] : nullptr;
   auto& o = outputs[0];
   o.set_data(mx::allocator::malloc(o.nbytes()));
 
@@ -632,6 +641,7 @@ void KQSdpaSparsePrefill::eval_gpu(
   params.koff = S - L;
   params.has_sinks = sinks != nullptr;
   params.has_sel_mask = smask != nullptr;
+  params.has_left_pad = lpad != nullptr;
   params.Do = D - score_tail_;
   params.scale_log2 = scale_ * 1.4426950408889634f;
   params.q_strides[0] = q.strides(0);
@@ -669,15 +679,17 @@ void KQSdpaSparsePrefill::eval_gpu(
   }
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(q, 0);
-  ce.set_input_array(win, 1);
-  ce.set_input_array(pool, 2);
-  ce.set_input_array(idx, 3);
-  // Absent optionals bind a placeholder the kernel never reads.
-  ce.set_input_array(smask ? *smask : idx, 4);
+  ce.set_input_array(win.size() > 0 ? win : q, 1);
+  ce.set_input_array(pool.size() > 0 ? pool : q, 2);
+  // Absent optionals and zero-sized inputs bind q as a non-empty placeholder
+  // the kernel never reads.
+  ce.set_input_array(idx.size() > 0 ? idx : q, 3);
+  ce.set_input_array(smask && smask->size() > 0 ? *smask : q, 4);
   ce.set_input_array(sinks ? *sinks : q, 5);
   ce.set_output_array(o, 6);
   ce.set_bytes(params, 7);
-  ce.set_input_array(pscales ? *pscales : idx, 8);
+  ce.set_input_array(pscales && pscales->size() > 0 ? *pscales : q, 8);
+  ce.set_input_array(lpad ? *lpad : q, 9);
   ce.dispatch_threadgroups(MTL::Size(1, hgroups, B * L), MTL::Size(tg, 1, 1));
 }
 
@@ -710,7 +722,7 @@ bool KQSdpaSparsePrefill::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQSdpaSparsePrefill&>(other);
   return scale_ == o.scale_ && band_ == o.band_ && has_sinks_ == o.has_sinks_ &&
       has_sel_mask_ == o.has_sel_mask_ && packed_ == o.packed_ &&
-      score_tail_ == o.score_tail_;
+      score_tail_ == o.score_tail_ && has_left_pad_ == o.has_left_pad_;
 }
 
 mx::array sdpa_sparse_prefill(
@@ -724,6 +736,7 @@ mx::array sdpa_sparse_prefill(
     const std::optional<mx::array>& sel_mask,
     const std::optional<mx::array>& pool_scales,
     int score_tail,
+    const std::optional<mx::array>& left_padding,
     mx::StreamOrDevice s_) {
   auto s = mx::to_stream(s_);
   const char* op = "[mlx_kquant.sdpa_sparse_prefill]";
@@ -816,6 +829,19 @@ mx::array sdpa_sparse_prefill(
     inputs.push_back(
         mx::contiguous(mx::reshape(*sel_mask, {mb, L, N}, s), false, s));
   }
+  if (left_padding.has_value()) {
+    if (left_padding->dtype() != mx::int32) {
+      throw std::invalid_argument(
+          std::string(op) + " left_padding must be int32.");
+    }
+    if (left_padding->ndim() != 1 || left_padding->shape(0) != B) {
+      std::ostringstream msg;
+      msg << op << " left_padding must have shape [" << B << "]; got "
+          << left_padding->shape() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    inputs.push_back(mx::contiguous(*left_padding, false, s));
+  }
 
   auto out_shape = q.shape();
   out_shape.back() -= score_tail;
@@ -823,8 +849,8 @@ mx::array sdpa_sparse_prefill(
   // sdpa_sparse_decode, the band in place of its window, and its merge:
   // the inputs are the ones that node reads. KQ_SDPA_SPARSE_NAX=0 keeps
   // the simdgroup kernel.
-  if (!pool_scales.has_value() && D - score_tail == 512 && L <= kMaxQueries &&
-      s.device == mx::Device::gpu && nax_available() &&
+  if ((!pool_scales.has_value() || score_tail == 0) && D - score_tail == 512 &&
+      L <= kMaxQueries && s.device == mx::Device::gpu && nax_available() &&
       kq_env_flag("KQ_SDPA_SPARSE_NAX", -1) != 0) {
     return mx::array(
         std::move(out_shape),
@@ -836,9 +862,10 @@ mx::array sdpa_sparse_prefill(
             sinks.has_value(),
             false,
             sel_mask.has_value(),
-            false,
+            pool_scales.has_value(),
             score_tail,
-            band),
+            band,
+            left_padding.has_value()),
         std::move(inputs));
   }
   return mx::array(
@@ -851,7 +878,8 @@ mx::array sdpa_sparse_prefill(
           sinks.has_value(),
           sel_mask.has_value(),
           pool_scales.has_value(),
-          score_tail),
+          score_tail,
+          left_padding.has_value()),
       std::move(inputs));
 }
 

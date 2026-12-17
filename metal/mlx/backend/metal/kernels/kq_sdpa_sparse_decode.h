@@ -308,7 +308,7 @@ kq_sdpa_sparse_decode_split(
       m_all = metal::max(m_row, sink_m);
       l_all = l_row * fast::exp2(m_row - m_all) + fast::exp2(sink_m - m_all);
     }
-    const float wgt = fast::exp2(m_row - m_all) / l_all;
+    const float wgt = l_all > 0.0f ? fast::exp2(m_row - m_all) / l_all : 0.0f;
     if (h < H) {
       device T* out = O + size_t(b) * p->o_strides[0] +
           size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2] + dh * DH;
@@ -376,7 +376,7 @@ template <typename T, int D>
     const float w = live ? fast::exp2(ms - m_all) : 0.0f;
     const float lw = live ? Ls[ml_base + size_t(t) * Hp] * w : 0.0f;
     l_all += simd_sum(lw);
-    w_sh[t] = w / l_all;
+    w_sh[t] = l_all > 0.0f ? w / l_all : 0.0f;
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -426,6 +426,7 @@ kq_sdpa_sparse_prefill(
     device T* O [[buffer(6)]],
     const constant KQSdpaSparsePrefillParams* p [[buffer(7)]],
     const device uchar* PoolScales [[buffer(8)]],
+    const device int* LeftPad [[buffer(9)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -498,8 +499,9 @@ kq_sdpa_sparse_prefill(
   float l_row = 0.0f;
 
   const int pos = p->koff + l;
-  const int w0 = metal::max(0, pos - p->band + 1);
-  const int Wl = pos + 1 - w0;
+  const int lp = p->has_left_pad ? metal::max(0, LeftPad[b]) : 0;
+  const int w0 = metal::max(lp, pos - p->band + 1);
+  const int Wl = metal::max(0, pos + 1 - w0);
   const int total = Wl + p->N;
   const device T* win_b = Win + size_t(b) * p->win_strides[0];
   const device T* pool_b = Pool + size_t(b) * p->pool_strides[0];
@@ -515,12 +517,14 @@ kq_sdpa_sparse_prefill(
       : nullptr;
   const float sl2 = p->scale_log2;
 
-  // Rows of block j0 into registers through the table; dead slots stage
-  // the query's own window row so every load stays unconditional. That
-  // row is live for the query, so a dead slot adds no value the output
-  // does not already depend on. A packed pool row lands as its code word
-  // in .x and scale byte in .y.
+  // Rows of block j0 into registers through the table. For live queries
+  // (pos >= lp), dead slots stage the query's own window row so every load
+  // stays unconditional without introducing values the query does not already
+  // read. For left-padded queries (pos < lp), own_row is masked out and may
+  // hold NaN/Inf, so dead slots stage zeros instead. A packed pool row lands
+  // as its code word in .x and scale byte in .y.
   const device T* own_row = win_b + size_t(pos) * p->win_strides[1];
+  const bool zero_dead = pos < lp;
   uint4 pre[SV];
   bool pkf[SV];
 #define KQ_SPARSE_PF_FETCH(j0)                                    \
@@ -537,6 +541,8 @@ kq_sdpa_sparse_prefill(
           pre[i].x = reinterpret_cast<const device uint*>(        \
               pool_c + size_t(e) * (D / 2))[c];                   \
           pre[i].y = pool_s[size_t(e) * (D / 16) + c / 2];        \
+        } else if (e == DEAD && zero_dead) {                      \
+          pre[i] = uint4(0);                                      \
         } else {                                                  \
           const device T* row = own_row;                          \
           if (e >= 0) {                                           \
@@ -673,7 +679,7 @@ kq_sdpa_sparse_prefill(
     m_all = metal::max(m_row, sink_m);
     l_all = l_row * fast::exp2(m_row - m_all) + fast::exp2(sink_m - m_all);
   }
-  const float wgt = fast::exp2(m_row - m_all) / l_all;
+  const float wgt = l_all > 0.0f ? fast::exp2(m_row - m_all) / l_all : 0.0f;
   if (h < H) {
     device T* out = O + size_t(b) * p->o_strides[0] +
         size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2] + dh * DH;

@@ -21,6 +21,7 @@ struct KQSdpaSparseDecodeParams {
   int band; ///< 0, or the prefill form: query l reads window rows
   ///< [pos - band + 1, pos], pos = koff + l (NAX split kernel only)
   int koff; ///< Window row of query 0 under a band
+  int has_left_pad; ///< Per-batch left-padding counts (buffer 13, band > 0)
   float scale_log2; ///< softmax scale times log2(e)
 
   int64_t q_strides[3]; ///< B, H, L (D contiguous)
@@ -45,6 +46,7 @@ struct KQSdpaSparsePrefillParams {
   int koff; ///< S - L: window row of query 0
   int has_sinks;
   int has_sel_mask;
+  int has_left_pad; ///< Per-batch left-padding counts (buffer 9)
   int Do; ///< Output width: D less the score-only tail of each row
   float scale_log2; ///< softmax scale times log2(e)
 

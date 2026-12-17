@@ -374,6 +374,9 @@ inline int64_t elem_to_loc64(
   int64_t loc = 0;
   for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
     const int64_t dim = static_cast<int64_t>(shape[i]);
+    if (dim == 0) {
+      return 0;
+    }
     const int64_t q = elem / dim;
     loc += (elem - q * dim) * strides[i];
     elem = q;

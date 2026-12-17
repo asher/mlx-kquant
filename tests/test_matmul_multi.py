@@ -561,7 +561,10 @@ def test_x16_load_bits(codec, dtype):
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
 @pytest.mark.parametrize(
     "lever",
-    [{"KQ_VERIFY_NAX": "0"}, {"KQ_QMM_ROUTE": "qmv"}],
+    [
+        {"KQ_VERIFY_NAX": "0", "KQ_DENSE_ROWS_MULTI": "0"},
+        {"KQ_QMM_ROUTE": "qmv"},
+    ],
     ids=lambda e: ",".join(f"{k}={v}" for k, v in e.items()),
 )
 def test_per_weight_copies_x_once(lever, dtype):

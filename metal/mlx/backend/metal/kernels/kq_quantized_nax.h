@@ -62,6 +62,50 @@ kq_nax_out_scale(thread Tile& D, const device float* s, int col0, short sn) {
   }
 }
 
+#define KQ_OS_PTR_OR_NULL_0 nullptr
+#define KQ_OS_PTR_OR_NULL_1 out_scale
+
+// Compact per-threadgroup SRAM copy of IQ2/IQ3 grid tables for BM >= 128 NAX
+// tiles (where constant-cache serialization bottlenecks dequant while 1..8 KB
+// of TG SRAM fits alongside Ws). Smaller BM tiles skip TG caching to preserve
+// threadgroup occupancy.
+template <typename LoaderW>
+struct KqNaxLutTraits {
+  MLX_MTL_CONST int kEntries = 0;
+  MLX_MTL_CONST int kAlloc = 1;
+  using EntryT = uint;
+  static METAL_FUNC void
+  load(threadgroup EntryT* /*dst*/, uint /*tid*/, uint /*nt*/) {}
+};
+
+template <typename LoaderW>
+struct KqNaxIsPairLoader {
+  MLX_MTL_CONST bool value = false;
+};
+
+template <bool kUseLut, typename LoaderW, typename LutT>
+METAL_FUNC void kq_nax_loader_unsafe(
+    thread LoaderW& loader,
+    const threadgroup LutT* tg_lut) {
+  if constexpr (kUseLut && KqNaxLutTraits<LoaderW>::kEntries > 0) {
+    loader.load_unsafe(tg_lut);
+  } else {
+    loader.load_unsafe();
+  }
+}
+
+template <bool kUseLut, typename LoaderW, typename LutT>
+METAL_FUNC void kq_nax_loader_safe(
+    thread LoaderW& loader,
+    short2 dim,
+    const threadgroup LutT* tg_lut) {
+  if constexpr (kUseLut && KqNaxLutTraits<LoaderW>::kEntries > 0) {
+    loader.load_safe(dim, tg_lut);
+  } else {
+    loader.load_safe(dim);
+  }
+}
+
 template <
     typename T,
     typename LoaderW,
@@ -74,7 +118,8 @@ template <
     const bool use_db = false,
     const bool tail_ksplit = false,
     typename U = T,
-    const bool kOutScale = false>
+    const bool kOutScale = false,
+    const bool kUseTgLut = false>
 METAL_FUNC void kq_qmm_t_nax_tgp_impl(
     const device uint8_t* w,
     const device T* x,
@@ -88,11 +133,18 @@ METAL_FUNC void kq_qmm_t_nax_tgp_impl(
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     const int k_len = -1,
-    const device float* out_scale = nullptr) {
+    const device float* out_scale = nullptr,
+    threadgroup typename KqNaxLutTraits<LoaderW>::EntryT* tg_lut = nullptr) {
   static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
   static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
 
-  (void)lid;
+  if constexpr (kUseTgLut && KqNaxLutTraits<LoaderW>::kEntries > 0) {
+    KqNaxLutTraits<LoaderW>::load(tg_lut, lid, WM * WN * SIMD_SIZE);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    (void)lid;
+    (void)tg_lut;
+  }
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
@@ -193,9 +245,9 @@ METAL_FUNC void kq_qmm_t_nax_tgp_impl(
         loader_w1.next();
         const int n_steps = k_bound / BK;
         if constexpr (kAlignedN.value) {
-          loader_w.load_unsafe();
+          kq_nax_loader_unsafe<kUseTgLut>(loader_w, tg_lut);
         } else {
-          loader_w.load_safe(short2(BK, tgp_bn));
+          kq_nax_loader_safe<kUseTgLut>(loader_w, short2(BK, tgp_bn), tg_lut);
         }
         loader_w.next();
         loader_w.next();
@@ -205,17 +257,19 @@ METAL_FUNC void kq_qmm_t_nax_tgp_impl(
           if (step + 1 < n_steps) {
             if (step & 1) {
               if constexpr (kAlignedN.value) {
-                loader_w.load_unsafe();
+                kq_nax_loader_unsafe<kUseTgLut>(loader_w, tg_lut);
               } else {
-                loader_w.load_safe(short2(BK, tgp_bn));
+                kq_nax_loader_safe<kUseTgLut>(
+                    loader_w, short2(BK, tgp_bn), tg_lut);
               }
               loader_w.next();
               loader_w.next();
             } else {
               if constexpr (kAlignedN.value) {
-                loader_w1.load_unsafe();
+                kq_nax_loader_unsafe<kUseTgLut>(loader_w1, tg_lut);
               } else {
-                loader_w1.load_safe(short2(BK, tgp_bn));
+                kq_nax_loader_safe<kUseTgLut>(
+                    loader_w1, short2(BK, tgp_bn), tg_lut);
               }
               loader_w1.next();
               loader_w1.next();
@@ -257,9 +311,9 @@ METAL_FUNC void kq_qmm_t_nax_tgp_impl(
         for (int k = 0; k < k_bound; k += BK) {
           threadgroup_barrier(mem_flags::mem_threadgroup);
           if constexpr (kAlignedN.value) {
-            loader_w.load_unsafe();
+            kq_nax_loader_unsafe<kUseTgLut>(loader_w, tg_lut);
           } else {
-            loader_w.load_safe(short2(BK, tgp_bn));
+            kq_nax_loader_safe<kUseTgLut>(loader_w, short2(BK, tgp_bn), tg_lut);
           }
 
           threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1142,7 +1196,8 @@ template <
       BK_padded,
       /*reduction_dim=*/1,
       /*tgp_size=*/WM * WN * SIMD_SIZE>;
-  // Gather stays single-buffered at BM=64 (see the q8_0 gather note).
+  // Gather stays single-buffered at BM=64: the MoE gather surface has its
+  // own certified tuning and has not been re-measured with DB.
   constexpr int kWsBufs = (LoaderW::db_safe && BM == 32) ? 2 : 1;
   threadgroup T Ws[kWsBufs * BN * BK_padded];
 
@@ -2573,12 +2628,16 @@ struct KqNaxQ2_KBlockLoader {
     const short shift_b = ((kt + 1) & 3) * 2;
 
 #pragma unroll
-    for (short i = 0; i < bytes_per_thread; i++) {
-      const uint8_t q = qs_b[i];
-      const uint8_t q2_a = (q >> shift_a) & 0x03;
-      const uint8_t q2_b = (q >> shift_b) & 0x03;
-      dst[i] = T(es_a * float(q2_a) - em_a);
-      dst[k_tile_size + i] = T(es_b * float(q2_b) - em_b);
+    for (short v = 0; v < bytes_per_thread / 4; v++) {
+      float4 fa, fb;
+#pragma unroll
+      for (short k = 0; k < 4; k++) {
+        const uint8_t q = qs_b[4 * v + k];
+        fa[k] = es_a * float((q >> shift_a) & 0x03) - em_a;
+        fb[k] = es_b * float((q >> shift_b) & 0x03) - em_b;
+      }
+      *(threadgroup vec<T, 4>*)(dst + 4 * v) = vec<T, 4>(fa);
+      *(threadgroup vec<T, 4>*)(dst + k_tile_size + 4 * v) = vec<T, 4>(fb);
     }
   }
 
@@ -2612,312 +2671,319 @@ struct KqNaxQ2_KBlockLoader {
 #define KQ_NAX_DEFINE_KERNELS(codec, GROUP_CONST, bits_val, LOADER) \
   KQ_NAX_DEFINE_KERNELS_OS(codec, GROUP_CONST, bits_val, LOADER, 0)
 
-#define KQ_NAX_DEFINE_KERNELS_OS(codec, GROUP_CONST, bits_val, LOADER, OS) \
-  template <                                                               \
-      typename T,                                                          \
-      int group_size,                                                      \
-      int bits,                                                            \
-      bool aligned_N,                                                      \
-      bool batched,                                                        \
-      int BM,                                                              \
-      int BN,                                                              \
-      int WM,                                                              \
-      int WN,                                                              \
-      bool use_db = false>                                                 \
-  [[kernel]] void kq_##codec##_qmm_t_nax(                                  \
-      const device uint8_t* w,                                             \
-      const device uint8_t* /* scales */,                                  \
-      const device T* x,                                                   \
-      device T* y,                                                         \
-      const constant int& K,                                               \
-      const constant int& N,                                               \
-      const constant int& M,                                               \
-      const constant int& x_batch_ndims,                                   \
-      const constant int* x_shape,                                         \
-      const constant int64_t* x_strides,                                   \
-      const constant int& w_batch_ndims,                                   \
-      const constant int* w_shape,                                         \
-      const constant int64_t* w_strides,                                   \
-      const constant int64_t* /* s_strides */,                             \
-      uint3 tid [[threadgroup_position_in_grid]],                          \
-      uint3 tgp_grid [[threadgroups_per_grid]],                            \
-      uint lid [[thread_index_in_threadgroup]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                    \
-      uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {        \
-    static_assert(                                                         \
-        group_size == GROUP_CONST,                                         \
-        #codec " NAX kernel requires group_size=" #GROUP_CONST);           \
-    static_assert(                                                         \
-        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);  \
-    tid = kq_swizzle_tid(tid, tgp_grid, N, BN);                            \
-    if (int(tid.y) * BM >= M) {                                            \
-      return;                                                              \
-    }                                                                      \
-    constexpr int BK = 64;                                                 \
-    constexpr int BK_padded = (BK + 16 / sizeof(T));                       \
-    using LoaderW = LOADER<                                                \
-        T,                                                                 \
-        BN,                                                                \
-        BK,                                                                \
-        BK_padded,                                                         \
-        /*reduction_dim=*/1,                                               \
-        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                 \
-    static_assert(                                                         \
-        !use_db || LoaderW::db_safe, "use_db requires a db_safe loader");  \
-    constexpr int kWsBufs =                                                \
-        (LoaderW::db_safe && (BM == 32 || use_db)) ? 2 : 1;                \
-    threadgroup T Ws[kWsBufs * BN * BK_padded];                            \
-    if constexpr (batched) {                                               \
-      kq_adjust_matrix_offsets<T>(                                         \
-          x,                                                               \
-          w,                                                               \
-          y,                                                               \
-          M * N,                                                           \
-          x_batch_ndims,                                                   \
-          x_shape,                                                         \
-          x_strides,                                                       \
-          w_batch_ndims,                                                   \
-          w_shape,                                                         \
-          w_strides,                                                       \
-          tid);                                                            \
-    }                                                                      \
-    kq_qmm_t_nax_tgp_impl<                                                 \
-        T,                                                                 \
-        LoaderW,                                                           \
-        aligned_N,                                                         \
-        BM,                                                                \
-        BK,                                                                \
-        BN,                                                                \
-        WM,                                                                \
-        WN,                                                                \
-        kWsBufs == 2,                                                      \
-        false,                                                             \
-        T,                                                                 \
-        OS>(                                                               \
-        w,                                                                 \
-        x,                                                                 \
-        y,                                                                 \
-        Ws,                                                                \
-        K,                                                                 \
-        N,                                                                 \
-        M,                                                                 \
-        tid,                                                               \
-        lid,                                                               \
-        simd_gid,                                                          \
-        simd_lid,                                                          \
-        -1 KQ_OS_PTR_##OS);                                                \
-  }                                                                        \
-                                                                           \
-  template <typename T, int group_size, int bits, bool batched>            \
-  [[kernel]] void kq_##codec##_qmm_n_nax(                                  \
-      const device uint8_t* w,                                             \
-      const device uint8_t* /* scales */,                                  \
-      const device T* x,                                                   \
-      device T* y,                                                         \
-      const constant int& K,                                               \
-      const constant int& N,                                               \
-      const constant int& M,                                               \
-      const constant int& x_batch_ndims,                                   \
-      const constant int* x_shape,                                         \
-      const constant int64_t* x_strides,                                   \
-      const constant int& w_batch_ndims,                                   \
-      const constant int* w_shape,                                         \
-      const constant int64_t* w_strides,                                   \
-      const constant int64_t* /* s_strides */,                             \
-      uint3 tid [[threadgroup_position_in_grid]],                          \
-      uint lid [[thread_index_in_threadgroup]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                    \
-      uint simd_lid [[thread_index_in_simdgroup]]) {                       \
-    static_assert(                                                         \
-        group_size == GROUP_CONST,                                         \
-        #codec " NAX kernel requires group_size=" #GROUP_CONST);           \
-    static_assert(                                                         \
-        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);  \
-    constexpr int BM = 64, BK = 64, BN = 64, WM = 2, WN = 2;               \
-    constexpr int BN_padded = (BN + 16 / sizeof(T));                       \
-    threadgroup T Ws[BK * BN_padded];                                      \
-    if constexpr (batched) {                                               \
-      kq_adjust_matrix_offsets<T>(                                         \
-          x,                                                               \
-          w,                                                               \
-          y,                                                               \
-          M * N,                                                           \
-          x_batch_ndims,                                                   \
-          x_shape,                                                         \
-          x_strides,                                                       \
-          w_batch_ndims,                                                   \
-          w_shape,                                                         \
-          w_strides,                                                       \
-          tid);                                                            \
-    }                                                                      \
-    using LoaderW = LOADER<                                                \
-        T,                                                                 \
-        BK,                                                                \
-        BN,                                                                \
-        BN_padded,                                                         \
-        /*reduction_dim=*/0,                                               \
-        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                 \
-    kq_qmm_n_nax_tgp_impl<T, LoaderW, BM, BK, BN, WM, WN>(                 \
-        w, x, y, Ws, K, N, M, tid, lid, simd_gid, simd_lid);               \
-  }                                                                        \
-                                                                           \
-  template <                                                               \
-      typename T,                                                          \
-      int group_size,                                                      \
-      int bits,                                                            \
-      bool aligned_N,                                                      \
-      int BM,                                                              \
-      int BN,                                                              \
-      int WM,                                                              \
-      int WN>                                                              \
-  [[kernel]] void kq_##codec##_gather_qmm_t_nax(                           \
-      const device uint8_t* w,                                             \
-      const device uint8_t* /* scales */,                                  \
-      const device T* x,                                                   \
-      const device uint32_t* lhs_indices,                                  \
-      const device uint32_t* rhs_indices,                                  \
-      device T* y,                                                         \
-      const constant int& K,                                               \
-      const constant int& N,                                               \
-      const constant int& M,                                               \
-      const constant int& x_batch_ndims,                                   \
-      const constant int* x_shape,                                         \
-      const constant int64_t* x_strides,                                   \
-      const constant int& w_batch_ndims,                                   \
-      const constant int* w_shape,                                         \
-      const constant int64_t* w_strides,                                   \
-      const constant int64_t* /* s_strides */,                             \
-      const constant int& batch_ndims,                                     \
-      const constant int* batch_shape,                                     \
-      const constant int64_t* lhs_strides,                                 \
-      const constant int64_t* rhs_strides,                                 \
-      uint3 tid [[threadgroup_position_in_grid]],                          \
-      uint lid [[thread_index_in_threadgroup]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                    \
-      uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {        \
-    static_assert(                                                         \
-        group_size == GROUP_CONST,                                         \
-        #codec " NAX kernel requires group_size=" #GROUP_CONST);           \
-    static_assert(                                                         \
-        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);  \
-    constexpr int BK = 64;                                                 \
-    constexpr int BK_padded = (BK + 16 / sizeof(T));                       \
-    using LoaderW = LOADER<                                                \
-        T,                                                                 \
-        BN,                                                                \
-        BK,                                                                \
-        BK_padded,                                                         \
-        /*reduction_dim=*/1,                                               \
-        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                 \
-    constexpr int kWsBufs = (LoaderW::db_safe && BM == 32) ? 2 : 1;        \
-    threadgroup T Ws[kWsBufs * BN * BK_padded];                            \
-    const uint32_t kq_e = kq_adjust_matrix_offsets<T>(                     \
-        x,                                                                 \
-        w,                                                                 \
-        lhs_indices,                                                       \
-        rhs_indices,                                                       \
-        y,                                                                 \
-        M * N,                                                             \
-        batch_ndims,                                                       \
-        batch_shape,                                                       \
-        lhs_strides,                                                       \
-        rhs_strides,                                                       \
-        x_batch_ndims,                                                     \
-        x_shape,                                                           \
-        x_strides,                                                         \
-        w_batch_ndims,                                                     \
-        w_shape,                                                           \
-        w_strides,                                                         \
-        tid);                                                              \
-    (void)kq_e;                                                            \
-    kq_qmm_t_nax_tgp_impl<                                                 \
-        T,                                                                 \
-        LoaderW,                                                           \
-        aligned_N,                                                         \
-        BM,                                                                \
-        BK,                                                                \
-        BN,                                                                \
-        WM,                                                                \
-        WN,                                                                \
-        kWsBufs == 2,                                                      \
-        false,                                                             \
-        T,                                                                 \
-        OS>(                                                               \
-        w,                                                                 \
-        x,                                                                 \
-        y,                                                                 \
-        Ws,                                                                \
-        K,                                                                 \
-        N,                                                                 \
-        M,                                                                 \
-        tid,                                                               \
-        lid,                                                               \
-        simd_gid,                                                          \
-        simd_lid,                                                          \
-        -1 KQ_OS_AT_##OS(kq_e, N));                                        \
-  }                                                                        \
-                                                                           \
-  template <typename T, int group_size, int bits>                          \
-  [[kernel]] void kq_##codec##_gather_qmm_n_nax(                           \
-      const device uint8_t* w,                                             \
-      const device uint8_t* /* scales */,                                  \
-      const device T* x,                                                   \
-      const device uint32_t* lhs_indices,                                  \
-      const device uint32_t* rhs_indices,                                  \
-      device T* y,                                                         \
-      const constant int& K,                                               \
-      const constant int& N,                                               \
-      const constant int& M,                                               \
-      const constant int& x_batch_ndims,                                   \
-      const constant int* x_shape,                                         \
-      const constant int64_t* x_strides,                                   \
-      const constant int& w_batch_ndims,                                   \
-      const constant int* w_shape,                                         \
-      const constant int64_t* w_strides,                                   \
-      const constant int64_t* /* s_strides */,                             \
-      const constant int& batch_ndims,                                     \
-      const constant int* batch_shape,                                     \
-      const constant int64_t* lhs_strides,                                 \
-      const constant int64_t* rhs_strides,                                 \
-      uint3 tid [[threadgroup_position_in_grid]],                          \
-      uint lid [[thread_index_in_threadgroup]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                    \
-      uint simd_lid [[thread_index_in_simdgroup]]) {                       \
-    static_assert(                                                         \
-        group_size == GROUP_CONST,                                         \
-        #codec " NAX kernel requires group_size=" #GROUP_CONST);           \
-    static_assert(                                                         \
-        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);  \
-    constexpr int BM = 64, BK = 64, BN = 64, WM = 2, WN = 2;               \
-    constexpr int BN_padded = (BN + 16 / sizeof(T));                       \
-    threadgroup T Ws[BK * BN_padded];                                      \
-    kq_adjust_matrix_offsets<T>(                                           \
-        x,                                                                 \
-        w,                                                                 \
-        lhs_indices,                                                       \
-        rhs_indices,                                                       \
-        y,                                                                 \
-        M * N,                                                             \
-        batch_ndims,                                                       \
-        batch_shape,                                                       \
-        lhs_strides,                                                       \
-        rhs_strides,                                                       \
-        x_batch_ndims,                                                     \
-        x_shape,                                                           \
-        x_strides,                                                         \
-        w_batch_ndims,                                                     \
-        w_shape,                                                           \
-        w_strides,                                                         \
-        tid);                                                              \
-    using LoaderW = LOADER<                                                \
-        T,                                                                 \
-        BK,                                                                \
-        BN,                                                                \
-        BN_padded,                                                         \
-        /*reduction_dim=*/0,                                               \
-        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                 \
-    kq_qmm_n_nax_tgp_impl<T, LoaderW, BM, BK, BN, WM, WN>(                 \
-        w, x, y, Ws, K, N, M, tid, lid, simd_gid, simd_lid);               \
+#define KQ_NAX_DEFINE_KERNELS_OS(codec, GROUP_CONST, bits_val, LOADER, OS)    \
+  template <                                                                  \
+      typename T,                                                             \
+      int group_size,                                                         \
+      int bits,                                                               \
+      bool aligned_N,                                                         \
+      bool batched,                                                           \
+      int BM,                                                                 \
+      int BN,                                                                 \
+      int WM,                                                                 \
+      int WN,                                                                 \
+      bool use_db = false>                                                    \
+  [[kernel]] void kq_##codec##_qmm_t_nax(                                     \
+      const device uint8_t* w,                                                \
+      const device uint8_t* /* scales */,                                     \
+      const device T* x,                                                      \
+      device T* y,                                                            \
+      const constant int& K,                                                  \
+      const constant int& N,                                                  \
+      const constant int& M,                                                  \
+      const constant int& x_batch_ndims,                                      \
+      const constant int* x_shape,                                            \
+      const constant int64_t* x_strides,                                      \
+      const constant int& w_batch_ndims,                                      \
+      const constant int* w_shape,                                            \
+      const constant int64_t* w_strides,                                      \
+      const constant int64_t* /* s_strides */,                                \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
+      uint3 tgp_grid [[threadgroups_per_grid]],                               \
+      uint lid [[thread_index_in_threadgroup]],                               \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                       \
+      uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {           \
+    static_assert(                                                            \
+        group_size == GROUP_CONST,                                            \
+        #codec " NAX kernel requires group_size=" #GROUP_CONST);              \
+    static_assert(                                                            \
+        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);     \
+    tid = kq_swizzle_tid(tid, tgp_grid, N, BN);                               \
+    if (int(tid.y) * BM >= M) {                                               \
+      return;                                                                 \
+    }                                                                         \
+    constexpr int BK = 64;                                                    \
+    constexpr int BK_padded = (BK + 16 / sizeof(T));                          \
+    using LoaderW = LOADER<                                                   \
+        T,                                                                    \
+        BN,                                                                   \
+        BK,                                                                   \
+        BK_padded,                                                            \
+        /*reduction_dim=*/1,                                                  \
+        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                    \
+    static_assert(                                                            \
+        !use_db || LoaderW::db_safe, "use_db requires a db_safe loader");     \
+    constexpr int kWsBufs =                                                   \
+        (LoaderW::db_safe && (BM == 32 || use_db)) ? 2 : 1;                   \
+    threadgroup T Ws[kWsBufs * BN * BK_padded];                               \
+    using LutTraits = KqNaxLutTraits<LoaderW>;                                \
+    constexpr bool kUseTgLut = (BM >= 128) && (LutTraits::kEntries > 0);      \
+    threadgroup                                                               \
+        typename LutTraits::EntryT tg_lut[kUseTgLut ? LutTraits::kAlloc : 1]; \
+    if constexpr (batched) {                                                  \
+      kq_adjust_matrix_offsets<T>(                                            \
+          x,                                                                  \
+          w,                                                                  \
+          y,                                                                  \
+          M * N,                                                              \
+          x_batch_ndims,                                                      \
+          x_shape,                                                            \
+          x_strides,                                                          \
+          w_batch_ndims,                                                      \
+          w_shape,                                                            \
+          w_strides,                                                          \
+          tid);                                                               \
+    }                                                                         \
+    kq_qmm_t_nax_tgp_impl<                                                    \
+        T,                                                                    \
+        LoaderW,                                                              \
+        aligned_N,                                                            \
+        BM,                                                                   \
+        BK,                                                                   \
+        BN,                                                                   \
+        WM,                                                                   \
+        WN,                                                                   \
+        kWsBufs == 2,                                                         \
+        false,                                                                \
+        T,                                                                    \
+        OS,                                                                   \
+        kUseTgLut>(                                                           \
+        w,                                                                    \
+        x,                                                                    \
+        y,                                                                    \
+        Ws,                                                                   \
+        K,                                                                    \
+        N,                                                                    \
+        M,                                                                    \
+        tid,                                                                  \
+        lid,                                                                  \
+        simd_gid,                                                             \
+        simd_lid,                                                             \
+        -1,                                                                   \
+        KQ_OS_PTR_OR_NULL_##OS,                                               \
+        kUseTgLut ? tg_lut : nullptr);                                        \
+  }                                                                           \
+                                                                              \
+  template <typename T, int group_size, int bits, bool batched>               \
+  [[kernel]] void kq_##codec##_qmm_n_nax(                                     \
+      const device uint8_t* w,                                                \
+      const device uint8_t* /* scales */,                                     \
+      const device T* x,                                                      \
+      device T* y,                                                            \
+      const constant int& K,                                                  \
+      const constant int& N,                                                  \
+      const constant int& M,                                                  \
+      const constant int& x_batch_ndims,                                      \
+      const constant int* x_shape,                                            \
+      const constant int64_t* x_strides,                                      \
+      const constant int& w_batch_ndims,                                      \
+      const constant int* w_shape,                                            \
+      const constant int64_t* w_strides,                                      \
+      const constant int64_t* /* s_strides */,                                \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
+      uint lid [[thread_index_in_threadgroup]],                               \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                       \
+      uint simd_lid [[thread_index_in_simdgroup]]) {                          \
+    static_assert(                                                            \
+        group_size == GROUP_CONST,                                            \
+        #codec " NAX kernel requires group_size=" #GROUP_CONST);              \
+    static_assert(                                                            \
+        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);     \
+    constexpr int BM = 64, BK = 64, BN = 64, WM = 2, WN = 2;                  \
+    constexpr int BN_padded = (BN + 16 / sizeof(T));                          \
+    threadgroup T Ws[BK * BN_padded];                                         \
+    if constexpr (batched) {                                                  \
+      kq_adjust_matrix_offsets<T>(                                            \
+          x,                                                                  \
+          w,                                                                  \
+          y,                                                                  \
+          M * N,                                                              \
+          x_batch_ndims,                                                      \
+          x_shape,                                                            \
+          x_strides,                                                          \
+          w_batch_ndims,                                                      \
+          w_shape,                                                            \
+          w_strides,                                                          \
+          tid);                                                               \
+    }                                                                         \
+    using LoaderW = LOADER<                                                   \
+        T,                                                                    \
+        BK,                                                                   \
+        BN,                                                                   \
+        BN_padded,                                                            \
+        /*reduction_dim=*/0,                                                  \
+        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                    \
+    kq_qmm_n_nax_tgp_impl<T, LoaderW, BM, BK, BN, WM, WN>(                    \
+        w, x, y, Ws, K, N, M, tid, lid, simd_gid, simd_lid);                  \
+  }                                                                           \
+                                                                              \
+  template <                                                                  \
+      typename T,                                                             \
+      int group_size,                                                         \
+      int bits,                                                               \
+      bool aligned_N,                                                         \
+      int BM,                                                                 \
+      int BN,                                                                 \
+      int WM,                                                                 \
+      int WN>                                                                 \
+  [[kernel]] void kq_##codec##_gather_qmm_t_nax(                              \
+      const device uint8_t* w,                                                \
+      const device uint8_t* /* scales */,                                     \
+      const device T* x,                                                      \
+      const device uint32_t* lhs_indices,                                     \
+      const device uint32_t* rhs_indices,                                     \
+      device T* y,                                                            \
+      const constant int& K,                                                  \
+      const constant int& N,                                                  \
+      const constant int& M,                                                  \
+      const constant int& x_batch_ndims,                                      \
+      const constant int* x_shape,                                            \
+      const constant int64_t* x_strides,                                      \
+      const constant int& w_batch_ndims,                                      \
+      const constant int* w_shape,                                            \
+      const constant int64_t* w_strides,                                      \
+      const constant int64_t* /* s_strides */,                                \
+      const constant int& batch_ndims,                                        \
+      const constant int* batch_shape,                                        \
+      const constant int64_t* lhs_strides,                                    \
+      const constant int64_t* rhs_strides,                                    \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
+      uint lid [[thread_index_in_threadgroup]],                               \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                       \
+      uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {           \
+    static_assert(                                                            \
+        group_size == GROUP_CONST,                                            \
+        #codec " NAX kernel requires group_size=" #GROUP_CONST);              \
+    static_assert(                                                            \
+        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);     \
+    constexpr int BK = 64;                                                    \
+    constexpr int BK_padded = (BK + 16 / sizeof(T));                          \
+    using LoaderW = LOADER<                                                   \
+        T,                                                                    \
+        BN,                                                                   \
+        BK,                                                                   \
+        BK_padded,                                                            \
+        /*reduction_dim=*/1,                                                  \
+        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                    \
+    constexpr int kWsBufs = (LoaderW::db_safe && BM == 32) ? 2 : 1;           \
+    threadgroup T Ws[kWsBufs * BN * BK_padded];                               \
+    const uint32_t kq_e = kq_adjust_matrix_offsets<T>(                        \
+        x,                                                                    \
+        w,                                                                    \
+        lhs_indices,                                                          \
+        rhs_indices,                                                          \
+        y,                                                                    \
+        M * N,                                                                \
+        batch_ndims,                                                          \
+        batch_shape,                                                          \
+        lhs_strides,                                                          \
+        rhs_strides,                                                          \
+        x_batch_ndims,                                                        \
+        x_shape,                                                              \
+        x_strides,                                                            \
+        w_batch_ndims,                                                        \
+        w_shape,                                                              \
+        w_strides,                                                            \
+        tid);                                                                 \
+    (void)kq_e;                                                               \
+    kq_qmm_t_nax_tgp_impl<                                                    \
+        T,                                                                    \
+        LoaderW,                                                              \
+        aligned_N,                                                            \
+        BM,                                                                   \
+        BK,                                                                   \
+        BN,                                                                   \
+        WM,                                                                   \
+        WN,                                                                   \
+        kWsBufs == 2,                                                         \
+        false,                                                                \
+        T,                                                                    \
+        OS>(                                                                  \
+        w,                                                                    \
+        x,                                                                    \
+        y,                                                                    \
+        Ws,                                                                   \
+        K,                                                                    \
+        N,                                                                    \
+        M,                                                                    \
+        tid,                                                                  \
+        lid,                                                                  \
+        simd_gid,                                                             \
+        simd_lid,                                                             \
+        -1 KQ_OS_AT_##OS(kq_e, N));                                           \
+  }                                                                           \
+                                                                              \
+  template <typename T, int group_size, int bits>                             \
+  [[kernel]] void kq_##codec##_gather_qmm_n_nax(                              \
+      const device uint8_t* w,                                                \
+      const device uint8_t* /* scales */,                                     \
+      const device T* x,                                                      \
+      const device uint32_t* lhs_indices,                                     \
+      const device uint32_t* rhs_indices,                                     \
+      device T* y,                                                            \
+      const constant int& K,                                                  \
+      const constant int& N,                                                  \
+      const constant int& M,                                                  \
+      const constant int& x_batch_ndims,                                      \
+      const constant int* x_shape,                                            \
+      const constant int64_t* x_strides,                                      \
+      const constant int& w_batch_ndims,                                      \
+      const constant int* w_shape,                                            \
+      const constant int64_t* w_strides,                                      \
+      const constant int64_t* /* s_strides */,                                \
+      const constant int& batch_ndims,                                        \
+      const constant int* batch_shape,                                        \
+      const constant int64_t* lhs_strides,                                    \
+      const constant int64_t* rhs_strides,                                    \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
+      uint lid [[thread_index_in_threadgroup]],                               \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                       \
+      uint simd_lid [[thread_index_in_simdgroup]]) {                          \
+    static_assert(                                                            \
+        group_size == GROUP_CONST,                                            \
+        #codec " NAX kernel requires group_size=" #GROUP_CONST);              \
+    static_assert(                                                            \
+        bits == bits_val, #codec " NAX kernel requires bits=" #bits_val);     \
+    constexpr int BM = 64, BK = 64, BN = 64, WM = 2, WN = 2;                  \
+    constexpr int BN_padded = (BN + 16 / sizeof(T));                          \
+    threadgroup T Ws[BK * BN_padded];                                         \
+    kq_adjust_matrix_offsets<T>(                                              \
+        x,                                                                    \
+        w,                                                                    \
+        lhs_indices,                                                          \
+        rhs_indices,                                                          \
+        y,                                                                    \
+        M * N,                                                                \
+        batch_ndims,                                                          \
+        batch_shape,                                                          \
+        lhs_strides,                                                          \
+        rhs_strides,                                                          \
+        x_batch_ndims,                                                        \
+        x_shape,                                                              \
+        x_strides,                                                            \
+        w_batch_ndims,                                                        \
+        w_shape,                                                              \
+        w_strides,                                                            \
+        tid);                                                                 \
+    using LoaderW = LOADER<                                                   \
+        T,                                                                    \
+        BK,                                                                   \
+        BN,                                                                   \
+        BN_padded,                                                            \
+        /*reduction_dim=*/0,                                                  \
+        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                    \
+    kq_qmm_n_nax_tgp_impl<T, LoaderW, BM, BK, BN, WM, WN>(                    \
+        w, x, y, Ws, K, N, M, tid, lid, simd_gid, simd_lid);                  \
   }
 
 // ---- IQ-codec NAX block loaders (load-only; ALU dequant re-tiled to BK=64)
@@ -3119,14 +3185,17 @@ struct KqNaxMxfp4BlockLoader {
       }
       const float d = kq_fp_e8m0_scale(e);
 #pragma unroll
-      for (short j = 0; j < 16; j += 2) {
-        const uint w = uint(q[j]) | (uint(q[j + 1]) << 16);
-        const float2 lo = kq_fp_e2m1_pair(w);
-        const float2 hi = kq_fp_e2m1_pair(w >> 4);
-        dst[j] = T(d * lo.x);
-        dst[j + 1] = T(d * lo.y);
-        dst[j + 16] = T(d * hi.x);
-        dst[j + 17] = T(d * hi.y);
+      for (short j = 0; j < 16; j += 4) {
+        const uint w0 = uint(q[j]) | (uint(q[j + 1]) << 16);
+        const uint w1 = uint(q[j + 2]) | (uint(q[j + 3]) << 16);
+        const float2 lo0 = kq_fp_e2m1_pair(w0);
+        const float2 lo1 = kq_fp_e2m1_pair(w1);
+        const float2 hi0 = kq_fp_e2m1_pair(w0 >> 4);
+        const float2 hi1 = kq_fp_e2m1_pair(w1 >> 4);
+        *(threadgroup vec<T, 4>*)(dst + j) =
+            vec<T, 4>(float4(lo0.x, lo0.y, lo1.x, lo1.y) * d);
+        *(threadgroup vec<T, 4>*)(dst + j + 16) =
+            vec<T, 4>(float4(hi0.x, hi0.y, hi1.x, hi1.y) * d);
       }
     } else {
       const float d = kq_fp_e8m0_scale(block_addr[0]);
@@ -3245,13 +3314,15 @@ struct KqNaxIq4_xsBlockLoader {
 #pragma unroll
     for (short v = 0; v < 4; v++) {
       const uint q = qword[v];
+      float4 lo, hi;
 #pragma unroll
       for (short k = 0; k < 4; k++) {
-        const short i = 4 * v + k;
         const uint b = (q >> (8 * k)) & 0xFFu;
-        dst[i] = T(dl * float(kvalues_iq4nl[b & 0x0Fu]));
-        dst[16 + i] = T(dl * float(kvalues_iq4nl[b >> 4]));
+        lo[k] = dl * float(kvalues_iq4nl[b & 0x0Fu]);
+        hi[k] = dl * float(kvalues_iq4nl[b >> 4]);
       }
+      *(threadgroup vec<T, 4>*)(dst + 4 * v) = vec<T, 4>(lo);
+      *(threadgroup vec<T, 4>*)(dst + 16 + 4 * v) = vec<T, 4>(hi);
     }
   }
 
@@ -3280,6 +3351,12 @@ struct KqNaxIq4_xsBlockLoader {
 };
 
 // iq3_xxs: sign folded into the grid bytes, as the iq2_xs loader.
+// Byte j is 0xFF where bit j of 4-bit b is set, else 0. Replaces constant-
+// table sign lookups with 32-bit ALU in the IQ2/IQ3 NAX block loaders.
+inline uint kq_nax_sign4_mask(uint b) {
+  return ((b * 0x00204081u) & 0x01010101u) * 0xFFu;
+}
+
 template <
     typename T,
     short BROWS,
@@ -3337,26 +3414,41 @@ struct KqNaxIq3_xxsBlockLoader {
         src(src_ + bi * (src_ld_ * bytes_per_block / weights_per_block)),
         kt_base(0) {}
 
-  void load_unsafe() const thread {
+  template <typename GridPtr>
+  void load_unsafe_from(GridPtr grid) const thread {
     const short sb =
         (reduction_dim == 1 ? kt_base : fixed_kt_base) + bj / k_tile_size;
     const float d = float(*(const device half*)src);
-    const device uint8_t* qs = src + KQ_IQ3_XXS_QS_OFFSET + sb * 8;
-    const device uint8_t* gas = src + KQ_IQ3_XXS_GAS_OFFSET + sb * 4;
-    const uint aux32 = uint(gas[0]) | (uint(gas[1]) << 8) |
-        (uint(gas[2]) << 16) | (uint(gas[3]) << 24);
+    const device uint16_t* qs16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ3_XXS_QS_OFFSET + sb * 8);
+    const device uint16_t* gas16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ3_XXS_GAS_OFFSET + sb * 4);
+    const uint aux32 = uint(gas16[0]) | (uint(gas16[1]) << 16);
     const float db = d * (0.5f + float(aux32 >> 28)) * 0.5f;
 #pragma unroll
     for (short l = 0; l < 4; l++) {
-      const uint64_t g = uint64_t(iq3xxs_grid[qs[2 * l]]) |
-          (uint64_t(iq3xxs_grid[qs[2 * l + 1]]) << 32);
-      const uint64_t m = kq_iq2xs_signbytes[(aux32 >> (7 * l)) & 127];
-      const uint64_t gs = (g ^ m) + (m & 0x0101010101010101ull);
-      const float4 f0 = float4(as_type<char4>(uint(gs))) * db;
-      const float4 f1 = float4(as_type<char4>(uint(gs >> 32))) * db;
-      *(threadgroup vec<T, 4>*)(dst + l * 8) = vec<T, 4>(f0);
-      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) = vec<T, 4>(f1);
+      const uint qpair = uint(qs16[l]);
+      const uint g0 = grid[qpair & 0xFFu];
+      const uint g1 = grid[qpair >> 8];
+      const uint i7 = (aux32 >> (7 * l)) & 127u;
+      const uint sg = i7 | ((popcount(i7) & 1u) << 7);
+      const uint m0 = kq_nax_sign4_mask(sg & 0xFu);
+      const uint m1 = kq_nax_sign4_mask(sg >> 4);
+      const uint s0 = (g0 ^ m0) + (m0 & 0x01010101u);
+      const uint s1 = (g1 ^ m1) + (m1 & 0x01010101u);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) =
+          vec<T, 4>(float4(as_type<char4>(s0)) * db);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) =
+          vec<T, 4>(float4(as_type<char4>(s1)) * db);
     }
+  }
+
+  void load_unsafe() const thread {
+    load_unsafe_from(iq3xxs_grid);
+  }
+
+  void load_unsafe(const threadgroup uint* lut) const thread {
+    load_unsafe_from(lut);
   }
 
   void load_safe(short2 src_tile_dim) const thread {
@@ -3370,6 +3462,18 @@ struct KqNaxIq3_xxsBlockLoader {
     load_unsafe();
   }
 
+  void load_safe(short2 src_tile_dim, const threadgroup uint* lut)
+      const thread {
+    if (bi >= src_tile_dim.y) {
+#pragma unroll
+      for (short i = 0; i < n_reads; i++) {
+        dst[i] = T(0);
+      }
+      return;
+    }
+    load_unsafe(lut);
+  }
+
   void next() thread {
     if (reduction_dim == 1) {
       kt_base += 2;
@@ -3379,6 +3483,25 @@ struct KqNaxIq3_xxsBlockLoader {
       }
     } else {
       src += tile_stride;
+    }
+  }
+};
+
+template <
+    typename T,
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short reduction_dim,
+    short tgp_size>
+struct KqNaxLutTraits<
+    KqNaxIq3_xxsBlockLoader<T, BROWS, BCOLS, dst_ld, reduction_dim, tgp_size>> {
+  MLX_MTL_CONST int kEntries = 256;
+  MLX_MTL_CONST int kAlloc = 256;
+  using EntryT = uint;
+  static METAL_FUNC void load(threadgroup uint* dst, uint tid, uint nt) {
+    for (uint i = tid; i < 256u; i += nt) {
+      dst[i] = iq3xxs_grid[i];
     }
   }
 };
@@ -3441,7 +3564,8 @@ struct KqNaxIq3_sBlockLoader {
         src(src_ + bi * (src_ld_ * bytes_per_block / weights_per_block)),
         kt_base(0) {}
 
-  void load_unsafe() const thread {
+  template <typename GridPtr>
+  void load_unsafe_from(GridPtr grid) const thread {
     const short sb =
         (reduction_dim == 1 ? kt_base : fixed_kt_base) + bj / k_tile_size;
     const float d = float(*(const device half*)src);
@@ -3449,22 +3573,36 @@ struct KqNaxIq3_sBlockLoader {
     const float db =
         d * float(1 + 2 * ((scales[sb / 2] >> (4 * (sb & 1))) & 0xf));
     const uint qh = src[KQ_IQ3_S_QH_OFFSET + sb];
-    const device uint8_t* qs = src + KQ_IQ3_S_QS_OFFSET + sb * 8;
-    const device uint8_t* sg = src + KQ_IQ3_S_SIGNS_OFFSET + sb * 4;
+    const device uint16_t* qs16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ3_S_QS_OFFSET + sb * 8);
+    const device uint16_t* sg16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ3_S_SIGNS_OFFSET + sb * 4);
+    const uint sg32 = uint(sg16[0]) | (uint(sg16[1]) << 16);
 #pragma unroll
     for (short l = 0; l < 4; l++) {
-      const uint idx0 = qs[2 * l] | ((qh << (8 - 2 * l)) & 256);
-      const uint idx1 = qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256);
-      const uint64_t g =
-          uint64_t(iq3s_grid[idx0]) | (uint64_t(iq3s_grid[idx1]) << 32);
-      // sign folded into the grid bytes (see the iq2_xs loader)
-      const uint64_t m = kq_signbytes8[sg[l]];
-      const uint64_t gs = (g ^ m) + (m & 0x0101010101010101ull);
-      const float4 f0 = float4(as_type<char4>(uint(gs))) * db;
-      const float4 f1 = float4(as_type<char4>(uint(gs >> 32))) * db;
-      *(threadgroup vec<T, 4>*)(dst + l * 8) = vec<T, 4>(f0);
-      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) = vec<T, 4>(f1);
+      const uint qpair = uint(qs16[l]);
+      const uint idx0 = (qpair & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
+      const uint idx1 = (qpair >> 8) | ((qh << (7 - 2 * l)) & 256u);
+      const uint g0 = grid[idx0];
+      const uint g1 = grid[idx1];
+      const uint sgb = (sg32 >> (8 * l)) & 0xFFu;
+      const uint m0 = kq_nax_sign4_mask(sgb & 0xFu);
+      const uint m1 = kq_nax_sign4_mask(sgb >> 4);
+      const uint s0 = (g0 ^ m0) + (m0 & 0x01010101u);
+      const uint s1 = (g1 ^ m1) + (m1 & 0x01010101u);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) =
+          vec<T, 4>(float4(as_type<char4>(s0)) * db);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) =
+          vec<T, 4>(float4(as_type<char4>(s1)) * db);
     }
+  }
+
+  void load_unsafe() const thread {
+    load_unsafe_from(iq3s_grid);
+  }
+
+  void load_unsafe(const threadgroup uint* lut) const thread {
+    load_unsafe_from(lut);
   }
 
   void load_safe(short2 src_tile_dim) const thread {
@@ -3478,6 +3616,18 @@ struct KqNaxIq3_sBlockLoader {
     load_unsafe();
   }
 
+  void load_safe(short2 src_tile_dim, const threadgroup uint* lut)
+      const thread {
+    if (bi >= src_tile_dim.y) {
+#pragma unroll
+      for (short i = 0; i < n_reads; i++) {
+        dst[i] = T(0);
+      }
+      return;
+    }
+    load_unsafe(lut);
+  }
+
   void next() thread {
     if (reduction_dim == 1) {
       kt_base += 2;
@@ -3487,6 +3637,25 @@ struct KqNaxIq3_sBlockLoader {
       }
     } else {
       src += tile_stride;
+    }
+  }
+};
+
+template <
+    typename T,
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short reduction_dim,
+    short tgp_size>
+struct KqNaxLutTraits<
+    KqNaxIq3_sBlockLoader<T, BROWS, BCOLS, dst_ld, reduction_dim, tgp_size>> {
+  MLX_MTL_CONST int kEntries = 512;
+  MLX_MTL_CONST int kAlloc = 512;
+  using EntryT = uint;
+  static METAL_FUNC void load(threadgroup uint* dst, uint tid, uint nt) {
+    for (uint i = tid; i < 512u; i += nt) {
+      dst[i] = iq3s_grid[i];
     }
   }
 };
@@ -3549,22 +3718,38 @@ struct KqNaxIq2_xxsBlockLoader {
         src(src_ + bi * (src_ld_ * bytes_per_block / weights_per_block)),
         kt_base(0) {}
 
-  void load_unsafe() const thread {
+  template <typename GridPtr>
+  void load_unsafe_from(GridPtr grid) const thread {
     const short sb =
         (reduction_dim == 1 ? kt_base : fixed_kt_base) + bj / k_tile_size;
-    // The 32-weight k-tile is one ib32 group = chunk16s chunks 2*sb and
-    // 2*sb+1 (shared scale word). Sign-select on the exact grid bytes then
-    // one scale multiply is bit-identical to the scalar per-weight form:
-    // (db*gb)*(+-1) == db*(+-gb) in IEEE.
-    float4x4 r0, r1;
-    float s0, s1;
-    KqExtDeq<KqIq2_xxsExt>::deq_chunk16s(src, short(2 * sb), r0, s0);
-    KqExtDeq<KqIq2_xxsExt>::deq_chunk16s(src, short(2 * sb + 1), r1, s1);
+    const float d = float(*(const device half*)src);
+    const device uint16_t* qs16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ2_XXS_QS_OFFSET + sb * 8);
+    const uint q32 = uint(qs16[0]) | (uint(qs16[1]) << 16);
+    const uint32_t signbits = uint32_t(qs16[2]) | (uint32_t(qs16[3]) << 16);
+    const float db = d * (0.5f + float(signbits >> 28)) * 0.25f;
 #pragma unroll
-    for (short i = 0; i < 16; i++) {
-      dst[i] = T(s0 * r0[i / 4][i % 4]);
-      dst[16 + i] = T(s1 * r1[i / 4][i % 4]);
+    for (short l = 0; l < 4; l++) {
+      const uint64_t g = grid[(q32 >> (8 * l)) & 0xFFu];
+      const uint i7 = (signbits >> (7 * l)) & 127u;
+      const uint sg = i7 | ((popcount(i7) & 1u) << 7);
+      const uint m0 = kq_nax_sign4_mask(sg & 0xFu);
+      const uint m1 = kq_nax_sign4_mask(sg >> 4);
+      const uint s0 = (uint(g) ^ m0) + (m0 & 0x01010101u);
+      const uint s1 = (uint(g >> 32) ^ m1) + (m1 & 0x01010101u);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) =
+          vec<T, 4>(float4(as_type<char4>(s0)) * db);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) =
+          vec<T, 4>(float4(as_type<char4>(s1)) * db);
     }
+  }
+
+  void load_unsafe() const thread {
+    load_unsafe_from(iq2xxs_grid);
+  }
+
+  void load_unsafe(const threadgroup uint64_t* lut) const thread {
+    load_unsafe_from(lut);
   }
 
   void load_safe(short2 src_tile_dim) const thread {
@@ -3578,6 +3763,18 @@ struct KqNaxIq2_xxsBlockLoader {
     load_unsafe();
   }
 
+  void load_safe(short2 src_tile_dim, const threadgroup uint64_t* lut)
+      const thread {
+    if (bi >= src_tile_dim.y) {
+#pragma unroll
+      for (short i = 0; i < n_reads; i++) {
+        dst[i] = T(0);
+      }
+      return;
+    }
+    load_unsafe(lut);
+  }
+
   void next() thread {
     if (reduction_dim == 1) {
       kt_base += 2;
@@ -3587,6 +3784,25 @@ struct KqNaxIq2_xxsBlockLoader {
       }
     } else {
       src += tile_stride;
+    }
+  }
+};
+
+template <
+    typename T,
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short reduction_dim,
+    short tgp_size>
+struct KqNaxLutTraits<
+    KqNaxIq2_xxsBlockLoader<T, BROWS, BCOLS, dst_ld, reduction_dim, tgp_size>> {
+  MLX_MTL_CONST int kEntries = 256;
+  MLX_MTL_CONST int kAlloc = 256;
+  using EntryT = uint64_t;
+  static METAL_FUNC void load(threadgroup uint64_t* dst, uint tid, uint nt) {
+    for (uint i = tid; i < 256u; i += nt) {
+      dst[i] = iq2xxs_grid[i];
     }
   }
 };
@@ -3650,32 +3866,40 @@ struct KqNaxIq2_xsBlockLoader {
         src(src_ + bi * (src_ld_ * bytes_per_block / weights_per_block)),
         kt_base(0) {}
 
-  void load_unsafe() const thread {
+  template <typename GridPtr>
+  void load_unsafe_from(GridPtr grid) const thread {
     const short sb =
         (reduction_dim == 1 ? kt_base : fixed_kt_base) + bj / k_tile_size;
     const float d = float(*(const device half*)src);
-    const device uint8_t* qs = src + KQ_IQ2_XS_QS_OFFSET + sb * 8;
+    const device uint16_t* qs16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ2_XS_QS_OFFSET + sb * 8);
     const uint8_t sc = src[KQ_IQ2_XS_SCALES_OFFSET + sb];
     const float dbl = d * (0.5f + float(sc & 0xf)) * 0.25f;
     const float dbh = d * (0.5f + float(sc >> 4)) * 0.25f;
 #pragma unroll
     for (short l = 0; l < 4; l++) {
-      const uint q = uint(qs[2 * l]) | (uint(qs[2 * l + 1]) << 8);
-      const uint64_t g = iq2xs_grid[q & 511];
-      const uint64_t m = kq_iq2xs_signbytes[q >> 9];
-      // signed grid bytes: negate where m is 0xFF (exact, so the product
-      // below equals db * gb * sign of the reference path bit for bit)
-      const uint64_t gs = (g ^ m) + (m & 0x0101010101010101ull);
+      const uint q = uint(qs16[l]);
+      const uint64_t g = grid[q & 511u];
+      const uint i7 = q >> 9;
+      const uint sg = i7 | ((popcount(i7) & 1u) << 7);
+      const uint m0 = kq_nax_sign4_mask(sg & 0xFu);
+      const uint m1 = kq_nax_sign4_mask(sg >> 4);
+      const uint s0 = (uint(g) ^ m0) + (m0 & 0x01010101u);
+      const uint s1 = (uint(g >> 32) ^ m1) + (m1 & 0x01010101u);
       const float db = (l < 2) ? dbl : dbh;
-      // char4 -> float4 is exact and the per-lane multiply and T convert
-      // match the scalar db * float(v) path bit for bit; two 8-byte
-      // threadgroup stores replace eight scalar ones (dst is 16-aligned:
-      // bj is a multiple of 32 and dst_ld a multiple of 8).
-      const float4 f0 = float4(as_type<char4>(uint(gs))) * db;
-      const float4 f1 = float4(as_type<char4>(uint(gs >> 32))) * db;
-      *(threadgroup vec<T, 4>*)(dst + l * 8) = vec<T, 4>(f0);
-      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) = vec<T, 4>(f1);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) =
+          vec<T, 4>(float4(as_type<char4>(s0)) * db);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) =
+          vec<T, 4>(float4(as_type<char4>(s1)) * db);
     }
+  }
+
+  void load_unsafe() const thread {
+    load_unsafe_from(iq2xs_grid);
+  }
+
+  void load_unsafe(const threadgroup uint64_t* lut) const thread {
+    load_unsafe_from(lut);
   }
 
   void load_safe(short2 src_tile_dim) const thread {
@@ -3689,6 +3913,18 @@ struct KqNaxIq2_xsBlockLoader {
     load_unsafe();
   }
 
+  void load_safe(short2 src_tile_dim, const threadgroup uint64_t* lut)
+      const thread {
+    if (bi >= src_tile_dim.y) {
+#pragma unroll
+      for (short i = 0; i < n_reads; i++) {
+        dst[i] = T(0);
+      }
+      return;
+    }
+    load_unsafe(lut);
+  }
+
   void next() thread {
     if (reduction_dim == 1) {
       kt_base += 2;
@@ -3698,6 +3934,25 @@ struct KqNaxIq2_xsBlockLoader {
       }
     } else {
       src += tile_stride;
+    }
+  }
+};
+
+template <
+    typename T,
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short reduction_dim,
+    short tgp_size>
+struct KqNaxLutTraits<
+    KqNaxIq2_xsBlockLoader<T, BROWS, BCOLS, dst_ld, reduction_dim, tgp_size>> {
+  MLX_MTL_CONST int kEntries = 512;
+  MLX_MTL_CONST int kAlloc = 512;
+  using EntryT = uint64_t;
+  static METAL_FUNC void load(threadgroup uint64_t* dst, uint tid, uint nt) {
+    for (uint i = tid; i < 512u; i += nt) {
+      dst[i] = iq2xs_grid[i];
     }
   }
 };
@@ -3760,29 +4015,45 @@ struct KqNaxIq2_sBlockLoader {
         src(src_ + bi * (src_ld_ * bytes_per_block / weights_per_block)),
         kt_base(0) {}
 
-  void load_unsafe() const thread {
+  template <typename GridPtr>
+  void load_unsafe_from(GridPtr grid) const thread {
     const short sb =
         (reduction_dim == 1 ? kt_base : fixed_kt_base) + bj / k_tile_size;
     const float d = float(*(const device half*)src);
-    const device uint8_t* qs = src + KQ_IQ2_S_QS_OFFSET + sb * 4;
-    const device uint8_t* sg = src + KQ_IQ2_S_SIGNS_OFFSET + sb * 4;
+    const device uint16_t* qs16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ2_S_QS_OFFSET + sb * 4);
+    const device uint16_t* sg16 = reinterpret_cast<const device uint16_t*>(
+        src + KQ_IQ2_S_SIGNS_OFFSET + sb * 4);
+    const uint q32 = uint(qs16[0]) | (uint(qs16[1]) << 16);
+    const uint sg32 = uint(sg16[0]) | (uint(sg16[1]) << 16);
     const uint qh = src[KQ_IQ2_S_QH_OFFSET + sb];
     const uint8_t sc = src[KQ_IQ2_S_SCALES_OFFSET + sb];
     const float dbl = d * (0.5f + float(sc & 0xf)) * 0.25f;
     const float dbh = d * (0.5f + float(sc >> 4)) * 0.25f;
 #pragma unroll
     for (short l = 0; l < 4; l++) {
-      const uint idx = qs[l] | ((qh << (8 - 2 * l)) & 0x300);
-      const uint64_t g = iq2s_grid[idx];
-      // sign folded into the grid bytes (see the iq2_xs loader)
-      const uint64_t m = kq_signbytes8[sg[l]];
-      const uint64_t gs = (g ^ m) + (m & 0x0101010101010101ull);
+      const uint idx =
+          ((q32 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+      const uint64_t g = grid[idx];
+      const uint sgb = (sg32 >> (8 * l)) & 0xFFu;
+      const uint m0 = kq_nax_sign4_mask(sgb & 0xFu);
+      const uint m1 = kq_nax_sign4_mask(sgb >> 4);
+      const uint s0 = (uint(g) ^ m0) + (m0 & 0x01010101u);
+      const uint s1 = (uint(g >> 32) ^ m1) + (m1 & 0x01010101u);
       const float db = (l < 2) ? dbl : dbh;
-      const float4 f0 = float4(as_type<char4>(uint(gs))) * db;
-      const float4 f1 = float4(as_type<char4>(uint(gs >> 32))) * db;
-      *(threadgroup vec<T, 4>*)(dst + l * 8) = vec<T, 4>(f0);
-      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) = vec<T, 4>(f1);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) =
+          vec<T, 4>(float4(as_type<char4>(s0)) * db);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) =
+          vec<T, 4>(float4(as_type<char4>(s1)) * db);
     }
+  }
+
+  void load_unsafe() const thread {
+    load_unsafe_from(iq2s_grid);
+  }
+
+  void load_unsafe(const threadgroup uint64_t* lut) const thread {
+    load_unsafe_from(lut);
   }
 
   void load_safe(short2 src_tile_dim) const thread {
@@ -3796,6 +4067,18 @@ struct KqNaxIq2_sBlockLoader {
     load_unsafe();
   }
 
+  void load_safe(short2 src_tile_dim, const threadgroup uint64_t* lut)
+      const thread {
+    if (bi >= src_tile_dim.y) {
+#pragma unroll
+      for (short i = 0; i < n_reads; i++) {
+        dst[i] = T(0);
+      }
+      return;
+    }
+    load_unsafe(lut);
+  }
+
   void next() thread {
     if (reduction_dim == 1) {
       kt_base += 2;
@@ -3805,6 +4088,25 @@ struct KqNaxIq2_sBlockLoader {
       }
     } else {
       src += tile_stride;
+    }
+  }
+};
+
+template <
+    typename T,
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short reduction_dim,
+    short tgp_size>
+struct KqNaxLutTraits<
+    KqNaxIq2_sBlockLoader<T, BROWS, BCOLS, dst_ld, reduction_dim, tgp_size>> {
+  MLX_MTL_CONST int kEntries = 1024;
+  MLX_MTL_CONST int kAlloc = 1024;
+  using EntryT = uint64_t;
+  static METAL_FUNC void load(threadgroup uint64_t* dst, uint tid, uint nt) {
+    for (uint i = tid; i < 1024u; i += nt) {
+      dst[i] = iq2s_grid[i];
     }
   }
 };
@@ -3877,14 +4179,13 @@ struct KqNaxIq1_sBlockLoader {
     const float dl = d * float(2 * int((qh >> 12) & 7) + 1);
     const float delta = (qh & 0x8000) ? -0.125f : 0.125f;
 #pragma unroll
-    for (short i = 0; i < n_reads; i++) {
-      const int p = i;
-      const int l = p / 8;
-      const int j = p % 8;
+    for (short l = 0; l < 4; l++) {
       const uint idx = uint(qs[l]) | (((qh >> (3 * l)) & 7) << 8);
-      const int8_t gv =
-          as_type<int8_t>(uint8_t((iq1s_grid[idx] >> (8 * j)) & 0xff));
-      dst[i] = T(dl * (float(gv) + delta));
+      const uint64_t g = iq1s_grid[idx];
+      const float4 f0 = dl * (float4(as_type<char4>(uint(g))) + delta);
+      const float4 f1 = dl * (float4(as_type<char4>(uint(g >> 32))) + delta);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) = vec<T, 4>(f0);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) = vec<T, 4>(f1);
     }
   }
 
@@ -3986,19 +4287,18 @@ struct KqNaxIq1_mBlockLoader {
     const device uint8_t* qhp = src + KQ_IQ1_M_QH_OFFSET + sb * 2;
     const device uint8_t* qs = src + KQ_IQ1_M_QS_OFFSET + sb * 4;
 #pragma unroll
-    for (short i = 0; i < n_reads; i++) {
-      const int p = i;
-      const int l = p / 8;
-      const int j = p % 8;
+    for (short l = 0; l < 4; l++) {
       const int shift = 6 * (sb & 1) + ((l < 2) ? 0 : 3);
       const float dl = d * float(2 * int((sc_word >> shift) & 7) + 1);
       const uint8_t qh = qhp[l / 2];
       const int hshift = (l & 1) ? 4 : 8;
       const uint idx = uint(qs[l]) | ((uint(qh) << hshift) & 0x700);
       const float delta = (qh & ((l & 1) ? 0x80 : 0x08)) ? -0.125f : 0.125f;
-      const int8_t gv =
-          as_type<int8_t>(uint8_t((iq1s_grid[idx] >> (8 * j)) & 0xff));
-      dst[i] = T(dl * (float(gv) + delta));
+      const uint64_t g = iq1s_grid[idx];
+      const float4 f0 = dl * (float4(as_type<char4>(uint(g))) + delta);
+      const float4 f1 = dl * (float4(as_type<char4>(uint(g >> 32))) + delta);
+      *(threadgroup vec<T, 4>*)(dst + l * 8) = vec<T, 4>(f0);
+      *(threadgroup vec<T, 4>*)(dst + l * 8 + 4) = vec<T, 4>(f1);
     }
   }
 
@@ -4341,6 +4641,7 @@ struct KqNaxPairLoader {
   MLX_MTL_CONST int weights_per_block = Half::weights_per_block;
   MLX_MTL_CONST int bytes_per_block = Half::bytes_per_block;
   MLX_MTL_CONST bool db_safe = true;
+  using HalfLoader = Half;
 
   Half lo;
   Half hi;
@@ -4361,9 +4662,22 @@ struct KqNaxPairLoader {
     hi.load_unsafe();
   }
 
+  template <typename LutT>
+  void load_unsafe(const threadgroup LutT* lut) const thread {
+    lo.load_unsafe(lut);
+    hi.load_unsafe(lut);
+  }
+
   void load_safe(short2 src_tile_dim) const thread {
     lo.load_safe(src_tile_dim);
     hi.load_safe(src_tile_dim);
+  }
+
+  template <typename LutT>
+  void load_safe(short2 src_tile_dim, const threadgroup LutT* lut)
+      const thread {
+    lo.load_safe(src_tile_dim, lut);
+    hi.load_safe(src_tile_dim, lut);
   }
 
   void next() thread {
@@ -4371,6 +4685,21 @@ struct KqNaxPairLoader {
     lo.next();
     hi.next();
     hi.next();
+  }
+};
+
+template <typename T, short BCOLS, short reduction_dim, typename Half>
+struct KqNaxIsPairLoader<KqNaxPairLoader<T, BCOLS, reduction_dim, Half>> {
+  MLX_MTL_CONST bool value = true;
+};
+
+template <typename T, short BCOLS, short reduction_dim, typename Half>
+struct KqNaxLutTraits<KqNaxPairLoader<T, BCOLS, reduction_dim, Half>> {
+  MLX_MTL_CONST int kEntries = KqNaxLutTraits<Half>::kEntries;
+  MLX_MTL_CONST int kAlloc = KqNaxLutTraits<Half>::kAlloc;
+  using EntryT = typename KqNaxLutTraits<Half>::EntryT;
+  static METAL_FUNC void load(threadgroup EntryT* dst, uint tid, uint nt) {
+    KqNaxLutTraits<Half>::load(dst, tid, nt);
   }
 };
 
@@ -4395,6 +4724,7 @@ KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq4_nlPairLoader, KqNaxIq4_nlBlockLoader)
 KQ_NAX_DEFINE_PAIR_LOADER(KqNaxMxfp4PairLoader, KqNaxMxfp4BlockLoader)
 KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq3_xxsPairLoader, KqNaxIq3_xxsBlockLoader)
 KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq3_sPairLoader, KqNaxIq3_sBlockLoader)
+KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq2_xxsPairLoader, KqNaxIq2_xxsBlockLoader)
 KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq2_xsPairLoader, KqNaxIq2_xsBlockLoader)
 KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq2_sPairLoader, KqNaxIq2_sBlockLoader)
 #undef KQ_NAX_DEFINE_PAIR_LOADER
@@ -4403,69 +4733,99 @@ KQ_NAX_DEFINE_PAIR_LOADER(KqNaxIq2_sPairLoader, KqNaxIq2_sBlockLoader)
 // buffer).
 // The MMA walks K in the same 32-wide steps as on BK=64, so the output is
 // bit-identical to the BK=64 kernel of the same tile.
-#define KQ_NAX_DEFINE_BK128_KERNEL(codec, GROUP_CONST, bits_val, LOADER) \
-  template <                                                             \
-      typename T,                                                        \
-      int group_size,                                                    \
-      int bits,                                                          \
-      bool aligned_N,                                                    \
-      bool batched,                                                      \
-      int BM,                                                            \
-      int BN,                                                            \
-      int WM,                                                            \
-      int WN>                                                            \
-  [[kernel]] void kq_##codec##_qmm_t_nax_bk128(                          \
-      const device uint8_t* w,                                           \
-      const device uint8_t* /* scales */,                                \
-      const device T* x,                                                 \
-      device T* y,                                                       \
-      const constant int& K,                                             \
-      const constant int& N,                                             \
-      const constant int& M,                                             \
-      const constant int& x_batch_ndims,                                 \
-      const constant int* x_shape,                                       \
-      const constant int64_t* x_strides,                                 \
-      const constant int& w_batch_ndims,                                 \
-      const constant int* w_shape,                                       \
-      const constant int64_t* w_strides,                                 \
-      const constant int64_t* /* s_strides */,                           \
-      uint3 tid [[threadgroup_position_in_grid]],                        \
-      uint3 tgp_grid [[threadgroups_per_grid]],                          \
-      uint lid [[thread_index_in_threadgroup]],                          \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                  \
-      uint simd_lid [[thread_index_in_simdgroup]]) {                     \
-    static_assert(group_size == GROUP_CONST, #codec " group_size");      \
-    static_assert(bits == bits_val, #codec " bits");                     \
-    tid = kq_swizzle_tid(tid, tgp_grid, N, BN);                          \
-    if (int(tid.y) * BM >= M) {                                          \
-      return;                                                            \
-    }                                                                    \
-    constexpr int BK = 128;                                              \
-    constexpr int BK_padded = (BK + 16 / sizeof(T));                     \
-    using LoaderW = LOADER<                                              \
-        T,                                                               \
-        BN,                                                              \
-        BK,                                                              \
-        BK_padded,                                                       \
-        /*reduction_dim=*/1,                                             \
-        /*tgp_size=*/WM * WN * SIMD_SIZE>;                               \
-    threadgroup T Ws[BN * BK_padded];                                    \
-    if constexpr (batched) {                                             \
-      kq_adjust_matrix_offsets<T>(                                       \
-          x,                                                             \
-          w,                                                             \
-          y,                                                             \
-          M * N,                                                         \
-          x_batch_ndims,                                                 \
-          x_shape,                                                       \
-          x_strides,                                                     \
-          w_batch_ndims,                                                 \
-          w_shape,                                                       \
-          w_strides,                                                     \
-          tid);                                                          \
-    }                                                                    \
-    kq_qmm_t_nax_tgp_impl<T, LoaderW, aligned_N, BM, BK, BN, WM, WN>(    \
-        w, x, y, Ws, K, N, M, tid, lid, simd_gid, simd_lid);             \
+#define KQ_NAX_DEFINE_BK128_KERNEL(codec, GROUP_CONST, bits_val, LOADER)      \
+  template <                                                                  \
+      typename T,                                                             \
+      int group_size,                                                         \
+      int bits,                                                               \
+      bool aligned_N,                                                         \
+      bool batched,                                                           \
+      int BM,                                                                 \
+      int BN,                                                                 \
+      int WM,                                                                 \
+      int WN>                                                                 \
+  [[kernel]] void kq_##codec##_qmm_t_nax_bk128(                               \
+      const device uint8_t* w,                                                \
+      const device uint8_t* /* scales */,                                     \
+      const device T* x,                                                      \
+      device T* y,                                                            \
+      const constant int& K,                                                  \
+      const constant int& N,                                                  \
+      const constant int& M,                                                  \
+      const constant int& x_batch_ndims,                                      \
+      const constant int* x_shape,                                            \
+      const constant int64_t* x_strides,                                      \
+      const constant int& w_batch_ndims,                                      \
+      const constant int* w_shape,                                            \
+      const constant int64_t* w_strides,                                      \
+      const constant int64_t* /* s_strides */,                                \
+      uint3 tid [[threadgroup_position_in_grid]],                             \
+      uint3 tgp_grid [[threadgroups_per_grid]],                               \
+      uint lid [[thread_index_in_threadgroup]],                               \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                       \
+      uint simd_lid [[thread_index_in_simdgroup]]) {                          \
+    static_assert(group_size == GROUP_CONST, #codec " group_size");           \
+    static_assert(bits == bits_val, #codec " bits");                          \
+    tid = kq_swizzle_tid(tid, tgp_grid, N, BN);                               \
+    if (int(tid.y) * BM >= M) {                                               \
+      return;                                                                 \
+    }                                                                         \
+    constexpr int BK = 128;                                                   \
+    constexpr int BK_padded = (BK + 16 / sizeof(T));                          \
+    using LoaderW = LOADER<                                                   \
+        T,                                                                    \
+        BN,                                                                   \
+        BK,                                                                   \
+        BK_padded,                                                            \
+        /*reduction_dim=*/1,                                                  \
+        /*tgp_size=*/WM * WN * SIMD_SIZE>;                                    \
+    threadgroup T Ws[BN * BK_padded];                                         \
+    using LutTraits = KqNaxLutTraits<LoaderW>;                                \
+    constexpr bool kUseTgLut = (BM >= 128) && (LutTraits::kEntries > 0);      \
+    threadgroup                                                               \
+        typename LutTraits::EntryT tg_lut[kUseTgLut ? LutTraits::kAlloc : 1]; \
+    if constexpr (batched) {                                                  \
+      kq_adjust_matrix_offsets<T>(                                            \
+          x,                                                                  \
+          w,                                                                  \
+          y,                                                                  \
+          M * N,                                                              \
+          x_batch_ndims,                                                      \
+          x_shape,                                                            \
+          x_strides,                                                          \
+          w_batch_ndims,                                                      \
+          w_shape,                                                            \
+          w_strides,                                                          \
+          tid);                                                               \
+    }                                                                         \
+    kq_qmm_t_nax_tgp_impl<                                                    \
+        T,                                                                    \
+        LoaderW,                                                              \
+        aligned_N,                                                            \
+        BM,                                                                   \
+        BK,                                                                   \
+        BN,                                                                   \
+        WM,                                                                   \
+        WN,                                                                   \
+        false,                                                                \
+        false,                                                                \
+        T,                                                                    \
+        false,                                                                \
+        kUseTgLut>(                                                           \
+        w,                                                                    \
+        x,                                                                    \
+        y,                                                                    \
+        Ws,                                                                   \
+        K,                                                                    \
+        N,                                                                    \
+        M,                                                                    \
+        tid,                                                                  \
+        lid,                                                                  \
+        simd_gid,                                                             \
+        simd_lid,                                                             \
+        -1,                                                                   \
+        nullptr,                                                              \
+        kUseTgLut ? tg_lut : nullptr);                                        \
   }
 
 KQ_NAX_DEFINE_BK128_KERNEL(q6_k, 256, 6, KqNaxQ6_KHalfLoader)
@@ -4534,6 +4894,7 @@ KQ_NAX_DEFINE_BK128_KERNEL(iq4_nl, 32, 4, KqNaxIq4_nlPairLoader)
 KQ_NAX_DEFINE_BK128_KERNEL(mxfp4, 32, 4, KqNaxMxfp4PairLoader)
 KQ_NAX_DEFINE_BK128_KERNEL(iq3_xxs, 256, 3, KqNaxIq3_xxsPairLoader)
 KQ_NAX_DEFINE_BK128_KERNEL(iq3_s, 256, 3, KqNaxIq3_sPairLoader)
+KQ_NAX_DEFINE_BK128_KERNEL(iq2_xxs, 256, 2, KqNaxIq2_xxsPairLoader)
 KQ_NAX_DEFINE_BK128_KERNEL(iq2_xs, 256, 2, KqNaxIq2_xsPairLoader)
 KQ_NAX_DEFINE_BK128_KERNEL(iq2_s, 256, 2, KqNaxIq2_sPairLoader)
 #undef KQ_NAX_DEFINE_BK128_KERNEL
@@ -5006,6 +5367,24 @@ METAL_FUNC void kq_seg_load_rows(
     const int k0,
     const short cols) {
   const short fn = BaseNAXFrag::get_coord().x;
+  if (cols == short(16 * TK)) {
+#pragma unroll
+    for (short j = 0; j < TK; j++) {
+      thread auto& f = At.frag_at(0, j);
+      const int off = k0 + j * 16 + fn;
+      const vec<T, 4> v0 = *(const device vec<T, 4>*)(r0 + off);
+      const vec<T, 4> v1 = *(const device vec<T, 4>*)(r1 + off);
+      f[0] = v0[0];
+      f[1] = v0[1];
+      f[2] = v0[2];
+      f[3] = v0[3];
+      f[4] = v1[0];
+      f[5] = v1[1];
+      f[6] = v1[2];
+      f[7] = v1[3];
+    }
+    return;
+  }
 #pragma unroll
   for (short j = 0; j < TK; j++) {
     thread auto& f = At.frag_at(0, j);
@@ -5026,7 +5405,8 @@ template <
     int BK = 64,
     int WM = 2,
     int WN = 2,
-    bool kOutScale = false>
+    bool kOutScale = false,
+    bool kUseTgLut = false>
 METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
     const device T* x,
     const device uint32_t* x_rows,
@@ -5039,9 +5419,18 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
     uint3 tid,
     uint simd_group_id,
     uint simd_lane_id,
-    const device float* out_scale = nullptr) {
+    const device float* out_scale = nullptr,
+    threadgroup typename KqNaxLutTraits<LoaderW>::EntryT* tg_lut = nullptr) {
   static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
   static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
+
+  if constexpr (kUseTgLut && KqNaxLutTraits<LoaderW>::kEntries > 0) {
+    KqNaxLutTraits<LoaderW>::load(
+        tg_lut, simd_group_id * SIMD_SIZE + simd_lane_id, WM * WN * SIMD_SIZE);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    (void)tg_lut;
+  }
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
@@ -5075,12 +5464,15 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
   constexpr short TN = SN / 16;
   constexpr short TK = SK / 16;
 
-  const short tm = SM * (simd_group_id / WN);
+  const bool split16 = (TM == 2) && (num_rows <= 16 * WM);
+  const short band_m = split16 ? short(16) : SM;
+  const short tm = band_m * (simd_group_id / WN);
   const short tn = SN * (simd_group_id % WN);
 
   // Rows this simdgroup's band owns; bands past num_rows do no MMA and no
-  // store. The barriers and the cooperative Ws dequant stay TG-uniform.
-  const short sgp_sm = short(min(int(SM), max(0, num_rows - int(tm))));
+  // store. When num_rows <= 16 * WM, split16 hands one 16-row sub-band to
+  // each simdgroup row so all simdgroups stay active with identical K order.
+  const short sgp_sm = short(min(int(band_m), max(0, num_rows - int(tm))));
   const short sgp_sn =
       align_N ? SN : short(min(int(SN), max(0, (N - (y_col + tn)))));
   const bool sg_active = sgp_sm > 0;
@@ -5120,8 +5512,8 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
     }
   }
 
-  thread LoaderW loader_w(wl, K, Ws, simd_group_id, simd_lane_id);
-  const bool sg_loads = int(simd_group_id) < kSegLoadSimdgroups;
+  constexpr bool kSplitPairLoad =
+      (WM * WN == 2 * kSegLoadSimdgroups) && KqNaxIsPairLoader<LoaderW>::value;
 
   // MMA of the live sub-bands against the slab in Ws; k_valid < BK only on
   // the align_K tail, where the slab past k_valid is zero-filled and the x
@@ -5162,40 +5554,7 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
     }
   };
 
-  dispatch_bool(align_N || !is_unaligned_bn, [&](auto kAlignedN) {
-    for (int k = 0; k < K_it; k++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg_loads) {
-        if constexpr (kAlignedN.value) {
-          loader_w.load_unsafe();
-        } else {
-          loader_w.load_safe(short2(BK, tgp_bn));
-        }
-      }
-
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (sg_active) {
-        mma_slab(BK);
-      }
-
-      xn += BK;
-      xk += BK;
-      loader_w.next();
-    }
-
-    if (!align_K) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg_loads) {
-        loader_w.load_safe(tile_w);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (sg_active) {
-        mma_slab(short(k_remain));
-      }
-    }
-
+  auto epilogue = [&](auto kAlignedN) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if constexpr (kOutScale) {
@@ -5228,6 +5587,101 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
         }
       }
     }
+  };
+
+  if constexpr (kSplitPairLoad) {
+    using Half = typename LoaderW::HalfLoader;
+    const bool is_hi = int(simd_group_id) >= kSegLoadSimdgroups;
+    const ushort lsg = is_hi ? ushort(simd_group_id - kSegLoadSimdgroups)
+                             : ushort(simd_group_id);
+    thread Half loader_half(
+        wl, K, Ws + (is_hi ? BK / 2 : 0), lsg, simd_lane_id);
+    if (is_hi) {
+      loader_half.next();
+    }
+    dispatch_bool(align_N || !is_unaligned_bn, [&](auto kAlignedN) {
+      for (int k = 0; k < K_it; k++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (kAlignedN.value) {
+          kq_nax_loader_unsafe<kUseTgLut>(loader_half, tg_lut);
+        } else {
+          kq_nax_loader_safe<kUseTgLut>(
+              loader_half, short2(BK / 2, tgp_bn), tg_lut);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active) {
+          mma_slab(BK);
+        }
+        xn += BK;
+        xk += BK;
+        loader_half.next();
+        loader_half.next();
+      }
+      // NAX pair loaders require K aligned to 64 (BK / 2), so any !align_K
+      // remainder is a single BK / 2 half-slab (k_remain == BK / 2).
+      if (!align_K) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const short half_k = is_hi ? short(max(0, k_remain - BK / 2))
+                                   : short(min(BK / 2, k_remain));
+        if (half_k > 0) {
+          kq_nax_loader_safe<kUseTgLut>(
+              loader_half, short2(half_k, tgp_bn), tg_lut);
+        } else {
+          const short c_off = is_hi ? short(BK / 2) : short(0);
+          for (int idx = int(lsg) * SIMD_SIZE + int(simd_lane_id);
+               idx < BN * (BK / 2);
+               idx += kSegLoadSimdgroups * SIMD_SIZE) {
+            Ws[(idx / (BK / 2)) * BK_padded + c_off + (idx % (BK / 2))] = T(0);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active) {
+          mma_slab(short(k_remain));
+        }
+      }
+      epilogue(kAlignedN);
+    });
+    return;
+  }
+
+  thread LoaderW loader_w(wl, K, Ws, simd_group_id, simd_lane_id);
+  const bool sg_loads = int(simd_group_id) < kSegLoadSimdgroups;
+
+  dispatch_bool(align_N || !is_unaligned_bn, [&](auto kAlignedN) {
+    for (int k = 0; k < K_it; k++) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg_loads) {
+        if constexpr (kAlignedN.value) {
+          kq_nax_loader_unsafe<kUseTgLut>(loader_w, tg_lut);
+        } else {
+          kq_nax_loader_safe<kUseTgLut>(loader_w, short2(BK, tgp_bn), tg_lut);
+        }
+      }
+
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (sg_active) {
+        mma_slab(BK);
+      }
+
+      xn += BK;
+      xk += BK;
+      loader_w.next();
+    }
+
+    if (!align_K) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg_loads) {
+        kq_nax_loader_safe<kUseTgLut>(loader_w, tile_w, tg_lut);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (sg_active) {
+        mma_slab(short(k_remain));
+      }
+    }
+
+    epilogue(kAlignedN);
   });
 }
 
@@ -5288,8 +5742,21 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
         BK_padded,                                                             \
         /*reduction_dim=*/1,                                                   \
         /*tgp_size=*/kSegLoadSimdgroups * SIMD_SIZE>;                          \
+    using LutTraits = KqNaxLutTraits<LoaderW>;                                 \
+    constexpr bool kUseTgLut = (BM >= 128) && (LutTraits::kEntries > 0);       \
+    threadgroup                                                                \
+        typename LutTraits::EntryT tg_lut[kUseTgLut ? LutTraits::kAlloc : 1];  \
     static_assert(WM * WN >= kSegLoadSimdgroups, "seg loader needs 4 SGs");    \
-    kq_gather_qmm_seg_nax_tgp_impl<T, LoaderW, BM, BN, BK, WM, WN, OS>(        \
+    kq_gather_qmm_seg_nax_tgp_impl<                                            \
+        T,                                                                     \
+        LoaderW,                                                               \
+        BM,                                                                    \
+        BN,                                                                    \
+        BK,                                                                    \
+        WM,                                                                    \
+        WN,                                                                    \
+        OS,                                                                    \
+        kUseTgLut>(                                                            \
         x,                                                                     \
         kq_seg_xmap ? x_rows : nullptr,                                        \
         w,                                                                     \
@@ -5300,7 +5767,9 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
         Ws,                                                                    \
         tid,                                                                   \
         simd_group_id,                                                         \
-        simd_lane_id KQ_OS_PTR_##OS);                                          \
+        simd_lane_id,                                                          \
+        KQ_OS_PTR_OR_NULL_##OS,                                                \
+        kUseTgLut ? tg_lut : nullptr);                                         \
   }
 
 #define KQ_NAX_DEFINE_GATHER_SEG(codec, GROUP_CONST, bits_val, LOADER) \
@@ -5354,6 +5823,7 @@ KQ_NAX_DEFINE_GATHER_SEG_BK128(iq4_nl, 32, 4, KqNaxIq4_nlPairLoader)
 KQ_NAX_DEFINE_GATHER_SEG_BK128(mxfp4, 32, 4, KqNaxMxfp4PairLoader)
 KQ_NAX_DEFINE_GATHER_SEG_BK128(iq3_xxs, 256, 3, KqNaxIq3_xxsPairLoader)
 KQ_NAX_DEFINE_GATHER_SEG_BK128(iq3_s, 256, 3, KqNaxIq3_sPairLoader)
+KQ_NAX_DEFINE_GATHER_SEG_BK128(iq2_xxs, 256, 2, KqNaxIq2_xxsPairLoader)
 KQ_NAX_DEFINE_GATHER_SEG_BK128(iq2_xs, 256, 2, KqNaxIq2_xsPairLoader)
 KQ_NAX_DEFINE_GATHER_SEG_BK128(iq2_s, 256, 2, KqNaxIq2_sPairLoader)
 

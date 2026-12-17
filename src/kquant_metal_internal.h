@@ -123,6 +123,28 @@ bool kq_one_row_q8_0_splitk(
 // Function constant 46 (kq_rms_rows.h): the q8_0 row-class kernel norms its
 // output rows in place in the same dispatch.
 constexpr int kq_fc_rms_epi = 46;
+// Function constant 47 (kq_dense_rows.h): batched gather_qmm over B slices in
+// grid.z using dense row-class NAX kernels.
+constexpr int kq_fc_rows_batch = 47;
+
+// Batched row-class NAX dispatch for gather_qmm at 2 <= M <= 16 (transpose,
+// no output scale, flat batch strides, single-axis collapsed indices).
+// Returns false, dispatching nothing, when any guard declines.
+bool kq_gather_rows_nax(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& lhs_indices,
+    const array& rhs_indices,
+    array& out,
+    bool transpose,
+    int M,
+    int N,
+    int K,
+    int B,
+    Device& d,
+    const mx::Stream& s,
+    const std::string& kquant_type);
 
 // Whether kq_q8_0_rows_rms can take M rows under the levers set now, from
 // the shape alone: the weight's kernel and the pipeline are checked where it
@@ -507,6 +529,9 @@ void kq_log_dispatch(
     const array& out,
     const MTL::Size& grid,
     const MTL::Size& group);
+
+// True when skinny_matmul uses the MMA kernel (kq_skinny_mma).
+bool kq_skinny_use_mma(int K);
 
 // The skinny matmul dispatch (kquant_skinny_mv.cpp): out [..., M, N] =
 // x [..., M, K] @ w [N, K].T with x and w bound as they are, both

@@ -23,9 +23,9 @@ one output step. With absent=True the score-mixed down stays grouped where
 the plain call's is, and the kept rows keep the bits of the call without
 marks.
 
-Of the qf codecs only iq4_xs and iq4_nl take the grouped qf loops by
-default. The others keep their plain qf kernels, which are faster, and run
-the grouped qf loops here under KQ_MOE_GROUP_QF=1.
+Of the qf codecs iq4_xs, iq4_nl, and mxfp4 on large shapes (N * K >= 8M) take
+the grouped qf loops by default. The others keep their plain qf kernels, which
+are faster, and run the grouped qf loops here under KQ_MOE_GROUP_QF=1.
 """
 
 import json
@@ -40,7 +40,7 @@ import pytest
 import mlx_kquant as kq
 
 pytestmark = pytest.mark.skipif(
-    bool(os.environ.get("KQUANT_FORCE_CPU")),
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
     reason="fused MoE gathers are Metal-only kernels; no CPU path.",
 )
 NAX = (
@@ -1056,3 +1056,92 @@ def test_wide_gpu_shexp_dense_route(
     assert len(down) == 1, keys
     assert glu_pre == want_glu, keys
     assert down[0].endswith("_os32") == want_mix, keys
+
+
+_LARGE_MOE_SNIPPET = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+from kqref import synth_wire
+from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+codec, scodec, T, K, N = (
+    sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+)
+rng = np.random.default_rng(59)
+E, R = 2, 2
+
+def wire(lead, n, k, c):
+    bpb, wpb = CODEC_GEOMETRY[c][2:]
+    blocks = int(np.prod(lead, dtype=np.int64)) * n * (k // wpb)
+    w = synth_wire(rng, c, bpb, blocks, d_range=(0.004, 0.01))
+    return mx.array(w.reshape(*lead, n, (k // wpb) * bpb))
+
+gw, uw = wire((E,), N, K, codec), wire((E,), N, K, codec)
+dw = wire((E,), K, N, codec)
+sgw, suw = wire((), N, K, scodec), wire((), N, K, scodec)
+sdw = wire((), K, N, scodec)
+x = mx.array((rng.standard_normal((T, K)) * 0.1).astype(np.float32)).astype(
+    mx.bfloat16
+)
+h = mx.array((rng.standard_normal((T, R + 1, N)) * 0.1).astype(np.float32)).astype(
+    mx.bfloat16
+)
+inds = mx.array(np.tile(np.arange(R, dtype=np.uint32), (T, 1)))
+sc = mx.array(rng.uniform(0.05, 0.9, size=(T, R + 1)).astype(np.float32))
+g = kq.moe_glu_gather_shexp_kq(
+    x, gw, uw, sgw, suw, codec, inds, act="silu", shexp_kquant_type=scodec
+)
+m = kq.gather_qmv_mix_kq(h, dw, sdw, codec, inds, sc, shexp_kquant_type=scodec)
+mx.eval(g, m)
+assert mx.all(mx.isfinite(g)).item() and mx.all(mx.isfinite(m)).item()
+print("\n".join(kq.kernel_keys()))
+"""
+
+
+@pytest.mark.parametrize(
+    "codec,scodec,T,K,N,want_dense,want_glu_grp,want_mix_grp",
+    [
+        ("mxfp4", "q8_0", 6, 4096, 2048, True, True, True),
+        ("mxfp4", "q8_0", 4, 4096, 2048, False, False, True),
+        ("mxfp4", "q8_0", 6, 512, 256, False, False, False),
+        ("iq2_xxs", "q8_0", 5, 4096, 2048, True, True, True),
+        ("iq2_xxs", "q8_0", 4, 4096, 2048, False, False, True),
+    ],
+)
+def test_large_moe_shexp_dense_and_mxfp4_group(
+    codec, scodec, T, K, N, want_dense, want_glu_grp, want_mix_grp
+):
+    """On large MoE shapes (N * K >= 8M) on >40-core GPUs, quantized shared
+    experts take the dense route from 5 rows and mxfp4 takes its grouped qf
+    kernels; smaller shapes keep the 7-row floor and plain mxfp4 qf."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KQ_")}
+    env.update(KQ_GPU_CORES="80", KQ_MOE_GROUP="1")
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _LARGE_MOE_SNIPPET,
+            HERE,
+            codec,
+            scodec,
+            str(T),
+            str(K),
+            str(N),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    keys = r.stdout.split()
+    glu_pre = any("kq_moe_shexp_glu_pre" in k for k in keys)
+    glu = [k for k in keys if "_moe_glu_gather_shexp_" in k]
+    down = [k for k in keys if "_gather_qmv_mix_" in k]
+    assert len(glu) == 1 and len(down) == 1, keys
+    assert glu_pre == want_dense, keys
+    assert down[0].endswith("_os32") == want_dense, keys
+    assert ("_grp_" in glu[0]) == want_glu_grp, keys
+    assert ("_grp_" in down[0]) == want_mix_grp, keys

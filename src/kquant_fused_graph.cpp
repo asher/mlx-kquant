@@ -907,7 +907,14 @@ Class direct_proxy_class() {
 //     KQuantPlanarInt8MoeGlu, KQuantPlanarInt8GatherMix,
 //     KQuantPlanarInt8GatherSeg, KQuantPlanarInt8GatherSegGlu,
 //     KQuantMoePackTiles and KQuantGatherMix (route by shape, scale layout,
-//     alignment and levers; expert ids and tile counts stay on the GPU).
+//     alignment and levers, with expert ids and tile counts staying on GPU),
+//     KQuantHcFrontReduce, KQuantHcFrontExpandReduce, KQuantHcSinkhornCollapse,
+//     KQuantHcSinkhornCollapseLag, KQuantHcFrontExpandCollapse,
+//     KQuantHcFrontExpandCollapseLag, KQuantHcExpand (route by shape, dtype
+//     and cached family thread count, with arrival counters via
+//     kq_direct_counter), KQDsaKvQat and KQDsaIndexerQat (route by shape, dtype
+//     and op flags), and KQSdpaSparseDecode (route by shape, dtype, NAX/pack
+//     flags and split count, binding safe placeholders for empty optionals).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -946,6 +953,13 @@ bool direct_listed(const std::string& name, bool bound) {
       "ScaledDotProductAttention",
       "KQuantMatmul",
       "KQuantMatmulMulti",
+      "KQuantHcFrontReduce",
+      "KQuantHcFrontExpandReduce",
+      "KQuantHcSinkhornCollapse",
+      "KQuantHcSinkhornCollapseLag",
+      "KQuantHcFrontExpandCollapse",
+      "KQuantHcFrontExpandCollapseLag",
+      "KQuantHcExpand",
       "KQuantHcLowrankMix",
       "KQuantSkinnyMV",
       "KQuantMoERouterTopK",
@@ -957,8 +971,11 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantGatherQMM",
       "KQuantMoeStoreGLU",
       "KQuantMoeStoreDown",
+      "KQDsaIndexerQat",
+      "KQDsaKvQat",
       "KQDsaIndexerScoreDecode",
       "KQDsaTopKIndices",
+      "KQSdpaSparseDecode",
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
       "KQuantSlotWrite",
@@ -1197,8 +1214,23 @@ std::unique_ptr<DirectTrace> direct_record(
     std::vector<mx::array>& outputs) {
   const FusedTape& t = *tape;
   auto& ce = mx::metal::get_command_encoder(t.stream);
+  MTL::ComputeCommandEncoder* real_enc = ce.get_command_encoder();
+  // Drain any barrier owed to ops earlier in this command buffer onto the real
+  // encoder before installing the proxy. Recording then captures only this
+  // tape's own internal barriers, independent of where mlx placed a command
+  // buffer commit before the call. direct_replay decides the opening barrier
+  // fresh at each replay.
+  if (ce.needs_barrier_ || !ce.prev_outputs_.empty() ||
+      !ce.prev_inputs_.empty()) {
+    real_enc->memoryBarrier(MTL::BarrierScopeBuffers);
+    ce.prev_inputs_.clear();
+    ce.prev_outputs_.clear();
+    ce.next_inputs_.clear();
+    ce.next_outputs_.clear();
+    ce.needs_barrier_ = false;
+  }
   DirectRecorder rec;
-  rec.real = (id)ce.get_command_encoder();
+  rec.real = (id)real_enc;
   NS::SharedPtr<MTL::ComputeCommandEncoder> real_sp = ce.encoder_;
   id proxy = ((id(*)(id, SEL))objc_msgSend)(
       ((id(*)(Class, SEL))objc_msgSend)(

@@ -1244,49 +1244,8 @@ template <typename T>
 // ---------------------------------------------------------------------------
 typedef KqStoreSrc<KqIq3_xxsExt> KqStIq3Src;
 
-// p.qs[0]: the 4 index bytes of the group's half hi.
-METAL_FUNC void kq_stp_iq3_chunk16s(
-    KqStIq3Src::Payload p,
-    short hi,
-    thread float4x4& reg,
-    const threadgroup uint8_t* luts,
-    thread float& scale) {
-  const threadgroup uint32_t* grid =
-      reinterpret_cast<const threadgroup uint32_t*>(luts);
-  const threadgroup uint8_t* ksigns = luts + 1024;
-  const uint aux32 = p.gas;
-  scale = float(p.d) * (0.5f + float(aux32 >> 28)) * 0.5f;
-  const uint q = p.qs[0];
-#pragma unroll
-  for (int t = 0; t < 2; ++t) {
-    const int l = 2 * hi + t;
-    const uint signs = ksigns[(aux32 >> (7 * l)) & 127];
-    const uint w = q >> (16 * t);
-    reg[2 * t] = kq_grid_sign4(kq_grid_u8x4(grid[w & 0xFF]), signs);
-    reg[2 * t + 1] =
-        kq_grid_sign4(kq_grid_u8x4(grid[(w >> 8) & 0xFF]), signs >> 4);
-  }
-}
-
-METAL_FUNC float kq_stp_iq3_group32s(
-    KqStIq3Src::Payload p,
-    thread float4x4& r0,
-    thread float4x4& r1,
-    const threadgroup uint8_t* luts) {
-  const threadgroup uint32_t* grid =
-      reinterpret_cast<const threadgroup uint32_t*>(luts);
-  const threadgroup uint8_t* ksigns = luts + 1024;
-  const uint aux = p.gas;
-  kq_c32_u32_pair(grid, p.qs[0] & 0xFFFF, ksigns[aux & 127], r0[0], r0[1]);
-  kq_c32_u32_pair(grid, p.qs[0] >> 16, ksigns[(aux >> 7) & 127], r0[2], r0[3]);
-  kq_c32_u32_pair(
-      grid, p.qs[1] & 0xFFFF, ksigns[(aux >> 14) & 127], r1[0], r1[1]);
-  kq_c32_u32_pair(grid, p.qs[1] >> 16, ksigns[(aux >> 21) & 127], r1[2], r1[3]);
-  return float(p.d) * (0.5f + float(aux >> 28)) * 0.5f;
-}
-
 // (gate, up) of row x0 in .xy and, with two, of row x1 in .zw: a lane's
-// partial sums (kq_ext_glu_row_partial, kq_ext_glu_row_partial_pair).
+// partial sums matching KqExtStream<KqIq3_xxsExt> bit-for-bit.
 template <typename T, int NX, bool C32>
 METAL_FUNC float4 kq_stp_iq3_glu_rows(
     KqStIq3Src gs,
@@ -1296,31 +1255,46 @@ METAL_FUNC float4 kq_stp_iq3_glu_rows(
     bool two,
     int K,
     short tx,
-    const threadgroup uint8_t* luts) {
+    const threadgroup uint8_t*) {
   float4 acc = float4(0.0f);
-  if (C32) {
+  if (C32 && !two) {
     for (int ig = tx; 32 * ig < K; ig += NX) {
       const device T* xp = x0 + ig * 32;
-      float4 a[8];
+      const KqStIq3Src::Payload gp = gs.load(uint(ig));
+      const KqStIq3Src::Payload up = us.load(uint(ig));
+      const uint gq[4] = {
+          gp.qs[0] & 0xFFFFu,
+          gp.qs[0] >> 16,
+          gp.qs[1] & 0xFFFFu,
+          gp.qs[1] >> 16};
+      const uint uq[4] = {
+          up.qs[0] & 0xFFFFu,
+          up.qs[0] >> 16,
+          up.qs[1] & 0xFFFFu,
+          up.qs[1] >> 16};
+      float4 pg = float4(0.0f);
+      float4 pu = float4(0.0f);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        a[i] = float4(*(const device vec<T, 4>*)(xp + 4 * i));
+      for (short l = 0; l < 4; ++l) {
+        const uint4 gm = kq_ksigns_hmask[(gp.gas >> (7 * l)) & 127];
+        const uint4 um = kq_ksigns_hmask[(up.gas >> (7 * l)) & 127];
+        const half4 gw0 =
+            as_type<half4>(kq_iq3xxs_grid_h[gq[l] & 0xFFu] ^ gm.xy);
+        const half4 gw1 = as_type<half4>(kq_iq3xxs_grid_h[gq[l] >> 8] ^ gm.zw);
+        const half4 uw0 =
+            as_type<half4>(kq_iq3xxs_grid_h[uq[l] & 0xFFu] ^ um.xy);
+        const half4 uw1 = as_type<half4>(kq_iq3xxs_grid_h[uq[l] >> 8] ^ um.zw);
+        float4 a0, a1;
+        kq_ld8_f4(xp + 8 * l, a0, a1);
+        pg = fma(float4(gw0), a0, pg);
+        pg = fma(float4(gw1), a1, pg);
+        pu = fma(float4(uw0), a0, pu);
+        pu = fma(float4(uw1), a1, pu);
       }
-      float4x4 l0, l1;
-      float sc = kq_stp_iq3_group32s(gs.load(uint(ig)), l0, l1, luts);
-      acc.x += sc *
-              (dot(l0[0], a[0]) + dot(l0[1], a[1]) + dot(l0[2], a[2]) +
-               dot(l0[3], a[3])) +
-          sc *
-              (dot(l1[0], a[4]) + dot(l1[1], a[5]) + dot(l1[2], a[6]) +
-               dot(l1[3], a[7]));
-      sc = kq_stp_iq3_group32s(us.load(uint(ig)), l0, l1, luts);
-      acc.y += sc *
-              (dot(l0[0], a[0]) + dot(l0[1], a[1]) + dot(l0[2], a[2]) +
-               dot(l0[3], a[3])) +
-          sc *
-              (dot(l1[0], a[4]) + dot(l1[1], a[5]) + dot(l1[2], a[6]) +
-               dot(l1[3], a[7]));
+      const float gsc = float(gp.d) * (0.5f + float(gp.gas >> 28)) * 0.5f;
+      const float usc = float(up.d) * (0.5f + float(up.gas >> 28)) * 0.5f;
+      acc.x = fma(gsc, kq_f4_hsum(pg), acc.x);
+      acc.y = fma(usc, kq_f4_hsum(pu), acc.y);
     }
     return acc;
   }
@@ -1341,39 +1315,50 @@ METAL_FUNC float4 kq_stp_iq3_glu_rows(
   const device uint8_t* ud = us.q2;
   for (int ich = tx; 16 * ich < K; ich += NX) {
     const device T* xp = x0 + ich * 16;
-    const float4 a0 = float4(*(const device vec<T, 4>*)(xp + 0));
-    const float4 a1 = float4(*(const device vec<T, 4>*)(xp + 4));
-    const float4 a2 = float4(*(const device vec<T, 4>*)(xp + 8));
-    const float4 a3 = float4(*(const device vec<T, 4>*)(xp + 12));
     const device T* yp = x1 + ich * 16;
-    float4x4 lw;
-    float sc;
-    KqStIq3Src::Payload pl;
-    pl.qs = uint2(*(const device uint*)gq);
-    pl.gas = *(const device uint*)gg;
-    pl.d = *(const device half*)gd;
-    kq_stp_iq3_chunk16s(pl, hi, lw, luts, sc);
-    acc.x += sc *
-        (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) + dot(lw[3], a3));
-    if (two) {
-      acc.z += sc *
-          (dot(lw[0], float4(*(const device vec<T, 4>*)(yp + 0))) +
-           dot(lw[1], float4(*(const device vec<T, 4>*)(yp + 4))) +
-           dot(lw[2], float4(*(const device vec<T, 4>*)(yp + 8))) +
-           dot(lw[3], float4(*(const device vec<T, 4>*)(yp + 12))));
+    const uint gq32 = *(const device uint*)gq;
+    const uint gg32 = *(const device uint*)gg;
+    const float gd16 = float(*(const device half*)gd);
+    const uint uq32 = *(const device uint*)uq;
+    const uint ug32 = *(const device uint*)ug;
+    const float ud16 = float(*(const device half*)ud);
+    float4 pg0 = float4(0.0f);
+    float4 pu0 = float4(0.0f);
+    float4 pg1 = float4(0.0f);
+    float4 pu1 = float4(0.0f);
+#pragma unroll
+    for (short t = 0; t < 2; ++t) {
+      const int l = 2 * hi + t;
+      const uint gqt = (gq32 >> (16 * t)) & 0xFFFFu;
+      const uint uqt = (uq32 >> (16 * t)) & 0xFFFFu;
+      const uint4 gm = kq_ksigns_hmask[(gg32 >> (7 * l)) & 127];
+      const uint4 um = kq_ksigns_hmask[(ug32 >> (7 * l)) & 127];
+      const half4 gw0 = as_type<half4>(kq_iq3xxs_grid_h[gqt & 0xFFu] ^ gm.xy);
+      const half4 gw1 = as_type<half4>(kq_iq3xxs_grid_h[gqt >> 8] ^ gm.zw);
+      const half4 uw0 = as_type<half4>(kq_iq3xxs_grid_h[uqt & 0xFFu] ^ um.xy);
+      const half4 uw1 = as_type<half4>(kq_iq3xxs_grid_h[uqt >> 8] ^ um.zw);
+      float4 a0, a1;
+      kq_ld8_f4(xp + 8 * t, a0, a1);
+      pg0 = fma(float4(gw0), a0, pg0);
+      pg0 = fma(float4(gw1), a1, pg0);
+      pu0 = fma(float4(uw0), a0, pu0);
+      pu0 = fma(float4(uw1), a1, pu0);
+      if (two) {
+        float4 b0, b1;
+        kq_ld8_f4(yp + 8 * t, b0, b1);
+        pg1 = fma(float4(gw0), b0, pg1);
+        pg1 = fma(float4(gw1), b1, pg1);
+        pu1 = fma(float4(uw0), b0, pu1);
+        pu1 = fma(float4(uw1), b1, pu1);
+      }
     }
-    pl.qs = uint2(*(const device uint*)uq);
-    pl.gas = *(const device uint*)ug;
-    pl.d = *(const device half*)ud;
-    kq_stp_iq3_chunk16s(pl, hi, lw, luts, sc);
-    acc.y += sc *
-        (dot(lw[0], a0) + dot(lw[1], a1) + dot(lw[2], a2) + dot(lw[3], a3));
+    const float gsc = gd16 * (0.5f + float(gg32 >> 28)) * 0.5f;
+    const float usc = ud16 * (0.5f + float(ug32 >> 28)) * 0.5f;
+    acc.x = fma(gsc, kq_f4_hsum(pg0), acc.x);
+    acc.y = fma(usc, kq_f4_hsum(pu0), acc.y);
     if (two) {
-      acc.w += sc *
-          (dot(lw[0], float4(*(const device vec<T, 4>*)(yp + 0))) +
-           dot(lw[1], float4(*(const device vec<T, 4>*)(yp + 4))) +
-           dot(lw[2], float4(*(const device vec<T, 4>*)(yp + 8))) +
-           dot(lw[3], float4(*(const device vec<T, 4>*)(yp + 12))));
+      acc.z = fma(gsc, kq_f4_hsum(pg1), acc.z);
+      acc.w = fma(usc, kq_f4_hsum(pu1), acc.w);
     }
     gq += s0;
     gg += s1;

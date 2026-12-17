@@ -606,18 +606,17 @@ print("RESULT " + json.dumps(bad))
 """
 
 
-_STEP_CODECS = ["q6_k", "q5_k", "q8_0", "iq3_xxs", "iq2_xxs"]
+_STEP_CODECS = ["q6_k", "q5_k", "q8_0"]
 
 
 # (codec, K, KQ_MOE_NX): K 512 pairs every lane's chunks; K 2816 leaves each
 # of 16 lanes an odd chunk count, so the sums end on one chunk; q8_0 at K
-# 1184 gives the lanes unequal chunk counts; iq3_xxs at K 2816 with the
-# width unset takes 16 lanes at 1 and 2 rows.
+# 1184 gives the lanes unequal chunk counts.
 @pytest.mark.parametrize(
     ("codec", "k", "nx"),
     [(c, 512, "8") for c in _STEP_CODECS]
     + [(c, 2816, "16") for c in _STEP_CODECS]
-    + [("q8_0", 1184, "8"), ("q8_0", 1184, "16"), ("iq3_xxs", 2816, "")],
+    + [("q8_0", 1184, "8"), ("q8_0", 1184, "16")],
 )
 def test_mix_ns_step_bit_identical(codec, k, nx):
     """KQ_MOE_STEP, the chunks a lane of the score-mixed down decodes ahead,
@@ -818,7 +817,7 @@ _NOSTEP_CASES = {
         1,
         "8",
         "kq_iq3_xxs_gather_qmv_mix_ns_float16_t",
-        "kq_iq3_xxs_gather_qmv_mix_ns_float16_t_st2",
+        "kq_iq3_xxs_gather_qmv_mix_ns_float16_t",
     ),
     "glu q8_0 8 lanes": (
         "glu",

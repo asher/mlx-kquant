@@ -141,3 +141,147 @@ def test_the_cache_is_off_by_default(table):
     got = kq.file_rows(mx.array(ids), path, OFFSET, ROW_BYTES, ROWS)
     assert np.array_equal(np.array(got), data[ids])
     assert kq.file_rows_cache_stats() == before
+
+
+def test_duplicate_adjacent_and_bad_rows_scatter_correctly(table):
+    path, data = table
+    before = kq.file_rows_failures()
+    # Adjacent rows coalesce across block boundaries. Duplicates scatter to all
+    # output positions. Repeated invalid ids are zeroed and counted each time.
+    ids = np.array(
+        [
+            40,
+            41,
+            42,
+            40,
+            -1,
+            4999,
+            4998,
+            4999,
+            ROWS,
+            ROWS,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            42,
+            -5,
+            41,
+            0,
+        ]
+    )
+    got = np.array(kq.file_rows(mx.array(ids), path, OFFSET, ROW_BYTES, ROWS))
+    valid = (ids >= 0) & (ids < ROWS)
+    assert np.array_equal(got[valid], data[ids[valid]])
+    assert not got[~valid].any()
+    assert kq.file_rows_failures() == before + int((~valid).sum())
+
+
+def test_wide_rows_past_coalesce_buffer(tmp_path):
+    rows, rb, off = 6, 70000, 13
+    rng = np.random.default_rng(9)
+    data = rng.integers(0, 256, (rows, rb), dtype=np.uint8)
+    path = tmp_path / "wide.bin"
+    with open(path, "wb") as f:
+        f.write(b"\x33" * off)
+        f.write(data.tobytes())
+    ids = np.array([5, 0, 5, 2, 1, 2])
+    got = np.array(kq.file_rows(mx.array(ids), str(path), off, rb, rows))
+    assert np.array_equal(got, data[ids])
+
+
+def test_merged_read_failure_only_zeroes_bad_row(tmp_path):
+    """If a coalesced pread fails (e.g., file truncated inside the last row
+    after opening), good rows in the same merged range are retried individually
+    and returned intact; only the failing row is zeroed and counted."""
+    import os
+
+    rows, rb = 64, 16384
+    rng = np.random.default_rng(11)
+    data = rng.integers(1, 256, (rows, rb), dtype=np.uint8)
+    path = tmp_path / "trunc.bin"
+    path.write_bytes(data.tobytes())
+
+    ids = np.array(list(range(rows)) + [rows - 2, rows - 1], dtype=np.int64)
+    before = kq.file_rows_failures()
+    lazy = kq.file_rows(mx.array(ids), str(path), 0, rb, rows)
+
+    # Truncate inside the last row before evaluation so the last worker chunk's
+    # merged pread fails while rows 0..rows-2 remain completely intact on disk.
+    os.truncate(path, (rows - 1) * rb + 100)
+
+    got = np.array(lazy)
+    assert np.array_equal(got[: rows - 1], data[: rows - 1])
+    assert np.array_equal(got[rows], data[rows - 2])
+    assert not got[rows - 1].any()
+    assert not got[rows + 1].any()
+    assert kq.file_rows_failures() == before + 2
+
+
+_CACHE_TRUNC_CHILD = r"""
+import os
+import sys
+import mlx.core as mx
+import numpy as np
+import mlx_kquant as kq
+
+path = sys.argv[1]
+rows, rb = 64, 16384
+rng = np.random.default_rng(12)
+data = rng.integers(1, 256, (rows, rb), dtype=np.uint8)
+with open(path, "wb") as f:
+    f.write(data.tobytes())
+
+ids1 = np.array(list(range(rows)) + [rows - 2, rows - 1], dtype=np.int64)
+ids2 = np.array([rows - 4, rows - 3, rows - 2, rows - 1], dtype=np.int64)
+lazy1 = kq.file_rows(mx.array(ids1), path, 0, rb, rows)
+lazy2 = kq.file_rows(mx.array(ids2), path, 0, rb, rows)
+
+os.truncate(path, (rows - 1) * rb + 100)
+
+got1 = np.array(lazy1)
+assert np.array_equal(got1[: rows - 1], data[: rows - 1])
+assert np.array_equal(got1[rows], data[rows - 2])
+assert not got1[rows - 1].any() and not got1[rows + 1].any()
+assert kq.file_rows_failures() == 2
+hits1, misses1, held1 = kq.file_rows_cache_stats()
+assert (hits1, misses1, held1) == (1, rows - 1, (rows - 1) * rb), (
+    hits1,
+    misses1,
+    held1,
+)
+
+# Second read hits the cache for retried intact rows and still fails on the bad row.
+got2 = np.array(lazy2)
+assert np.array_equal(got2[:3], data[rows - 4 : rows - 1])
+assert not got2[3].any()
+assert kq.file_rows_failures() == 3
+hits2, misses2, held2 = kq.file_rows_cache_stats()
+assert (hits2, misses2, held2) == (4, rows - 1, (rows - 1) * rb), (
+    hits2,
+    misses2,
+    held2,
+)
+print("ok", hits2, misses2, held2)
+"""
+
+
+def test_merged_read_failure_caches_only_intact_rows(tmp_path):
+    """Under KQ_FILE_ROWS_CACHE, retried intact rows from a failed merged read
+    populate the cache while the failed row is never cached."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["KQ_FILE_ROWS_CACHE"] = "64"
+    out = subprocess.run(
+        [sys.executable, "-c", _CACHE_TRUNC_CHILD, str(tmp_path / "trunc_cache.bin")],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.startswith("ok")

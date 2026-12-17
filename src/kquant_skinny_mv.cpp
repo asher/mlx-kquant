@@ -27,6 +27,11 @@ namespace mlx_kquant {
 
 #ifdef _METAL_
 
+bool kq_skinny_use_mma(int K) {
+  return K % 8 == 0 &&
+      kq_env_flag("KQ_SKINNY_MMA", kq_is_nax_available() ? 1 : 0) != 0;
+}
+
 void kq_skinny_mv_gpu(
     Device& d,
     const mx::Stream& s,
@@ -42,8 +47,7 @@ void kq_skinny_mv_gpu(
   // on GPUs with the tensor-op units (the GPUs it was timed on);
   // KQ_SKINNY_MMA=1 takes it on any GPU and 0 keeps the column form (read
   // per call).
-  const bool mma = K % 8 == 0 &&
-      kq_env_flag("KQ_SKINNY_MMA", kq_is_nax_available() ? 1 : 0) != 0;
+  const bool mma = kq_skinny_use_mma(K);
   const int frags = M <= 8 ? 1 : 2;
   std::string kname = std::string(mma ? "kq_skinny_mma_" : "kq_skinny_mv_") +
       kq_type_string(x.dtype()) + "_" + kq_type_string(w.dtype()) +

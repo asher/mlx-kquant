@@ -1416,6 +1416,42 @@ std::vector<mx::array> hc_front_expand_collapse(
     float norm_eps,
     mx::StreamOrDevice s = {});
 
+// Lagged sinkhorn+collapse (DeepSeek-V4.1): writes this sublayer's pre
+// and collapses x using pre_in from the previous sublayer. Returns
+// {collapsed [..., D], pre f32 [..., 4], post f32 [..., 4],
+// comb f32 [..., 4, 4]}.
+std::vector<mx::array> hc_sinkhorn_collapse_lag(
+    mx::array x,
+    mx::array mixes_raw,
+    mx::array sumsq,
+    mx::array scale,
+    mx::array base,
+    mx::array w,
+    mx::array pre_in,
+    int iters,
+    float hc_eps,
+    float norm_eps,
+    mx::StreamOrDevice s = {});
+
+// hc_front_expand_reduce and hc_sinkhorn_collapse_lag as one dispatch.
+// Returns {h [..., 4, D], collapsed [..., D], pre f32 [..., 4],
+// post f32 [..., 4], comb f32 [..., 4, 4]}, numerically equivalent to the
+// split pair (floating-point reduction order differs).
+std::vector<mx::array> hc_front_expand_collapse_lag(
+    mx::array x_sub,
+    mx::array resid,
+    mx::array post,
+    mx::array comb,
+    mx::array fn,
+    mx::array scale,
+    mx::array base,
+    mx::array w,
+    mx::array pre_in,
+    int iters,
+    float hc_eps,
+    float norm_eps,
+    mx::StreamOrDevice s = {});
+
 // Expand the sublayer output x [..., D] back over resid [..., 4, D] with
 // the pre/comb coefficients. Returns [..., 4, D].
 mx::array hc_expand(
@@ -4758,6 +4794,66 @@ class KQuantHcFrontExpandCollapse : public mx::Primitive {
   float norm_eps_;
 };
 
+class KQuantHcSinkhornCollapseLag : public mx::Primitive {
+ public:
+  explicit KQuantHcSinkhornCollapseLag(
+      mx::Stream stream,
+      int iters,
+      float hc_eps,
+      float norm_eps)
+      : mx::Primitive(stream),
+        iters_(iters),
+        hc_eps_(hc_eps),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantHcSinkhornCollapseLag";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  int iters_;
+  float hc_eps_;
+  float norm_eps_;
+};
+
+class KQuantHcFrontExpandCollapseLag : public mx::Primitive {
+ public:
+  explicit KQuantHcFrontExpandCollapseLag(
+      mx::Stream stream,
+      int iters,
+      float hc_eps,
+      float norm_eps)
+      : mx::Primitive(stream),
+        iters_(iters),
+        hc_eps_(hc_eps),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantHcFrontExpandCollapseLag";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  int iters_;
+  float hc_eps_;
+  float norm_eps_;
+};
+
 class KQuantHcExpand : public mx::Primitive {
  public:
   explicit KQuantHcExpand(mx::Stream stream) : mx::Primitive(stream) {}
@@ -5078,6 +5174,7 @@ class KQuantFileRows : public mx::Primitive {
   struct Fd {
     int fd = -1;
     int64_t size = 0;
+    int64_t align = 0;
     // The table's row cache (KQ_FILE_ROWS_CACHE), or null.
     std::shared_ptr<void> cache;
     ~Fd();
@@ -5785,7 +5882,8 @@ class KQSdpaSparseDecode : public mx::Primitive {
       bool has_sel_mask,
       bool packed,
       int score_tail,
-      int band = 0)
+      int band = 0,
+      bool has_left_pad = false)
       : mx::Primitive(stream),
         scale_(scale),
         splits_(splits),
@@ -5794,7 +5892,8 @@ class KQSdpaSparseDecode : public mx::Primitive {
         has_sel_mask_(has_sel_mask),
         packed_(packed),
         score_tail_(score_tail),
-        band_(band) {}
+        band_(band),
+        has_left_pad_(has_left_pad) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5822,14 +5921,16 @@ class KQSdpaSparseDecode : public mx::Primitive {
   // Above 0 the node is sdpa_sparse_prefill on the NAX split kernel: the
   // window input holds S rows and query l reads its band of them.
   int band_;
+  bool has_left_pad_;
 };
 
 // Prefill form of sdpa_sparse_decode: query l of window [B, 1, S, D]
 // (S >= L, the last L rows are the queries' own positions) reads the rows
 // [pos - band + 1, pos] with pos = S - L + l, then the pool [B, P, D] rows
-// listed in idx [B, L, N]. K == V. Optional sinks [H] and sel_mask [L, N] /
-// [B, L, N] as in sdpa_sparse_decode; no window mask, the band is the
-// mask. One dispatch, no key split. Returns [B, H, L, D]. Metal-only.
+// listed in idx [B, L, N]. K == V. Optional sinks [H], sel_mask [L, N] /
+// [B, L, N], and left_padding [B] int32 (window rows < left_padding[b] are
+// masked out per batch row). One dispatch, no key split. Returns [B, H, L, D].
+// Metal-only.
 mx::array sdpa_sparse_prefill(
     mx::array q,
     mx::array window,
@@ -5841,6 +5942,7 @@ mx::array sdpa_sparse_prefill(
     const std::optional<mx::array>& sel_mask = std::nullopt,
     const std::optional<mx::array>& pool_scales = std::nullopt,
     int score_tail = 0,
+    const std::optional<mx::array>& left_padding = std::nullopt,
     mx::StreamOrDevice s = {});
 
 class KQSdpaSparsePrefill : public mx::Primitive {
@@ -5852,14 +5954,16 @@ class KQSdpaSparsePrefill : public mx::Primitive {
       bool has_sinks,
       bool has_sel_mask,
       bool packed,
-      int score_tail)
+      int score_tail,
+      bool has_left_pad = false)
       : mx::Primitive(stream),
         scale_(scale),
         band_(band),
         has_sinks_(has_sinks),
         has_sel_mask_(has_sel_mask),
         packed_(packed),
-        score_tail_(score_tail) {}
+        score_tail_(score_tail),
+        has_left_pad_(has_left_pad) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5883,6 +5987,7 @@ class KQSdpaSparsePrefill : public mx::Primitive {
   bool has_sel_mask_;
   bool packed_;
   int score_tail_;
+  bool has_left_pad_;
 };
 
 // MiniMax-H3 video sparse attention (VSA), the block-sparse part. q, k, v
