@@ -5882,7 +5882,8 @@ class KQSdpaSparseDecode : public mx::Primitive {
       bool has_sel_mask,
       bool packed,
       int score_tail,
-      int band = 0)
+      int band = 0,
+      bool has_left_pad = false)
       : mx::Primitive(stream),
         scale_(scale),
         splits_(splits),
@@ -5891,7 +5892,8 @@ class KQSdpaSparseDecode : public mx::Primitive {
         has_sel_mask_(has_sel_mask),
         packed_(packed),
         score_tail_(score_tail),
-        band_(band) {}
+        band_(band),
+        has_left_pad_(has_left_pad) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5919,14 +5921,16 @@ class KQSdpaSparseDecode : public mx::Primitive {
   // Above 0 the node is sdpa_sparse_prefill on the NAX split kernel: the
   // window input holds S rows and query l reads its band of them.
   int band_;
+  bool has_left_pad_;
 };
 
 // Prefill form of sdpa_sparse_decode: query l of window [B, 1, S, D]
 // (S >= L, the last L rows are the queries' own positions) reads the rows
 // [pos - band + 1, pos] with pos = S - L + l, then the pool [B, P, D] rows
-// listed in idx [B, L, N]. K == V. Optional sinks [H] and sel_mask [L, N] /
-// [B, L, N] as in sdpa_sparse_decode; no window mask, the band is the
-// mask. One dispatch, no key split. Returns [B, H, L, D]. Metal-only.
+// listed in idx [B, L, N]. K == V. Optional sinks [H], sel_mask [L, N] /
+// [B, L, N], and left_padding [B] int32 (window rows < left_padding[b] are
+// masked out per batch row). One dispatch, no key split. Returns [B, H, L, D].
+// Metal-only.
 mx::array sdpa_sparse_prefill(
     mx::array q,
     mx::array window,
@@ -5938,6 +5942,7 @@ mx::array sdpa_sparse_prefill(
     const std::optional<mx::array>& sel_mask = std::nullopt,
     const std::optional<mx::array>& pool_scales = std::nullopt,
     int score_tail = 0,
+    const std::optional<mx::array>& left_padding = std::nullopt,
     mx::StreamOrDevice s = {});
 
 class KQSdpaSparsePrefill : public mx::Primitive {
@@ -5949,14 +5954,16 @@ class KQSdpaSparsePrefill : public mx::Primitive {
       bool has_sinks,
       bool has_sel_mask,
       bool packed,
-      int score_tail)
+      int score_tail,
+      bool has_left_pad = false)
       : mx::Primitive(stream),
         scale_(scale),
         band_(band),
         has_sinks_(has_sinks),
         has_sel_mask_(has_sel_mask),
         packed_(packed),
-        score_tail_(score_tail) {}
+        score_tail_(score_tail),
+        has_left_pad_(has_left_pad) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5980,6 +5987,7 @@ class KQSdpaSparsePrefill : public mx::Primitive {
   bool has_sel_mask_;
   bool packed_;
   int score_tail_;
+  bool has_left_pad_;
 };
 
 // MiniMax-H3 video sparse attention (VSA), the block-sparse part. q, k, v

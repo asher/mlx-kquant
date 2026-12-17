@@ -2572,6 +2572,7 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "pool_scales"_a = nb::none(),
       "score_tail"_a = 0,
+      "left_padding"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         Prefill form of sdpa_sparse_decode: one threadgroup per query and
@@ -2605,6 +2606,11 @@ NB_MODULE(_ext, m) {
                 of each query and row count in the score only, as the
                 rope half of an absorbed MLA key does beside its 512
                 latent. Not with ``pool_scales``.
+            left_padding (array, optional): int32 [B] per-batch count of
+                masked leading window positions [0, lp[b]). Queries whose
+                window position falls below lp[b] attend to zero window
+                rows and return zero when all pool slots and sinks are
+                absent.
 
         Returns:
             array: [B, H, L, D - score_tail] in q's dtype. Metal-only.

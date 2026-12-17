@@ -2866,7 +2866,6 @@ DIRECT_EXCLUDED = {
             "KQLatentFp4Pack",
             "KQLatentFp4Unpack",
             "KQQsaBatchSparseSelect",
-            "KQSdpaSparseDecode",
             "KQSdpaSparsePrefill",
             "KQuantAddRMSNorm",
             "KQuantAddRMSNormNorm",
@@ -3117,3 +3116,132 @@ def test_every_primitive_is_listed_or_excluded_with_a_reason():
     assert not undecided, ("neither listed nor in DIRECT_EXCLUDED", undecided)
     gone = DIRECT_EXCLUDED.keys() - names
     assert not gone, ("excluded but not a primitive", gone)
+
+
+@pytest.mark.parametrize(
+    "packed,n_queries,n_sel,use_sinks,n_win",
+    [
+        (False, 1, 512, True, 128),
+        (True, 4, 512, True, 128),
+        (False, 1, 0, False, 128),
+        (False, 1, 64, False, 0),
+    ],
+)
+def test_direct_replay_sdpa_sparse_decode(packed, n_queries, n_sel, use_sinks, n_win):
+    if no_metal():
+        pytest.skip("Metal required")
+    B, H, L, D = 1, 64, n_queries, 512
+    W, P, N = n_win, (640 if n_sel > 0 else 0), n_sel
+    scale = D**-0.5
+
+    def _inputs(seed):
+        k0, k1, k2, k3 = mx.random.split(mx.random.key(seed), 4)
+        q = (mx.random.normal((B, H, L, D), key=k0) * 0.1).astype(mx.bfloat16)
+        win = (
+            (mx.random.normal((B, 1, W, D), key=k1) * 0.1).astype(mx.bfloat16)
+            if W > 0
+            else mx.zeros((B, 1, 0, D), dtype=mx.bfloat16)
+        )
+        pool_f = (
+            (mx.random.normal((B, P, D), key=k2) * 0.1).astype(mx.bfloat16)
+            if P > 0
+            else mx.zeros((B, 0, D), dtype=mx.bfloat16)
+        )
+        idx = (
+            mx.random.randint(0, P, (B, L, N), key=k3).astype(mx.int32)
+            if N > 0
+            else mx.zeros((B, L, 0), dtype=mx.int32)
+        )
+        sinks = mx.zeros((H,), dtype=mx.bfloat16) if use_sinks else None
+        if packed:
+            pool_c, pool_s = kq.latent_fp4_pack(pool_f)
+            return (
+                [q, win, pool_c, pool_s, idx, sinks]
+                if use_sinks
+                else [q, win, pool_c, pool_s, idx]
+            )
+        return [q, win, pool_f, idx, sinks] if use_sinks else [q, win, pool_f, idx]
+
+    def _run(ins):
+        if packed:
+            q, win, pool_c, pool_s, idx = ins[:5]
+            sinks = ins[5] if use_sinks else None
+            return [
+                kq.sdpa_sparse_decode(
+                    q, win, pool_c, idx, scale, sinks=sinks, pool_scales=pool_s
+                )
+            ]
+        q, win, pool_f, idx = ins[:4]
+        sinks = ins[4] if use_sinks else None
+        return [kq.sdpa_sparse_decode(q, win, pool_f, idx, scale, sinks=sinks)]
+
+    prev_ec = kq.env_cache(True)
+    handle = None
+    sid = None
+    try:
+        ins0 = _inputs(10)
+        mx.eval(*ins0)
+        handle = kq.fuse_graph(ins0, _run(ins0), direct=True, level=1, bound=True)
+        sid = kq.bound_session()
+        # First two calls learn and confirm the direct program.
+        for seed in (11, 12):
+            ins = _inputs(seed)
+            mx.eval(*ins)
+            out = kq.fused_call(handle, ins)[0]
+            ref = _run(ins)[0]
+            mx.eval(out, ref)
+            assert _same(out, ref)
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+
+        # Subsequent replays run via bound_call on fresh buffers and match bits.
+        for seed in (13, 14):
+            ins = _inputs(seed)
+            mx.eval(*ins)
+            res = kq.bound_call(sid, handle, ins)
+            assert isinstance(res, list), f"bound_call refused: rc={res}"
+            kq.bound_commit(sid)
+            kq.bound_wait(sid)
+            ref = _run(ins)[0]
+            mx.eval(ref)
+            assert _same(res[0], ref)
+    finally:
+        if sid is not None:
+            kq.bound_session_close(sid)
+        if handle is not None:
+            kq.fuse_release(handle)
+        kq.env_cache(prev_ec)
+
+
+@metal
+def test_direct_check_ignores_prior_encoder_barrier(monkeypatch):
+    # First recording runs on a clean command buffer (pre-evaluated input).
+    # Second recording runs immediately after an upstream op writing its input
+    # in the same command buffer. Draining the prior encoder barrier before
+    # installing the proxy keeps both recordings identical under the check lever.
+    monkeypatch.setenv("KQ_FUSED_DIRECT_CHECK", "1")
+    prev = kq.env_cache(True)
+    handle = None
+    try:
+        c1, c2, m = "q4_k", "q8_0", 8
+        handle, w1, w2 = _record(c1, c2, m, mx.bfloat16, direct=True)
+        # Recording 1: clean encoder (x0 already evaluated).
+        x0 = _x(m, mx.bfloat16, 101)
+        mx.eval(x0)
+        y0 = kq.fused_call(handle, [x0])[0]
+        mx.eval(y0)
+        assert kq.fused_direct_info(handle)["state"] == "recorded"
+
+        # Recording 2: x1 is produced by an upstream GPU op in the same eval,
+        # leaving ce.prev_outputs_ populated when direct_record starts.
+        base = _x(m, mx.bfloat16, 102)
+        mx.eval(base)
+        x1 = base + mx.array(0.25, dtype=mx.bfloat16)
+        y1 = kq.fused_call(handle, [x1])[0]
+        mx.eval(y1)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay", info
+        assert _same(y1, _layer(x1, w1, c1, w2, c2)[0])
+    finally:
+        if handle is not None:
+            kq.fuse_release(handle)
+        kq.env_cache(prev)

@@ -1399,11 +1399,12 @@ void KQuantExpertTileMap::eval_gpu(
 
 // KQ_SEG_BK128: K tile of the NAX seg kernel, 128 where the codec has a
 // pair or half-super-block loader and K % 128 == 0. Unset = q3_k, q4_k,
-// q5_k and q6_k (the half loaders, which measured faster on BK=128 at
-// every tile and row count), 1 = every codec with the kernel, 0 = off.
+// q5_k and q6_k (the half loaders, faster on BK=128 at every tile and row
+// count) plus pair codecs at tile_rows == 128, 1 = every codec with the
+// kernel, 0 = off.
 // KQ_SEG_GX: row tiles per grid-x group, 0 = the (column, tile) grid,
 // unset = 32. Both read on every call.
-static int kq_seg_bk(const std::string& t, int K) {
+static int kq_seg_bk(const std::string& t, int K, int tile_rows = 64) {
   if (K % 128 != 0 || !kq_nax_has_bk128(t)) {
     return 64;
   }
@@ -1411,7 +1412,12 @@ static int kq_seg_bk(const std::string& t, int K) {
   if (lever >= 0) {
     return lever ? 128 : 64;
   }
-  return (t == "q3_k" || t == "q4_k" || t == "q5_k" || t == "q6_k") ? 128 : 64;
+  if (t == "q3_k" || t == "q4_k" || t == "q5_k" || t == "q6_k") {
+    return 128;
+  }
+  // At BM=128 (8 simdgroups), pair loaders split lo/hi across SGs 0..3 and
+  // 4..7 so all 8 simdgroups load in parallel with half the barriers.
+  return tile_rows == 128 ? 128 : 64;
 }
 
 static int kq_seg_gx() {
@@ -1430,7 +1436,16 @@ int seg_tile_rows(
   if (n_experts <= 0 || !kq_seg_nax_ok(kquant_type, K)) {
     return 64;
   }
-  const int floor = (K >= 1024 || kq_seg_bk(kquant_type, K) == 128) ? 96 : 120;
+  const bool fast_bm128_pair = K >= 1024 && K % 128 == 0 &&
+      (kquant_type == "mxfp4" || kquant_type == "iq2_xxs" ||
+       kquant_type == "iq2_xs" || kquant_type == "iq2_s" ||
+       kquant_type == "iq3_xxs" || kquant_type == "iq3_s");
+  // Large-expert MoEs (128+ experts) saturate the GPU even with 128-row
+  // tiles at 64 rows/expert, avoiding the ~1.5x duplicate weight reads from
+  // Poisson-skewed experts crossing 64 rows.
+  const int floor = (fast_bm128_pair || (n_experts >= 128 && K >= 1024))
+      ? 64
+      : ((K >= 1024 || kq_seg_bk(kquant_type, K) == 128) ? 96 : 120);
   return int64_t(rows) >= int64_t(floor) * n_experts ? 128 : 64;
 }
 
@@ -1474,7 +1489,7 @@ void KQuantGatherQMMSeg::eval_gpu(
     const bool align_K = true;
     // A 128-row tile runs 4 x 2 simdgroups of 32 x 32, the 64-row tile 2 x 2.
     const int wm = tile_rows_ / 32;
-    const int bk = kq_seg_bk(kquant_type_, K);
+    const int bk = kq_seg_bk(kquant_type_, K, tile_rows_);
     const int gx = kq_seg_gx();
     std::string nname;
     nname.reserve(96);

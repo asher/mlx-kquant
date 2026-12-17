@@ -159,6 +159,41 @@ class KQuantLinear(nn.Module):
             )
         if "out_scale" in self:
             lkw["out_scale"] = self["out_scale"]
+        if (
+            not lkw
+            and x.ndim >= 2
+            and x.size >= 512 * 1024
+            and x.dtype in (mx.float16, mx.bfloat16)
+            and self["weight"].ndim == 2
+            and os.environ.get("KQ_NAX_PREFILL_A8") == "1"
+            and os.environ.get("KQ_DISABLE_NAX") != "1"
+            and mx.metal.is_available()
+            and mx.default_device() == mx.Device(mx.gpu)
+            and hasattr(kq, "int8_matmul")
+            and kq.nax_available()
+        ):
+            k_dim = int(x.shape[-1])
+            m_rows = int(x.size) // k_dim if k_dim else 0
+            n_out = int(self["weight"].shape[0])
+            if (
+                m_rows >= 512
+                and k_dim >= 1024
+                and k_dim % 32 == 0
+                and k_dim <= 133120
+                and n_out >= 1024
+                and n_out * k_dim <= (128 << 20)
+            ):
+                # Opt-in W8A8 NAX prefill with int8 activations and per-row
+                # int8 weights, no resident weight copy, off by default.
+                wd = kq.dequantize(
+                    self["weight"], self["scales"], self.kquant_type, dtype=x.dtype
+                )
+                w8, ws = kq.int8_quantize_rows(wd)
+                x8, xs = kq.int8_quantize_rows(x)
+                y = kq.int8_matmul(x8, xs, w8, ws.reshape(-1), out_dtype=x.dtype)
+                if "bias" in self:
+                    y = y + self["bias"]
+                return y
         y = kq.quantized_matmul(
             x, self["weight"], self["scales"], self.kquant_type, transpose=True, **lkw
         )

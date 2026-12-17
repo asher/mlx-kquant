@@ -49,6 +49,7 @@ kq_sdpa_sparse_decode_nax(
     const device T* Sinks [[buffer(10)]],
     device T* O [[buffer(11)]],
     const device uchar* PoolScales [[buffer(12)]],
+    const device int* LeftPad [[buffer(13)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
@@ -94,8 +95,9 @@ kq_sdpa_sparse_decode_nax(
   int w0 = 0;
   if (p->band > 0) {
     const int pos = p->koff + l;
-    w0 = metal::max(0, pos - p->band + 1);
-    W = pos + 1 - w0;
+    const int lp = p->has_left_pad ? metal::max(0, LeftPad[b]) : 0;
+    w0 = metal::max(lp, pos - p->band + 1);
+    W = metal::max(0, pos + 1 - w0);
   }
   const int total = W + p->N;
   const int k0 = s * p->keys_per_split;
@@ -116,7 +118,7 @@ kq_sdpa_sparse_decode_nax(
       ? SelMask + size_t(b) * p->sel_mask_strides[0] +
           size_t(l) * p->sel_mask_strides[1]
       : nullptr;
-  const device T* safe_row = W > 0 ? win_b : pool_b;
+  const device T* safe_row = (p->band > 0 || W > 0) ? win_b : pool_b;
 
   const short2 sc = BaseNAXFrag::get_coord();
   const short sm = sc.y;
@@ -409,7 +411,7 @@ kq_sdpa_sparse_decode_nax(
         l_all = sum_score[r] * fast::exp2(max_score[r] - m_all) +
             fast::exp2(sink_m - m_all);
       }
-      wgt[r] = fast::exp2(max_score[r] - m_all) / l_all;
+      wgt[r] = l_all > 0.0f ? fast::exp2(max_score[r] - m_all) / l_all : 0.0f;
     }
     Otile.template row_bin_op<MulOp>(wgt);
     device T* out = O + size_t(b) * p->o_strides[0] +
