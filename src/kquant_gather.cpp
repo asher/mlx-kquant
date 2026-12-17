@@ -680,6 +680,9 @@ void KQuantGatherQMM::eval_cpu(
   const auto& rhs_indices = inputs[4];
   auto& out = outputs[0];
   out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   auto& encoder = mx::cpu::get_command_encoder(stream());
   encoder.set_input_array(x);
@@ -1086,6 +1089,9 @@ void KQuantGatherQMM::eval_gpu(
   const auto& lhs_indices = inputs[3];
   const auto& rhs_indices = inputs[4];
   out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
   KqOutScale os;
   if (out_scale_mode_ != 0) {
     os = {&inputs.back(), out_scale_mode_};
@@ -1468,6 +1474,9 @@ void KQuantGatherQMMSeg::eval_gpu(
   const auto& counts = inputs[4];
   kq_check_weight_base(w, kquant_type_, "gather_qmm_seg");
   out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
   KqOutScale os;
   if (out_scale_mode_ != 0) {
     os = {&inputs.back(), out_scale_mode_};
