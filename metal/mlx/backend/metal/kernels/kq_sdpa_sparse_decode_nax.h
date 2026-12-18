@@ -50,6 +50,10 @@ kq_sdpa_sparse_decode_nax(
     device T* O [[buffer(11)]],
     const device uchar* PoolScales [[buffer(12)]],
     const device int* LeftPad [[buffer(13)]],
+    const device float* RopeFreqs
+    [[buffer(14), function_constant(kq_sdpa_has_rg)]],
+    const device int* RopeOffsets
+    [[buffer(15), function_constant(kq_sdpa_has_rg)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
@@ -130,13 +134,44 @@ kq_sdpa_sparse_decode_nax(
   NAXTile<T, 2, TDE> Qtile;
   NAXTile<T, 2, 1> Qtail;
   {
-    const device T* qbase = Q + size_t(b) * p->q_strides[0] +
-        size_t(h0) * p->q_strides[1] + size_t(l) * p->q_strides[2] + part * DE;
+    const device T* qbase = Q + int64_t(b) * p->q_strides[0] +
+        int64_t(h0) * p->q_strides[1] + int64_t(l) * p->q_strides[2] +
+        part * DE;
     const int q_ld = int(p->q_strides[1]);
     if (rows_valid == BQ) {
       Qtile.load(qbase, q_ld);
     } else {
       Qtile.load_rows(qbase, q_ld, short(rows_valid));
+    }
+    if (TAIL == 0 && kq_sdpa_has_rg && p->has_q_rope &&
+        (part + 1) * DE > p->rope_nope_d) {
+      const float pos = float(RopeOffsets[b] + l);
+      STEEL_PRAGMA_UNROLL
+      for (short dd = 0; dd < TDE; dd++) {
+        const int c0 = part * DE + dd * kU + sn;
+        if (c0 >= p->rope_nope_d) {
+          const int pair0 = (c0 - p->rope_nope_d) >> 1;
+          const float t0 = pos / RopeFreqs[pair0];
+          const float t1 = pos / RopeFreqs[pair0 + 1];
+          float sn0, cs0, sn1, cs1;
+          kq_sdpa_fast_sincos(t0, sn0, cs0);
+          kq_sdpa_fast_sincos(t1, sn1, cs1);
+          STEEL_PRAGMA_UNROLL
+          for (short r = 0; r < 2; r++) {
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < 2; i++) {
+              const float x0 = float(Qtile.frag_at(r, dd)[i * 4 + 0]);
+              const float x1 = float(Qtile.frag_at(r, dd)[i * 4 + 1]);
+              const float x2 = float(Qtile.frag_at(r, dd)[i * 4 + 2]);
+              const float x3 = float(Qtile.frag_at(r, dd)[i * 4 + 3]);
+              Qtile.frag_at(r, dd)[i * 4 + 0] = T(x0 * cs0 - x1 * sn0);
+              Qtile.frag_at(r, dd)[i * 4 + 1] = T(x0 * sn0 + x1 * cs0);
+              Qtile.frag_at(r, dd)[i * 4 + 2] = T(x2 * cs1 - x3 * sn1);
+              Qtile.frag_at(r, dd)[i * 4 + 3] = T(x2 * sn1 + x3 * cs1);
+            }
+          }
+        }
+      }
     }
     if (TAIL > 0) {
       // The tail fragment by hand: its high columns, and heads past H, zero.
@@ -147,8 +182,8 @@ kq_sdpa_sparse_decode_nax(
           const int row = r * kU + i * 8 + sm;
           T4 v = T4(0);
           if (sn < TW && row < rows_valid) {
-            v = *(
-                (const device T4*)(qbase + size_t(row) * q_ld + tail_off + sn));
+            v = *((const device T4*)(qbase + int64_t(row) * q_ld + tail_off +
+                                     sn));
           }
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < 4; j++) {
@@ -414,9 +449,67 @@ kq_sdpa_sparse_decode_nax(
       wgt[r] = l_all > 0.0f ? fast::exp2(max_score[r] - m_all) / l_all : 0.0f;
     }
     Otile.template row_bin_op<MulOp>(wgt);
-    device T* out = O + size_t(b) * p->o_strides[0] +
-        size_t(h0) * p->o_strides[1] + size_t(l) * p->o_strides[2] + part * DE;
-    Otile.store_rows(out, int(p->o_strides[1]), short(rows_valid));
+    if (!kq_sdpa_has_rg ||
+        (!(TAIL == 0 && p->has_o_inv_rope) && p->o_groups == 0)) {
+      device T* out = O + size_t(b) * p->o_strides[0] +
+          size_t(h0) * p->o_strides[1] + size_t(l) * p->o_strides[2] +
+          part * DE;
+      Otile.store_rows(out, int(p->o_strides[1]), short(rows_valid));
+    } else {
+      const bool do_inv_rope = (TAIL == 0 && p->has_o_inv_rope);
+      const float pos = do_inv_rope ? float(RopeOffsets[b] + l) : 0.0f;
+      const int hpg = p->o_groups > 0 ? p->H / p->o_groups : 1;
+      STEEL_PRAGMA_UNROLL
+      for (short dd = 0; dd < TDE; dd++) {
+        const int c0 = part * DE + dd * kU + sn;
+        const bool rot = do_inv_rope && c0 >= p->rope_nope_d;
+        float cs0 = 1.0f, sn0 = 0.0f, cs1 = 1.0f, sn1 = 0.0f;
+        if (rot) {
+          const int pair0 = (c0 - p->rope_nope_d) >> 1;
+          const float t0 = pos / RopeFreqs[pair0];
+          const float t1 = pos / RopeFreqs[pair0 + 1];
+          kq_sdpa_fast_sincos(t0, sn0, cs0);
+          kq_sdpa_fast_sincos(t1, sn1, cs1);
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short r = 0; r < 2; r++) {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 2; i++) {
+            const int row = r * kU + i * 8 + sm;
+            if (row < rows_valid) {
+              const int h = h0 + row;
+              size_t row_off;
+              if (p->o_groups > 0) {
+                const int gg = h / hpg;
+                const int hgi = h % hpg;
+                row_off = p->o_group_first
+                    ? (((size_t(gg) * p->B + b) * p->L + l) * hpg + hgi) * p->Do
+                    : (((size_t(b) * p->o_groups + gg) * p->L + l) * hpg +
+                       hgi) *
+                        p->Do;
+              } else {
+                row_off = size_t(b) * p->o_strides[0] +
+                    size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2];
+              }
+              T4 v4 =
+                  T4(T(Otile.frag_at(r, dd)[i * 4 + 0]),
+                     T(Otile.frag_at(r, dd)[i * 4 + 1]),
+                     T(Otile.frag_at(r, dd)[i * 4 + 2]),
+                     T(Otile.frag_at(r, dd)[i * 4 + 3]));
+              if (rot) {
+                float4 fv = float4(v4);
+                v4 =
+                    T4(T(fv.x * cs0 + fv.y * sn0),
+                       T(-fv.x * sn0 + fv.y * cs0),
+                       T(fv.z * cs1 + fv.w * sn1),
+                       T(-fv.z * sn1 + fv.w * cs1));
+              }
+              *(device T4*)(O + row_off + c0) = v4;
+            }
+          }
+        }
+      }
+    }
     return;
   }
   const size_t bls = (size_t(b) * p->L + l) * p->n_splits + s;

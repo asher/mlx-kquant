@@ -5869,6 +5869,11 @@ mx::array sdpa_sparse_decode(
     int splits = 0,
     const std::optional<mx::array>& pool_scales = std::nullopt,
     int score_tail = 0,
+    const std::optional<mx::array>& rope_freqs = std::nullopt,
+    const std::optional<mx::array>& rope_offsets = std::nullopt,
+    bool rope_o_inv = false,
+    int o_groups = 0,
+    bool o_group_first = false,
     mx::StreamOrDevice s = {});
 
 class KQSdpaSparseDecode : public mx::Primitive {
@@ -5883,7 +5888,11 @@ class KQSdpaSparseDecode : public mx::Primitive {
       bool packed,
       int score_tail,
       int band = 0,
-      bool has_left_pad = false)
+      bool has_left_pad = false,
+      bool has_q_rope = false,
+      bool has_o_inv_rope = false,
+      int o_groups = 0,
+      bool o_group_first = false)
       : mx::Primitive(stream),
         scale_(scale),
         splits_(splits),
@@ -5893,7 +5902,11 @@ class KQSdpaSparseDecode : public mx::Primitive {
         packed_(packed),
         score_tail_(score_tail),
         band_(band),
-        has_left_pad_(has_left_pad) {}
+        has_left_pad_(has_left_pad),
+        has_q_rope_(has_q_rope),
+        has_o_inv_rope_(has_o_inv_rope),
+        o_groups_(o_groups),
+        o_group_first_(o_group_first) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5922,6 +5935,10 @@ class KQSdpaSparseDecode : public mx::Primitive {
   // window input holds S rows and query l reads its band of them.
   int band_;
   bool has_left_pad_;
+  bool has_q_rope_;
+  bool has_o_inv_rope_;
+  int o_groups_;
+  bool o_group_first_;
 };
 
 // Prefill form of sdpa_sparse_decode: query l of window [B, 1, S, D]

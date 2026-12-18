@@ -44,6 +44,10 @@ kq_sdpa_sparse_decode_split(
     const device T* Sinks [[buffer(10)]],
     device T* O [[buffer(11)]],
     const device uchar* PoolScales [[buffer(12)]],
+    const device float* RopeFreqs
+    [[buffer(14), function_constant(kq_sdpa_has_rg)]],
+    const device int* RopeOffsets
+    [[buffer(15), function_constant(kq_sdpa_has_rg)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -78,15 +82,46 @@ kq_sdpa_sparse_decode_split(
   MatT Qt[NT];
   {
     const device T* qb =
-        Q + size_t(b) * p->q_strides[0] + size_t(l) * p->q_strides[2];
+        Q + int64_t(b) * p->q_strides[0] + int64_t(l) * p->q_strides[2];
     for (int sg = 0; sg < HG / 8; ++sg) {
       for (int v = tix; v < 8 * CHR; v += NTH) {
         const int r = v / CHR;
         const int c = v % CHR;
         const int h = metal::min(h0 + sg * 8 + r, H - 1);
-        const uint4 x = *reinterpret_cast<const device uint4*>(
-            qb + size_t(h) * p->q_strides[1] + c * 8);
-        *reinterpret_cast<threadgroup uint4*>(Ks + r * LD + c * 8) = x;
+        const device T* qsrc = qb + int64_t(h) * p->q_strides[1] + c * 8;
+        if (kq_sdpa_has_rg && p->has_q_rope && c * 8 >= p->rope_nope_d) {
+          const int pair0 = (c * 8 - p->rope_nope_d) >> 1;
+          const float pos = float(RopeOffsets[b] + l);
+          const device metal::vec<T, 4>* s4 =
+              reinterpret_cast<const device metal::vec<T, 4>*>(qsrc);
+          const float4 a = float4(s4[0]);
+          const float4 b4 = float4(s4[1]);
+          const float t0 = pos / RopeFreqs[pair0 + 0];
+          const float t1 = pos / RopeFreqs[pair0 + 1];
+          const float t2 = pos / RopeFreqs[pair0 + 2];
+          const float t3 = pos / RopeFreqs[pair0 + 3];
+          float sn0, c0, sn1, c1, sn2, c2, sn3, c3;
+          kq_sdpa_fast_sincos(t0, sn0, c0);
+          kq_sdpa_fast_sincos(t1, sn1, c1);
+          kq_sdpa_fast_sincos(t2, sn2, c2);
+          kq_sdpa_fast_sincos(t3, sn3, c3);
+          threadgroup metal::vec<T, 4>* d4 =
+              reinterpret_cast<threadgroup metal::vec<T, 4>*>(
+                  Ks + r * LD + c * 8);
+          d4[0] = metal::vec<T, 4>(float4(
+              a.x * c0 - a.y * sn0,
+              a.x * sn0 + a.y * c0,
+              a.z * c1 - a.w * sn1,
+              a.z * sn1 + a.w * c1));
+          d4[1] = metal::vec<T, 4>(float4(
+              b4.x * c2 - b4.y * sn2,
+              b4.x * sn2 + b4.y * c2,
+              b4.z * c3 - b4.w * sn3,
+              b4.z * sn3 + b4.w * c3));
+        } else {
+          const uint4 x = *reinterpret_cast<const device uint4*>(qsrc);
+          *reinterpret_cast<threadgroup uint4*>(Ks + r * LD + c * 8) = x;
+        }
       }
       threadgroup_barrier(metal::mem_flags::mem_threadgroup);
       if (hs == sg) {
@@ -310,8 +345,19 @@ kq_sdpa_sparse_decode_split(
     }
     const float wgt = l_all > 0.0f ? fast::exp2(m_row - m_all) / l_all : 0.0f;
     if (h < H) {
-      device T* out = O + size_t(b) * p->o_strides[0] +
-          size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2] + dh * DH;
+      size_t row_off;
+      if (kq_sdpa_has_rg && p->o_groups > 0) {
+        const int hpg = H / p->o_groups;
+        const int gg = h / hpg;
+        const int hgi = h % hpg;
+        row_off = p->o_group_first
+            ? (((size_t(gg) * p->B + b) * p->L + l) * hpg + hgi) * p->Do
+            : (((size_t(b) * p->o_groups + gg) * p->L + l) * hpg + hgi) * p->Do;
+      } else {
+        row_off = size_t(b) * p->o_strides[0] + size_t(h) * p->o_strides[1] +
+            size_t(l) * p->o_strides[2];
+      }
+      device T* out = O + row_off + dh * DH;
       KQ_UNROLL
       for (int t = 0; t < NT; ++t) {
         // A score-only tail (p->Do < D) has no output columns.
@@ -319,6 +365,16 @@ kq_sdpa_sparse_decode_split(
           metal::vec<T, 2> o2(
               T(Ot[t].thread_elements()[0] * wgt),
               T(Ot[t].thread_elements()[1] * wgt));
+          const int col = dh * DH + t * 8 + fn;
+          if (kq_sdpa_has_rg && p->has_o_inv_rope && col >= p->rope_nope_d) {
+            const int pair = (col - p->rope_nope_d) >> 1;
+            const float pos = float(RopeOffsets[b] + l);
+            const float th = pos / RopeFreqs[pair];
+            float sn, cs;
+            kq_sdpa_fast_sincos(th, sn, cs);
+            const float x0 = float(o2.x), x1 = float(o2.y);
+            o2 = metal::vec<T, 2>(T(x0 * cs + x1 * sn), T(-x0 * sn + x1 * cs));
+          }
           *reinterpret_cast<device metal::vec<T, 2>*>(out + t * 8 + fn) = o2;
         }
       }
@@ -351,6 +407,10 @@ template <typename T, int D>
     const device T* Sinks [[buffer(3)]],
     device T* O [[buffer(4)]],
     const constant KQSdpaSparseDecodeParams* p [[buffer(5)]],
+    const device float* RopeFreqs
+    [[buffer(6), function_constant(kq_sdpa_has_rg)]],
+    const device int* RopeOffsets
+    [[buffer(7), function_constant(kq_sdpa_has_rg)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint t [[thread_index_in_threadgroup]]) {
   using V4 = metal::vec<T, 4>;
@@ -398,9 +458,36 @@ template <typename T, int D>
       }
     }
   }
-  device T* out = O + size_t(b) * p->o_strides[0] +
-      size_t(h) * p->o_strides[1] + size_t(l) * p->o_strides[2];
-  reinterpret_cast<device V4*>(out)[t] = V4(acc);
+  V4 out4 = V4(acc);
+  const int c0 = int(t) * 4;
+  if (kq_sdpa_has_rg && p->has_o_inv_rope && c0 >= p->rope_nope_d) {
+    const int pair0 = (c0 - p->rope_nope_d) >> 1;
+    const float pos = float(RopeOffsets[b] + l);
+    const float t0 = pos / RopeFreqs[pair0];
+    const float t1 = pos / RopeFreqs[pair0 + 1];
+    float sn0, cs0, sn1, cs1;
+    kq_sdpa_fast_sincos(t0, sn0, cs0);
+    kq_sdpa_fast_sincos(t1, sn1, cs1);
+    const float4 fv = float4(out4);
+    out4 =
+        V4(T(fv.x * cs0 + fv.y * sn0),
+           T(-fv.x * sn0 + fv.y * cs0),
+           T(fv.z * cs1 + fv.w * sn1),
+           T(-fv.z * sn1 + fv.w * cs1));
+  }
+  size_t row_off;
+  if (kq_sdpa_has_rg && p->o_groups > 0) {
+    const int hpg = p->H / p->o_groups;
+    const int gg = h / hpg;
+    const int hgi = h % hpg;
+    row_off = p->o_group_first
+        ? (((size_t(gg) * p->B + b) * p->L + l) * hpg + hgi) * p->Do
+        : (((size_t(b) * p->o_groups + gg) * p->L + l) * hpg + hgi) * p->Do;
+  } else {
+    row_off = size_t(b) * p->o_strides[0] + size_t(h) * p->o_strides[1] +
+        size_t(l) * p->o_strides[2];
+  }
+  reinterpret_cast<device V4*>(O + row_off)[t] = out4;
 }
 
 constant constexpr int kSdpaSparsePrefillPass = 1024; // row-table entries

@@ -7,6 +7,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Fused query tail-RoPE, inverse output tail-RoPE, grouped output stores, and zero-copy strided query reads in `sdpa_sparse_decode`.
 - `hc_sinkhorn_collapse_lag` and `hc_front_expand_collapse_lag` Metal ops for lagged hyper-connection collapse, enabled for direct graph replay alongside the hyper-connection glue, DSA QAT, and `sdpa_sparse_decode` ops.
 - Native FP4 packed pool and per-row `left_padding` support in `sdpa_sparse_prefill` on NAX and simdgroup Metal paths.
 - Batched row-class NAX path in `gather_qmm` (`2 <= M <= 16`) across NAX codecs, and `KQuantMultiLinear.call_folded` for pre-folded multi-head projections.
