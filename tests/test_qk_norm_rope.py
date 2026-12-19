@@ -472,13 +472,21 @@ def test_gqa_direct_rope_long_context_matches_mlx(dtype):
         offset=131000,
     )
     mx.eval(qo, ko, qt, kt)
-    tol = 0.03 if dtype == mx.float16 else 0.06
-    assert (
-        float(mx.abs(qo.astype(mx.float32) - qt.astype(mx.float32)).max().item()) <= tol
-    )
-    assert (
-        float(mx.abs(ko.astype(mx.float32) - kt.astype(mx.float32)).max().item()) <= tol
-    )
+    # On CPU, mx.fast.rope divides by exp2(+i*step) while Metal and
+    # qknr_direct_tables multiply by exp2(-i*step); that 1 f32 ulp delta in
+    # inv_freq scales by pos=131000 (~0.0078 rad, up to ~0.035 on 4-sigma tails).
+    if _metal():
+        tol = 0.01 if dtype == mx.float16 else 0.05
+    else:
+        tol = 0.05 if dtype == mx.float16 else 0.08
+    rel_tol = 0.003 if dtype == mx.float16 else 0.008
+    for got, ref in ((qo, qt), (ko, kt)):
+        g32, r32 = got.astype(mx.float32), ref.astype(mx.float32)
+        assert float(mx.abs(g32 - r32).max().item()) <= tol
+        rel = float(mx.linalg.norm(g32 - r32).item()) / max(
+            float(mx.linalg.norm(r32).item()), 1e-12
+        )
+        assert rel <= rel_tol
 
 
 def test_gqa_strided_and_mixed_weights():
