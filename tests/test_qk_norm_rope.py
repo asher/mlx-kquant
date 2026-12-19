@@ -421,6 +421,12 @@ def test_gqa_direct_and_nope(dtype, D, mode):
             _ref_direct(q, q_w, offsets, base, scale, True, EPS),
             _ref_direct(k, k_w, offsets, base, scale, True, EPS),
         )
+    g_dot = _graph(qo, ko)
+    fused = _metal() and D in KERNEL_DIMS
+    assert ("KQuantQkNormRope" in g_dot) == fused
+    if fused:
+        # Native-dtype weights (w_f32=False) must not insert an AsType cast.
+        assert "AsType" not in g_dot
     mx.eval(qo, ko)
     assert qo.shape == (B, Hq, L, D) and ko.shape == (B, Hk, L, D)
     assert qo.dtype == dtype and ko.dtype == dtype
@@ -518,6 +524,9 @@ def test_direct_rope_broadcast_offset_and_mixed_non_f32_weights():
     offsets = mx.array([42], dtype=mx.int32)
     mx.eval(q, k, q_w, k_w, offsets)
     qo, ko = kq.qk_norm_rope(q, k, q_w, k_w, eps=EPS, offsets=offsets, base=500000.0)
+    if _metal():
+        g_dot = _graph(qo, ko)
+        assert "KQuantQkNormRope" in g_dot and "AsType" in g_dot
     mx.eval(qo, ko)
     for got, x, w in ((qo, q, q_w), (ko, k, k_w)):
         ref = _ref_direct(x, w, offsets, 500000.0, 1.0, True, EPS)
@@ -541,6 +550,11 @@ def test_direct_rope_bad_args():
     for bad_base in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="base must be positive"):
             kq.qk_norm_rope(q, k, w, w, eps=EPS, offsets=off, base=bad_base)
+    for bad_scale in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="scale must be finite"):
+            kq.qk_norm_rope(
+                q, k, w, w, eps=EPS, offsets=off, base=10000.0, scale=bad_scale
+            )
     with pytest.raises(ValueError, match="offsets must be int32"):
         kq.qk_norm_rope(
             q, k, w, w, eps=EPS, offsets=mx.array([0, 1], dtype=mx.int64), base=10000.0

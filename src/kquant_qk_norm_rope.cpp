@@ -83,10 +83,10 @@ std::pair<mx::array, mx::array> qknr_direct_tables(
     mx::Stream s) {
   const int ob =
       (offsets.ndim() == 0 || offsets.size() == 1) ? 1 : offsets.shape(0);
-  auto off_f = mx::reshape(mx::astype(offsets, mx::float32, s), {ob, 1}, s);
-  auto l_idx = mx::reshape(mx::arange(0, L, 1, mx::float32, s), {1, L}, s);
-  auto pos =
-      mx::multiply(mx::add(off_f, l_idx, s), mx::array(scale, mx::float32), s);
+  auto off_i = mx::reshape(offsets, {ob, 1}, s);
+  auto l_idx = mx::reshape(mx::arange(0, L, 1, mx::int32, s), {1, L}, s);
+  auto pos_f = mx::astype(mx::add(off_i, l_idx, s), mx::float32, s);
+  auto pos = mx::multiply(pos_f, mx::array(scale, mx::float32), s);
   const float step = static_cast<float>(-std::log2(double(base)) / double(P));
   auto p_idx = mx::arange(0, P, 1, mx::float32, s);
   auto inv_freq = mx::power(
@@ -348,6 +348,10 @@ std::pair<mx::array, mx::array> qk_norm_rope(
     if (!(base > 0.0f) || !std::isfinite(base)) {
       throw std::invalid_argument(
           op + " base must be positive and finite when using offsets.");
+    }
+    if (!std::isfinite(scale)) {
+      throw std::invalid_argument(
+          op + " scale must be finite when using offsets.");
     }
     if (offsets->dtype() != mx::int32) {
       throw std::invalid_argument(op + " offsets must be int32.");

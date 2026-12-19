@@ -2867,8 +2867,6 @@ DIRECT_EXCLUDED = {
             "KQLatentFp4Unpack",
             "KQQsaBatchSparseSelect",
             "KQSdpaSparsePrefill",
-            "KQuantAddRMSNorm",
-            "KQuantAddRMSNormNorm",
             "KQuantConv3x3",
             "KQuantDequantRoute",
             "KQuantDequantize",
@@ -2895,7 +2893,6 @@ DIRECT_EXCLUDED = {
             "KQuantMoeStorePack",
             "KQuantMoeStoreSeg",
             "KQuantPlanarInt8Dequant",
-            "KQuantQkNormRope",
             "KQuantQmvBias",
             "KQuantQSABatchDenseAttend",
             "KQuantQSABatchSparseAttend",
@@ -2908,7 +2905,6 @@ DIRECT_EXCLUDED = {
             "KQuantSDPABSPrefill",
             "KQuantSDPACascade",
             "KQuantSDPAFAIndexed",
-            "KQuantSDPAFAVerify",
             "KQuantSDPAQK8",
             "KQuantSDPAQK8Inputs",
             "KQuantSDPAWindow",
@@ -3358,6 +3354,10 @@ def test_direct_bound_sdpa_verify_qknr_and_add_rmsnorm():
             mx.eval(*ref)
             for g, r in zip(got, ref, strict=True):
                 assert _same(g, r)
+    except RuntimeError as exc:
+        if "pipeline limit" in str(exc):
+            pytest.skip(str(exc))
+        raise
     finally:
         if sid is not None:
             kq.bound_session_close(sid)

@@ -1610,11 +1610,12 @@ def test_sdpa_fa_verify_batched_q_chunks(D, dtype, fa_pass1):
     assert lse.shape == (B, Hkv * q_chunks, n_rows) and lse.dtype == mx.float32
     assert mx.all(mx.isfinite(lse))
 
-    # Float32 reference per batch row
+    # Float32 reference per batch row (output and logsumexp)
     qf = q.astype(mx.float32)
     kf = mx.repeat(k.astype(mx.float32), G, axis=1)
     vf = mx.repeat(v.astype(mx.float32), G, axis=1)
     refs = []
+    lse_refs = []
     for b in range(B):
         lo, hi = int(starts[b].item()), int(ends[b].item())
         L_sub = hi - lo
@@ -1624,9 +1625,13 @@ def test_sdpa_fa_verify_batched_q_chunks(D, dtype, fa_pass1):
         sc = (qf[b : b + 1] @ kf[b : b + 1, :, lo:hi].transpose(0, 1, 3, 2)) * scale
         sc = mx.where(mask[None, None], sc, -1e30)
         refs.append(mx.softmax(sc, axis=-1) @ vf[b : b + 1, :, lo:hi])
+        lse_refs.append(mx.logsumexp(sc, axis=-1))
     ref = mx.concatenate(refs, axis=0).astype(dtype)
-    mx.eval(ref)
+    lse_ref = mx.concatenate(lse_refs, axis=0).reshape(B, Hkv * q_chunks, n_rows)
+    mx.eval(ref, lse_ref)
     assert _rel(got_u, ref) < REL_BOUND[dtype]
+    lse_bound = 2e-3 if dtype == mx.float16 else 2e-2
+    assert float(mx.abs(lse - lse_ref).max()) < lse_bound
 
 
 def test_sdpa_fa_verify_q_chunks_d512_and_guards(fa_pass1):
@@ -1649,9 +1654,11 @@ def test_sdpa_fa_verify_q_chunks_d512_and_guards(fa_pass1):
     mx.eval(ref)
     assert _rel(got_u, ref) < REL_BOUND[mx.bfloat16]
 
-    # Also cover B>1, q_chunks>1 at D=64 and at n_kv_heads=1.
-    for Hkv_c, D_c in ((2, 64), (1, 128)):
-        Hq_c, qL_c, kL_c = Hkv_c * 8, 4, 128
+    # Also cover B>1, q_chunks>1 at D=64 (with starts/ends/window) and at
+    # n_kv_heads=1, plus widened q_len above 16 (q_len=32 at D=512 and
+    # q_len=64 at D=128/256) and v-only non-contiguous batch stride.
+    for Hkv_c, D_c, use_bounds in ((2, 64, True), (1, 128, False)):
+        Hq_c, qL_c, kL_c = Hkv_c * 8, 4, 160
         qc_c = 2
         sc_c = 1.0 / (D_c**0.5)
         q_c, k_c, v_c = _make(
@@ -1665,19 +1672,61 @@ def test_sdpa_fa_verify_q_chunks_d512_and_guards(fa_pass1):
             seed=D_c + Hkv_c,
             strided=False,
         )
+        # Keep k contiguous and make only v non-contiguous along batch.
+        if Hkv_c == 2:
+            v_c = mx.contiguous(v_c.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+        st_c = mx.array([11, 29], dtype=mx.int32) if use_bounds else None
+        en_c = mx.array([150, 130], dtype=mx.int32) if use_bounds else None
+        win_c = 64 if use_bounds else 0
         got_c = kq.sdpa_fa_verify(
-            q_c.reshape(2, Hkv_c * qc_c, 16, D_c), k_c, v_c, sc_c, qL_c
+            q_c.reshape(2, Hkv_c * qc_c, 16, D_c),
+            k_c,
+            v_c,
+            sc_c,
+            qL_c,
+            starts=st_c,
+            ends=en_c,
+            window=win_c,
         ).reshape(2, Hq_c, qL_c, D_c)
         _eval_or_skip(got_c)
         kf_c = mx.repeat(k_c.astype(mx.float32), 8, axis=1)
         vf_c = mx.repeat(v_c.astype(mx.float32), 8, axis=1)
-        pq = mx.arange(kL_c - qL_c, kL_c)[:, None]
-        pk = mx.arange(kL_c)[None, :]
-        s_c = (q_c.astype(mx.float32) @ kf_c.transpose(0, 1, 3, 2)) * sc_c
-        s_c = mx.where((pk <= pq)[None, None], s_c, -1e30)
-        ref_c = (mx.softmax(s_c, axis=-1) @ vf_c).astype(mx.bfloat16)
+        refs_c = []
+        for b in range(2):
+            lo = int(st_c[b].item()) if st_c is not None else 0
+            hi = int(en_c[b].item()) if en_c is not None else kL_c
+            L_sub = hi - lo
+            pq = mx.arange(L_sub - qL_c, L_sub)[:, None]
+            pk = mx.arange(L_sub)[None, :]
+            msk = pk <= pq
+            if win_c > 0:
+                msk = msk & (pk >= pq - win_c + 1)
+            s_c = (
+                q_c[b : b + 1].astype(mx.float32)
+                @ kf_c[b : b + 1, :, lo:hi].transpose(0, 1, 3, 2)
+            ) * sc_c
+            s_c = mx.where(msk[None, None], s_c, -1e30)
+            refs_c.append(mx.softmax(s_c, axis=-1) @ vf_c[b : b + 1, :, lo:hi])
+        ref_c = mx.concatenate(refs_c, axis=0).astype(mx.bfloat16)
         mx.eval(ref_c)
         assert _rel(got_c, ref_c) < REL_BOUND[mx.bfloat16]
+
+    for D_w, qL_w, kL_w in ((512, 32, 96), (128, 64, 128), (256, 64, 128)):
+        sc_w = 1.0 / (D_w**0.5)
+        q_w, k_w, v_w = _make(
+            2, 2, 2, qL_w, kL_w, D_w, mx.bfloat16, seed=D_w + qL_w, strided=False
+        )
+        got_w = kq.sdpa_fa_verify(q_w, k_w, v_w, sc_w, qL_w)
+        _eval_or_skip(got_w)
+        pq = mx.arange(kL_w - qL_w, kL_w)[:, None]
+        pk = mx.arange(kL_w)[None, :]
+        s_w = (
+            q_w.astype(mx.float32) @ k_w.astype(mx.float32).transpose(0, 1, 3, 2)
+        ) * sc_w
+        s_w = mx.where((pk <= pq)[None, None], s_w, -1e30)
+        ref_w = (mx.softmax(s_w, axis=-1) @ v_w.astype(mx.float32)).astype(mx.bfloat16)
+        mx.eval(ref_w)
+        assert _rel(got_w, ref_w) < REL_BOUND[mx.bfloat16]
 
     q_bad = mx.zeros((2, 3, 16, 128), dtype=mx.bfloat16)
     k2 = mx.zeros((2, 2, 32, 128), dtype=mx.bfloat16)

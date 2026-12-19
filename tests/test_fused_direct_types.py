@@ -1425,13 +1425,17 @@ def test_add_rmsnorm_direct(dtype, lever_cache):
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
-@pytest.mark.parametrize("mode", ["direct", "nope", "table", "strided"])
+@pytest.mark.parametrize(
+    "mode", ["direct", "direct_f32_scalar_scaled", "nope", "table", "strided"]
+)
 def test_qk_norm_rope_direct(dtype, mode, lever_cache):
-    """Direct replay of KQuantQkNormRope across direct, NoPE, table, and strided."""
+    """Direct replay of KQuantQkNormRope across direct, f32/scalar/scaled, NoPE,
+    table, and strided paths."""
     B, L, Hq, Hk, D = 2, 4, 8, 2, 128
     rng0 = np.random.default_rng(702)
-    qw = _normal(rng0, (D,), dtype, 1.0)
-    kw = _normal(rng0, (D,), dtype, 1.0)
+    w_dtype = mx.float32 if mode == "direct_f32_scalar_scaled" else dtype
+    qw = _normal(rng0, (D,), w_dtype, 1.0)
+    kw = _normal(rng0, (D,), w_dtype, 1.0)
     cos = _normal(rng0, (L, D // 2), mx.float32, 0.5)
     sin = _normal(rng0, (L, D // 2), mx.float32, 0.5)
     mx.eval(qw, kw, cos, sin)
@@ -1444,7 +1448,10 @@ def test_qk_norm_rope_direct(dtype, mode, lever_cache):
         else:
             q = _normal(rng, (B, L, Hq, D), dtype, 0.5)
             k = _normal(rng, (B, L, Hk, D), dtype, 0.5)
-        off = mx.array([seed * 7, seed * 11 + 3], dtype=mx.int32)
+        if mode == "direct_f32_scalar_scaled":
+            off = mx.array([seed * 13 + 5], dtype=mx.int32)
+        else:
+            off = mx.array([seed * 7, seed * 11 + 3], dtype=mx.int32)
         return _evaled([q, k, off])
 
     def _fn(q, k, off):
@@ -1452,7 +1459,12 @@ def test_qk_norm_rope_direct(dtype, mode, lever_cache):
             return list(kq.qk_norm_rope(q, k, qw, kw, eps=1e-5, apply_rope=False))
         if mode == "table":
             return list(kq.qk_norm_rope(q, k, qw, kw, cos, sin, eps=1e-5))
-        return list(kq.qk_norm_rope(q, k, qw, kw, eps=1e-5, offsets=off, base=500000.0))
+        scale = 0.5 if mode == "direct_f32_scalar_scaled" else 1.0
+        return list(
+            kq.qk_norm_rope(
+                q, k, qw, kw, eps=1e-5, offsets=off, base=500000.0, scale=scale
+            )
+        )
 
     _check(_fn, make_in, "KQuantQkNormRope")
 

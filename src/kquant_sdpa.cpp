@@ -827,8 +827,8 @@ void KQuantSDPAFAVerify::eval_gpu(
     outputs[1].set_data(mx::allocator::malloc(outputs[1].nbytes()));
   }
 
-  // q is the GQA-folded query tile [B, Hkv, n_rows, D], row-contiguous;
-  // k/v [B, Hkv, kL, D] are read in place via their head/seq strides.
+  // q is the GQA-folded query tile [B, Hkv * q_chunks, n_rows, D],
+  // row-contiguous; k/v [B, Hkv, kL, D] are read in place via their strides.
   kq_sdpa_check_layout("sdpa_fa_verify", inputs[0], inputs[1], inputs[2]);
   const mx::array q = sdpa_q(inputs[0], s, "sdpa_fa_verify q");
   mx::array k = sdpa_rows(inputs[1], s, "sdpa_fa_verify k");

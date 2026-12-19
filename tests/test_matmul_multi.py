@@ -703,6 +703,7 @@ def test_nvfp4_out_scales(dtype, m, forced, monkeypatch):
         ([128, 256, 64, 192], "mixed"),
         ([128, 64, 128, 64], "scalar"),
         ([128, 64, 128, 64], "with_none"),
+        ([128, 64, 128, 64], "with_none_first"),
         ([128, 64, 128, 64, 192], "mixed"),
     ):
         ws = [
@@ -714,6 +715,8 @@ def test_nvfp4_out_scales(dtype, m, forced, monkeypatch):
             if scale_kind == "scalar":
                 os_list.append(mx.array([0.2 + 0.1 * idx], dtype=mx.float32))
             elif scale_kind == "with_none" and idx % 2 == 1:
+                os_list.append(None)
+            elif scale_kind == "with_none_first" and idx % 2 == 0:
                 os_list.append(None)
             elif idx % 2 == 1:
                 os_list.append(
@@ -740,3 +743,47 @@ def test_nvfp4_out_scales(dtype, m, forced, monkeypatch):
         kq.quantized_matmul_multi(
             x, ws4, "nvfp4", out_scales=[mx.array([1.0], dtype=mx.float32)] * 2
         )
+
+
+@NAX_ONLY
+def test_nvfp4_out_scales_dense_rows_multi_dispatch():
+    # nvfp4 has lo = 3 in kq_dense_rows_entry: m=8 and m=16 dispatch
+    # dense_rows_multi with out_scales in one kernel, while m=2 routes to
+    # verify_nax_multi.
+    ns = (128, 256, 64, 192)
+    for m in (8, 16):
+        (joined,) = _census(
+            [["multi_os", {}]],
+            codec="nvfp4",
+            m=m,
+            k=512,
+            ns=ns,
+            env={"KQ_DENSE_ROWS": "1", "KQ_DENSE_ROWS_MULTI": "1"},
+        )
+        assert len(joined) == 1, (m, joined)
+        assert (
+            "_rows_" in joined[0] and "_multi4" in joined[0] and "_os1" in joined[0]
+        ), (m, joined)
+        (apart,) = _census(
+            [["multi_os", {}]],
+            codec="nvfp4",
+            m=m,
+            k=512,
+            ns=ns,
+            env={"KQ_DENSE_ROWS": "1", "KQ_DENSE_ROWS_MULTI": "0"},
+        )
+        assert len(apart) == 4 and not any("_multi" in n for n in apart), (m, apart)
+
+    (v2,) = _census(
+        [["multi_os", {}]],
+        codec="nvfp4",
+        m=2,
+        k=512,
+        ns=ns,
+        env={
+            "KQ_DENSE_ROWS": "1",
+            "KQ_DENSE_ROWS_MULTI": "1",
+            "KQ_VERIFY_NAX": "2",
+        },
+    )
+    assert len(v2) == 1 and "verify_nax_multi" in v2[0], v2

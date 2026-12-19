@@ -628,12 +628,13 @@ template <typename T>
 // (attention_nax_dsplit). It writes the partials of
 // kq_sdpa_fa_verify_2pass_1 (kq_sdpa.h), so kq_sdpa_gqa_2pass_2 merges
 // either. The caller folds the GQA group into the query rows: q is
-// [B, Hkv, n_rows, D], and folded row r attends keys up to
+// [B, Hkv * verify_q_chunks, n_rows, D], and folded row r attends keys up to
 // N - q_len + (r % q_len). sdpa_decode_gqa runs it at head_dim 128 with
 // q_len 1 and the group as the rows. With starts, batch row b
 // attends keys [starts[b], N): its tiles begin at the start, so pad rows
 // are never read. With ends, ends[b] (clamped to N) takes the place of N
-// for row b, and N only sizes the splits.
+// for row b, and N only sizes the splits. With window > 0, each query row
+// also skips keys older than its causal upper bound minus window.
 //
 // One threadgroup per (kv head, batch row, key split), WM x WN simdgroups.
 // Simdgroup (row group, d group) owns query rows 16 * row group onward and

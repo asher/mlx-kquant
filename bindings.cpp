@@ -1742,12 +1742,15 @@ NB_MODULE(_ext, m) {
         Quantized matmuls of several weights that share x:
         [x @ W_i^T for W_i in weights].
 
-        On a NAX GPU, at 2 to 8 rows of x where quantized_matmul would run
-        its verify_nax route on the widest weight, one dispatch per four
-        weights computes the products. Each weight is read from its own
-        buffer and each product is written to its own output, so the
-        weights need no joining copy. One split-K count covers the joint
-        grid. The narrower weights take the widest weight's route, so
+        On a NAX GPU, one dispatch per four weights computes the products
+        on three fused routes: dense_rows_multi at small row counts when
+        the dense-row route is selected (including nvfp4 out_scales),
+        verify_nax at 2 to 8 rows where quantized_matmul would run its
+        verify_nax route on the widest weight, and BK=128 prefill rows on
+        q6_k above 128 rows. Each weight is read from its own buffer and
+        each product is written to its own output, so the weights need no
+        joining copy. On verify_nax, one split-K count covers the joint
+        grid and narrower weights take the widest weight's route, so
         their outputs can differ from quantized_matmul in the last bits.
         Every other case runs quantized_matmul per weight.
         KQ_MATMUL_MULTI=0 runs quantized_matmul per weight on every call

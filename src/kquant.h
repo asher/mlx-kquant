@@ -748,8 +748,8 @@ std::vector<mx::array> moe_pack_tiles(
     int tile_rows = 16,
     mx::StreamOrDevice s = {});
 
-// sdpa_fa_verify returning {out, lse}: lse [B, Hkv, n_rows] float32 is the
-// natural-log softmax normalizer per folded row (cascade merge weight).
+// sdpa_fa_verify returning {out, lse}: lse [B, Hkv * q_chunks, n_rows] float32
+// is the natural-log softmax normalizer per folded row (cascade merge weight).
 std::vector<mx::array> sdpa_fa_verify_lse(
     mx::array q,
     mx::array k,
