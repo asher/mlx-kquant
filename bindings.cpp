@@ -2514,6 +2514,11 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "pool_scales"_a = nb::none(),
       "score_tail"_a = 0,
+      "rope_freqs"_a = nb::none(),
+      "rope_offsets"_a = nb::none(),
+      "rope_o_inv"_a = false,
+      "o_groups"_a = 0,
+      "o_group_first"_a = false,
       "stream"_a = nb::none(),
       R"(
         Attention over two key sources with K == V: a window read whole
@@ -2553,9 +2558,26 @@ NB_MODULE(_ext, m) {
                 of each query and row count in the score only, as the
                 rope half of an absorbed MLA key does beside its 512
                 latent. Not with ``pool_scales``.
+            rope_freqs (array, optional): 1-D float32 [n_pairs] interleaved
+                (adjacent-pair) tail-RoPE frequencies (theta = pos / freq)
+                applied to the last 2 * n_pairs channels of ``q`` on load;
+                requires (D - 2 * n_pairs) >= 0 and divisible by 8. Not
+                with ``score_tail``.
+            rope_offsets (array, optional): [B] int32 base positions for
+                ``rope_freqs``; query l uses rope_offsets[b] + l.
+            rope_o_inv (bool): apply inverse tail-RoPE to the output
+                before storing (requires ``rope_freqs`` and ``rope_offsets``).
+            o_groups (int): 0 for [B, H, L, Do], or a positive divisor of H
+                to write [B, o_groups, L, (H / o_groups) * Do].
+            o_group_first (bool): when ``o_groups`` > 0, write
+                [o_groups, B * L, (H / o_groups) * Do].
 
         Returns:
-            array: [B, H, L, D - score_tail] in q's dtype. Metal-only.
+            array: in q's dtype, [B, H, L, D - score_tail] when ``o_groups``
+            is 0, [B, o_groups, L, (H / o_groups) * (D - score_tail)] when
+            ``o_groups`` > 0 and ``o_group_first`` is False, or
+            [o_groups, B * L, (H / o_groups) * (D - score_tail)] when
+            ``o_group_first`` is True. Metal-only.
       )");
 
   m.def(

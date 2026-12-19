@@ -120,6 +120,9 @@ void KQSdpaSparseDecode::eval_gpu(
   const mx::array* wmask = has_win_mask_ ? &inputs[next++] : nullptr;
   const mx::array* smask = has_sel_mask_ ? &inputs[next++] : nullptr;
   const mx::array* lpad = has_left_pad_ ? &inputs[next++] : nullptr;
+  const bool has_rope = has_q_rope_ || has_o_inv_rope_;
+  const mx::array* rfreqs = has_rope ? &inputs[next++] : nullptr;
+  const mx::array* roffs = has_rope ? &inputs[next++] : nullptr;
   auto& o = outputs[0];
   o.set_data(mx::allocator::malloc(o.nbytes()));
 
@@ -140,10 +143,11 @@ void KQSdpaSparseDecode::eval_gpu(
   // does every call under KQ_SDPA_SPARSE_NAX=0 (read at each call).
   // A band node exists only where sdpa_sparse_prefill found the NAX kernel
   // fit, and has no other kernel.
+  const int64_t max_q_ld = std::numeric_limits<int>::max() / kNaxStrip;
   const bool use_nax = band_ > 0 ||
       ((!packed_ || score_tail_ == 0) && D - score_tail_ == 512 &&
        (score_tail_ == 0 || score_tail_ == 64) && kq_is_nax_available() &&
-       q.strides(1) <= std::numeric_limits<int>::max() &&
+       q.strides(1) >= -max_q_ld && q.strides(1) <= max_q_ld &&
        kq_env_flag("KQ_SDPA_SPARSE_NAX", -1) != 0);
 
   // A decode step spreads its few queries over 8-head groups; a prefill
@@ -246,6 +250,12 @@ void KQSdpaSparseDecode::eval_gpu(
   params.band = band_;
   params.koff = S - L;
   params.has_left_pad = lpad != nullptr;
+  params.has_q_rope = has_q_rope_ ? 1 : 0;
+  params.has_o_inv_rope = has_o_inv_rope_ ? 1 : 0;
+  params.rope_nope_d =
+      rfreqs ? (D - 2 * static_cast<int>(rfreqs->shape(0))) : D;
+  params.o_groups = o_groups_;
+  params.o_group_first = o_group_first_ ? 1 : 0;
   params.scale_log2 = scale_ * 1.4426950408889634f;
   params.q_strides[0] = q.strides(0);
   params.q_strides[1] = q.strides(1);
@@ -266,9 +276,15 @@ void KQSdpaSparseDecode::eval_gpu(
     params.sel_mask_strides[0] = bcast(*smask, 0);
     params.sel_mask_strides[1] = smask->strides(1);
   }
-  params.o_strides[0] = o.strides(0);
-  params.o_strides[1] = o.strides(1);
-  params.o_strides[2] = o.strides(2);
+  if (o_groups_ == 0) {
+    params.o_strides[0] = o.strides(0);
+    params.o_strides[1] = o.strides(1);
+    params.o_strides[2] = o.strides(2);
+  } else {
+    params.o_strides[0] = 0;
+    params.o_strides[1] = 0;
+    params.o_strides[2] = 0;
+  }
 
   const std::string ts = kq_type_string(q.dtype());
   const std::string is = idx.dtype() == mx::int32 ? "i32" : "u32";
@@ -277,7 +293,18 @@ void KQSdpaSparseDecode::eval_gpu(
           "_" + is + "_t" + std::to_string(score_tail_) + (packed_ ? "_pk" : "")
                                          : "kq_sdpa_sparse_decode_split_" + ts +
           "_" + is + dtag + "_hg" + std::to_string(hg) + (packed_ ? "_pk" : "");
-  auto split_kernel = kq_get_kernel(d, split_name);
+  // Function constant 470 (kq_sdpa_rope_grp_fc): specialize NAX, ALU split,
+  // and merge pipelines when RoPE or grouped store is requested; default
+  // callers pass false so the RoPE/group code is dead-code-eliminated and
+  // keep the base kernel key name.
+  constexpr int kFcSdpaRopeGrp = 470;
+  const bool fc_rg = has_q_rope_ || has_o_inv_rope_ || o_groups_ > 0;
+  auto get_rg_kernel = [&](const std::string& name) {
+    mx::metal::MTLFCList fc;
+    fc.emplace_back(&fc_rg, MTL::DataType::DataTypeBool, kFcSdpaRopeGrp);
+    return kq_get_kernel(d, name, fc_rg ? (name + "_rg1") : name, fc);
+  };
+  auto split_kernel = get_rg_kernel(split_name);
   // Register-heavy pipeline: some GPUs cap it below the dispatch width, and
   // Metal turns an oversized dispatch into silent garbage, not an error.
   // The NAX kernel runs eight simdgroups.
@@ -304,6 +331,10 @@ void KQSdpaSparseDecode::eval_gpu(
   ce.set_input_array(pscales && pscales->size() > 0 ? *pscales : safe_ph, 12);
   if (use_nax) {
     ce.set_input_array(lpad ? *lpad : safe_ph, 13);
+  }
+  if (fc_rg) {
+    ce.set_input_array(rfreqs ? *rfreqs : safe_ph, 14);
+    ce.set_input_array(roffs ? *roffs : safe_ph, 15);
   }
   const MTL::Size split_grid(n_splits, hgroups, B * L);
   const MTL::Size split_group =
@@ -333,8 +364,7 @@ void KQSdpaSparseDecode::eval_gpu(
   ce.dispatch_threadgroups(split_grid, split_group);
   kq_log_dispatch(split_name, q, o, split_grid, split_group);
 
-  auto merge_kernel =
-      kq_get_kernel(d, "kq_sdpa_sparse_decode_merge_" + ts + dtag);
+  auto merge_kernel = get_rg_kernel("kq_sdpa_sparse_decode_merge_" + ts + dtag);
   ce.set_compute_pipeline_state(merge_kernel);
   ce.set_input_array(oacc, 0);
   ce.set_input_array(ms, 1);
@@ -342,6 +372,10 @@ void KQSdpaSparseDecode::eval_gpu(
   ce.set_input_array(sinks ? *sinks : q, 3);
   ce.set_output_array(o, 4);
   ce.set_bytes(params, 5);
+  if (fc_rg) {
+    ce.set_input_array(rfreqs ? *rfreqs : safe_ph, 6);
+    ce.set_input_array(roffs ? *roffs : safe_ph, 7);
+  }
   // A thread for each 4 output columns: a score-only tail has none (the NAX
   // split kernel leaves its partial columns unwritten), and the merge needs
   // only the output columns.
@@ -369,7 +403,18 @@ void KQSdpaSparseDecode::eval_cpu(
 std::vector<mx::Shape> KQSdpaSparseDecode::output_shapes(
     const std::vector<mx::array>& inputs) {
   auto shape = inputs[0].shape();
-  shape.back() -= score_tail_;
+  const int Do = shape.back() - score_tail_;
+  if (o_groups_ > 0) {
+    const int B = shape[0];
+    const int H = shape[1];
+    const int L = shape[2];
+    const int hpg = H / o_groups_;
+    if (o_group_first_) {
+      return {{o_groups_, B * L, hpg * Do}};
+    }
+    return {{B, o_groups_, L, hpg * Do}};
+  }
+  shape.back() = Do;
   return {shape};
 }
 
@@ -379,7 +424,9 @@ bool KQSdpaSparseDecode::is_equivalent(const mx::Primitive& other) const {
       has_sinks_ == o.has_sinks_ && has_win_mask_ == o.has_win_mask_ &&
       has_sel_mask_ == o.has_sel_mask_ && packed_ == o.packed_ &&
       score_tail_ == o.score_tail_ && band_ == o.band_ &&
-      has_left_pad_ == o.has_left_pad_;
+      has_left_pad_ == o.has_left_pad_ && has_q_rope_ == o.has_q_rope_ &&
+      has_o_inv_rope_ == o.has_o_inv_rope_ && o_groups_ == o.o_groups_ &&
+      o_group_first_ == o.o_group_first_;
 }
 
 namespace {
@@ -427,6 +474,11 @@ mx::array sdpa_sparse_decode(
     int splits,
     const std::optional<mx::array>& pool_scales,
     int score_tail,
+    const std::optional<mx::array>& rope_freqs,
+    const std::optional<mx::array>& rope_offsets,
+    bool rope_o_inv,
+    int o_groups,
+    bool o_group_first,
     mx::StreamOrDevice s_) {
   auto s = mx::to_stream(s_);
   const char* op = "[mlx_kquant.sdpa_sparse_decode]";
@@ -490,21 +542,59 @@ mx::array sdpa_sparse_decode(
     throw std::invalid_argument(
         std::string(op) + " splits must be in [0, 32].");
   }
+  const bool has_rope = rope_freqs.has_value() || rope_offsets.has_value();
+  if (rope_freqs.has_value() != rope_offsets.has_value()) {
+    throw std::invalid_argument(
+        std::string(op) +
+        " rope_freqs and rope_offsets must be provided together.");
+  }
+  if (rope_o_inv && !has_rope) {
+    throw std::invalid_argument(
+        std::string(op) + " rope_o_inv requires rope_freqs and rope_offsets.");
+  }
+  if (has_rope) {
+    if (score_tail != 0) {
+      throw std::invalid_argument(
+          std::string(op) + " rope_freqs is not supported with score_tail.");
+    }
+    if (rope_freqs->ndim() != 1 || rope_freqs->dtype() != mx::float32 ||
+        rope_freqs->shape(0) <= 0 || rope_freqs->shape(0) > D / 2 ||
+        (D - rope_freqs->shape(0) * 2) % 8 != 0) {
+      throw std::invalid_argument(
+          std::string(op) +
+          " rope_freqs must be 1-D float32 with D - 2*n_pairs >= 0 and a "
+          "multiple of 8.");
+    }
+    if (rope_offsets->ndim() != 1 || rope_offsets->shape(0) != B ||
+        rope_offsets->dtype() != mx::int32) {
+      throw std::invalid_argument(
+          std::string(op) + " rope_offsets must be [B] int32.");
+    }
+  }
+  if (o_groups < 0 || (o_groups > 0 && H % o_groups != 0)) {
+    throw std::invalid_argument(
+        std::string(op) + " o_groups must be 0 or divide H.");
+  }
+  if (o_group_first && o_groups <= 0) {
+    throw std::invalid_argument(
+        std::string(op) + " o_group_first requires o_groups > 0.");
+  }
 
-  // q and idx: force contiguity rather than trusting pre-eval flags
-  // (Contiguous donates when the input already is). The window and pool
-  // go through a reshape to [B, rows * D] instead: a cache's prefix slice
-  // is a row-contiguous view, which Reshape keeps as a view at eval while
-  // Contiguous would copy it (its buffer is larger than the view). Reshape
-  // keeps other views too, and the eval copies one whose rows are not
+  // q is read through signed int64 q_strides when kq_strides_aligned_gpu
+  // holds at eval time, so aligned views like [B, L, H, D].transpose(0, 2, 1,
+  // 3) avoid a copy (unaligned or non-unit-last-dim views copy at eval). idx is
+  // made contiguous here (Contiguous donates when the input already is). The
+  // window and pool go through a reshape to [B, rows * D] instead: a cache's
+  // prefix slice is a row-contiguous view, which Reshape keeps as a view at
+  // eval while Contiguous would copy it (its buffer is larger than the view).
+  // Reshape keeps other views too, and the eval copies one whose rows are not
   // dense.
-  auto q_c = mx::contiguous(q, false, s);
   auto win_c = rows_flat(mx::astype(window, dt, s), op, s);
   auto pool_c = rows_flat(
       pool_scales.has_value() ? pool : mx::astype(pool, dt, s), op, s);
   auto idx_c = mx::contiguous(idx, false, s);
   std::vector<mx::array> inputs = {
-      std::move(q_c), std::move(win_c), std::move(pool_c), std::move(idx_c)};
+      q, std::move(win_c), std::move(pool_c), std::move(idx_c)};
   if (pool_scales.has_value()) {
     inputs.push_back(rows_flat(*pool_scales, op, s));
   }
@@ -538,9 +628,24 @@ mx::array sdpa_sparse_decode(
   if (sel_mask.has_value()) {
     inputs.push_back(mask_in(*sel_mask, idx.shape(2), "sel_mask"));
   }
+  if (has_rope) {
+    inputs.push_back(mx::contiguous(*rope_freqs, false, s));
+    inputs.push_back(mx::contiguous(*rope_offsets, false, s));
+  }
 
-  auto out_shape = q.shape();
-  out_shape.back() -= score_tail;
+  mx::Shape out_shape;
+  const int Do = D - score_tail;
+  if (o_groups > 0) {
+    const int hpg = H / o_groups;
+    if (o_group_first) {
+      out_shape = {o_groups, B * L, hpg * Do};
+    } else {
+      out_shape = {B, o_groups, L, hpg * Do};
+    }
+  } else {
+    out_shape = q.shape();
+    out_shape.back() = Do;
+  }
   return mx::array(
       std::move(out_shape),
       dt,
@@ -552,7 +657,13 @@ mx::array sdpa_sparse_decode(
           win_mask.has_value(),
           sel_mask.has_value(),
           pool_scales.has_value(),
-          score_tail),
+          score_tail,
+          0,
+          false,
+          has_rope,
+          rope_o_inv,
+          o_groups,
+          o_group_first),
       std::move(inputs));
 }
 

@@ -2085,7 +2085,12 @@ into a packed layout first.
   and 256 run the simdgroup kernel, two simdgroups per eight heads. The two kernels round
   differently. The NAX kernel reads a masked or padded slot as zeros; the simdgroup kernel reads
   the row at weight zero, so a masked row must hold finite values there.
-  `KQ_SDPA_SPARSE_NAX=0` keeps the simdgroup kernel.
+  `KQ_SDPA_SPARSE_NAX=0` keeps the simdgroup kernel. Optional keyword arguments `rope_freqs`
+  (`[n_pairs]` float32) and `rope_offsets` (`[B]` int32) fuse interleaved tail-RoPE on the last
+  `2 * n_pairs` channels of `q` on load (`D - 2 * n_pairs` divisible by 8, not with `score_tail`),
+  `rope_o_inv=True` applies inverse tail-RoPE before storing, and `o_groups` / `o_group_first`
+  store the output directly as `[B, o_groups, L, (H / o_groups) * Do]` or
+  `[o_groups, B * L, (H / o_groups) * Do]`. Aligned transposed `q` views are read in place.
 - **`sdpa_sparse_prefill`** - the prefill form: query l sits at window row `S - L + l`, reads the
   `band` rows that end at its own, then its listed pool rows; no window mask, the band is the mask.
   On tensor-op GPUs a 512 latent runs the NAX kernel of `sdpa_sparse_decode` with the band in place
