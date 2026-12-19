@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1]
+
 ### Added
 - Fused query tail-RoPE, inverse output tail-RoPE, grouped output stores, and zero-copy strided query reads in `sdpa_sparse_decode`.
 - `hc_sinkhorn_collapse_lag` and `hc_front_expand_collapse_lag` Metal ops for lagged hyper-connection collapse, enabled for direct graph replay alongside the hyper-connection glue, DSA QAT, and `sdpa_sparse_decode` ops.
