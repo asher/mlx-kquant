@@ -913,8 +913,13 @@ Class direct_proxy_class() {
 //     KQuantHcFrontExpandCollapseLag, KQuantHcExpand (route by shape, dtype
 //     and cached family thread count, with arrival counters via
 //     kq_direct_counter), KQDsaKvQat and KQDsaIndexerQat (route by shape, dtype
-//     and op flags), and KQSdpaSparseDecode (route by shape, dtype, NAX/pack
-//     flags and split count, binding safe placeholders for empty optionals).
+//     and op flags), KQSdpaSparseDecode (route by shape, dtype, NAX/pack
+//     flags and split count, binding safe placeholders for empty optionals),
+//     KQuantSDPAFAVerify (route by shape, dtype, layout, split count and
+//     levers, with starts and ends staying on GPU), KQuantAddRMSNorm and
+//     KQuantAddRMSNormNorm (route by shape, dtype and op flags), and
+//     KQuantQkNormRope (route by shape, dtype, strides/alignment and mode,
+//     with offsets staying on GPU).
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -981,6 +986,10 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQuantSlotWrite",
       "KQuantGdnDecodeSlotted",
       "KQuantSDPAGQA",
+      "KQuantSDPAFAVerify",
+      "KQuantAddRMSNorm",
+      "KQuantAddRMSNormNorm",
+      "KQuantQkNormRope",
       "KQuantMatrixDense",
       "KQuantQmvNorm",
       "KQuantQmvNormPair",

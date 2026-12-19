@@ -2531,13 +2531,13 @@ class KQuantRMSNormGate : public mx::Primitive {
   float eps_;
 };
 
-// Fused per-head RMSNorm and RoPE of the DiT attention q and k:
-//   y = rms_norm(x, w, eps), then each interleaved pair (y[2i], y[2i + 1])
-//   rotates by the angle whose cos and sin are cos[l, i] and sin[l, i].
-// q and k [B, L, H, D] (float16/bfloat16, any strides: a slice of a fused
-// qkv output is read in place), q_w and k_w [D], cos and sin [L, D / 2]
-// (any float dtype, used in f32; one angle per row, so any position scheme
-// works). Returns (q_out, k_out) as row-contiguous [B, H, L, D] in the
+// Fused per-head RMSNorm and optional interleaved RoPE of attention q and k:
+//   y = rms_norm(x, w, eps), then optionally each interleaved pair
+//   (y[2i], y[2i + 1]) rotates by cos/sin tables [L, D / 2] or directly from
+//   int32 offsets (scalar or [B]) and rope base/scale.
+// q [B, L, Hq, D] and k [B, L, Hk, D] (float16/bfloat16, any strides: slices
+// of a fused qkv output are read in place), q_w and k_w [D] (any float dtype).
+// Returns (q_out [B, Hq, L, D], k_out [B, Hk, L, D]) row-contiguous in the
 // input dtype. f32 math, one round at the write. On the GPU head dims 64,
 // 96, 128 and 256 run one fused dispatch; other even head dims and CPU
 // streams run the same math as stock ops.
@@ -2546,16 +2546,29 @@ std::pair<mx::array, mx::array> qk_norm_rope(
     mx::array k,
     mx::array q_w,
     mx::array k_w,
-    mx::array cos,
-    mx::array sin,
-    float eps,
+    const std::optional<mx::array>& cos = std::nullopt,
+    const std::optional<mx::array>& sin = std::nullopt,
+    float eps = 1e-6f,
+    const std::optional<mx::array>& offsets = std::nullopt,
+    float base = 0.0f,
+    float scale = 1.0f,
+    bool apply_rope = true,
     mx::StreamOrDevice s = {});
 
 // Fused qk norm and RoPE primitive (see qk_norm_rope). Inference-only.
 class KQuantQkNormRope : public mx::Primitive {
  public:
-  KQuantQkNormRope(mx::Stream stream, float eps)
-      : mx::Primitive(stream), eps_(eps) {}
+  KQuantQkNormRope(
+      mx::Stream stream,
+      float eps,
+      int rope_mode = 0,
+      float base = 0.0f,
+      float scale = 1.0f)
+      : mx::Primitive(stream),
+        eps_(eps),
+        rope_mode_(rope_mode),
+        base_(base),
+        scale_(scale) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -2574,6 +2587,9 @@ class KQuantQkNormRope : public mx::Primitive {
 
  private:
   float eps_;
+  int rope_mode_;
+  float base_;
+  float scale_;
 };
 
 // GLU product of two quantized matmuls that share x:

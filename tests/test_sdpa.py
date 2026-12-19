@@ -1584,6 +1584,82 @@ def test_sdpa_fa_verify_lazy_strided_q():
     assert rel < 1e-6, f"lazy strided q gave rel {rel:.3e}"
 
 
+@pytest.mark.parametrize("D", [128, 256])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_sdpa_fa_verify_batched_q_chunks(D, dtype, fa_pass1):
+    # Batched B > 1, q_len up to 16, q_chunks > 1 (single-dispatch GQA chunks),
+    # non-contiguous batch strides (exercises the ALU batch-stride copy guard),
+    # and per-row starts/ends with sliding window.
+    B, Hq, Hkv, qL, kL, win = 4, 32, 2, 16, 300, 128
+    G = Hq // Hkv
+    q_chunks = 4
+    n_rows = (G // q_chunks) * qL  # 64
+    scale = 1.0 / (D**0.5)
+    q, k_raw, v_raw = _make(B, Hq, Hkv, qL, kL, D, dtype, seed=D + 71, strided=False)
+    # Non-contiguous batch stride: [B, kL, Hkv, D] transposed to [B, Hkv, kL, D]
+    k = mx.contiguous(k_raw.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+    v = mx.contiguous(v_raw.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3)
+    starts = mx.array([0, 17, 53, 99], dtype=mx.int32)
+    ends = mx.array([300, 275, 240, 210], dtype=mx.int32)
+    q_fold = q.reshape(B, Hkv * q_chunks, n_rows, D)
+    got, lse = kq.sdpa_fa_verify(
+        q_fold, k, v, scale, qL, starts=starts, ends=ends, window=win, return_lse=True
+    )
+    got_u = got.reshape(B, Hq, qL, D)
+    _eval_or_skip(got_u, lse)
+    assert lse.shape == (B, Hkv * q_chunks, n_rows) and lse.dtype == mx.float32
+    assert mx.all(mx.isfinite(lse))
+
+    # Float32 reference per batch row
+    qf = q.astype(mx.float32)
+    kf = mx.repeat(k.astype(mx.float32), G, axis=1)
+    vf = mx.repeat(v.astype(mx.float32), G, axis=1)
+    refs = []
+    for b in range(B):
+        lo, hi = int(starts[b].item()), int(ends[b].item())
+        L_sub = hi - lo
+        pos_q = mx.arange(L_sub - qL, L_sub)[:, None]
+        pos_k = mx.arange(L_sub)[None, :]
+        mask = (pos_k <= pos_q) & (pos_k >= pos_q - win + 1)
+        sc = (qf[b : b + 1] @ kf[b : b + 1, :, lo:hi].transpose(0, 1, 3, 2)) * scale
+        sc = mx.where(mask[None, None], sc, -1e30)
+        refs.append(mx.softmax(sc, axis=-1) @ vf[b : b + 1, :, lo:hi])
+    ref = mx.concatenate(refs, axis=0).astype(dtype)
+    mx.eval(ref)
+    assert _rel(got_u, ref) < REL_BOUND[dtype]
+
+
+def test_sdpa_fa_verify_q_chunks_d512_and_guards(fa_pass1):
+    # D=512 dsplit kernel with q_chunks > 1, plus negative host guards.
+    B, Hq, Hkv, qL, kL, D = 2, 16, 2, 8, 128, 512
+    G = Hq // Hkv
+    q_chunks = 2  # 4 heads x 8 = 32 rows per chunk
+    scale = 1.0 / (D**0.5)
+    q, k, v = _make(B, Hq, Hkv, qL, kL, D, mx.bfloat16, seed=512, strided=False)
+    got = kq.sdpa_fa_verify(q.reshape(B, Hkv * q_chunks, 32, D), k, v, scale, qL)
+    got_u = got.reshape(B, Hq, qL, D)
+    _eval_or_skip(got_u)
+    kf = mx.repeat(k.astype(mx.float32), G, axis=1)
+    vf = mx.repeat(v.astype(mx.float32), G, axis=1)
+    pos_q = mx.arange(kL - qL, kL)[:, None]
+    pos_k = mx.arange(kL)[None, :]
+    sc = (q.astype(mx.float32) @ kf.transpose(0, 1, 3, 2)) * scale
+    sc = mx.where((pos_k <= pos_q)[None, None], sc, -1e30)
+    ref = (mx.softmax(sc, axis=-1) @ vf).astype(mx.bfloat16)
+    mx.eval(ref)
+    assert _rel(got_u, ref) < REL_BOUND[mx.bfloat16]
+
+    q_bad = mx.zeros((2, 3, 16, 128), dtype=mx.bfloat16)
+    k2 = mx.zeros((2, 2, 32, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="multiple of kv heads"):
+        kq.sdpa_fa_verify(q_bad, k2, k2, 0.1, 4)
+    q_ok = mx.zeros((2, 2, 16, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="starts and ends must be int32"):
+        kq.sdpa_fa_verify(q_ok, k2, k2, 0.1, 4, starts=mx.zeros((1,), dtype=mx.int32))
+    with pytest.raises(ValueError, match="q_len must be in"):
+        kq.sdpa_fa_verify(q_ok, k2, k2, 0.1, 65)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--d", type=int, default=512)

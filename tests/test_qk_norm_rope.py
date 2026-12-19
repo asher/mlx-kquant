@@ -363,3 +363,167 @@ def test_every_kernel(name):
         mx.eval(qv, kv)
         for a, b in zip(vec, _check(qv, kv, q_w, k_w, cos, sin), strict=True):
             assert mx.array_equal(a, b).item()
+
+
+def _ref_direct(x, w, offsets, base, scale, apply_rope, eps=EPS):
+    x = np.asarray(x.astype(mx.float32), dtype=np.float64)
+    w = np.asarray(w.astype(mx.float32), dtype=np.float64)
+    y = x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+    if not apply_rope:
+        return y.transpose(0, 2, 1, 3)
+    B, L, H, D = y.shape
+    P = D // 2
+    off = np.asarray(offsets, dtype=np.int64).reshape(-1)
+    if off.size == 1:
+        off = np.broadcast_to(off, (B,))
+    pos = (off[:, None] + np.arange(L, dtype=np.int64)[None, :]).astype(np.float32)
+    step = np.float32(-np.log2(float(base)) / P)
+    inv_freq = np.exp2(np.arange(P, dtype=np.float32) * step).astype(np.float32)
+    theta = ((pos * np.float32(scale))[:, :, None] * inv_freq[None, None, :]).astype(
+        np.float64
+    )
+    c = np.cos(theta)[:, :, None, :]
+    s = np.sin(theta)[:, :, None, :]
+    o = np.empty_like(y)
+    o[..., 0::2] = y[..., 0::2] * c - y[..., 1::2] * s
+    o[..., 1::2] = y[..., 0::2] * s + y[..., 1::2] * c
+    return o.transpose(0, 2, 1, 3)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("D", [64, 96, 128, 256, 80])
+@pytest.mark.parametrize("mode", ["direct_scalar", "direct_batch", "nope"])
+def test_gqa_direct_and_nope(dtype, D, mode):
+    B, L, Hq, Hk = (4, 7, 16, 2) if mode == "direct_batch" else (2, 13, 32, 2)
+    rng = np.random.default_rng(D + len(mode))
+    q = mx.array(rng.standard_normal((B, L, Hq, D)).astype(np.float32)).astype(dtype)
+    k = mx.array(rng.standard_normal((B, L, Hk, D)).astype(np.float32)).astype(dtype)
+    q_w, k_w = _weights(D, dtype, 31)
+    mx.eval(q, k, q_w, k_w)
+
+    if mode == "nope":
+        qo, ko = kq.qk_norm_rope(q, k, q_w, k_w, eps=EPS, apply_rope=False)
+        refs = (
+            _ref_direct(q, q_w, None, 0.0, 1.0, False, EPS),
+            _ref_direct(k, k_w, None, 0.0, 1.0, False, EPS),
+        )
+    else:
+        base, scale = 500000.0, 1.0 if mode == "direct_scalar" else 0.5
+        if mode == "direct_scalar":
+            offsets = mx.array(2048, dtype=mx.int32)
+        else:
+            offsets = mx.array([0, 17, 513, 2048], dtype=mx.int32)
+        mx.eval(offsets)
+        qo, ko = kq.qk_norm_rope(
+            q, k, q_w, k_w, eps=EPS, offsets=offsets, base=base, scale=scale
+        )
+        refs = (
+            _ref_direct(q, q_w, offsets, base, scale, True, EPS),
+            _ref_direct(k, k_w, offsets, base, scale, True, EPS),
+        )
+    mx.eval(qo, ko)
+    assert qo.shape == (B, Hq, L, D) and ko.shape == (B, Hk, L, D)
+    assert qo.dtype == dtype and ko.dtype == dtype
+    for got, ref in zip((qo, ko), refs, strict=True):
+        g = np.asarray(got.astype(mx.float32), dtype=np.float64)
+        assert np.isfinite(g).all()
+        if mode == "nope":
+            u = _ulps(got, ref, dtype)
+            assert (u > 1).mean() <= 1e-4, np.bincount(np.minimum(u, 8).ravel())
+        else:
+            # GPU vs CPU f32 exp2 differs by ~1 f32 ulp, scaled by pos; check
+            # tight absolute and relative bounds rather than near-zero ulps.
+            rel = np.linalg.norm(g - ref) / max(np.linalg.norm(ref), 1e-12)
+            assert rel <= (1e-3 if dtype == mx.float16 else 5e-3), rel
+            assert np.abs(g - ref).max() <= (5e-3 if dtype == mx.float16 else 4e-2)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_gqa_direct_rope_long_context_matches_mlx(dtype):
+    # At 128k context positions, f32 inv_freq matches mx.fast.rope to ~1 ulp.
+    B, L, Hq, Hk, D = 1, 16, 32, 2, 128
+    rng = np.random.default_rng(131)
+    q = mx.array(rng.standard_normal((B, L, Hq, D)).astype(np.float32)).astype(dtype)
+    k = mx.array(rng.standard_normal((B, L, Hk, D)).astype(np.float32)).astype(dtype)
+    q_w, k_w = _weights(D, dtype, 32)
+    off = mx.array([131000], dtype=mx.int32)
+    mx.eval(q, k, q_w, k_w, off)
+    qo, ko = kq.qk_norm_rope(q, k, q_w, k_w, eps=EPS, offsets=off, base=500000.0)
+    qt = mx.fast.rope(
+        mx.fast.rms_norm(q.transpose(0, 2, 1, 3), q_w, EPS),
+        D,
+        traditional=True,
+        base=500000.0,
+        scale=1.0,
+        offset=131000,
+    )
+    kt = mx.fast.rope(
+        mx.fast.rms_norm(k.transpose(0, 2, 1, 3), k_w, EPS),
+        D,
+        traditional=True,
+        base=500000.0,
+        scale=1.0,
+        offset=131000,
+    )
+    mx.eval(qo, ko, qt, kt)
+    tol = 0.03 if dtype == mx.float16 else 0.06
+    assert (
+        float(mx.abs(qo.astype(mx.float32) - qt.astype(mx.float32)).max().item()) <= tol
+    )
+    assert (
+        float(mx.abs(ko.astype(mx.float32) - kt.astype(mx.float32)).max().item()) <= tol
+    )
+
+
+def test_gqa_strided_and_mixed_weights():
+    B, L, Hq, Hk, D = 2, 11, 16, 2, 128
+    rng = np.random.default_rng(77)
+    q = _odd_view(
+        mx.array(rng.standard_normal((B, L, Hq, D)).astype(np.float32)).astype(
+            mx.bfloat16
+        ),
+        "hstride",
+    )
+    k = _odd_view(
+        mx.array(rng.standard_normal((B, L, Hk, D)).astype(np.float32)).astype(
+            mx.bfloat16
+        ),
+        "offset",
+    )
+    q_w, _ = _weights(D, mx.float32, 40)
+    _, k_w = _weights(D, mx.bfloat16, 41)
+    offsets = mx.array([10, 500], dtype=mx.int32)
+    mx.eval(q, k, q_w, k_w, offsets)
+    qo, ko = kq.qk_norm_rope(q, k, q_w, k_w, eps=EPS, offsets=offsets, base=500000.0)
+    mx.eval(qo, ko)
+    for got, x, w in ((qo, q, q_w), (ko, k, k_w)):
+        ref = _ref_direct(x, w, offsets, 500000.0, 1.0, True, EPS)
+        g = np.asarray(got.astype(mx.float32), dtype=np.float64)
+        rel = np.linalg.norm(g - ref) / max(np.linalg.norm(ref), 1e-12)
+        assert rel <= 5e-3 and np.abs(g - ref).max() <= 4e-2
+
+
+def test_direct_rope_bad_args():
+    q = mx.zeros((2, 4, 8, 64), dtype=mx.bfloat16)
+    k = mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16)
+    w = mx.ones((64,), dtype=mx.bfloat16)
+    c = mx.zeros((4, 32))
+    off = mx.array([0, 1], dtype=mx.int32)
+    with pytest.raises(ValueError, match="apply_rope=False"):
+        kq.qk_norm_rope(q, k, w, w, c, c, EPS, apply_rope=False)
+    with pytest.raises(ValueError, match="apply_rope=False"):
+        kq.qk_norm_rope(
+            q, k, w, w, eps=EPS, offsets=off, base=10000.0, apply_rope=False
+        )
+    with pytest.raises(ValueError, match="base must be positive"):
+        kq.qk_norm_rope(q, k, w, w, eps=EPS, offsets=off, base=0.0)
+    with pytest.raises(ValueError, match="offsets must be int32"):
+        kq.qk_norm_rope(
+            q, k, w, w, eps=EPS, offsets=mx.array([0, 1], dtype=mx.int64), base=10000.0
+        )
+    with pytest.raises(ValueError, match="offsets must be scalar"):
+        kq.qk_norm_rope(
+            q, k, w, w, eps=EPS, offsets=mx.zeros((3,), dtype=mx.int32), base=10000.0
+        )
+    with pytest.raises(ValueError, match="pass cos and sin"):
+        kq.qk_norm_rope(q, k, w, w, eps=EPS)

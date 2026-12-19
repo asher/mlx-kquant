@@ -685,3 +685,40 @@ def test_prefill_rows_one_dispatch_on_nax():
     assert len(joined) == 1 and "bk128_multi" in joined[0], joined
     (apart,) = _census([["multi", {}]], env={"KQ_QMM_MULTI_ROWS": "0"}, **kw)
     assert len(apart) == 2 and not any("multi" in n for n in apart), apart
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("m", [2, 8, 16])
+@pytest.mark.parametrize("forced", [False, True])
+def test_nvfp4_out_scales(dtype, m, forced, monkeypatch):
+    if forced:
+        monkeypatch.setenv("KQ_DENSE_ROWS_MULTI", "1")
+    K = 512
+    ns = [128, 256, 64]
+    rng = np.random.default_rng(123 + m)
+    # Valid nvfp4 wire bytes: (N, (K // 64) * 36) uint8 with non-NaN E4M3 scales.
+    ws = []
+    for n in ns:
+        raw = rng.integers(0, 120, size=(n, (K // 64) * 36), dtype=np.uint8)
+        ws.append(mx.array(raw))
+    # Mix scalar (1,) and per-row (N,) out_scales.
+    os_list = [
+        mx.array([0.25], dtype=mx.float32),
+        mx.array(rng.uniform(0.1, 0.5, size=(ns[1],)).astype(np.float32)),
+        mx.array([0.75], dtype=mx.float32),
+    ]
+    x = _x(m, K, dtype, seed=55)
+    sc = mx.zeros((1,), mx.uint8)
+    mx.eval(x, sc, *ws, *os_list)
+    got = kq.quantized_matmul_multi(x, ws, "nvfp4", out_scales=os_list)
+    want = [
+        kq.quantized_matmul(x, w, sc, "nvfp4", transpose=True, out_scale=osc)
+        for w, osc in zip(ws, os_list, strict=True)
+    ]
+    mx.eval(got, want)
+    for g, w in zip(got, want, strict=True):
+        assert g.shape == w.shape and g.dtype == w.dtype
+        assert _equal(g, w)
+
+    with pytest.raises(ValueError, match="out_scales"):
+        kq.quantized_matmul_multi(x, ws, "nvfp4", out_scales=os_list[:2])

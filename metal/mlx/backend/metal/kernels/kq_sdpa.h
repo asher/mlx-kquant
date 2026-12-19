@@ -105,6 +105,9 @@ constant bool verify_has_window_fc [[function_constant(15)]];
 constant bool verify_has_window =
     is_function_constant_defined(verify_has_window_fc) ? verify_has_window_fc
                                                        : false;
+constant int verify_q_chunks_fc [[function_constant(16)]];
+constant int verify_q_chunks =
+    is_function_constant_defined(verify_q_chunks_fc) ? verify_q_chunks_fc : 1;
 
 // KVarN tile staging shared by the decode and FA verify kernels. C divides
 // 128 and every region bound is group-aligned or N itself, so a C-key tile
@@ -1334,11 +1337,13 @@ template <typename T, int D, int BQ = 32>
   // before the V load overwrites it, halving the threadgroup footprint.
   threadgroup T KV_smem[BK * LDS];
 
-  const int kv_head_idx = tid.x;
+  const int q_group_idx = tid.x;
   const int batch_idx = tid.y;
   const int split_idx = tid.z;
-  const int num_kv_heads = tpg.x;
-  const int q_batch_head_idx = batch_idx * num_kv_heads + kv_head_idx;
+  const int n_q_groups = tpg.x;
+  const int num_kv_heads = n_q_groups / verify_q_chunks;
+  const int kv_head_idx = q_group_idx / verify_q_chunks;
+  const int q_batch_head_idx = batch_idx * n_q_groups + q_group_idx;
 
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
@@ -1669,25 +1674,25 @@ template <typename T, int D>
   threadgroup T KV_smem[BK * LDS];
   threadgroup float S_smem[BQ * BK];
 
-  const int kv_head_idx = tid.x;
+  const int q_group_idx = tid.x;
   const int batch_idx = tid.y;
   const int split_idx = tid.z;
-  const int num_kv_heads = tpg.x;
-  const int q_batch_head_idx = batch_idx * num_kv_heads + kv_head_idx;
+  const int n_q_groups = tpg.x;
+  const int num_kv_heads = n_q_groups / verify_q_chunks;
+  const int kv_head_idx = q_group_idx / verify_q_chunks;
+  const int q_batch_head_idx = batch_idx * n_q_groups + q_group_idx;
 
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   const int k0 = split_idx * chunk;
   const int k1 = min(k0 + chunk, N);
 
-  const device T* kbase = keys +
-      (size_t)(batch_idx * num_kv_heads + kv_head_idx) * k_head_stride +
-      (size_t)k0 * k_seq_stride;
-  const device T* vbase = values +
-      (size_t)(batch_idx * num_kv_heads + kv_head_idx) * v_head_stride +
-      (size_t)k0 * v_seq_stride;
-  // KVarN operands (compiled out unless gqa_kv_kvarn); see the hd256 kernel.
   const size_t kv_hb = (size_t)(batch_idx * num_kv_heads + kv_head_idx);
+  const device T* kbase =
+      keys + kv_hb * k_head_stride + (size_t)k0 * k_seq_stride;
+  const device T* vbase =
+      values + kv_hb * v_head_stride + (size_t)k0 * v_seq_stride;
+  // KVarN operands (compiled out unless gqa_kv_kvarn); see the hd256 kernel.
   const device uint32_t* kwrec =
       (const device uint32_t*)keys + kv_hb * k_head_stride;
   const device uint32_t* vwrec =

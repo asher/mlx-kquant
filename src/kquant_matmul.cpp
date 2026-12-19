@@ -2715,13 +2715,15 @@ bool dense_rows_multi(
     Device& d,
     const Stream& s,
     const std::string& kquant_type,
-    bool auto_starved = false) {
+    bool auto_starved = false,
+    const std::vector<KqOutScale>& oss = {}) {
   const int n = static_cast<int>(ws.size());
   if (n < 2 || n > 4) {
     return false;
   }
+  const KqOutScale os0 = oss.empty() ? KqOutScale{} : oss[0];
   const KqRowsKernel rk = kq_rows_kernel(ws[0], kquant_type, ws[0].shape(0), K);
-  const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, {});
+  const KqRowsPipes pipes = kq_rows_pipes(d, rk, x, os0);
   const int cores = gpu_core_count();
   std::array<int, 4> n_rows{0, 0, 0, 0};
   std::array<int, 4> tg_end{0, 0, 0, 0};
@@ -2776,6 +2778,11 @@ bool dense_rows_multi(
   for (int i = 1; i < 4; ++i) {
     ce.set_input_array(ws[i < n ? i : 0], 6 + i);
     ce.set_output_array(outs[i < n ? i : 0], 9 + i);
+  }
+  if (os0) {
+    for (int i = 0; i < 4; ++i) {
+      ce.set_input_array(*oss[i < n ? i : 0].buf, kq_out_scale_slot - i);
+    }
   }
   ce.set_bytes(n_rows.data(), 4, 13);
   ce.set_bytes(tg_end.data(), 4, 14);
@@ -4414,7 +4421,7 @@ void KQuantMatmulMulti::eval_gpu(
   }
   multi = multi && !rows_any;
   const int multi_mode = kq_dense_rows_multi_mode();
-  if (rows_all && n > 1 && out_scale_mode_ == 0 && multi_mode != 0) {
+  if (rows_all && n > 1 && multi_mode != 0) {
     const array x16 = kq_x_aligned_gpu(x, s, "quantized_matmul_multi x");
     const bool auto_starved = multi_mode < 0;
     // A group the multi form does not take runs a dispatch per weight. The
@@ -4424,9 +4431,23 @@ void KQuantMatmulMulti::eval_gpu(
       const int e = std::min(n, i + 4);
       std::vector<array> gw(ws.begin() + i, ws.begin() + e);
       std::vector<array> go(outputs.begin() + i, outputs.begin() + e);
+      std::vector<KqOutScale> gs;
+      if (!oss.empty()) {
+        gs.assign(oss.begin() + i, oss.begin() + e);
+      }
       if (e - i > 1 &&
           dense_rows_multi(
-              x16, scales, gw, go, M, K, d, s, kquant_type_, auto_starved)) {
+              x16,
+              scales,
+              gw,
+              go,
+              M,
+              K,
+              d,
+              s,
+              kquant_type_,
+              auto_starved,
+              gs)) {
         continue;
       }
       if (i == 0 && e - i > 1) {
@@ -4445,7 +4466,8 @@ void KQuantMatmulMulti::eval_gpu(
             K,
             d,
             s,
-            kquant_type_);
+            kquant_type_,
+            gs.empty() ? KqOutScale{} : gs[j]);
       }
     }
     if (done) {

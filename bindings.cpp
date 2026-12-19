@@ -1272,22 +1272,23 @@ NB_MODULE(_ext, m) {
         ``sdpa_decode_gqa``.
 
         Args:
-            q (array): folded queries [1, n_kv_heads, G*q_len, D],
-                float16/bfloat16; D = 64, 128, 256 or 512; G*q_len <= 64
-                except <= 32 at D=512.
-            k (array): keys [1, n_kv_heads, kL, D]; head/seq strided is fine
+            q (array): folded queries [B, n_kv_heads * q_chunks, n_rows, D],
+                float16/bfloat16; D = 64, 128, 256 or 512; n_rows is a multiple
+                of q_len and <= 64 except <= 32 at D=512. Each contiguous block
+                of q_chunks head groups shares one KV head.
+            k (array): keys [B, n_kv_heads, kL, D]; head/seq strided is fine
                 (read in place), the head_dim must be contiguous.
-            v (array): values [1, n_kv_heads, kL, D].
+            v (array): values [B, n_kv_heads, kL, D].
             scale (float): query scale (typically 1/sqrt(D)).
-            q_len (int): pre-fold query length (1..8); sets each folded
+            q_len (int): pre-fold query length (1..max_rows); sets each folded
                 row's causal clamp. q_len 1 is plain GQA decode on the
                 matrix units (every folded row attends the full KV).
             splits (int): key-axis split count; 0 picks the default.
-            starts (array, optional): int32 [1]; the keys begin at
-                starts[0]. Head dim 64 to 256.
-            ends (array, optional): int32 [1]; the keys end below ends[0]
+            starts (array, optional): int32 [B]; row b's keys begin at
+                starts[b]. Head dim 64 to 256.
+            ends (array, optional): int32 [B]; row b's keys end below ends[b]
                 (clamped to kL) and the causal clamp ends there, so folded
-                row r attends up to ends[0] - q_len + (r % q_len). kL is
+                row r attends up to ends[b] - q_len + (r % q_len). kL is
                 then only the capacity. Both bounds stay on the GPU, so a
                 window whose place is still being computed reads the cache
                 in place. Head dim 64 to 256.
@@ -1297,10 +1298,10 @@ NB_MODULE(_ext, m) {
                 bound at start. Head dim 64 to 256.
 
         Returns:
-            array: attention output [1, n_kv_heads, G*q_len, D]. With
+            array: attention output [B, n_kv_heads * q_chunks, n_rows, D]. With
             ``return_lse=True``, a tuple ``(out, lse)`` where lse
-            [1, n_kv_heads, G*q_len] float32 is the natural-log softmax
-            normalizer per folded row (cascade merge weight).
+            [B, n_kv_heads * q_chunks, n_rows] float32 is the natural-log
+            softmax normalizer per folded row (cascade merge weight).
       )");
 
   m.def(
@@ -1685,38 +1686,48 @@ NB_MODULE(_ext, m) {
       "k"_a,
       "q_w"_a,
       "k_w"_a,
-      "cos"_a,
-      "sin"_a,
-      "eps"_a,
+      "cos"_a = nb::none(),
+      "sin"_a = nb::none(),
+      "eps"_a = 1e-6f,
       nb::kw_only(),
+      "offsets"_a = nb::none(),
+      "base"_a = 0.0f,
+      "scale"_a = 1.0f,
+      "apply_rope"_a = true,
       "stream"_a = nb::none(),
       R"(
-        Per-head RMSNorm and RoPE of attention q and k in one dispatch:
-        y = rms_norm(x, w, eps) over the head dim, then each interleaved
-        pair (y[2i], y[2i + 1]) rotates by the angle with cosine cos[l, i]
-        and sine sin[l, i]. The output is written in the attention layout,
-        so no transpose copy follows. f32 math with one round at the write.
+        Per-head RMSNorm and optional interleaved RoPE of attention q and k
+        in one dispatch: y = rms_norm(x, w, eps) over the head dim, then
+        optionally each interleaved pair (y[2i], y[2i + 1]) rotates by
+        cos/sin tables or directly from int32 offsets and rope base/scale.
+        Outputs are written in the attention layout [B, H, L, D], so no
+        transpose copy follows. f32 math with one round at the write.
 
-        q and k are read through their strides, so slices of one fused qkv
-        output need no copy. On the GPU head dims 64, 96, 128 and 256 run
-        the fused kernel; other even head dims and CPU streams run the same
-        math as stock ops. The op is for inference. On the GPU the fused
-        kernel has no gradient or vmap, and mx.grad or mx.vmap through it
-        raises.
+        q and k may have different head counts (GQA) and are read through
+        their strides, so slices of one fused qkv output need no copy. On the
+        GPU head dims 64, 96, 128 and 256 run the fused kernel; other even
+        head dims and CPU streams run the same math as stock ops. The op is
+        for inference. On the GPU the fused kernel has no gradient or vmap,
+        and mx.grad or mx.vmap through it raises.
 
         Args:
-            q (array): [B, L, H, D], float16/bfloat16, D even.
-            k (array): same shape and dtype as q.
+            q (array): [B, L, Hq, D], float16/bfloat16, D even.
+            k (array): [B, L, Hk, D], matching batch, length, head dim and dtype.
             q_w (array): [D] q norm weight, any float dtype.
             k_w (array): [D] k norm weight, any float dtype.
-            cos (array): [L, D / 2] per-row cosines, any float dtype, shared
-                by the batch.
-            sin (array): [L, D / 2] per-row sines.
+            cos (array, optional): [L, D / 2] per-row cosines, any float dtype.
+            sin (array, optional): [L, D / 2] per-row sines.
             eps (float): norm epsilon.
+            offsets (array, optional): int32 scalar, [1] or [B] starting
+                positions for direct interleaved RoPE.
+            base (float): RoPE theta base (required > 0 when using offsets).
+            scale (float): RoPE position scale (default 1.0).
+            apply_rope (bool): when False, skip rotation and run fused Q/K
+                RMSNorm and layout transpose only.
 
         Returns:
-            tuple(array, array): q and k as row-contiguous [B, H, L, D] in
-            the input dtype.
+            tuple(array, array): q [B, Hq, L, D] and k [B, Hk, L, D] as
+            row-contiguous arrays in the input dtype.
       )");
 
   m.def(
