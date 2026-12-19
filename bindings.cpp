@@ -1261,13 +1261,12 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Speculative-verify attention on the GPU matrix units for a GQA-folded
-        query tile. Fold the GQA group into the query rows first --
-        q [1, Hq, q_len, D] reshaped to [1, Hkv, G*q_len, D] with kv-major
-        heads -- and pass the original q_len: folded row r is causally
-        clamped to key <= kL - q_len + (r % q_len). The query tile (32 rows,
-        or 64 for oversized folds such as gqa16 x q_len 4) streams each
+        query tile. Fold the GQA group into the query rows first:
+        q [B, Hq, q_len, D] reshaped to [B, Hkv * q_chunks, n_rows, D] with
+        kv-major heads, and pass the original q_len so folded row r is causally
+        clamped to key <= kL - q_len + (r % q_len). Each tile streams each
         contiguous KV split once, computing S = Q @ K^T and O += P @ V on
-        simdgroup_matrix with float32 accumulators and a per-row online
+        NAX or simdgroup_matrix with float32 accumulators and a per-row online
         softmax; per-split partials are merged by the same reduction pass as
         ``sdpa_decode_gqa``.
 

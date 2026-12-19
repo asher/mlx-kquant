@@ -409,18 +409,19 @@ std::vector<mx::array> sdpa_decode_gqa_kvarn_lse(
     mx::StreamOrDevice s = {});
 
 // Speculative-verify attention on the GPU matrix units for a GQA-folded query
-// tile. The caller folds q [B, Hq, qL, D] -> [B, Hkv, G*qL, D] (kv-major
-// heads) and passes the original qL, so folded row r is causally clamped to
-// key <= kL - qL + (r % qL). One 32-row query tile streams each contiguous KV
-// split once (S = Q @ K^T and O += P @ V on simdgroup_matrix, float32
+// tile. The caller folds q [B, Hq, qL, D] -> [B, Hkv * q_chunks, n_rows, D]
+// (kv-major heads, with each contiguous block of q_chunks groups sharing one
+// KV head) and passes the original qL, so folded row r is causally clamped to
+// key <= kL - qL + (r % qL). One tile streams each contiguous KV split once
+// (S = Q @ K^T and O += P @ V on NAX or simdgroup_matrix, float32
 // accumulators, online softmax per row); the per-split partials merge through
-// the shared kq_sdpa_gqa 2-pass reduction. Requires B == 1, q heads == kv
-// heads (folded), G*qL <= 32, qL in [2, 8], head_dim 256, kL >= qL. k/v are
-// read in place via their head/seq strides (head_dim contiguous). `splits` 0
-// picks the default. Optional starts and ends (int32 [1]) bound the keys as
-// in sdpa_decode_gqa: row b attends [starts[b], ends[b]) with its causal
-// block ending at ends[b], and kL is the capacity (head_dim 64 to 256).
-// Metal-only.
+// the shared kq_sdpa_gqa 2-pass reduction. Supports B >= 1, head_dim in
+// {64, 128, 256, 512}, n_rows <= 64 (<= 32 at head_dim 512), qL in
+// [1, max_rows], kL >= qL. k/v are read in place via their head/seq strides
+// (head_dim contiguous). `splits` 0 picks the default. Optional starts and
+// ends (int32 [B]) and sliding window bound the keys as in sdpa_decode_gqa:
+// row b attends [starts[b], ends[b]) with its causal block ending at ends[b],
+// and kL is the capacity (head_dim 64 to 256). Metal-only.
 mx::array sdpa_fa_verify(
     mx::array q,
     mx::array k,

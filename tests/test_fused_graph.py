@@ -3329,6 +3329,14 @@ def test_direct_bound_sdpa_verify_qknr_and_add_rmsnorm():
             params=7,
             param_ranges=[(0, 0, cap - L)],
         )
+        prims = set(kq.fused_info(handle)[0])
+        for expected in (
+            "KQuantQkNormRope",
+            "KQuantSDPAFAVerify",
+            "KQuantAddRMSNorm",
+            "KQuantAddRMSNormNorm",
+        ):
+            assert expected in prims, prims
         for step in (1, 2, 3):
             ins = _make_ins(step)
             got = kq.fused_call(handle, ins)

@@ -1649,15 +1649,63 @@ def test_sdpa_fa_verify_q_chunks_d512_and_guards(fa_pass1):
     mx.eval(ref)
     assert _rel(got_u, ref) < REL_BOUND[mx.bfloat16]
 
+    # Also cover B>1, q_chunks>1 at D=64 and at n_kv_heads=1.
+    for Hkv_c, D_c in ((2, 64), (1, 128)):
+        Hq_c, qL_c, kL_c = Hkv_c * 8, 4, 128
+        qc_c = 2
+        sc_c = 1.0 / (D_c**0.5)
+        q_c, k_c, v_c = _make(
+            2,
+            Hq_c,
+            Hkv_c,
+            qL_c,
+            kL_c,
+            D_c,
+            mx.bfloat16,
+            seed=D_c + Hkv_c,
+            strided=False,
+        )
+        got_c = kq.sdpa_fa_verify(
+            q_c.reshape(2, Hkv_c * qc_c, 16, D_c), k_c, v_c, sc_c, qL_c
+        ).reshape(2, Hq_c, qL_c, D_c)
+        _eval_or_skip(got_c)
+        kf_c = mx.repeat(k_c.astype(mx.float32), 8, axis=1)
+        vf_c = mx.repeat(v_c.astype(mx.float32), 8, axis=1)
+        pq = mx.arange(kL_c - qL_c, kL_c)[:, None]
+        pk = mx.arange(kL_c)[None, :]
+        s_c = (q_c.astype(mx.float32) @ kf_c.transpose(0, 1, 3, 2)) * sc_c
+        s_c = mx.where((pk <= pq)[None, None], s_c, -1e30)
+        ref_c = (mx.softmax(s_c, axis=-1) @ vf_c).astype(mx.bfloat16)
+        mx.eval(ref_c)
+        assert _rel(got_c, ref_c) < REL_BOUND[mx.bfloat16]
+
     q_bad = mx.zeros((2, 3, 16, 128), dtype=mx.bfloat16)
     k2 = mx.zeros((2, 2, 32, 128), dtype=mx.bfloat16)
     with pytest.raises(ValueError, match="multiple of kv heads"):
         kq.sdpa_fa_verify(q_bad, k2, k2, 0.1, 4)
+    q_lt = mx.zeros((2, 1, 16, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="multiple of kv heads"):
+        kq.sdpa_fa_verify(q_lt, k2, k2, 0.1, 4)
     q_ok = mx.zeros((2, 2, 16, 128), dtype=mx.bfloat16)
+    k_b1 = mx.zeros((1, 2, 32, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="batch size"):
+        kq.sdpa_fa_verify(q_ok, k_b1, k_b1, 0.1, 4)
+    q_b0 = mx.zeros((0, 2, 16, 128), dtype=mx.bfloat16)
+    k_b0 = mx.zeros((0, 2, 32, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="batch size"):
+        kq.sdpa_fa_verify(q_b0, k_b0, k_b0, 0.1, 4)
     with pytest.raises(ValueError, match="starts and ends must be int32"):
         kq.sdpa_fa_verify(q_ok, k2, k2, 0.1, 4, starts=mx.zeros((1,), dtype=mx.int32))
+    with pytest.raises(ValueError, match="starts and ends must be int32"):
+        kq.sdpa_fa_verify(q_ok, k2, k2, 0.1, 4, ends=mx.zeros((1,), dtype=mx.int32))
+    with pytest.raises(ValueError, match="starts and ends must be int32"):
+        kq.sdpa_fa_verify(q_ok, k2, k2, 0.1, 4, starts=mx.zeros((2, 1), dtype=mx.int32))
     with pytest.raises(ValueError, match="q_len must be in"):
         kq.sdpa_fa_verify(q_ok, k2, k2, 0.1, 65)
+    q_512 = mx.zeros((1, 2, 32, 512), dtype=mx.bfloat16)
+    k_512 = mx.zeros((1, 2, 64, 512), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="q_len must be in"):
+        kq.sdpa_fa_verify(q_512, k_512, k_512, 0.1, 33)
 
 
 def main():

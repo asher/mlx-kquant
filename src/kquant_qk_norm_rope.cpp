@@ -345,9 +345,9 @@ std::pair<mx::array, mx::array> qk_norm_rope(
     }
     rope_mode = 0;
   } else if (offsets.has_value()) {
-    if (base <= 0.0f) {
+    if (!(base > 0.0f) || !std::isfinite(base)) {
       throw std::invalid_argument(
-          op + " base must be positive when using offsets.");
+          op + " base must be positive and finite when using offsets.");
     }
     if (offsets->dtype() != mx::int32) {
       throw std::invalid_argument(op + " offsets must be int32.");

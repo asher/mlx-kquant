@@ -964,6 +964,13 @@ void KQuantSDPAFAVerify::eval_gpu(
         std::to_string(wn);
     std::string hash = kname + "_s" + std::to_string(splits) + bounds_tag;
     auto kernel = kq_get_kernel(d, kname, hash, fc);
+    const size_t tg = size_t(32 * wm * wn);
+    if (tg > kernel->maxTotalThreadsPerThreadgroup()) {
+      throw std::runtime_error(
+          "[mlx_kquant.sdpa_fa_verify] NAX threadgroup of " +
+          std::to_string(tg) + " threads exceeds this GPU's pipeline limit (" +
+          std::to_string(kernel->maxTotalThreadsPerThreadgroup()) + ").");
+    }
     ce.set_compute_pipeline_state(kernel);
     ce.set_input_array(q, 0);
     ce.set_input_array(k, 1);

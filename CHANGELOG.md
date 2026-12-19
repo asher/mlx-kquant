@@ -6,6 +6,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Batched (`B >= 1`), `q_len` up to 64 (32 at `D=512`), and single-dispatch GQA `q_chunks` support in `sdpa_fa_verify` with per-row `starts`, `ends`, and `window`.
+- GQA (`Hq != Hk`), direct GPU `offsets` + `base` + `scale` RoPE, NoPE (`apply_rope=False`), and native weight dtype support in `qk_norm_rope`.
+- Per-projection `out_scales` fusion for `nvfp4` weights in `quantized_matmul_multi`.
+- Direct graph replay and bound-session support (`direct_listed`) for `KQuantSDPAFAVerify`, `KQuantAddRMSNorm`, `KQuantAddRMSNormNorm`, and `KQuantQkNormRope`.
+
 ## [0.6.1]
 
 ### Added

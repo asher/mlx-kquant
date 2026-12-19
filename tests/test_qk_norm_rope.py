@@ -503,6 +503,29 @@ def test_gqa_strided_and_mixed_weights():
         assert rel <= 5e-3 and np.abs(g - ref).max() <= 4e-2
 
 
+def test_direct_rope_broadcast_offset_and_mixed_non_f32_weights():
+    # offsets shape [1] broadcasts over B>1; mismatched non-f32 weights (bf16 q, fp16 w)
+    # stay accurate via the f32 weight path.
+    rng = np.random.default_rng(777)
+    B, L, Hq, Hk, D = 3, 4, 8, 2, 128
+    q = mx.array(rng.standard_normal((B, L, Hq, D)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    k = mx.array(rng.standard_normal((B, L, Hk, D)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    q_w, k_w = _weights(D, mx.float16, 77)
+    offsets = mx.array([42], dtype=mx.int32)
+    mx.eval(q, k, q_w, k_w, offsets)
+    qo, ko = kq.qk_norm_rope(q, k, q_w, k_w, eps=EPS, offsets=offsets, base=500000.0)
+    mx.eval(qo, ko)
+    for got, x, w in ((qo, q, q_w), (ko, k, k_w)):
+        ref = _ref_direct(x, w, offsets, 500000.0, 1.0, True, EPS)
+        g = np.asarray(got.astype(mx.float32), dtype=np.float64)
+        rel = np.linalg.norm(g - ref) / max(np.linalg.norm(ref), 1e-12)
+        assert rel <= 5e-3 and np.abs(g - ref).max() <= 4e-2
+
+
 def test_direct_rope_bad_args():
     q = mx.zeros((2, 4, 8, 64), dtype=mx.bfloat16)
     k = mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16)
@@ -515,8 +538,9 @@ def test_direct_rope_bad_args():
         kq.qk_norm_rope(
             q, k, w, w, eps=EPS, offsets=off, base=10000.0, apply_rope=False
         )
-    with pytest.raises(ValueError, match="base must be positive"):
-        kq.qk_norm_rope(q, k, w, w, eps=EPS, offsets=off, base=0.0)
+    for bad_base in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="base must be positive"):
+            kq.qk_norm_rope(q, k, w, w, eps=EPS, offsets=off, base=bad_base)
     with pytest.raises(ValueError, match="offsets must be int32"):
         kq.qk_norm_rope(
             q, k, w, w, eps=EPS, offsets=mx.array([0, 1], dtype=mx.int64), base=10000.0
@@ -525,5 +549,35 @@ def test_direct_rope_bad_args():
         kq.qk_norm_rope(
             q, k, w, w, eps=EPS, offsets=mx.zeros((3,), dtype=mx.int32), base=10000.0
         )
+    with pytest.raises(ValueError, match="offsets must be scalar"):
+        kq.qk_norm_rope(
+            q, k, w, w, eps=EPS, offsets=mx.zeros((2, 1), dtype=mx.int32), base=10000.0
+        )
+    with pytest.raises(ValueError, match="pass both cos and sin"):
+        kq.qk_norm_rope(q, k, w, w, cos=c, eps=EPS)
+    with pytest.raises(ValueError, match="pass both cos and sin"):
+        kq.qk_norm_rope(q, k, w, w, sin=c, eps=EPS)
+    with pytest.raises(ValueError, match="pass both cos and sin"):
+        kq.qk_norm_rope(q, k, w, w, c, c, eps=EPS, offsets=off, base=10000.0)
     with pytest.raises(ValueError, match="pass cos and sin"):
         kq.qk_norm_rope(q, k, w, w, eps=EPS)
+    with pytest.raises(ValueError):
+        kq.qk_norm_rope(
+            mx.zeros((2, 4, 0, 64), dtype=mx.bfloat16),
+            k,
+            w,
+            w,
+            eps=EPS,
+            offsets=off,
+            base=10000.0,
+        )
+    with pytest.raises(ValueError):
+        kq.qk_norm_rope(
+            q,
+            mx.zeros((2, 4, 0, 64), dtype=mx.bfloat16),
+            w,
+            w,
+            eps=EPS,
+            offsets=off,
+            base=10000.0,
+        )

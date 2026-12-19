@@ -694,31 +694,49 @@ def test_nvfp4_out_scales(dtype, m, forced, monkeypatch):
     if forced:
         monkeypatch.setenv("KQ_DENSE_ROWS_MULTI", "1")
     K = 512
-    ns = [128, 256, 64]
+    # Cover n=4 (all 4 out_scale slots including slot 27) and n=5 (second-group
+    # fallback to dense_rows), plus all-scalar mode=1 and None-mixed out_scales.
     rng = np.random.default_rng(123 + m)
-    # Valid nvfp4 wire bytes: (N, (K // 64) * 36) uint8 with non-NaN E4M3 scales.
-    ws = []
-    for n in ns:
-        raw = rng.integers(0, 120, size=(n, (K // 64) * 36), dtype=np.uint8)
-        ws.append(mx.array(raw))
-    # Mix scalar (1,) and per-row (N,) out_scales.
-    os_list = [
-        mx.array([0.25], dtype=mx.float32),
-        mx.array(rng.uniform(0.1, 0.5, size=(ns[1],)).astype(np.float32)),
-        mx.array([0.75], dtype=mx.float32),
-    ]
     x = _x(m, K, dtype, seed=55)
     sc = mx.zeros((1,), mx.uint8)
-    mx.eval(x, sc, *ws, *os_list)
-    got = kq.quantized_matmul_multi(x, ws, "nvfp4", out_scales=os_list)
-    want = [
-        kq.quantized_matmul(x, w, sc, "nvfp4", transpose=True, out_scale=osc)
-        for w, osc in zip(ws, os_list, strict=True)
-    ]
-    mx.eval(got, want)
-    for g, w in zip(got, want, strict=True):
-        assert g.shape == w.shape and g.dtype == w.dtype
-        assert _equal(g, w)
+    for ns, scale_kind in (
+        ([128, 256, 64, 192], "mixed"),
+        ([128, 64, 128, 64], "scalar"),
+        ([128, 64, 128, 64], "with_none"),
+        ([128, 64, 128, 64, 192], "mixed"),
+    ):
+        ws = [
+            mx.array(rng.integers(0, 120, size=(n, (K // 64) * 36), dtype=np.uint8))
+            for n in ns
+        ]
+        os_list = []
+        for idx, n in enumerate(ns):
+            if scale_kind == "scalar":
+                os_list.append(mx.array([0.2 + 0.1 * idx], dtype=mx.float32))
+            elif scale_kind == "with_none" and idx % 2 == 1:
+                os_list.append(None)
+            elif idx % 2 == 1:
+                os_list.append(
+                    mx.array(rng.uniform(0.1, 0.5, size=(n,)).astype(np.float32))
+                )
+            else:
+                os_list.append(mx.array([0.25 + 0.15 * idx], dtype=mx.float32))
+        mx.eval(x, sc, *ws, *[s for s in os_list if s is not None])
+        got = kq.quantized_matmul_multi(x, ws, "nvfp4", out_scales=os_list)
+        want = [
+            kq.quantized_matmul(x, w, sc, "nvfp4", transpose=True, out_scale=osc)
+            for w, osc in zip(ws, os_list, strict=True)
+        ]
+        mx.eval(got, want)
+        for g, w in zip(got, want, strict=True):
+            assert g.shape == w.shape and g.dtype == w.dtype
+            assert _equal(g, w)
 
+    ws4 = [
+        mx.array(rng.integers(0, 120, size=(64, (K // 64) * 36), dtype=np.uint8))
+        for _ in range(3)
+    ]
     with pytest.raises(ValueError, match="out_scales"):
-        kq.quantized_matmul_multi(x, ws, "nvfp4", out_scales=os_list[:2])
+        kq.quantized_matmul_multi(
+            x, ws4, "nvfp4", out_scales=[mx.array([1.0], dtype=mx.float32)] * 2
+        )
