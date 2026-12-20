@@ -1894,7 +1894,13 @@ struct KqRowsKernel {
 static KqRowsKernel
 kq_rows_kernel(const array& w, const std::string& t, int N, int K) {
   const int form = kq_env_int("KQ_DENSE_ROWS_FORM", 0);
-  const int kstep = kq_verify_nax_call_kstep(N, K, t);
+  int kstep = kq_verify_nax_call_kstep(N, K, t);
+  if (t == "nvfp4" && kq_env_flag("KQ_VERIFY_NAX_NVFP4_SB", -1) < 0) {
+    // In dense_rows, the 2-block (128-weight) nvfp4 loader keeps register
+    // pressure low and doubles K units vs 4-block sb across both trunk
+    // projections and vocab heads.
+    kstep = codec_verify_nax_kstep(t);
+  }
   if (form != 2 && kstep > 0 && kq_verify_nax_fits(w, K, kstep, t)) {
     return {kq_verify_nax_prefix(t, kstep) + "rows_", kstep};
   }
@@ -2316,11 +2322,19 @@ static int kq_rows_nsg(
     }
   }
   const bool past = gpu_core_count() > kq_tuned_cores;
+  // On >40-core GPUs, 2-block nvfp4 keeps low register pressure under the
+  // 4-step preload and 1-barrier store, so 8 simdgroups per threadgroup
+  // saturates DRAM latency hiding across trunk shapes (32 < tgs <= 1024,
+  // units >= 16) while narrower grids keep up to 32 and vocab heads keep 4.
+  if (past && split == 1 && t == "nvfp4" && tgs > 32 && tgs <= 1024 &&
+      units >= 16) {
+    return 8;
+  }
   const bool takes = units >= 32 ? tgs >= 176
                                  : split == 1 && units >= 12 && tgs >= 256 &&
           !(best == 2 && (tgs <= 512 || (tgs < 768 && step == 256))) &&
           !(best == 3 && tgs < 512);
-  if (past && takes && units % 4 == 0 && !(best == 3 && tgs <= 384)) {
+  if (past && takes && !(best == 3 && tgs <= 384) && units % 4 == 0) {
     return 4;
   }
   // Wide grids with small unit counts (N >= 16384, e.g. K = 1024..2560):
@@ -2510,8 +2524,9 @@ static bool dense_rows_run(
     ce.set_output_array(epi->arrive, 18);
     ce.set_bytes(epi->eps, 19);
   }
+  const size_t red_floats = (M > 8 && nsg > 1 && nsg <= 8) ? 512 : 256;
   ce.set_threadgroup_memory_length(
-      static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
+      static_cast<size_t>(nsg) * red_floats * sizeof(float), 0);
   MTL::Size group_dims(32 * nsg, 1, 1);
   MTL::Size grid_dims((N + 31) / 32, split, 1);
   kq_log_qmm(vname, M, N, K, grid_dims, group_dims, x);
@@ -2679,8 +2694,9 @@ bool gather_rows_nax_impl(
   ce.set_bytes(w_bstride, 23);
   ce.set_bytes(lhs_istride, 24);
   ce.set_bytes(rhs_istride, 25);
+  const size_t red_floats = (M > 8 && nsg > 1 && nsg <= 8) ? 512 : 256;
   ce.set_threadgroup_memory_length(
-      static_cast<size_t>(nsg) * 256 * sizeof(float), 0);
+      static_cast<size_t>(nsg) * red_floats * sizeof(float), 0);
   MTL::Size group_dims(32 * nsg, 1, 1);
   MTL::Size grid_dims((N + 31) / 32, 1, B);
   kq_log_dispatch(vname, x, out, grid_dims, group_dims);
@@ -2757,7 +2773,8 @@ bool dense_rows_multi(
   if (auto_starved && (!same || !all_starved)) {
     return false;
   }
-  auto [kernel, vname] = pipes.get(M > 8, same ? nsgs[0] : 0, n);
+  const int fc_nsg = same ? nsgs[0] : 0;
+  auto [kernel, vname] = pipes.get(M > 8, fc_nsg, n);
   if (static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) <
       32 * nsg_max) {
     return false;
@@ -2787,8 +2804,9 @@ bool dense_rows_multi(
   ce.set_bytes(n_rows.data(), 4, 13);
   ce.set_bytes(tg_end.data(), 4, 14);
   ce.set_bytes(nsgs.data(), 4, 15);
+  const size_t red_floats = (M > 8 && fc_nsg > 1 && fc_nsg <= 8) ? 512 : 256;
   ce.set_threadgroup_memory_length(
-      static_cast<size_t>(nsg_max) * 256 * sizeof(float), 0);
+      static_cast<size_t>(nsg_max) * red_floats * sizeof(float), 0);
   MTL::Size group_dims(32 * nsg_max, 1, 1);
   MTL::Size grid_dims(tgs, 1, 1);
   int rows = 0;

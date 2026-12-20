@@ -56,53 +56,23 @@ constant bool kq_rows_batch_fc [[function_constant(47)]];
 constant bool kq_rows_batch =
     is_function_constant_defined(kq_rows_batch_fc) && kq_rows_batch_fc;
 
-// Left elements 0..3 of step s for a codec of kq_verify_nax.h, from the
-// unit at kb of the lane's row (xstep's order). Under kq_vnax_x16 the even
-// step loads steps s and s + 1 in one 16-byte load into xu.
-template <typename T, typename Codec>
-METAL_FUNC vec<T, 4> kq_rows_xstep(
-    const device T* xr,
-    bool live,
-    int kb,
-    short q,
-    short s,
-    thread uint4& xu) {
-  if (Codec::x_ahead || !kq_vnax_x16) {
-    return live ? Codec::template xstep<T>(xr + kb, q, s) : vec<T, 4>(0);
-  }
-  if ((s & 1) == 0) {
-    xu = live ? *(const device uint4*)(xr + kb + Codec::xoff(q, s)) : uint4(0);
-  }
+// Left elements 0..3 of step s unpacked from one 16-byte load of steps
+// (s & ~1) and (s | 1), in xstep's order.
+template <typename T>
+METAL_FUNC vec<T, 4> kq_rows_x16_unpack(uint4 xu, short s) {
   const vec<T, 2> a = as_type<vec<T, 2>>((s & 1) ? xu.z : xu.x);
   const vec<T, 2> c = as_type<vec<T, 2>>((s & 1) ? xu.w : xu.y);
   return vec<T, 4>(a[0], c[0], a[1], c[1]);
 }
 
-// Left elements 0..3 of step s in natural order: activations off .. off + 3
-// of the row. Under kq_vnax_x16 the even step loads steps s and s + 1 (off
-// a multiple of 8) in one 16-byte load into xu.
-template <typename T>
-METAL_FUNC vec<T, 4> kq_rows_xnat(
-    const device T* xr,
-    bool live,
-    int off,
-    short s,
-    thread uint4& xu) {
-  if (!kq_vnax_x16) {
-    return live ? *(const device vec<T, 4>*)(xr + off) : vec<T, 4>(0);
-  }
-  if ((s & 1) == 0) {
-    xu = live ? *(const device uint4*)(xr + off) : uint4(0);
-  }
-  return (s & 1) ? as_type<vec<T, 4>>(xu.zw) : as_type<vec<T, 4>>(xu.xy);
-}
-
 // Sums the nsg simdgroups' tiles in simdgroup order and stores rows below
 // M. A simdgroup at or past nsg (the multi form) holds a zero tile, meets
 // the barriers and stores nothing. Lane (fm, fn) holds rows fm + 8h, columns
-// 16f + fn + j, at element 8f + 4h + j. red holds nsg tiles of 8 rows;
-// rows 8..15 go through it after rows 0..7, in the same order. Under
-// kq_rms_epi the 16-bit stores go to yc (kq_rms_store).
+// 16f + fn + j, at element 8f + 4h + j. Under kq_rows16 with a fixed nsg
+// in 2..8, red holds nsg tiles of all 16 rows so the reduction takes one
+// barrier; otherwise red holds nsg tiles of 8 rows and rows 8..15 follow
+// rows 0..7 in the same order. Under kq_rms_epi the 16-bit stores go to yc
+// (kq_rms_store).
 template <typename U, bool kOutScale, typename CC>
 METAL_FUNC void kq_rows_store(
     thread CC& cc,
@@ -121,6 +91,37 @@ METAL_FUNC void kq_rows_store(
     const device float* out_scale) {
   const short rh = kq_rows16 ? 2 : 1;
   const bool live = int(simd_gid) < nsg;
+  if (kq_rows16 && kq_rows_nsg > 1 && kq_rows_nsg <= 8) {
+    for (short h = 0; h < 2; ++h) {
+      for (short f = 0; f < 2; ++f) {
+        for (short j = 0; j < 4; ++j) {
+          red[simd_gid * 512 + (8 * h + fm) * 32 + 16 * f + fn + j] =
+              cc[f * 8 + 4 * h + j];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = live ? simd_gid * 32 + simd_lid : 512; e < 512;
+         e += 32 * nsg) {
+      const int m = e / 32;
+      const int n = n0 + (e % 32);
+      if (m >= M || n >= N) {
+        continue;
+      }
+      float v = 0.0f;
+      for (short g = 0; g < nsg; ++g) {
+        v += red[g * 512 + e];
+      }
+      v *= out_mul;
+      if constexpr (kOutScale) {
+        if (kq_has_out_scale) {
+          v *= kq_out_scale_col(out_scale, n);
+        }
+      }
+      kq_rms_store(y, yc, static_cast<int64_t>(m) * N + n, static_cast<U>(v));
+    }
+    return;
+  }
   for (short h = 0; h < rh; ++h) {
     if (nsg == 1) {
       const int m = fm + 8 * h;
@@ -292,9 +293,9 @@ METAL_FUNC void kq_rows_nax_impl(
   constexpr int UB = Codec::ub;
   constexpr int SPB = BK / 16;
   constexpr int KS = UB * BK;
-  static_assert(
-      Codec::x_ahead || (SPB % 2 == 0 && kq_vnax_x16_pairs<Codec, SPB>()),
-      "x16 loads step pairs");
+  constexpr bool kCanX16 = (SPB % 2 == 0) && kq_vnax_x16_pairs<Codec, SPB>();
+  static_assert(Codec::x_ahead || kCanX16, "x16 loads step pairs");
+  constexpr short kStepChunk = (SPB >= 4 && (SPB % 4 == 0)) ? 4 : SPB;
   const int row_bytes = (K / BK) * Codec::block_bytes;
   KQ_ROWS_NAX_SETUP
 
@@ -305,44 +306,96 @@ METAL_FUNC void kq_rows_nax_impl(
   for (int ui = int(simd_gid) < nsg ? ku0 + int(simd_gid) : ku1; ui < ku1;
        ui += nsg) {
     const int kb = ui * KS;
-    typename Codec::Words wv[UB][4];
 #pragma unroll
     for (short u = 0; u < UB; ++u) {
+      const int kbu = kb + u * BK;
+      typename Codec::Words wv[4];
 #pragma unroll
       for (short r = 0; r < 4; ++r) {
-        wv[u][r] = Codec::load(row(r), ui * UB + u, q);
+        wv[r] = Codec::load(row(r), ui * UB + u, q);
       }
-    }
-    uint4 xu0 = uint4(0);
-    uint4 xu1 = uint4(0);
 #pragma unroll
-    for (short u = 0; u < UB; ++u) {
+      for (short s0 = 0; s0 < SPB; s0 += kStepChunk) {
+        if constexpr (kCanX16 && (kStepChunk % 2 == 0)) {
+          if (kq_vnax_x16) {
+            constexpr short kPairs = kStepChunk / 2;
+            uint4 xa0[kPairs];
+            uint4 xa1[kPairs];
 #pragma unroll
-      for (short s = 0; s < SPB; ++s) {
-        const vec<T, 4> a0 =
-            kq_rows_xstep<T, Codec>(xr0, xlo, kb + u * BK, q, s, xu0);
-        ca[0] = a0[0];
-        ca[1] = a0[1];
-        ca[2] = a0[2];
-        ca[3] = a0[3];
-        if (kq_rows16) {
-          const vec<T, 4> a1 =
-              kq_rows_xstep<T, Codec>(xr1, xhi, kb + u * BK, q, s, xu1);
-          ca[4] = a1[0];
-          ca[5] = a1[1];
-          ca[6] = a1[2];
-          ca[7] = a1[3];
-        }
+            for (short p = 0; p < kPairs; ++p) {
+              const int off = kbu + Codec::xoff(q, s0 + 2 * p);
+              xa0[p] = xlo ? *(const device uint4*)(xr0 + off) : uint4(0);
+              if (kq_rows16) {
+                xa1[p] = xhi ? *(const device uint4*)(xr1 + off) : uint4(0);
+              }
+            }
 #pragma unroll
-        for (short r = 0; r < 4; ++r) {
+            for (short ds = 0; ds < kStepChunk; ++ds) {
+              const short s = s0 + ds;
+              const vec<T, 4> a0 = kq_rows_x16_unpack<T>(xa0[ds >> 1], ds);
+              ca[0] = a0[0];
+              ca[1] = a0[1];
+              ca[2] = a0[2];
+              ca[3] = a0[3];
+              if (kq_rows16) {
+                const vec<T, 4> a1 = kq_rows_x16_unpack<T>(xa1[ds >> 1], ds);
+                ca[4] = a1[0];
+                ca[5] = a1[1];
+                ca[6] = a1[2];
+                ca[7] = a1[3];
+              }
 #pragma unroll
-          for (short jp = 0; jp < 2; ++jp) {
-            const half2 v = Codec::pair(wv[u][r], 2 * s + jp);
-            cb[4 * r + 2 * jp] = v.x;
-            cb[4 * r + 2 * jp + 1] = v.y;
+              for (short r = 0; r < 4; ++r) {
+#pragma unroll
+                for (short jp = 0; jp < 2; ++jp) {
+                  const half2 v = Codec::pair(wv[r], 2 * s + jp);
+                  cb[4 * r + 2 * jp] = v.x;
+                  cb[4 * r + 2 * jp + 1] = v.y;
+                }
+              }
+              op.run(ca, cb, cc);
+            }
+            continue;
           }
         }
-        op.run(ca, cb, cc);
+        vec<T, 4> xv0[kStepChunk];
+        vec<T, 4> xv1[kStepChunk];
+#pragma unroll
+        for (short ds = 0; ds < kStepChunk; ++ds) {
+          const short s = s0 + ds;
+          xv0[ds] =
+              xlo ? Codec::template xstep<T>(xr0 + kbu, q, s) : vec<T, 4>(0);
+          if (kq_rows16) {
+            xv1[ds] =
+                xhi ? Codec::template xstep<T>(xr1 + kbu, q, s) : vec<T, 4>(0);
+          }
+        }
+#pragma unroll
+        for (short ds = 0; ds < kStepChunk; ++ds) {
+          const short s = s0 + ds;
+          const vec<T, 4> a0 = xv0[ds];
+          ca[0] = a0[0];
+          ca[1] = a0[1];
+          ca[2] = a0[2];
+          ca[3] = a0[3];
+          if (kq_rows16) {
+            const vec<T, 4> a1 = xv1[ds];
+            ca[4] = a1[0];
+            ca[5] = a1[1];
+            ca[6] = a1[2];
+            ca[7] = a1[3];
+          }
+#pragma unroll
+          for (short r = 0; r < 4; ++r) {
+#pragma unroll
+            for (short jp = 0; jp < 2; ++jp) {
+              const half2 v = Codec::pair(wv[r], 2 * s + jp);
+              cb[4 * r + 2 * jp] = v.x;
+              cb[4 * r + 2 * jp + 1] = v.y;
+            }
+          }
+          op.run(ca, cb, cc);
+        }
       }
     }
   }
@@ -420,53 +473,106 @@ METAL_FUNC void kq_rows_gen_impl(
   const int units = K / UK;
   const int ku0 = int(tid.y) * units / kq_rows_split;
   const int ku1 = (int(tid.y) + 1) * units / kq_rows_split;
+  constexpr short kGenChunk = LW >= 16 ? 4 : SPB;
+  static_assert(
+      SPB % kGenChunk == 0 && kGenChunk % 2 == 0,
+      "gen preload chunks are whole 16-byte x pairs");
   for (int ui = int(simd_gid) < nsg ? ku0 + int(simd_gid) : ku1; ui < ku1;
        ui += nsg) {
     const int kb = ui * UK;
-    vec<W, 4> wh[4][4];
-    uint4 xu0 = uint4(0);
-    uint4 xu1 = uint4(0);
 #pragma unroll
-    for (short s = 0; s < SPB; ++s) {
-      if (LW >= 16 ? (s % 4 == 0) : (s == 0)) {
-        const short o = q * LW + 4 * s;
-        const short blk = LW >= 16 ? o / BK : 0;
-        const short chunk = LW >= 16 ? (o % BK) / 16 : q >> 1;
-        const int64_t boff =
-            static_cast<int64_t>(ui * UB + blk) * Ext::block_bytes;
-#pragma unroll
-        for (short r = 0; r < 4; ++r) {
-          float4x4 reg;
-          Ext::deq_chunk16(row(r) + boff, chunk, reg);
-#pragma unroll
-          for (short i = 0; i < 4; ++i) {
-            wh[r][i] = vec<W, 4>(reg[i]);
-          }
-        }
-      }
-      const int off = kb + q * LW + 4 * s;
-      const vec<T, 4> a0 = kq_rows_xnat<T>(xr0, xlo, off, s, xu0);
-      ca[0] = a0[0];
-      ca[1] = a0[1];
-      ca[2] = a0[2];
-      ca[3] = a0[3];
-      if (kq_rows16) {
-        const vec<T, 4> a1 = kq_rows_xnat<T>(xr1, xhi, off, s, xu1);
-        ca[4] = a1[0];
-        ca[5] = a1[1];
-        ca[6] = a1[2];
-        ca[7] = a1[3];
-      }
+    for (short s0 = 0; s0 < SPB; s0 += kGenChunk) {
+      vec<W, 4> wh[4][4];
+      const short o = q * LW + 4 * s0;
+      const short blk = LW >= 16 ? o / BK : 0;
+      const short chunk = LW >= 16 ? (o % BK) / 16 : q >> 1;
+      const int64_t boff =
+          static_cast<int64_t>(ui * UB + blk) * Ext::block_bytes;
 #pragma unroll
       for (short r = 0; r < 4; ++r) {
-        const vec<W, 4> v =
-            LW >= 16 ? wh[r][s % 4] : ((q & 1) ? wh[r][2 + s] : wh[r][s]);
-        cb[4 * r] = v[0];
-        cb[4 * r + 1] = v[1];
-        cb[4 * r + 2] = v[2];
-        cb[4 * r + 3] = v[3];
+        float4x4 reg;
+        Ext::deq_chunk16(row(r) + boff, chunk, reg);
+#pragma unroll
+        for (short i = 0; i < 4; ++i) {
+          wh[r][i] = vec<W, 4>(reg[i]);
+        }
       }
-      op.run(ca, cb, cc);
+      if (kq_vnax_x16) {
+        constexpr short kPairs = kGenChunk / 2;
+        uint4 xa0[kPairs];
+        uint4 xa1[kPairs];
+#pragma unroll
+        for (short p = 0; p < kPairs; ++p) {
+          const int off = kb + o + 8 * p;
+          xa0[p] = xlo ? *(const device uint4*)(xr0 + off) : uint4(0);
+          if (kq_rows16) {
+            xa1[p] = xhi ? *(const device uint4*)(xr1 + off) : uint4(0);
+          }
+        }
+#pragma unroll
+        for (short ds = 0; ds < kGenChunk; ++ds) {
+          const vec<T, 4> a0 = (ds & 1) ? as_type<vec<T, 4>>(xa0[ds >> 1].zw)
+                                        : as_type<vec<T, 4>>(xa0[ds >> 1].xy);
+          ca[0] = a0[0];
+          ca[1] = a0[1];
+          ca[2] = a0[2];
+          ca[3] = a0[3];
+          if (kq_rows16) {
+            const vec<T, 4> a1 = (ds & 1) ? as_type<vec<T, 4>>(xa1[ds >> 1].zw)
+                                          : as_type<vec<T, 4>>(xa1[ds >> 1].xy);
+            ca[4] = a1[0];
+            ca[5] = a1[1];
+            ca[6] = a1[2];
+            ca[7] = a1[3];
+          }
+#pragma unroll
+          for (short r = 0; r < 4; ++r) {
+            const vec<W, 4> v =
+                LW >= 16 ? wh[r][ds] : ((q & 1) ? wh[r][2 + ds] : wh[r][ds]);
+            cb[4 * r] = v[0];
+            cb[4 * r + 1] = v[1];
+            cb[4 * r + 2] = v[2];
+            cb[4 * r + 3] = v[3];
+          }
+          op.run(ca, cb, cc);
+        }
+      } else {
+        uint2 xv0[kGenChunk];
+        uint2 xv1[kGenChunk];
+#pragma unroll
+        for (short ds = 0; ds < kGenChunk; ++ds) {
+          const int off = kb + o + 4 * ds;
+          xv0[ds] = xlo ? *(const device uint2*)(xr0 + off) : uint2(0);
+          if (kq_rows16) {
+            xv1[ds] = xhi ? *(const device uint2*)(xr1 + off) : uint2(0);
+          }
+        }
+#pragma unroll
+        for (short ds = 0; ds < kGenChunk; ++ds) {
+          const vec<T, 4> a0 = as_type<vec<T, 4>>(xv0[ds]);
+          ca[0] = a0[0];
+          ca[1] = a0[1];
+          ca[2] = a0[2];
+          ca[3] = a0[3];
+          if (kq_rows16) {
+            const vec<T, 4> a1 = as_type<vec<T, 4>>(xv1[ds]);
+            ca[4] = a1[0];
+            ca[5] = a1[1];
+            ca[6] = a1[2];
+            ca[7] = a1[3];
+          }
+#pragma unroll
+          for (short r = 0; r < 4; ++r) {
+            const vec<W, 4> v =
+                LW >= 16 ? wh[r][ds] : ((q & 1) ? wh[r][2 + ds] : wh[r][ds]);
+            cb[4 * r] = v[0];
+            cb[4 * r + 1] = v[1];
+            cb[4 * r + 2] = v[2];
+            cb[4 * r + 3] = v[3];
+          }
+          op.run(ca, cb, cc);
+        }
+      }
     }
   }
   kq_rows_store_out<T, kOutScale>(
@@ -508,8 +614,10 @@ METAL_FUNC void kq_rows_gen1_impl(
       w, x, y, yc, K, N, M, nsg, red, tid, simd_gid, simd_lid, out_scale);
 }
 
-// Entry points: grid (ceil(N / 32), split, 1), 32 * nsg threads, nsg * 1
-// KiB of threadgroup memory. OS 1 gives the kernel the output scale. The
+// Entry points: grid (ceil(N / 32), split, 1), 32 * nsg threads, and
+// threadgroup memory of nsg * 2 KiB under kq_rows16 with a fixed nsg in
+// 2..8 (one-barrier 16-row reduction) or nsg * 1 KiB otherwise. OS 1 gives
+// the kernel the output scale. The
 // multi form (kq_rows_multi) binds up to four weights and outputs that
 // share x: weight i takes ceil(N_i / 32) threadgroups after those of the
 // weights before it, with its own N and nsg, so each output holds the
