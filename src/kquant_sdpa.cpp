@@ -827,12 +827,12 @@ void KQuantSDPAFAVerify::eval_gpu(
     outputs[1].set_data(mx::allocator::malloc(outputs[1].nbytes()));
   }
 
-  // q is the GQA-folded query tile [B, Hkv, n_rows, D], row-contiguous;
-  // k/v [B, Hkv, kL, D] are read in place via their head/seq strides.
+  // q is the GQA-folded query tile [B, Hkv * q_chunks, n_rows, D],
+  // row-contiguous; k/v [B, Hkv, kL, D] are read in place via their strides.
   kq_sdpa_check_layout("sdpa_fa_verify", inputs[0], inputs[1], inputs[2]);
   const mx::array q = sdpa_q(inputs[0], s, "sdpa_fa_verify q");
-  const mx::array k = sdpa_rows(inputs[1], s, "sdpa_fa_verify k");
-  const mx::array v = sdpa_rows(inputs[2], s, "sdpa_fa_verify v");
+  mx::array k = sdpa_rows(inputs[1], s, "sdpa_fa_verify k");
+  mx::array v = sdpa_rows(inputs[2], s, "sdpa_fa_verify v");
 
   // With kvarn, k/v are the code slabs and the key count comes from the
   // op; a tail-merge body walks only the first n_attend keys while the
@@ -843,7 +843,9 @@ void KQuantSDPAFAVerify::eval_gpu(
   const mx::array stv =
       kvarn ? sdpa_rows(inputs[6], s, "sdpa_fa_verify stage_v") : q;
   int B = q.shape(0);
+  int n_q_groups = q.shape(1);
   int n_kv_heads = k.shape(1);
+  int q_chunks = n_q_groups / n_kv_heads;
   int n_rows = q.shape(2);
   int D = q.shape(3);
   int kL = kvarn ? (kvarn_n_attend_ ? kvarn_n_attend_ : kvarn_n_) : k.shape(2);
@@ -861,10 +863,20 @@ void KQuantSDPAFAVerify::eval_gpu(
   // (2 or 4 at 256, 1 or 2 at 128). Both are read per call.
   const bool nax_pass1 = !kvarn && (D == 256 || D == 128) && n_rows <= 64 &&
       kq_env_flag("KQ_FA_VERIFY_NAX", 1) != 0 && kq_is_nax_available();
+  // The simdgroup-matrix pass addresses batch b as (b * n_kv_heads + h) *
+  // head_stride; copy when a batched view has a different batch stride.
+  if (!nax_pass1 && !kvarn && B > 1 && n_kv_heads > 1) {
+    if (k.strides(0) != static_cast<int64_t>(n_kv_heads) * k.strides(1)) {
+      k = kq_dense_copy_gpu(k, s);
+    }
+    if (v.strides(0) != static_cast<int64_t>(n_kv_heads) * v.strides(1)) {
+      v = kq_dense_copy_gpu(v, s);
+    }
+  }
   int splits = splits_;
   if (splits == 0) {
-    splits = nax_pass1 ? kq_fa_verify_nax_splits(B * n_kv_heads, n_rows, D, kL)
-                       : kq_fa_verify_splits(B, n_kv_heads, n_rows, D, kL, d);
+    splits = nax_pass1 ? kq_fa_verify_nax_splits(B * n_q_groups, n_rows, D, kL)
+                       : kq_fa_verify_splits(B, n_q_groups, n_rows, D, kL, d);
   }
 
   size_t k_head_stride =
@@ -878,8 +890,8 @@ void KQuantSDPAFAVerify::eval_gpu(
   // Coarse per-split partials (float32) + running max/sum; the folded row
   // axis flattens identically to the unfolded [B, Hq, qL] layout, so the
   // kq_sdpa_gqa merge pass is reused unchanged.
-  mx::Shape part_shape = {B, n_kv_heads, n_rows, splits, D};
-  mx::Shape red_shape = {B, n_kv_heads, n_rows, splits};
+  mx::Shape part_shape = {B, n_q_groups, n_rows, splits, D};
+  mx::Shape red_shape = {B, n_q_groups, n_rows, splits};
   array partials(part_shape, mx::float32, nullptr, {});
   array sums(red_shape, mx::float32, nullptr, {});
   array maxs(red_shape, mx::float32, nullptr, {});
@@ -916,6 +928,7 @@ void KQuantSDPAFAVerify::eval_gpu(
       {&has_starts, MTL::DataType::DataTypeBool, 13},
       {&has_ends, MTL::DataType::DataTypeBool, 14},
       {&has_window, MTL::DataType::DataTypeBool, 15},
+      {&q_chunks, MTL::DataType::DataTypeInt, 16},
   };
   std::string bounds_tag;
   if (bounded) {
@@ -924,6 +937,9 @@ void KQuantSDPAFAVerify::eval_gpu(
   }
   if (has_window) {
     bounds_tag += "_w1";
+  }
+  if (q_chunks > 1) {
+    bounds_tag += "_qc" + std::to_string(q_chunks);
   }
 
   // Pass 1: one threadgroup per (kv-head, batch, split) streams its key
@@ -948,6 +964,13 @@ void KQuantSDPAFAVerify::eval_gpu(
         std::to_string(wn);
     std::string hash = kname + "_s" + std::to_string(splits) + bounds_tag;
     auto kernel = kq_get_kernel(d, kname, hash, fc);
+    const size_t tg = size_t(32 * wm * wn);
+    if (tg > kernel->maxTotalThreadsPerThreadgroup()) {
+      throw std::runtime_error(
+          "[mlx_kquant.sdpa_fa_verify] NAX threadgroup of " +
+          std::to_string(tg) + " threads exceeds this GPU's pipeline limit (" +
+          std::to_string(kernel->maxTotalThreadsPerThreadgroup()) + ").");
+    }
     ce.set_compute_pipeline_state(kernel);
     ce.set_input_array(q, 0);
     ce.set_input_array(k, 1);
@@ -970,7 +993,7 @@ void KQuantSDPAFAVerify::eval_gpu(
     ce.set_input_array(has_ends ? ends_arr : sums, 17);
     ce.set_bytes(window_, 18);
     MTL::Size group_dims(32, wm * wn, 1);
-    MTL::Size grid_dims(n_kv_heads, B, splits);
+    MTL::Size grid_dims(n_q_groups, B, splits);
     ce.dispatch_threadgroups(grid_dims, group_dims);
   }
   if (!nax_pass1) {
@@ -1055,7 +1078,7 @@ void KQuantSDPAFAVerify::eval_gpu(
     ce.set_input_array(has_ends ? ends_arr : sums, 23);
     ce.set_bytes(window_, 29);
     MTL::Size group_dims(32, tg / 32, 1);
-    MTL::Size grid_dims(n_kv_heads, B, splits);
+    MTL::Size grid_dims(n_q_groups, B, splits);
     ce.dispatch_threadgroups(grid_dims, group_dims);
   }
 
@@ -1073,7 +1096,7 @@ void KQuantSDPAFAVerify::eval_gpu(
     // function constant).
     ce.set_input_array(sums, 3);
     ce.set_output_array(out, 4);
-    ce.set_bytes(n_kv_heads, 5);
+    ce.set_bytes(n_q_groups, 5);
     if (write_lse) {
       ce.set_output_array(outputs[1], 6);
     } else {
@@ -1087,7 +1110,7 @@ void KQuantSDPAFAVerify::eval_gpu(
     ce.set_bytes(czero, 10);
     ce.set_bytes(czero, 11);
     MTL::Size group_dims(32, 1, 1);
-    MTL::Size grid_dims(n_kv_heads, B, n_rows);
+    MTL::Size grid_dims(n_q_groups, B, n_rows);
     ce.dispatch_threadgroups(grid_dims, group_dims);
   }
 }
@@ -3846,27 +3869,29 @@ static std::vector<mx::array> sdpa_fa_verify_impl(
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_fa_verify] q, k, v must share a dtype.");
   }
-  if (q.shape(0) != 1 || k.shape(0) != 1 || v.shape(0) != 1) {
+  if (q.shape(0) < 1 || k.shape(0) != q.shape(0) || v.shape(0) != q.shape(0)) {
     throw std::invalid_argument(
-        "[mlx_kquant.sdpa_fa_verify] batch size must be 1.");
+        "[mlx_kquant.sdpa_fa_verify] q, k, v must share a positive batch size.");
   }
-  if (q.shape(1) != k.shape(1) || v.shape(1) != k.shape(1)) {
+  if (k.shape(1) < 1 || v.shape(1) != k.shape(1) || q.shape(1) < k.shape(1) ||
+      q.shape(1) % k.shape(1) != 0) {
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_fa_verify] q must be GQA-folded: q heads must "
-        "equal kv heads.");
+        "be a positive multiple of kv heads, and k and v must share kv heads.");
   }
   if (v.shape(2) != k.shape(2)) {
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_fa_verify] k and v must share a key length.");
   }
-  if (q_len < 1 || q_len > 8) {
-    throw std::invalid_argument(
-        "[mlx_kquant.sdpa_fa_verify] q_len must be in [1, 8].");
-  }
   int n_rows = q.shape(2);
   // The 64-row tile exists for the register-resident head dims (64-256);
   // the 512 d-split kernel is fixed at the 32-row tile.
   int max_rows = D == 512 ? 32 : 64;
+  if (q_len < 1 || q_len > max_rows) {
+    throw std::invalid_argument(
+        "[mlx_kquant.sdpa_fa_verify] q_len must be in [1, " +
+        std::to_string(max_rows) + "] at head_dim " + std::to_string(D) + ".");
+  }
   if (n_rows < q_len || n_rows > max_rows || n_rows % q_len != 0) {
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_fa_verify] folded rows must be a multiple of q_len "
@@ -3899,9 +3924,9 @@ static std::vector<mx::array> sdpa_fa_verify_impl(
           "or 256.");
     }
     if ((*b)->dtype() != mx::int32 || (*b)->ndim() != 1 ||
-        (*b)->shape(0) != 1) {
+        (*b)->shape(0) != q.shape(0)) {
       throw std::invalid_argument(
-          "[mlx_kquant.sdpa_fa_verify] starts and ends must be int32 [1].");
+          "[mlx_kquant.sdpa_fa_verify] starts and ends must be int32 [B].");
     }
   }
 

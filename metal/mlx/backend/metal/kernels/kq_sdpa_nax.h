@@ -43,6 +43,9 @@ constant bool verify_has_window_fc [[function_constant(15)]];
 constant bool verify_has_window =
     is_function_constant_defined(verify_has_window_fc) ? verify_has_window_fc
                                                        : false;
+constant int verify_q_chunks_fc [[function_constant(16)]];
+constant int verify_q_chunks =
+    is_function_constant_defined(verify_q_chunks_fc) ? verify_q_chunks_fc : 1;
 
 namespace kq_sdpa_nax {
 
@@ -625,12 +628,13 @@ template <typename T>
 // (attention_nax_dsplit). It writes the partials of
 // kq_sdpa_fa_verify_2pass_1 (kq_sdpa.h), so kq_sdpa_gqa_2pass_2 merges
 // either. The caller folds the GQA group into the query rows: q is
-// [B, Hkv, n_rows, D], and folded row r attends keys up to
+// [B, Hkv * verify_q_chunks, n_rows, D], and folded row r attends keys up to
 // N - q_len + (r % q_len). sdpa_decode_gqa runs it at head_dim 128 with
 // q_len 1 and the group as the rows. With starts, batch row b
 // attends keys [starts[b], N): its tiles begin at the start, so pad rows
 // are never read. With ends, ends[b] (clamped to N) takes the place of N
-// for row b, and N only sizes the splits.
+// for row b, and N only sizes the splits. With window > 0, each query row
+// also skips keys older than its causal upper bound minus window.
 //
 // One threadgroup per (kv head, batch row, key split), WM x WN simdgroups.
 // Simdgroup (row group, d group) owns query rows 16 * row group onward and
@@ -684,9 +688,10 @@ kq_sdpa_fa_verify_2pass_1_nax(
 
   const short row_group = simd_group_id / WN;
   const short d_group = simd_group_id % WN;
-  const int n_kv_heads = tpg.x;
+  const int n_q_groups = tpg.x;
+  const int kv_head = int(tid.x) / verify_q_chunks;
   const int split_idx = tid.z;
-  const size_t qbh = (size_t)tid.y * n_kv_heads + tid.x;
+  const size_t qbh = (size_t)tid.y * n_q_groups + tid.x;
   const int tm = kU * row_group;
 
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
@@ -700,10 +705,10 @@ kq_sdpa_fa_verify_2pass_1_nax(
 
   const int k_ld = int(k_seq_stride);
   const int v_ld = int(v_seq_stride);
-  const device T* K = keys + tid.y * k_batch_stride + tid.x * k_head_stride +
+  const device T* K = keys + tid.y * k_batch_stride + kv_head * k_head_stride +
       (size_t)k0 * k_seq_stride + d_group * BDh;
-  const device T* V = values + tid.y * v_batch_stride + tid.x * v_head_stride +
-      (size_t)k0 * v_seq_stride + d_group * BDh;
+  const device T* V = values + tid.y * v_batch_stride +
+      kv_head * v_head_stride + (size_t)k0 * v_seq_stride + d_group * BDh;
 
   const short2 sc = otile_t::NAXFrag_t::get_coord();
   const short sm = sc.y;

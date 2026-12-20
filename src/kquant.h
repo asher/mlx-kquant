@@ -409,18 +409,19 @@ std::vector<mx::array> sdpa_decode_gqa_kvarn_lse(
     mx::StreamOrDevice s = {});
 
 // Speculative-verify attention on the GPU matrix units for a GQA-folded query
-// tile. The caller folds q [B, Hq, qL, D] -> [B, Hkv, G*qL, D] (kv-major
-// heads) and passes the original qL, so folded row r is causally clamped to
-// key <= kL - qL + (r % qL). One 32-row query tile streams each contiguous KV
-// split once (S = Q @ K^T and O += P @ V on simdgroup_matrix, float32
+// tile. The caller folds q [B, Hq, qL, D] -> [B, Hkv * q_chunks, n_rows, D]
+// (kv-major heads, with each contiguous block of q_chunks groups sharing one
+// KV head) and passes the original qL, so folded row r is causally clamped to
+// key <= kL - qL + (r % qL). One tile streams each contiguous KV split once
+// (S = Q @ K^T and O += P @ V on NAX or simdgroup_matrix, float32
 // accumulators, online softmax per row); the per-split partials merge through
-// the shared kq_sdpa_gqa 2-pass reduction. Requires B == 1, q heads == kv
-// heads (folded), G*qL <= 32, qL in [2, 8], head_dim 256, kL >= qL. k/v are
-// read in place via their head/seq strides (head_dim contiguous). `splits` 0
-// picks the default. Optional starts and ends (int32 [1]) bound the keys as
-// in sdpa_decode_gqa: row b attends [starts[b], ends[b]) with its causal
-// block ending at ends[b], and kL is the capacity (head_dim 64 to 256).
-// Metal-only.
+// the shared kq_sdpa_gqa 2-pass reduction. Supports B >= 1, head_dim in
+// {64, 128, 256, 512}, n_rows <= 64 (<= 32 at head_dim 512), qL in
+// [1, max_rows], kL >= qL. k/v are read in place via their head/seq strides
+// (head_dim contiguous). `splits` 0 picks the default. Optional starts and
+// ends (int32 [B]) and sliding window bound the keys as in sdpa_decode_gqa:
+// row b attends [starts[b], ends[b]) with its causal block ending at ends[b],
+// and kL is the capacity (head_dim 64 to 256). Metal-only.
 mx::array sdpa_fa_verify(
     mx::array q,
     mx::array k,
@@ -747,8 +748,8 @@ std::vector<mx::array> moe_pack_tiles(
     int tile_rows = 16,
     mx::StreamOrDevice s = {});
 
-// sdpa_fa_verify returning {out, lse}: lse [B, Hkv, n_rows] float32 is the
-// natural-log softmax normalizer per folded row (cascade merge weight).
+// sdpa_fa_verify returning {out, lse}: lse [B, Hkv * q_chunks, n_rows] float32
+// is the natural-log softmax normalizer per folded row (cascade merge weight).
 std::vector<mx::array> sdpa_fa_verify_lse(
     mx::array q,
     mx::array k,
@@ -2531,13 +2532,13 @@ class KQuantRMSNormGate : public mx::Primitive {
   float eps_;
 };
 
-// Fused per-head RMSNorm and RoPE of the DiT attention q and k:
-//   y = rms_norm(x, w, eps), then each interleaved pair (y[2i], y[2i + 1])
-//   rotates by the angle whose cos and sin are cos[l, i] and sin[l, i].
-// q and k [B, L, H, D] (float16/bfloat16, any strides: a slice of a fused
-// qkv output is read in place), q_w and k_w [D], cos and sin [L, D / 2]
-// (any float dtype, used in f32; one angle per row, so any position scheme
-// works). Returns (q_out, k_out) as row-contiguous [B, H, L, D] in the
+// Fused per-head RMSNorm and optional interleaved RoPE of attention q and k:
+//   y = rms_norm(x, w, eps), then optionally each interleaved pair
+//   (y[2i], y[2i + 1]) rotates by cos/sin tables [L, D / 2] or directly from
+//   int32 offsets (scalar or [B]) and rope base/scale.
+// q [B, L, Hq, D] and k [B, L, Hk, D] (float16/bfloat16, any strides: slices
+// of a fused qkv output are read in place), q_w and k_w [D] (any float dtype).
+// Returns (q_out [B, Hq, L, D], k_out [B, Hk, L, D]) row-contiguous in the
 // input dtype. f32 math, one round at the write. On the GPU head dims 64,
 // 96, 128 and 256 run one fused dispatch; other even head dims and CPU
 // streams run the same math as stock ops.
@@ -2546,16 +2547,29 @@ std::pair<mx::array, mx::array> qk_norm_rope(
     mx::array k,
     mx::array q_w,
     mx::array k_w,
-    mx::array cos,
-    mx::array sin,
-    float eps,
+    const std::optional<mx::array>& cos = std::nullopt,
+    const std::optional<mx::array>& sin = std::nullopt,
+    float eps = 1e-6f,
+    const std::optional<mx::array>& offsets = std::nullopt,
+    float base = 0.0f,
+    float scale = 1.0f,
+    bool apply_rope = true,
     mx::StreamOrDevice s = {});
 
 // Fused qk norm and RoPE primitive (see qk_norm_rope). Inference-only.
 class KQuantQkNormRope : public mx::Primitive {
  public:
-  KQuantQkNormRope(mx::Stream stream, float eps)
-      : mx::Primitive(stream), eps_(eps) {}
+  KQuantQkNormRope(
+      mx::Stream stream,
+      float eps,
+      int rope_mode = 0,
+      float base = 0.0f,
+      float scale = 1.0f)
+      : mx::Primitive(stream),
+        eps_(eps),
+        rope_mode_(rope_mode),
+        base_(base),
+        scale_(scale) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -2574,6 +2588,9 @@ class KQuantQkNormRope : public mx::Primitive {
 
  private:
   float eps_;
+  int rope_mode_;
+  float base_;
+  float scale_;
 };
 
 // GLU product of two quantized matmuls that share x:

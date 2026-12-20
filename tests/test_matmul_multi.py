@@ -685,3 +685,105 @@ def test_prefill_rows_one_dispatch_on_nax():
     assert len(joined) == 1 and "bk128_multi" in joined[0], joined
     (apart,) = _census([["multi", {}]], env={"KQ_QMM_MULTI_ROWS": "0"}, **kw)
     assert len(apart) == 2 and not any("multi" in n for n in apart), apart
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("m", [2, 8, 16])
+@pytest.mark.parametrize("forced", [False, True])
+def test_nvfp4_out_scales(dtype, m, forced, monkeypatch):
+    if forced:
+        monkeypatch.setenv("KQ_DENSE_ROWS_MULTI", "1")
+    K = 512
+    # Cover n=4 (all 4 out_scale slots including slot 27) and n=5 (second-group
+    # fallback to dense_rows), plus all-scalar mode=1 and None-mixed out_scales.
+    rng = np.random.default_rng(123 + m)
+    x = _x(m, K, dtype, seed=55)
+    sc = mx.zeros((1,), mx.uint8)
+    for ns, scale_kind in (
+        ([128, 256, 64, 192], "mixed"),
+        ([128, 64, 128, 64], "scalar"),
+        ([128, 64, 128, 64], "with_none"),
+        ([128, 64, 128, 64], "with_none_first"),
+        ([128, 64, 128, 64, 192], "mixed"),
+    ):
+        ws = [
+            mx.array(rng.integers(0, 120, size=(n, (K // 64) * 36), dtype=np.uint8))
+            for n in ns
+        ]
+        os_list = []
+        for idx, n in enumerate(ns):
+            if scale_kind == "scalar":
+                os_list.append(mx.array([0.2 + 0.1 * idx], dtype=mx.float32))
+            elif scale_kind == "with_none" and idx % 2 == 1:
+                os_list.append(None)
+            elif scale_kind == "with_none_first" and idx % 2 == 0:
+                os_list.append(None)
+            elif idx % 2 == 1:
+                os_list.append(
+                    mx.array(rng.uniform(0.1, 0.5, size=(n,)).astype(np.float32))
+                )
+            else:
+                os_list.append(mx.array([0.25 + 0.15 * idx], dtype=mx.float32))
+        mx.eval(x, sc, *ws, *[s for s in os_list if s is not None])
+        got = kq.quantized_matmul_multi(x, ws, "nvfp4", out_scales=os_list)
+        want = [
+            kq.quantized_matmul(x, w, sc, "nvfp4", transpose=True, out_scale=osc)
+            for w, osc in zip(ws, os_list, strict=True)
+        ]
+        mx.eval(got, want)
+        for g, w in zip(got, want, strict=True):
+            assert g.shape == w.shape and g.dtype == w.dtype
+            assert _equal(g, w)
+
+    ws4 = [
+        mx.array(rng.integers(0, 120, size=(64, (K // 64) * 36), dtype=np.uint8))
+        for _ in range(3)
+    ]
+    with pytest.raises(ValueError, match="out_scales"):
+        kq.quantized_matmul_multi(
+            x, ws4, "nvfp4", out_scales=[mx.array([1.0], dtype=mx.float32)] * 2
+        )
+
+
+@NAX_ONLY
+def test_nvfp4_out_scales_dense_rows_multi_dispatch():
+    # nvfp4 has lo = 3 in kq_dense_rows_entry: m=8 and m=16 dispatch
+    # dense_rows_multi with out_scales in one kernel, while m=2 routes to
+    # verify_nax_multi.
+    ns = (128, 256, 64, 192)
+    for m in (8, 16):
+        (joined,) = _census(
+            [["multi_os", {}]],
+            codec="nvfp4",
+            m=m,
+            k=512,
+            ns=ns,
+            env={"KQ_DENSE_ROWS": "1", "KQ_DENSE_ROWS_MULTI": "1"},
+        )
+        assert len(joined) == 1, (m, joined)
+        assert (
+            "_rows_" in joined[0] and "_multi4" in joined[0] and "_os1" in joined[0]
+        ), (m, joined)
+        (apart,) = _census(
+            [["multi_os", {}]],
+            codec="nvfp4",
+            m=m,
+            k=512,
+            ns=ns,
+            env={"KQ_DENSE_ROWS": "1", "KQ_DENSE_ROWS_MULTI": "0"},
+        )
+        assert len(apart) == 4 and not any("_multi" in n for n in apart), (m, apart)
+
+    (v2,) = _census(
+        [["multi_os", {}]],
+        codec="nvfp4",
+        m=2,
+        k=512,
+        ns=ns,
+        env={
+            "KQ_DENSE_ROWS": "1",
+            "KQ_DENSE_ROWS_MULTI": "1",
+            "KQ_VERIFY_NAX": "2",
+        },
+    )
+    assert len(v2) == 1 and "verify_nax_multi" in v2[0], v2

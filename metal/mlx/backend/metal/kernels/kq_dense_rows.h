@@ -518,6 +518,23 @@ METAL_FUNC void kq_rows_gen1_impl(
 // threadgroup that arrives last norms the M rows of y in place.
 #define KQ_ROWS_MULTI_BUF(TYPE, NAME, SLOT) \
   TYPE NAME [[buffer(SLOT), function_constant(kq_rows_multi)]]
+constant bool kq_rows_multi_os = kq_rows_multi && kq_has_out_scale;
+#define KQ_ROWS_MULTI_OS_ARG_0
+#define KQ_ROWS_MULTI_OS_ARG_1                             \
+  ,                                                        \
+      const device float *out_scale1                       \
+      [[buffer(29), function_constant(kq_rows_multi_os)]], \
+      const device float *out_scale2                       \
+      [[buffer(28), function_constant(kq_rows_multi_os)]], \
+      const device float *out_scale3                       \
+      [[buffer(27), function_constant(kq_rows_multi_os)]]
+#define KQ_ROWS_MULTI_OS_PTR_0
+#define KQ_ROWS_MULTI_OS_PTR_1   \
+  ,                              \
+      (i == 0       ? out_scale  \
+           : i == 1 ? out_scale1 \
+           : i == 2 ? out_scale2 \
+                    : out_scale3)
 #define KQ_RMS_BUF(TYPE, NAME, SLOT) \
   TYPE NAME [[buffer(SLOT), function_constant(kq_rms_epi)]]
 #define KQ_ROWS_BATCH_BUF(TYPE, NAME, SLOT) \
@@ -569,8 +586,8 @@ METAL_FUNC void kq_rows_gen1_impl(
       threadgroup float* red [[threadgroup(0)]],                               \
       uint3 tid [[threadgroup_position_in_grid]],                              \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
-      uint simd_lid                                                            \
-      [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS KQ_RMS_ARG_##EPI) {         \
+      uint simd_lid [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS               \
+          KQ_ROWS_MULTI_OS_ARG_##OS KQ_RMS_ARG_##EPI) {                        \
     if (!kq_rows_multi) {                                                      \
       const device uint8_t* wb = w0;                                           \
       const device T* xb = x;                                                  \
@@ -622,7 +639,7 @@ METAL_FUNC void kq_rows_gen1_impl(
         red,                                                                   \
         uint3(uint(t - t0), tid.y, tid.z),                                     \
         simd_gid,                                                              \
-        simd_lid KQ_OS_PTR_##OS);                                              \
+        simd_lid KQ_ROWS_MULTI_OS_PTR_##OS);                                   \
   }
 
 #define KQ_DEFINE_ROWS_KERNEL(NAME, IMPL, TRAITS, OS) \

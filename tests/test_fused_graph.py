@@ -2867,8 +2867,6 @@ DIRECT_EXCLUDED = {
             "KQLatentFp4Unpack",
             "KQQsaBatchSparseSelect",
             "KQSdpaSparsePrefill",
-            "KQuantAddRMSNorm",
-            "KQuantAddRMSNormNorm",
             "KQuantConv3x3",
             "KQuantDequantRoute",
             "KQuantDequantize",
@@ -2895,7 +2893,6 @@ DIRECT_EXCLUDED = {
             "KQuantMoeStorePack",
             "KQuantMoeStoreSeg",
             "KQuantPlanarInt8Dequant",
-            "KQuantQkNormRope",
             "KQuantQmvBias",
             "KQuantQSABatchDenseAttend",
             "KQuantQSABatchSparseAttend",
@@ -2908,7 +2905,6 @@ DIRECT_EXCLUDED = {
             "KQuantSDPABSPrefill",
             "KQuantSDPACascade",
             "KQuantSDPAFAIndexed",
-            "KQuantSDPAFAVerify",
             "KQuantSDPAQK8",
             "KQuantSDPAQK8Inputs",
             "KQuantSDPAWindow",
@@ -3242,6 +3238,129 @@ def test_direct_check_ignores_prior_encoder_barrier(monkeypatch):
         assert info["state"] == "replay", info
         assert _same(y1, _layer(x1, w1, c1, w2, c2)[0])
     finally:
+        if handle is not None:
+            kq.fuse_release(handle)
+        kq.env_cache(prev)
+
+
+@metal
+def test_direct_bound_sdpa_verify_qknr_and_add_rmsnorm():
+    # KQuantQkNormRope (direct offsets + apply_rope=False), KQuantSDPAFAVerify
+    # (q_chunks > 1, ends, window), KQuantAddRMSNorm and KQuantAddRMSNormNorm
+    # all replay direct and through a bound session with changing GPU params.
+    prev = kq.env_cache(True)
+    handle = None
+    sid = None
+    try:
+        B, L, Hq, Hk, D, cap, H = 1, 16, 32, 2, 128, 256, 256
+        qw = mx.ones((D,), dtype=mx.bfloat16)
+        kw = mx.ones((D,), dtype=mx.bfloat16)
+        pw = mx.ones((H,), dtype=mx.bfloat16)
+        nw = mx.ones((H,), dtype=mx.bfloat16)
+        mx.eval(qw, kw, pw, nw)
+
+        def _make_ins(step):
+            key = mx.random.key(500 + step)
+            h = mx.random.normal((B, L, H), dtype=mx.bfloat16, key=key)
+            r = mx.random.normal(
+                (B, L, H), dtype=mx.bfloat16, key=mx.random.key(600 + step)
+            )
+            q = mx.random.normal(
+                (B, L, Hq * D), dtype=mx.bfloat16, key=mx.random.key(700 + step)
+            )
+            k = mx.random.normal(
+                (B, L, Hk * D), dtype=mx.bfloat16, key=mx.random.key(800 + step)
+            )
+            v = mx.random.normal(
+                (B, L, Hk * D), dtype=mx.bfloat16, key=mx.random.key(900 + step)
+            )
+            kb = mx.zeros((B, Hk, cap, D), dtype=mx.bfloat16)
+            vb = mx.zeros((B, Hk, cap, D), dtype=mx.bfloat16)
+            pos = 32 + step * L
+            p = mx.array([pos], dtype=mx.int32)
+            off = mx.array([pos], dtype=mx.int32)
+            en = mx.array([pos + L], dtype=mx.int32)
+            ins = [h, r, q, k, v, kb, vb, p, off, en]
+            mx.eval(*ins)
+            return ins
+
+        def _run(ins):
+            h, r, q, k, v, kb, vb, p, off, en = ins
+            qq, kk = kq.qk_norm_rope(
+                q.reshape(B, L, Hq, D),
+                k.reshape(B, L, Hk, D),
+                qw,
+                kw,
+                eps=1e-5,
+                offsets=off,
+                base=500000.0,
+            )
+            q_nope, _ = kq.qk_norm_rope(
+                q.reshape(B, L, Hq, D),
+                k.reshape(B, L, Hk, D),
+                qw,
+                kw,
+                eps=1e-5,
+                apply_rope=False,
+            )
+            vv = v.reshape(B, L, Hk, D).transpose(0, 2, 1, 3)
+            kb2 = kq.kv_append(kb, kk, 0, params=p, offset_slot=0)
+            vb2 = kq.kv_append(vb, vv, 0, params=p, offset_slot=0)
+            ao = kq.sdpa_fa_verify(
+                qq.reshape(B, 8, 64, D), kb2, vb2, D**-0.5, L, ends=en, window=128
+            )
+            ao = ao.reshape(B, Hq, L, D).transpose(0, 2, 1, 3).reshape(B, L, Hq * D)
+            h2, x2 = kq.add_rmsnorm_norm(r, h, pw, nw, 1e-8, next_eps=1e-5)
+            h3 = kq.add_rmsnorm(h2, x2, pw, 1e-5)
+            return [h3, ao, q_nope]
+
+        ins0 = _make_ins(0)
+        outs0 = _run(ins0)
+        handle = kq.fuse_graph(
+            ins0,
+            outs0,
+            direct=True,
+            bound=True,
+            level=1,
+            params=7,
+            param_ranges=[(0, 0, cap - L)],
+        )
+        prims = set(kq.fused_info(handle)[0])
+        for expected in (
+            "KQuantQkNormRope",
+            "KQuantSDPAFAVerify",
+            "KQuantAddRMSNorm",
+            "KQuantAddRMSNormNorm",
+        ):
+            assert expected in prims, prims
+        for step in (1, 2, 3):
+            ins = _make_ins(step)
+            got = kq.fused_call(handle, ins)
+            mx.eval(*got)
+            ref = _run(_make_ins(step))
+            mx.eval(*ref)
+            for g, r in zip(got, ref, strict=True):
+                assert _same(g, r)
+        assert kq.fused_direct_info(handle)["state"] == "replay"
+
+        sid = kq.bound_session()
+        for step in (4, 5):
+            ins = _make_ins(step)
+            got = kq.bound_call(sid, handle, ins)
+            assert isinstance(got, list), f"bound_call refused: rc={got}"
+            kq.bound_commit(sid)
+            kq.bound_wait(sid)
+            ref = _run(_make_ins(step))
+            mx.eval(*ref)
+            for g, r in zip(got, ref, strict=True):
+                assert _same(g, r)
+    except RuntimeError as exc:
+        if "pipeline limit" in str(exc):
+            pytest.skip(str(exc))
+        raise
+    finally:
+        if sid is not None:
+            kq.bound_session_close(sid)
         if handle is not None:
             kq.fuse_release(handle)
         kq.env_cache(prev)

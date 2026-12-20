@@ -2053,8 +2053,12 @@ into a packed layout first.
   [upstream-defects.md](upstream-defects.md)). On the GPU the call sums each tile from the bfloat16
   tiles with MLX's own column-sum kernel, so it makes no float32 copy of a tiled array. On a CPU
   stream, where only the dense call runs, the pools are MLX's float32 copy and sum.
-- **`sdpa_fa_verify`** - speculative-verify attention on the matrix units for a GQA-folded query tile.
-  Head dims 64 through 512; `return_lse` as above. On NAX GPUs, at head dims 128 and 256 with up to
+- **`sdpa_fa_verify`** - speculative-verify attention on the matrix units for a GQA-folded query tile
+  `q [B, Hkv * q_chunks, n_rows, D]` against `k` and `v [B, Hkv, N, D]`, with `B >= 1`, `q_chunks >= 1`
+  to keep wide GQA groups in one dispatch, and `q_len` up to 64 (32 at head dim 512). Optional
+  1-D int32 `starts` and `ends` of length `B` bound each batch row's active key range, and scalar
+  `window > 0` applies a sliding window relative to each row's causal upper bound.
+  Head dims 64 through 512; `return_lse` returns `lse [B, Hkv * q_chunks, n_rows]` in float32. On NAX GPUs, at head dims 128 and 256 with up to
   64 folded rows on plain K and V, the key pass runs on the tensor-op units: each 16-row strip of
   the fold is one row of simdgroups, and the head dim splits over 2 simdgroups (4 at head dim 256
   for folds of up to 32 rows), which add their partial scores in threadgroup memory. It writes the
@@ -2224,21 +2228,24 @@ Tuning levers (defaults are right for normal use):
 
 ## Attention q and k norm with RoPE
 
-- `qk_norm_rope` - the per-head RMSNorm and rotary embedding that a diffusion transformer applies
-  to q and k before attention, both tensors in one dispatch. Each head row `x` of q (weight `q_w`)
-  and of k (weight `k_w`) becomes `y = x * rsqrt(mean(x^2) + eps) * w`, and then each interleaved
-  pair `(y[2i], y[2i + 1])` of sequence row `l` rotates by the angle whose cosine and sine are
-  `cos[l, i]` and `sin[l, i]`. The tables hold one angle per row and pair, so any position scheme
-  works, such as the caption index and image row and column of a three-axis image RoPE. The angles
-  of `mx.fast.rope` follow the sequence index and cannot express these positions.
+- `qk_norm_rope` - per-head RMSNorm and optional rotary embedding applied to q and k before
+  attention, both tensors in one dispatch. Supports both equal head counts (`Hq == Hk`) and GQA
+  (`Hq != Hk`). Each head row `x` of q (weight `q_w`) and of k (weight `k_w`) becomes
+  `y = x * rsqrt(mean(x^2) + eps) * w`, and when `apply_rope=True` each interleaved pair
+  `(y[2i], y[2i + 1])` of sequence row `l` rotates by its angle. Three modes are supported:
+  explicit `[L, D / 2]` `cos` and `sin` tables (shared across the batch, for custom position
+  schemes such as three-axis image RoPE), direct GPU `offsets` (int32 scalar, `[1]`, or `[B]`)
+  with `base` and `scale` (computing angles in registers without materializing tables), or
+  NoPE (`apply_rope=False`, RMSNorm and transpose only).
 
-  The op reads q and k `[B, L, H, D]` in place through their strides, so the q and k slices of one
-  fused qkv output need no copy, and lazy transposed views work the same way. The batch shares the
-  `[L, D / 2]` tables. It returns `(q_out, k_out)`, each row-contiguous `[B, H, L, D]`, the layout
+  The op reads `q [B, L, Hq, D]` and `k [B, L, Hk, D]` in place through their strides, so q and k
+  slices of one fused qkv output need no copy, and lazy transposed views work the same way. It
+  returns `(q_out, k_out)`, row-contiguous `[B, Hq, L, D]` and `[B, Hk, L, D]`, the layout
   attention reads, so no transpose copy follows.
 
-  q and k are float16 or bfloat16 and the outputs keep that dtype. The weights and tables may be any
-  float dtype and are used in f32. The norm and the rotation run in f32 with one rounding at the
+  q and k are float16 or bfloat16 and the outputs keep that dtype. Weights matching the input dtype
+  are loaded natively in the GPU kernel without an `astype` cast; float32 or other floating weights
+  and tables are converted to f32. The norm and the rotation run in f32 with one rounding at the
   write, so nearly every output element is the exact result rounded to the output dtype. The unfused
   composition also rounds the normalized value before the rotation.
 

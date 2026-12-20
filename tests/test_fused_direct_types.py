@@ -1387,3 +1387,112 @@ def test_dsa_qat_ops_direct(dtype, lever_cache):
         return _evaled([_normal(rng, (1, 4, 576), dtype, 0.5)])
 
     _check(lambda x: [kq.dsa_kv_qat(x, 64)], kv_in, "KQDsaKvQat")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+def test_add_rmsnorm_direct(dtype, lever_cache):
+    """Direct replay of KQuantAddRMSNorm and KQuantAddRMSNormNorm."""
+    rng0 = np.random.default_rng(701)
+    w1 = _normal(rng0, (256,), dtype, 1.0)
+    w2 = _normal(rng0, (256,), dtype, 1.0)
+    sc = mx.array([0.5], dtype=dtype)
+    mx.eval(w1, w2, sc)
+
+    def pair_in(seed):
+        rng = np.random.default_rng(seed)
+        return _evaled(
+            [
+                _normal(rng, (2, 4, 256), dtype, 0.5),
+                _normal(rng, (2, 4, 256), dtype, 0.5),
+            ]
+        )
+
+    _check(
+        lambda a, b: [kq.add_rmsnorm(a, b, w1, 1e-6)],
+        pair_in,
+        "KQuantAddRMSNorm",
+    )
+    _check(
+        lambda a, b: [kq.add_rmsnorm(a, b, w1, 1e-6, scale=sc)],
+        pair_in,
+        "KQuantAddRMSNorm",
+    )
+    _check(
+        lambda a, b: list(kq.add_rmsnorm_norm(a, b, w1, w2, 1e-6, next_eps=1e-5)),
+        pair_in,
+        "KQuantAddRMSNormNorm",
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+@pytest.mark.parametrize(
+    "mode", ["direct", "direct_f32_scalar_scaled", "nope", "table", "strided"]
+)
+def test_qk_norm_rope_direct(dtype, mode, lever_cache):
+    """Direct replay of KQuantQkNormRope across direct, f32/scalar/scaled, NoPE,
+    table, and strided paths."""
+    B, L, Hq, Hk, D = 2, 4, 8, 2, 128
+    rng0 = np.random.default_rng(702)
+    w_dtype = mx.float32 if mode == "direct_f32_scalar_scaled" else dtype
+    qw = _normal(rng0, (D,), w_dtype, 1.0)
+    kw = _normal(rng0, (D,), w_dtype, 1.0)
+    cos = _normal(rng0, (L, D // 2), mx.float32, 0.5)
+    sin = _normal(rng0, (L, D // 2), mx.float32, 0.5)
+    mx.eval(qw, kw, cos, sin)
+
+    def make_in(seed):
+        rng = np.random.default_rng(seed)
+        if mode == "strided":
+            qkv = _normal(rng, (B, L, Hq + Hk, D), dtype, 0.5)
+            q, k = qkv[:, :, :Hq, :], qkv[:, :, Hq:, :]
+        else:
+            q = _normal(rng, (B, L, Hq, D), dtype, 0.5)
+            k = _normal(rng, (B, L, Hk, D), dtype, 0.5)
+        if mode == "direct_f32_scalar_scaled":
+            off = mx.array([seed * 13 + 5], dtype=mx.int32)
+        else:
+            off = mx.array([seed * 7, seed * 11 + 3], dtype=mx.int32)
+        return _evaled([q, k, off])
+
+    def _fn(q, k, off):
+        if mode == "nope":
+            return list(kq.qk_norm_rope(q, k, qw, kw, eps=1e-5, apply_rope=False))
+        if mode == "table":
+            return list(kq.qk_norm_rope(q, k, qw, kw, cos, sin, eps=1e-5))
+        scale = 0.5 if mode == "direct_f32_scalar_scaled" else 1.0
+        return list(
+            kq.qk_norm_rope(
+                q, k, qw, kw, eps=1e-5, offsets=off, base=500000.0, scale=scale
+            )
+        )
+
+    _check(_fn, make_in, "KQuantQkNormRope")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+@pytest.mark.parametrize("use_nax", [True, False], ids=["nax", "alu"])
+def test_sdpa_fa_verify_direct(dtype, use_nax, lever_cache, monkeypatch):
+    """Direct replay of KQuantSDPAFAVerify on both NAX and non-NAX paths."""
+    if use_nax and not NAX:
+        pytest.skip("NAX GPU route")
+    monkeypatch.setenv("KQ_FA_VERIFY_NAX", "1" if use_nax else "0")
+    kq.env_cache(True)
+    B, Hkv, q_chunks, qL, n_rows, kL, D = 2, 2, 2, 4, 16, 128, 128
+    scale = D**-0.5
+
+    def make_in(seed):
+        rng = np.random.default_rng(seed)
+        q = _normal(rng, (B, Hkv * q_chunks, n_rows, D), dtype, 0.5)
+        k = _normal(rng, (B, Hkv, kL, D), dtype, 0.5)
+        v = _normal(rng, (B, Hkv, kL, D), dtype, 0.5)
+        starts = mx.array([seed % 5, (seed * 3) % 7], dtype=mx.int32)
+        ends = mx.array([kL - (seed % 4), kL - ((seed + 2) % 6)], dtype=mx.int32)
+        return _evaled([q, k, v, starts, ends])
+
+    _check(
+        lambda q, k, v, st, en: [
+            kq.sdpa_fa_verify(q, k, v, scale, qL, starts=st, ends=en, window=64)
+        ],
+        make_in,
+        "KQuantSDPAFAVerify",
+    )
