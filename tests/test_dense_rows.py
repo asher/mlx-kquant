@@ -93,7 +93,9 @@ LEVERS = (
     "KQ_DENSE_ROWS_MIN_M",
     "KQ_DENSE_ROWS_FORM",
     "KQ_DENSE_ROWS_MULTI",
+    "KQ_DENSE_ROWS_NSG",
     "KQ_DENSE_ROWS_SPLIT",
+    "KQ_VERIFY_NAX_NVFP4_SB",
 )
 
 
@@ -440,3 +442,162 @@ def test_rows_ksplit_dispatch_and_out_scale(levers):
     ref = (np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T) * np.array(s)
     got = np.array(y.astype(mx.float32)).astype(np.float64)
     assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]
+
+
+def test_rows_nvfp4_2block_and_nsg8_routing():
+    """In dense_rows, nvfp4 takes the 2-block (128-weight) kernel rather than
+    nvfp4_sb and uses 8 simdgroups per threadgroup on >40-core trunk shapes
+    (32 < tgs <= 1024, units >= 16), while keeping narrower grids, wider grids,
+    fewer than 16 units, and <=40-core GPUs on their own nsg counts."""
+    base_env = {
+        "KQ_QMM_LOG": "1",
+        "KQ_GPU_CORES": "80",
+        "KQ_DENSE_ROWS_NSG": "0",
+        "KQ_VERIFY_NAX_NVFP4_SB": "",
+    }
+    calls = [
+        # Trunk where old rule picked 2 (tgs=512, units=16): new rule picks 8.
+        {"codec": "nvfp4", "n": 16384, "shape": [16, 2048]},
+        # Narrow grid (tgs=8 <= 32): stays on 16.
+        {"codec": "nvfp4", "n": 256, "shape": [16, 2048]},
+        # Wide grid (tgs=1152 > 1024): stays on 4, still 2-block (not sb).
+        {"codec": "nvfp4", "n": 36864, "shape": [16, 2048]},
+        # Fewer than 16 units (units=12, tgs=256): stays on 4.
+        {"codec": "nvfp4", "n": 8192, "shape": [16, 1536]},
+        # <=40 cores keeps the trunk shape on 2 (not 8).
+        {
+            "codec": "nvfp4",
+            "n": 16384,
+            "shape": [16, 2048],
+            "env": {"KQ_GPU_CORES": "40"},
+        },
+        # Explicit KQ_VERIFY_NAX_NVFP4_SB=1 forces nvfp4_sb (last so env stays clean).
+        {
+            "codec": "nvfp4",
+            "n": 4096,
+            "shape": [16, 2048],
+            "env": {"KQ_VERIFY_NAX_NVFP4_SB": "1", "KQ_GPU_CORES": "80"},
+        },
+    ]
+    res = run_probe(calls, env=base_env, check=False)
+    for item in res:
+        assert item["error"] is None, item["error"]
+    names = [[name for name, _ in item["kernels"]] for item in res]
+    assert len(names[0]) == 1 and "kquant_nvfp4_rows_" in names[0][0], names[0]
+    assert "_nsg8" in names[0][0] and "_r16_" in names[0][0], names[0]
+    assert len(names[1]) == 1 and "kquant_nvfp4_rows_" in names[1][0], names[1]
+    assert "_nsg16" in names[1][0], names[1]
+    assert len(names[2]) == 1 and "kquant_nvfp4_rows_" in names[2][0], names[2]
+    assert "_nsg4" in names[2][0], names[2]
+    assert len(names[3]) == 1 and "kquant_nvfp4_rows_" in names[3][0], names[3]
+    assert "_nsg4" in names[3][0], names[3]
+    assert len(names[4]) == 1 and "kquant_nvfp4_rows_" in names[4][0], names[4]
+    assert "_nsg2" in names[4][0], names[4]
+    assert len(names[5]) == 1 and "kquant_nvfp4_sb_rows_" in names[5][0], names[5]
+
+
+@pytest.mark.parametrize(
+    "codec, nsg, extra_env",
+    [
+        ("nvfp4", 1, {}),
+        ("nvfp4", 4, {}),
+        ("nvfp4", 8, {}),
+        ("nvfp4", 16, {}),
+        ("nvfp4", 4, {"KQ_VERIFY_NAX_NVFP4_SB": 1}),
+        ("q4_k", 8, {}),
+        ("mxfp4", 8, {}),
+    ],
+)
+def test_rows_one_barrier_store_and_large_nsg_fallback(codec, nsg, extra_env, levers):
+    """M=9..16 uses the 1-barrier 512-float threadgroup store for nsg in 2..8
+    and falls back to the 2-pass 256-float store for nsg=1 and nsg > 8; both
+    match M <= 8 bit-for-bit and stay within tolerance of the float64
+    reference."""
+    k = 2048
+    n = 256 if nsg > 8 else 1280
+    w, wd = _weight(codec, n, k)
+    s = (
+        mx.random.uniform(0.5, 2.0, (n,), key=mx.random.key(17)).astype(mx.float32)
+        if codec == "nvfp4"
+        else None
+    )
+    x = mx.random.normal((16, k), key=mx.random.key(18)).astype(mx.bfloat16)
+    levers(KQ_DENSE_ROWS_MIN_M=1, KQ_DENSE_ROWS_NSG=nsg, **extra_env)
+    full = _mm(x, w, codec, out_scale=s)
+    mx.eval(full)
+    ref = np.array(x.astype(mx.float32)).astype(np.float64) @ wd.T
+    if s is not None:
+        ref = ref * np.array(s)
+    got = np.array(full.astype(mx.float32)).astype(np.float64)
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < R1[mx.bfloat16]
+    for m in (1, 4, 8, 9, 13):
+        part = _mm(x[:m], w, codec, out_scale=s)
+        assert mx.array_equal(part, full[:m]).item(), (codec, nsg, m)
+    _W.pop((codec, n, k), None)
+
+
+def test_rows_multi_equal_nsg_16_rows(levers):
+    """Equal-nsg dense_rows_multi at M=16 uses the 1-barrier 512-float store
+    and matches single quantized_matmul bit-for-bit."""
+    k = 2048
+    n = 1280
+    w0, _ = _weight("nvfp4", n, k)
+    w1 = mx.array(np.roll(np.array(w0), 7, axis=0))
+    s0 = mx.random.uniform(0.5, 2.0, (n,), key=mx.random.key(19)).astype(mx.float32)
+    s1 = mx.random.uniform(0.5, 2.0, (n,), key=mx.random.key(20)).astype(mx.float32)
+    x = mx.random.normal((16, k), key=mx.random.key(21)).astype(mx.bfloat16)
+    levers(KQ_DENSE_ROWS_MIN_M=1, KQ_DENSE_ROWS_NSG=8, KQ_DENSE_ROWS_MULTI=1)
+    y0, y1 = kq.quantized_matmul_multi(x, [w0, w1], "nvfp4", out_scales=[s0, s1])
+    e0 = _mm(x, w0, "nvfp4", out_scale=s0)
+    e1 = _mm(x, w1, "nvfp4", out_scale=s1)
+    mx.eval(y0, y1, e0, e1)
+    assert mx.array_equal(y0, e0).item()
+    assert mx.array_equal(y1, e1).item()
+    _W.pop(("nvfp4", n, k), None)
+
+
+def test_rows_x8_preload_fallback_child():
+    """KQ_VNAX_X16=0 exercises the non-x16 preload path in both
+    kq_rows_nax_impl and kq_rows_gen_impl (including LW < 16 _gen1)."""
+    import subprocess
+    import sys
+
+    code = (
+        "import os, numpy as np, mlx.core as mx, mlx_kquant as kq\n"
+        "from mlx_kquant.codec_geometry import CODEC_GEOMETRY\n"
+        "rng = np.random.default_rng(31)\n"
+        "z = mx.zeros((1,), mx.uint8)\n"
+        "for codec, k, form in [('nvfp4', 512, '1'), ('q4_k', 512, '1'), "
+        "('mxfp4', 512, '2'), ('q4_0', 320, '2')]:\n"
+        "    os.environ['KQ_DENSE_ROWS_FORM'] = form\n"
+        "    os.environ['KQ_DENSE_ROWS_MIN_M'] = '1'\n"
+        "    n = 256\n"
+        "    if codec in ('nvfp4', 'mxfp4'):\n"
+        "        _, _, bpb, wpb = CODEC_GEOMETRY[codec]\n"
+        "        arr = rng.integers(1, 120, (n, (k // wpb) * bpb), np.uint8)\n"
+        "        if codec == 'mxfp4':\n"
+        "            arr[:, 0::bpb] = 126\n"
+        "        qw = mx.array(arr)\n"
+        "    else:\n"
+        "        w = mx.random.normal((n, k), key=mx.random.key(31)) * 0.1\n"
+        "        qw, _ = kq.quantize(w, codec)\n"
+        "    wd = np.array(\n"
+        "        kq.dequantize(qw, z, codec, dtype=mx.float32), dtype=np.float64\n"
+        "    )\n"
+        "    x = mx.random.normal((16, k), key=mx.random.key(32)).astype(mx.bfloat16)\n"
+        "    y = kq.quantized_matmul(x, qw, z, codec, transpose=True)\n"
+        "    mx.eval(y)\n"
+        "    ref = np.array(x.astype(mx.float32), dtype=np.float64) @ wd.T\n"
+        "    got = np.array(y.astype(mx.float32), dtype=np.float64)\n"
+        "    err = np.linalg.norm(got - ref) / np.linalg.norm(ref)\n"
+        "    assert err < 0.015, (codec, k, form, err)\n"
+    )
+    env = dict(os.environ, KQ_VNAX_X16="0", KQ_TUNE_LIVE="1")
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

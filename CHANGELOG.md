@@ -12,6 +12,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Per-projection `out_scales` fusion for `nvfp4` weights in `quantized_matmul_multi`.
 - Direct graph replay and bound-session support (`direct_listed`) for `KQuantSDPAFAVerify`, `KQuantAddRMSNorm`, `KQuantAddRMSNormNorm`, and `KQuantQkNormRope`.
 
+### Changed
+- Faster small-batch (`M <= 16`) NAX quantized matmul across all codecs, with the largest gains on `nvfp4` at 9 to 16 rows.
+
 ## [0.6.1]
 
 ### Added
