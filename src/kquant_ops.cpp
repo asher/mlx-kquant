@@ -1003,6 +1003,7 @@ mx::array gather_qmm_seg(
     int tile_rows,
     std::optional<mx::array> x_rows,
     std::optional<mx::array> out_scale,
+    float relu2_limit,
     mx::StreamOrDevice s_) {
   if (w.dtype() != mx::uint8) {
     throw std::invalid_argument(
@@ -1112,7 +1113,13 @@ mx::array gather_qmm_seg(
   if (out_scale_mode != 0) {
     inputs.push_back(kq_row_major(*out_scale, s));
   }
-  return mx::array(
+  bool nax_ok = false;
+#ifdef _METAL_
+  nax_ok = s.device == mx::Device::gpu &&
+      kq_seg_nax_ok(kquant_type, x.shape(-1)) && out_type != mx::float32;
+#endif
+  const bool fuse_relu2 = relu2_limit >= 0.0f && nax_ok;
+  auto out = mx::array(
       mx::Shape{rows, w.shape(1)},
       out_type,
       std::make_shared<KQuantGatherQMMSeg>(
@@ -1121,8 +1128,23 @@ mx::array gather_qmm_seg(
           codec->weights_per_block,
           codec->bits,
           tile_rows,
-          out_scale_mode),
+          out_scale_mode,
+          fuse_relu2 ? relu2_limit : -1.0f),
       std::move(inputs));
+  if (relu2_limit >= 0.0f && !fuse_relu2) {
+    auto xf = mx::astype(out, mx::float32, s);
+    if (relu2_limit > 0.0f) {
+      xf = mx::multiply(
+          mx::tanh(
+              mx::multiply(xf, mx::array(1.0f / relu2_limit, mx::float32), s),
+              s),
+          mx::array(relu2_limit, mx::float32),
+          s);
+    }
+    auto yf = mx::maximum(xf, mx::array(0.0f, mx::float32), s);
+    out = mx::astype(mx::multiply(yf, yf, s), out_type, s);
+  }
+  return out;
 }
 
 std::vector<mx::array> quantize(

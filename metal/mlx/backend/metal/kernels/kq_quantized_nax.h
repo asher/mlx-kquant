@@ -27,6 +27,11 @@ constant int kq_seg_colr =
 constant int kq_seg_dr_fc [[function_constant(206)]];
 constant int kq_seg_dr =
     is_function_constant_defined(kq_seg_dr_fc) ? kq_seg_dr_fc : 0;
+// gather_qmm_seg fused clamped_relu2 epilogue: relu(limit * tanh(x / limit))^2
+// (or relu(x)^2 when limit == 0).
+constant bool kq_seg_relu2_fc [[function_constant(207)]];
+constant bool kq_seg_relu2 =
+    is_function_constant_defined(kq_seg_relu2_fc) ? kq_seg_relu2_fc : false;
 
 // Multiplies a NAX accumulator tile by the output scale (kq_out_scale.h)
 // before the store. col0 is the output column of the tile's first column,
@@ -5420,7 +5425,8 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
     uint simd_group_id,
     uint simd_lane_id,
     const device float* out_scale = nullptr,
-    threadgroup typename KqNaxLutTraits<LoaderW>::EntryT* tg_lut = nullptr) {
+    threadgroup typename KqNaxLutTraits<LoaderW>::EntryT* tg_lut = nullptr,
+    float relu2_limit = -1.0f) {
   static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
   static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
 
@@ -5564,6 +5570,34 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
         for (short mi = 0; mi < TM; mi++) {
           if (mi * 16 < sgp_sm) {
             kq_nax_out_scale(Dsub[mi], sp, y_col + tn, sgp_sn);
+          }
+        }
+      }
+    }
+
+    if (kq_seg_relu2 && sg_active) {
+      using DTile = NAXTile<AccumType, 1, TN>;
+      const float lim = relu2_limit;
+      const float inv = lim > 0.0f ? (1.0f / lim) : 0.0f;
+#pragma unroll
+      for (short mi = 0; mi < TM; mi++) {
+        if (mi * 16 < sgp_sm) {
+          STEEL_PRAGMA_UNROLL
+          for (short f = 0; f < DTile::kNumFrags; ++f) {
+            STEEL_PRAGMA_UNROLL
+            for (short e = 0; e < DTile::kElemsPerFrag; ++e) {
+              float xf = Dsub[mi].val_frags[f][e];
+              if (xf <= 0.0f) {
+                Dsub[mi].val_frags[f][e] = 0.0f;
+              } else {
+                if (lim > 0.0f) {
+                  const float t = metal::min(xf * inv, 10.0f);
+                  const float e2 = metal::fast::exp2(2.8853900817779268f * t);
+                  xf = (1.0f - 2.0f / (1.0f + e2)) * lim;
+                }
+                Dsub[mi].val_frags[f][e] = xf * xf;
+              }
+            }
           }
         }
       }
@@ -5713,6 +5747,8 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
       const constant int& K [[buffer(7)]],                                     \
       const device uint32_t* x_rows                                            \
       [[buffer(8), function_constant(kq_seg_xmap)]],                           \
+      const constant float& relu2_limit                                        \
+      [[buffer(9), function_constant(kq_seg_relu2)]],                          \
       uint3 tid [[threadgroup_position_in_grid]],                              \
       uint simd_group_id [[simdgroup_index_in_threadgroup]],                   \
       uint simd_lane_id [[thread_index_in_simdgroup]] KQ_OS_ARG_##OS) {        \
@@ -5769,7 +5805,8 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
         simd_group_id,                                                         \
         simd_lane_id,                                                          \
         KQ_OS_PTR_OR_NULL_##OS,                                                \
-        kUseTgLut ? tg_lut : nullptr);                                         \
+        kUseTgLut ? tg_lut : nullptr,                                          \
+        kq_seg_relu2 ? relu2_limit : -1.0f);                                   \
   }
 
 #define KQ_NAX_DEFINE_GATHER_SEG(codec, GROUP_CONST, bits_val, LOADER) \

@@ -250,6 +250,7 @@ def convert_gguf_to_planar_int8(
     keep_embed: bool = True,
     keep_lm_head: bool = False,
     keep_regex: str | None = None,
+    keep_codecs: Sequence[str] | None = None,
     scale_dtype: str | None = None,
     alignment: int = 64,
     split_max_size: int = 0,
@@ -299,6 +300,9 @@ def convert_gguf_to_planar_int8(
     # nvfp4 carries an external per-tensor .scale; leave it untouched rather than
     # dequantizing without its sibling scale.
     known_codecs = set(kq.codecs()) - {"nvfp4"}
+    if keep_codecs:
+        drop = {c.strip().lower() for c in keep_codecs if c.strip()}
+        known_codecs -= drop
     use_gpu = mx.metal.is_available() and not os.environ.get("KQUANT_FORCE_CPU")
 
     dst = Path(dst_path)
@@ -441,6 +445,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Additional regex of tensor names to keep in source dtype.",
     )
     ap.add_argument(
+        "--keep-codecs",
+        default=None,
+        help=(
+            "Comma-separated GGML codec names to keep verbatim instead of "
+            "re-quantizing to planar int8 (e.g. 'mxfp4' or 'mxfp4,q3_k')."
+        ),
+    )
+    ap.add_argument(
         "--alignment",
         type=int,
         default=64,
@@ -452,6 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Suppress progress output.",
     )
     args = ap.parse_args(argv)
+    keep_codecs = args.keep_codecs.split(",") if args.keep_codecs else None
     stats = convert_gguf_to_planar_int8(
         args.src,
         args.dst,
@@ -459,6 +472,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         keep_embed=not args.quantize_embed,
         keep_lm_head=args.keep_lm_head,
         keep_regex=args.keep_regex,
+        keep_codecs=keep_codecs,
         scale_dtype=args.scale_dtype,
         alignment=args.alignment,
         progress=not args.quiet,

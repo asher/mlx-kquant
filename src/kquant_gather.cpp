@@ -1355,7 +1355,7 @@ bool KQuantGatherQMMSeg::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantGatherQMMSeg&>(other);
   return kquant_type_ == o.kquant_type_ && group_size_ == o.group_size_ &&
       bits_ == o.bits_ && tile_rows_ == o.tile_rows_ &&
-      out_scale_mode_ == o.out_scale_mode_;
+      out_scale_mode_ == o.out_scale_mode_ && relu2_limit_ == o.relu2_limit_;
 }
 
 void KQuantGatherQMMSeg::eval_cpu(
@@ -1517,11 +1517,13 @@ void KQuantGatherQMMSeg::eval_gpu(
         "_wm_",
         wm,
         "_wn_2");
+    const bool relu2 = relu2_limit_ >= 0.0f;
     mx::metal::MTLFCList func_consts = {
         {&align_N, MTL::DataType::DataTypeBool, 201},
         {&align_K, MTL::DataType::DataTypeBool, 202},
         {&gx, MTL::DataType::DataTypeInt, 203},
         {&xmap, MTL::DataType::DataTypeBool, 204},
+        {&relu2, MTL::DataType::DataTypeBool, 207},
     };
     std::string hash_name;
     hash_name.reserve(128);
@@ -1532,7 +1534,8 @@ void KQuantGatherQMMSeg::eval_gpu(
         align_N ? 't' : 'n',
         "_align_K_t_gx_",
         gx,
-        xmap ? "_xm" : "");
+        xmap ? "_xm" : "",
+        relu2 ? "_r2" : "");
     auto kernel = kq_get_kernel_os(d, nname, hash_name, func_consts, os);
     ce.set_compute_pipeline_state(kernel);
     int c = 0;
@@ -1545,7 +1548,10 @@ void KQuantGatherQMMSeg::eval_gpu(
     ce.set_bytes(N, c++);
     ce.set_bytes(K, c++);
     if (xmap) {
-      ce.set_input_array(inputs[5], c++);
+      ce.set_input_array(inputs[5], 8);
+    }
+    if (relu2) {
+      ce.set_bytes(relu2_limit_, 9);
     }
     kq_bind_out_scale(ce, os);
     MTL::Size group_dims(32, 2, wm);

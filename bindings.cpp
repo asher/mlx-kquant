@@ -2183,6 +2183,35 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "gdp_chunk_nax",
+      &mlx_kquant::gdp_chunk_nax,
+      "xq"_a,
+      "xk"_a,
+      "xv"_a,
+      "conv_in"_a,
+      "conv_w"_a,
+      "alpha"_a,
+      "dt_bias"_a,
+      "ssm_a"_a,
+      "b_logit"_a,
+      "gate"_a,
+      "state_in"_a,
+      "ssm_norm"_a,
+      nb::kw_only(),
+      "decay_min"_a = -4.0f,
+      "q_scale"_a = 0.08838834764831843f,
+      "l2_eps"_a = 1e-6f,
+      "norm_eps"_a = 1e-6f,
+      "stream"_a = nb::none(),
+      R"(
+        Chunkwise WY 3-Householder Gated DeltaProduct (GDP) prefill for
+        DK=128, DV=64, R=3. Fuses causal conv1d + SiLU (KW=4), L2 norm,
+        softplus decay and sigmoid beta, 3-step Householder WY recurrence,
+        SiLU output gating, and per-head RMSNorm. Returns
+        (y [B, T, H, 64], conv_out [B, 3, c_all], state_out [B, H, 64, 128]).
+      )");
+
+  m.def(
       "gdn_chunk",
       &mlx_kquant::gdn_chunk,
       "q"_a,
@@ -2796,7 +2825,7 @@ NB_MODULE(_ext, m) {
         scores the finite min.
 
         Args:
-            queries (array): [B, H, qL, 128], H in {4, 16, 32, 64}, qL in
+            queries (array): [B, H, qL, 128], H in {4, 8, 16, 32, 64}, qL in
                 [1, 8], float16/bfloat16.
             keys (array): the pooled indexer key cache [B, P, 128].
             weights (array): per-head query weights [B, qL, H]. float32
@@ -2838,7 +2867,7 @@ NB_MODULE(_ext, m) {
         slab, and bitonic-merged into the global top-k.
 
         Args:
-            queries (array): [B, H, M, 128] fp16/bf16, H in {4, 16, 32, 64}.
+            queries (array): [B, H, M, 128] fp16/bf16, H in {4, 8, 16, 32, 64}.
             keys (array): [B, 1, N, 128] fp16/bf16, N >= topk.
             weights (array): [B, M, H] or [B, H, M, 1] fp16/bf16/fp32.
             topk (int): 512 or 2048. Default 512.
@@ -5101,7 +5130,8 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Batched sparse indexer scoring and radix top-k over B independent
-        segmented (base, tail) pooled block caches, returning int32 [B, L, topk].
+        segmented (base, tail) pooled block caches, returning int32 [B, L, topk]
+        for H in {4, 8, 16, 32, 64}.
       )");
 
   m.def(
@@ -5292,6 +5322,7 @@ NB_MODULE(_ext, m) {
       "tile_rows"_a = 64,
       "x_rows"_a = nb::none(),
       "out_scale"_a = nb::none(),
+      "relu2_limit"_a = -1.0f,
       "stream"_a = nb::none(),
       R"(
         Segment-walking gather GEMM for expert-sorted MoE prefill.
@@ -5319,6 +5350,9 @@ NB_MODULE(_ext, m) {
                 reads the rows in place; the other paths gather them first.
             out_scale (array, optional): as for gather_qmm, the row of
                 each tile's expert.
+            relu2_limit (float): optional fused clamped_relu2 epilogue limit
+                ``relu(limit * tanh(x / limit))^2`` (0 for ``relu(x)^2``,
+                negative to disable).
 
         Returns:
             array: [rows, out_dims], one row per sorted row (x.dtype,

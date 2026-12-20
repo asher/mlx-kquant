@@ -6,6 +6,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `gdp_chunk_nax` Metal chunkwise WY recurrence op for NemoChonk gated delta product prefill (`DK=128, DV=64, R=3, C_TOK=21`).
+- `kq_qsa_sparse_mqa_nax` NAX sparse MQA attention path in `qsa_batch_sparse_attend` for `G >= 16` multiples of 16 and `D=256`.
+- Optional fused `relu2_limit` clamped ReLU2 epilogue on `gather_qmm_seg` NAX kernels.
+- 8-head (`H=8`) support in DSA indexer decode, top-k, and batched sparse select ops.
+- `--keep-codecs` option on `convert_gguf_to_planar_int8` to keep selected codecs (such as `mxfp4`) untouched for hybrid planar INT8 GGUFs.
+
 ## [0.6.2]
 
 ### Added
