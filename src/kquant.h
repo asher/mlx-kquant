@@ -668,7 +668,8 @@ mx::array planar_int8_matmul(
     mx::array w8,
     mx::array w_scales,
     const std::string& mode = "auto",
-    mx::StreamOrDevice s = {});
+    mx::StreamOrDevice s = {},
+    std::optional<float> relu2_limit = std::nullopt);
 
 mx::array planar_int8_moe_glu_gather(
     mx::array x,
@@ -3442,8 +3443,11 @@ class KQuantPlanarInt8Dequant : public mx::Primitive {
 // Planar INT8 dense matmul primitive (see planar_int8_matmul).
 class KQuantPlanarInt8Matmul : public mx::Primitive {
  public:
-  explicit KQuantPlanarInt8Matmul(mx::Stream stream, int mode)
-      : mx::Primitive(stream), mode_(mode) {}
+  explicit KQuantPlanarInt8Matmul(
+      mx::Stream stream,
+      int mode,
+      float relu2_limit = -1.0f)
+      : mx::Primitive(stream), mode_(mode), relu2_limit_(relu2_limit) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -3459,11 +3463,13 @@ class KQuantPlanarInt8Matmul : public mx::Primitive {
     return "KQuantPlanarInt8Matmul";
   }
   bool is_equivalent(const mx::Primitive& other) const override {
-    return mode_ == static_cast<const KQuantPlanarInt8Matmul&>(other).mode_;
+    const auto& o = static_cast<const KQuantPlanarInt8Matmul&>(other);
+    return mode_ == o.mode_ && relu2_limit_ == o.relu2_limit_;
   }
 
  private:
   int mode_;
+  float relu2_limit_;
 };
 
 // Planar INT8 MoE GLU gather primitive (see planar_int8_moe_glu_gather).

@@ -883,6 +883,7 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "mode"_a = "auto",
       "stream"_a = nb::none(),
+      "relu2_limit"_a = nb::none(),
       R"(
         Dense matmul y = x @ dequant(w8, w_scales)^T for planar int8
         weights w8 [N, K] with per-channel [N] or grouped [N, G] scales.
@@ -896,6 +897,8 @@ NB_MODULE(_ext, m) {
             w_scales (array): float32, float16 or bfloat16, shape [N] or
                 [N, G] where K / G is a multiple of 32.
             mode (str): "auto", "w8a8", "w8a16" or "qmv".
+            relu2_limit (float | None): optional clamped squared-ReLU epilogue
+                (0 for relu(y)^2, >0 for relu(limit * tanh(y / limit))^2).
 
         Returns:
             array: [..., N] in x.dtype.

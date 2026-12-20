@@ -1770,3 +1770,114 @@ def test_planar_int8_seg_w8a16_host_guards():
     assert _rel_err(got_u, np.array(ref_u.astype(mx.float32))) < 2e-2
     assert _rel_err(got_s, np.array(ref_s.astype(mx.float32))) < 2e-2
     assert _rel_err(got_seg, np.array(ref_seg.astype(mx.float32))) < 2e-2
+
+
+def _ref_relu2(y: np.ndarray, limit: float) -> np.ndarray:
+    yf = y.astype(np.float32)
+    if limit > 0.0:
+        yf = np.tanh(yf / limit) * limit
+    yf = np.maximum(yf, 0.0)
+    return yf * yf
+
+
+@pytest.mark.parametrize(
+    "m,mode",
+    [
+        (1, "auto"),
+        (4, "auto"),
+        (8, "auto"),
+        (17, "auto"),
+        (65, "w8a8"),
+        (130, "auto"),
+        (4, "qmv"),
+    ],
+)
+@pytest.mark.parametrize("group_size", [None, 32])
+@pytest.mark.parametrize("act_dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("limit", [0.0, 16.0])
+def test_planar_int8_matmul_relu2_limit(m, mode, group_size, act_dtype, limit):
+    rng = np.random.default_rng(707 + m + (group_size or 0))
+    n, k = 64, 128
+    w8, ws = _make_weights(rng, (n, k), group_size, mx.float32)
+    x_np = rng.standard_normal((1, m, k)).astype(np.float32) * 0.4
+    x = mx.array(x_np).astype(act_dtype)
+    mx.eval(x)
+
+    raw = kq.planar_int8_matmul(x, w8, ws, mode=mode)
+    got = kq.planar_int8_matmul(x, w8, ws, mode=mode, relu2_limit=limit)
+    mx.eval(raw, got)
+    assert got.dtype == act_dtype
+    assert got.shape == (1, m, n)
+    ref = _ref_relu2(np.array(raw.astype(mx.float32)), limit)
+    if act_dtype == mx.bfloat16:
+        tol = 3e-2
+    elif act_dtype == mx.float16:
+        tol = 5e-3
+    else:
+        tol = 1e-4
+    assert _rel_err(got, ref) < tol
+
+
+def test_planar_int8_matmul_relu2_limit_validation():
+    import subprocess
+    import sys
+
+    rng = np.random.default_rng(708)
+    w8, ws = _make_weights(rng, (32, 32), None, mx.float32)
+    x = mx.zeros((1, 32), dtype=mx.bfloat16)
+    for bad in (-1.0, -0.01, float("-inf"), float("nan"), float("inf"), 1e-42):
+        with pytest.raises(ValueError, match="relu2_limit"):
+            kq.planar_int8_matmul(x, w8, ws, relu2_limit=bad)
+
+    # -0.0 canonicalizes to 0.0; check w8a16 m > 128, fp16/bf16 scales, and CPU stream.
+    n, k = 64, 128
+    w_big, ws_h = _make_weights(rng, (n, k), 32, mx.float16)
+    _, ws_b = _make_weights(rng, (n, k), 32, mx.bfloat16)
+    x_big = mx.array(rng.standard_normal((1, 130, k)).astype(np.float32) * 0.4).astype(
+        mx.bfloat16
+    )
+    mx.eval(x_big)
+    for ws_t in (ws_h, ws_b):
+        raw = kq.planar_int8_matmul(x_big, w_big, ws_t, mode="w8a16")
+        got = kq.planar_int8_matmul(x_big, w_big, ws_t, mode="w8a16", relu2_limit=16.0)
+        mx.eval(raw, got)
+        ref = _ref_relu2(np.array(raw.astype(mx.float32)), 16.0)
+        assert _rel_err(got, ref) < 3e-2
+    y_pos = kq.planar_int8_matmul(x_big[:, :1, :], w_big, ws_h, relu2_limit=0.0)
+    y_neg = kq.planar_int8_matmul(x_big[:, :1, :], w_big, ws_h, relu2_limit=-0.0)
+    mx.eval(y_pos, y_neg)
+    assert mx.array_equal(y_pos, y_neg).item()
+
+    raw_c = kq.planar_int8_matmul(x_big[:, :4, :], w_big, ws_h, stream=mx.cpu)
+    got_c = kq.planar_int8_matmul(
+        x_big[:, :4, :], w_big, ws_h, relu2_limit=16.0, stream=mx.cpu
+    )
+    mx.eval(raw_c, got_c)
+    assert _rel_err(got_c, _ref_relu2(np.array(raw_c.astype(mx.float32)), 16.0)) < 3e-2
+
+    if mx.default_device() == mx.gpu and not os.environ.get("KQUANT_FORCE_CPU"):
+        env = dict(os.environ, KQ_DISABLE_NAX="1")
+        code = (
+            "import mlx.core as mx, mlx_kquant as kq, numpy as np\n"
+            "r = np.random.default_rng(709)\n"
+            "w = mx.array(r.integers(-64, 64, (64, 128), dtype=np.int8))\n"
+            "s = mx.full((64,), 0.01, dtype=mx.float32)\n"
+            "x = mx.array(r.standard_normal((1, 8, 128)).astype(np.float32) * 0.3)\n"
+            "xh = x.astype(mx.bfloat16)\n"
+            "for xi in (xh, x):\n"
+            "  a = kq.planar_int8_matmul(xi, w, s)\n"
+            "  b = kq.planar_int8_matmul(xi, w, s, relu2_limit=16.0)\n"
+            "  mx.eval(a, b)\n"
+            "  af = np.array(a.astype(mx.float32))\n"
+            "  ref = np.maximum(np.tanh(af / 16.0) * 16.0, 0.0) ** 2\n"
+            "  bf = np.array(b.astype(mx.float32))\n"
+            "  assert np.max(np.abs(bf - ref)) <= 0.05 * max(1.0, float(np.max(ref)))\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr

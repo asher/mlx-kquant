@@ -5,7 +5,7 @@
 // down with optional shared expert, prefill segmented MoE (NAX W8A8/W8A16 +
 // ALU), and single-pass moe_pack_tiles.
 //
-// Function constants 430..444 specialize scale dtype, grouping, shape, TG
+// Function constants 430..445 specialize scale dtype, grouping, shape, TG
 // scale staging, shared expert, and GLU activation so one kernel body covers
 // all combinations without metallib bloat.
 
@@ -34,6 +34,7 @@ constant int kq_pi8_rows_nsg [[function_constant(441)]];
 constant int kq_pi8_rows_bm [[function_constant(442)]];
 constant int kq_pi8_nx [[function_constant(443)]];
 constant bool kq_pi8_glu_grp [[function_constant(444)]];
+constant float kq_pi8_relu_limit [[function_constant(445)]];
 
 namespace kq_pi8 {
 
@@ -60,6 +61,18 @@ METAL_FUNC float act_glu(float g, float u) {
   }
   const float sig = 1.0f / (1.0f + metal::exp(-g));
   return (g * sig) * u;
+}
+
+METAL_FUNC float apply_pi8_epilogue(float v) {
+  if (kq_pi8_act == 2) {
+    if (kq_pi8_relu_limit > 0.f) {
+      const float x = metal::clamp(v * (1.f / kq_pi8_relu_limit), -20.f, 20.f);
+      v = metal::precise::tanh(x) * kq_pi8_relu_limit;
+    }
+    v = metal::max(v, 0.f);
+    return v * v;
+  }
+  return v;
 }
 
 METAL_FUNC float reduce16(float v) {
@@ -308,12 +321,14 @@ template <typename T>
       if (!kq_pi8_grouped) {
         p0 *= kq_pi8::ld_scale(w_scales, size_t(row0), kq_pi8_ws_dtype);
       }
-      out[size_t(m) * size_t(N) + size_t(row0)] = T(p0);
+      out[size_t(m) * size_t(N) + size_t(row0)] =
+          T(kq_pi8::apply_pi8_epilogue(p0));
       if (has1) {
         if (!kq_pi8_grouped) {
           p1 *= kq_pi8::ld_scale(w_scales, size_t(row1), kq_pi8_ws_dtype);
         }
-        out[size_t(m) * size_t(N) + size_t(row1)] = T(p1);
+        out[size_t(m) * size_t(N) + size_t(row1)] =
+            T(kq_pi8::apply_pi8_epilogue(p1));
       }
     }
   }
@@ -440,7 +455,8 @@ METAL_FUNC void rows_nax_body(
           sum += tg_acc[g * 256 + off];
         }
         sum *= ld_scale(w_scales, size_t(col0 + c), kq_pi8_ws_dtype);
-        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] = T(sum);
+        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] =
+            T(apply_pi8_epilogue(sum));
       }
     }
   } else {
@@ -507,7 +523,8 @@ METAL_FUNC void rows_nax_body(
         for (int g = 0; g < nsg; ++g) {
           sum += tg_acc[g * 256 + off];
         }
-        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] = T(sum);
+        out[size_t(row0 + r_lo + dr) * size_t(N) + size_t(col0 + c)] =
+            T(apply_pi8_epilogue(sum));
       }
     }
   }

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -65,6 +66,7 @@ constexpr int kFcRowsNsg = 441;
 constexpr int kFcRowsBm = 442;
 constexpr int kFcNx = 443;
 constexpr int kFcGluGrp = 444;
+constexpr int kFcReluLimit = 445;
 #endif
 
 int scale_dtype_id(mx::Dtype d, const std::string& op, const char* arg) {
@@ -248,6 +250,18 @@ inline float cpu_act_glu(float g, float u, int act) {
   return (g * sig) * u;
 }
 
+inline float cpu_apply_relu2(float v, float limit) {
+  if (limit < 0.0f) {
+    return v;
+  }
+  if (limit > 0.0f) {
+    const float x = std::clamp(v * (1.0f / limit), -20.0f, 20.0f);
+    v = std::tanh(x) * limit;
+  }
+  v = std::max(v, 0.0f);
+  return v * v;
+}
+
 #ifdef _METAL_
 
 struct Pi8MMParams {
@@ -343,15 +357,25 @@ void dispatch_pi8_qmv_splitk(
     int K,
     const ScaleGeom& sg,
     mx::metal::Device& d,
-    mx::metal::CommandEncoder& ce) {
+    mx::metal::CommandEncoder& ce,
+    float relu2_limit = -1.0f) {
   const std::string kname = "kq_pi8_qmv_splitk_" + kq_type_string(x.dtype());
   int ws_dt = sg.dtype_id;
   bool grouped = sg.grouped;
+  int act = relu2_limit >= 0.0f ? 2 : 0;
+  float rl = relu2_limit >= 0.0f ? relu2_limit : 0.0f;
   mx::metal::MTLFCList fc = {
       {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
-      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped}};
-  const std::string hname =
+      {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
+      {&act, MTL::DataType::DataTypeInt, kFcAct},
+      {&rl, MTL::DataType::DataTypeFloat, kFcReluLimit}};
+  std::string hname =
       kname + "_wd" + std::to_string(ws_dt) + (grouped ? "_g1" : "_g0");
+  if (act == 2) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &rl, sizeof(bits));
+    hname += "_a2_l" + std::to_string(bits);
+  }
   auto kernel = kq_get_kernel(d, kname, hname, fc);
 
   const int nsg = std::min(8, std::max(1, K / 256));
@@ -586,18 +610,21 @@ void dispatch_pi8_dense_non_w8a8(
     int mode,
     bool use_nax,
     mx::metal::Device& d,
-    mx::metal::CommandEncoder& ce) {
+    mx::metal::CommandEncoder& ce,
+    float relu2_limit = -1.0f) {
   const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
   if (!use_nax || mode == 3 || (mode == 0 && M == 1) ||
       (mode == 0 && M <= 16 && !half_x) || (mode == 2 && !half_x) ||
       (!half_x && !sg.grouped && K > kMaxGroupLen)) {
-    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
+    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce, relu2_limit);
     return;
   }
   if (half_x && M <= 128 && (mode == 0 || mode == 2)) {
     const std::string kname = "kq_pi8_rows_nax_" + kq_type_string(x.dtype());
     int ws_dt = sg.dtype_id;
     bool grouped = sg.grouped;
+    int act = relu2_limit >= 0.0f ? 2 : 0;
+    float rl = relu2_limit >= 0.0f ? relu2_limit : 0.0f;
     int rows_bm = M <= 8 ? 8 : (M <= 16 ? 16 : 32);
     const int tiles_m = (M + rows_bm - 1) / rows_bm;
     const int tiles_n = (N + 31) / 32;
@@ -612,10 +639,17 @@ void dispatch_pi8_dense_non_w8a8(
           {&ws_dt, MTL::DataType::DataTypeInt, kFcWsDtype},
           {&grouped, MTL::DataType::DataTypeBool, kFcGrouped},
           {&n_sg, MTL::DataType::DataTypeInt, kFcRowsNsg},
-          {&rows_bm, MTL::DataType::DataTypeInt, kFcRowsBm}};
-      const std::string hname = kname + "_wd" + std::to_string(ws_dt) +
+          {&rows_bm, MTL::DataType::DataTypeInt, kFcRowsBm},
+          {&act, MTL::DataType::DataTypeInt, kFcAct},
+          {&rl, MTL::DataType::DataTypeFloat, kFcReluLimit}};
+      std::string hname = kname + "_wd" + std::to_string(ws_dt) +
           (grouped ? "_g1" : "_g0") + "_s" + std::to_string(n_sg) + "_r" +
           std::to_string(rows_bm);
+      if (act == 2) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &rl, sizeof(bits));
+        hname += "_a2_l" + std::to_string(bits);
+      }
       return kq_get_kernel(d, kname, hname, fc);
     };
     auto kernel = get_rows_kernel(nsg);
@@ -645,7 +679,7 @@ void dispatch_pi8_dense_non_w8a8(
     return;
   }
   if (!half_x) {
-    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce);
+    dispatch_pi8_qmv_splitk(x, w8, ws, out, M, N, K, sg, d, ce, relu2_limit);
     return;
   }
   // NAX W8A16 GEMM (64x64 NSG=4).
@@ -990,7 +1024,8 @@ void KQuantPlanarInt8Matmul::eval_cpu(
   enc.set_input_array(w8);
   enc.set_input_array(ws);
   enc.set_output_array(out);
-  enc.dispatch([x, w8, ws, out, M, N, K, G, gs]() mutable {
+  const float relu2_limit = relu2_limit_;
+  enc.dispatch([x, w8, ws, out, M, N, K, G, gs, relu2_limit]() mutable {
     std::vector<float> xv(K);
     for (int64_t m = 0; m < M; ++m) {
       for (int k = 0; k < K; ++k) {
@@ -1015,7 +1050,7 @@ void KQuantPlanarInt8Matmul::eval_cpu(
             acc += gacc * read_float_elem(ws, int64_t(n) * G + g);
           }
         }
-        write_float_elem(out, m * N + n, acc);
+        write_float_elem(out, m * N + n, cpu_apply_relu2(acc, relu2_limit));
       }
     }
   });
@@ -1049,12 +1084,12 @@ void KQuantPlanarInt8Matmul::eval_gpu(
   const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
   const bool can_w8a8 = sg.grouped || K <= kMaxGroupLen;
   const int rows_max_m = (N <= 1024 || K <= 512) ? 128 : 64;
-  const bool want_w8a8 = use_nax && can_w8a8 &&
+  const bool want_w8a8 = relu2_limit_ < 0.0f && use_nax && can_w8a8 &&
       (mode_ == 1 || (mode_ == 0 && (M > rows_max_m || (!half_x && M > 16))));
 
   if (!want_w8a8) {
     dispatch_pi8_dense_non_w8a8(
-        x, w8, ws, out, M, N, K, sg, mode_, use_nax, d, ce);
+        x, w8, ws, out, M, N, K, sg, mode_, use_nax, d, ce, relu2_limit_);
     return;
   }
   auto [x8, xs] = encode_quantize_rows_tmp(x, M, K, sg.G, sg.gs, d, ce);
@@ -2863,7 +2898,8 @@ mx::array planar_int8_matmul(
     mx::array w8,
     mx::array w_scales,
     const std::string& mode,
-    mx::StreamOrDevice s_) {
+    mx::StreamOrDevice s_,
+    std::optional<float> relu2_limit) {
   const std::string op = "[mlx_kquant.planar_int8_matmul] ";
   auto s = mx::to_stream(s_);
   if (x.ndim() < 1) {
@@ -2881,25 +2917,70 @@ mx::array planar_int8_matmul(
   if (x.shape(-1) != K) {
     throw std::invalid_argument(op + "x's last dim must equal w8's K.");
   }
-  check_scale_geom(w8, w_scales, true, op, "w_scales");
+  const ScaleGeom sg = check_scale_geom(w8, w_scales, true, op, "w_scales");
   const int mode_id = parse_matmul_mode(mode, op);
+  float rl = -1.0f;
+  if (relu2_limit.has_value()) {
+    rl = *relu2_limit;
+    if (!std::isfinite(rl) || rl < 0.0f ||
+        (rl > 0.0f && !std::isfinite(1.0f / rl))) {
+      throw std::invalid_argument(
+          op + "relu2_limit must be finite, >= 0, and non-subnormal, or None.");
+    }
+    if (rl == 0.0f) {
+      rl = 0.0f;
+    }
+  }
+
+  const int64_t M = static_cast<int64_t>(x.size()) / K;
+  auto apply_mlx_relu2 = [&](mx::array y) {
+    if (rl < 0.0f) {
+      return y;
+    }
+    mx::array yf = mx::astype(y, mx::float32, s);
+    if (rl > 0.0f) {
+      yf = mx::multiply(
+          mx::tanh(mx::multiply(yf, mx::array(1.0f / rl, mx::float32), s), s),
+          mx::array(rl, mx::float32),
+          s);
+    }
+    yf = mx::maximum(yf, mx::array(0.0f, mx::float32), s);
+    return mx::astype(mx::multiply(yf, yf, s), y.dtype(), s);
+  };
 
   // On non-NAX GPUs, large-M matmul dequantizes into x.dtype and runs MLX's
   // Steel GEMM (unless explicit qmv mode was requested).
-  const int64_t M = static_cast<int64_t>(x.size()) / K;
   if (s.device == mx::Device::gpu && !kq_pi8_use_nax() && mode_id != 3 &&
       M > 4) {
     auto w_deq = planar_int8_dequantize(w8, w_scales, x.dtype(), s);
-    return mx::matmul(x, mx::swapaxes(w_deq, -1, -2, s), s);
+    return apply_mlx_relu2(mx::matmul(x, mx::swapaxes(w_deq, -1, -2, s), s));
   }
+
+  // On NAX GPUs, keep W8A8 prefill fast when M > rows_max_m (or mode == w8a8)
+  // and apply relu2 via MLX ops after the GEMM.
+  const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
+  const bool can_w8a8 = sg.grouped || K <= kMaxGroupLen;
+  const int rows_max_m = (w8.shape(0) <= 1024 || K <= 512) ? 128 : 64;
+  const bool want_w8a8 = s.device == mx::Device::gpu && kq_pi8_use_nax() &&
+      can_w8a8 &&
+      (mode_id == 1 ||
+       (mode_id == 0 && (M > rows_max_m || (!half_x && M > 16))));
+  const bool prim_handles_relu2 = rl >= 0.0f && !want_w8a8 &&
+      (M == 1 || (half_x && M <= 128) || mode_id == 3 ||
+       s.device == mx::Device::cpu);
 
   auto shape = replace_last_dim(x.shape(), w8.shape(0));
   auto dtype = x.dtype();
-  return mx::array(
+  auto out = mx::array(
       std::move(shape),
       dtype,
-      std::make_shared<KQuantPlanarInt8Matmul>(s, mode_id),
+      std::make_shared<KQuantPlanarInt8Matmul>(
+          s, mode_id, prim_handles_relu2 ? rl : -1.0f),
       {std::move(x), std::move(w8), std::move(w_scales)});
+  if (rl >= 0.0f && !prim_handles_relu2) {
+    return apply_mlx_relu2(std::move(out));
+  }
+  return out;
 }
 
 mx::array planar_int8_moe_glu_gather(
