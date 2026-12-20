@@ -472,14 +472,26 @@ def test_gqa_direct_rope_long_context_matches_mlx(dtype):
         offset=131000,
     )
     mx.eval(qo, ko, qt, kt)
-    # On CPU, mx.fast.rope divides by exp2(+i*step) while Metal and
-    # qknr_direct_tables multiply by exp2(-i*step); that 1 f32 ulp delta in
-    # inv_freq scales by pos=131000 (~0.0078 rad, up to ~0.035 on 4-sigma tails).
-    if _metal():
-        tol = 0.01 if dtype == mx.float16 else 0.05
-    else:
-        tol = 0.05 if dtype == mx.float16 else 0.08
-    rel_tol = 0.003 if dtype == mx.float16 else 0.008
+    # Tight check against the exact float64 reference (metal::precise::sincos
+    # and f32 exp2(-i*step) hold precision at pos=131000 on every device).
+    refs64 = (
+        _ref_direct(q, q_w, off, 500000.0, 1.0, True, EPS),
+        _ref_direct(k, k_w, off, 500000.0, 1.0, True, EPS),
+    )
+    f64_tol = 0.04 if dtype == mx.float16 else 0.08
+    f64_rel = 0.003 if dtype == mx.float16 else 0.008
+    for got, ref64 in zip((qo, ko), refs64, strict=True):
+        g64 = np.asarray(got.astype(mx.float32), dtype=np.float64)
+        assert float(np.abs(g64 - ref64).max()) <= f64_tol
+        rel64 = float(np.linalg.norm(g64 - ref64)) / max(
+            float(np.linalg.norm(ref64)), 1e-12
+        )
+        assert rel64 <= f64_rel
+    # Cross-check against mx.fast.rope: on CPU it divides by exp2(+i*step)
+    # and on paravirtual Metal it uses fast trig at theta=131000, both adding
+    # ~0.007 rad (~0.035 max on 4-sigma tails) relative to float64 / precise.
+    tol = 0.05 if dtype == mx.float16 else 0.08
+    rel_tol = 0.004 if dtype == mx.float16 else 0.008
     for got, ref in ((qo, qt), (ko, kt)):
         g32, r32 = got.astype(mx.float32), ref.astype(mx.float32)
         assert float(mx.abs(g32 - r32).max().item()) <= tol
