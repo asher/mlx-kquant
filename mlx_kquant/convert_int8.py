@@ -1,4 +1,4 @@
-"""Streaming converter from GGUF (F32/F16/BF16 or K-quant) to Planar INT8 GGUF.
+"""Streaming converter from GGUF (float or kq codec, except nvfp4) to Planar INT8 GGUF.
 
 Produces a standard GGUF v3 file (``general.alignment = 64``) where each
 quantized linear / MoE expert weight ``<base>.weight`` is stored as
@@ -13,8 +13,8 @@ Small control tensors (norms, routers, biases, conv1d, hyper-connections,
 indexer weights, SSM decay/gate tensors, lookup tables) and optionally the
 token embedding / LM head stay in their source dtype verbatim.
 
-Streams tensor-by-tensor in bounded row chunks so peak host/GPU memory stays
-under ~2 GB even for 35B+ models.
+Processes one tensor at a time in 8,192-row chunks and buffers each full
+converted output tensor in host RAM before writing it.
 """
 
 from __future__ import annotations
@@ -411,8 +411,8 @@ def convert_gguf_to_planar_int8(
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=(
-            "Convert a GGUF model (F32/F16/BF16 or K-quant) into a Planar "
-            "INT8 GGUF (GGML_TYPE_I8 + .qscale)."
+            "Convert a GGUF model (float or kq codec, except nvfp4) into a "
+            "Planar INT8 GGUF (GGML_TYPE_I8 + .qscale)."
         )
     )
     ap.add_argument("src", help="Source GGUF path (or first shard of a split GGUF)")
