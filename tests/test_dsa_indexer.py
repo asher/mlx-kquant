@@ -328,7 +328,7 @@ def test_dsa_indexer_rejects_bad_shapes():
     with pytest.raises(ValueError):  # M % 64 != 0
         kq.dsa_indexer_scores(q[:, :, :63], k, w[:, :63])
     with pytest.raises(ValueError):  # bad head count
-        kq.dsa_indexer_scores(q[:, :8], k, w[:, :, :8])
+        kq.dsa_indexer_scores(q[:, :12], k, w[:, :, :12])
     with pytest.raises(ValueError):  # a pooled key stands for 1 or more
         kq.dsa_indexer_scores(q, k, w, causal_ratio=0)
     scores = mx.zeros((1, 1, 1, 1024), dtype=mx.float16)
@@ -530,7 +530,7 @@ def test_dsa_indexer_e2e_decode(dtype):
 
 
 @pytest.mark.parametrize("wf32", [False, True], ids=["w16", "wf32"])
-@pytest.mark.parametrize("H", [4, 16, 32, 64])
+@pytest.mark.parametrize("H", [4, 8, 16, 32, 64])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize(
     "case", DECODE_SCORE_CASES, ids=[c[0] for c in DECODE_SCORE_CASES]
@@ -566,8 +566,8 @@ def test_dsa_indexer_score_decode_rejects_bad_shapes():
             100,
             4,
         )
-    with pytest.raises(ValueError):  # bad head count (4, 16, 32 and 64 only)
-        kq.dsa_indexer_score_decode(q[:, :8], k, w[:, :, :8], 100, 4)
+    with pytest.raises(ValueError):  # bad head count (4, 8, 16, 32 and 64 only)
+        kq.dsa_indexer_score_decode(q[:, :12], k, w[:, :, :12], 100, 4)
     with pytest.raises(ValueError):  # keys rank
         kq.dsa_indexer_score_decode(q, k[:, None], w, 100, 4)
     with pytest.raises(ValueError):  # negative q_offset
@@ -575,7 +575,7 @@ def test_dsa_indexer_score_decode_rejects_bad_shapes():
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("H", [4, 16, 32, 64])
+@pytest.mark.parametrize("H", [4, 8, 16, 32, 64])
 @pytest.mark.parametrize("wf32", [False, True], ids=["w16", "w32"])
 def test_dsa_indexer_score_decode_rows_batched_match_rows_alone(dtype, H, wf32):
     """A query row scores the same beside other rows as alone, bit for bit,
@@ -843,9 +843,9 @@ def test_dsa_indexer_topk_validation():
     q, k, w = _make_qkw(1, 4, 8, 512, mx.bfloat16, True, seed=91)
     with pytest.raises(ValueError, match="heads"):
         kq.dsa_indexer_topk(
-            mx.zeros((1, 8, 8, D), mx.bfloat16),
+            mx.zeros((1, 12, 8, D), mx.bfloat16),
             k,
-            mx.zeros((1, 8, 8), mx.bfloat16),
+            mx.zeros((1, 8, 12), mx.bfloat16),
             topk=512,
         )
     with pytest.raises(ValueError, match="topk"):

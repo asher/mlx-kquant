@@ -1,4 +1,4 @@
-"""Streaming converter from GGUF (F32/F16/BF16 or K-quant) to Planar INT8 GGUF.
+"""Streaming converter from GGUF (float or kq codec, except nvfp4) to Planar INT8 GGUF.
 
 Produces a standard GGUF v3 file (``general.alignment = 64``) where each
 quantized linear / MoE expert weight ``<base>.weight`` is stored as
@@ -13,8 +13,8 @@ Small control tensors (norms, routers, biases, conv1d, hyper-connections,
 indexer weights, SSM decay/gate tensors, lookup tables) and optionally the
 token embedding / LM head stay in their source dtype verbatim.
 
-Streams tensor-by-tensor in bounded row chunks so peak host/GPU memory stays
-under ~2 GB even for 35B+ models.
+Processes one tensor at a time in 8,192-row chunks and buffers each full
+converted output tensor in host RAM before writing it.
 """
 
 from __future__ import annotations
@@ -250,6 +250,7 @@ def convert_gguf_to_planar_int8(
     keep_embed: bool = True,
     keep_lm_head: bool = False,
     keep_regex: str | None = None,
+    keep_codecs: Sequence[str] | None = None,
     scale_dtype: str | None = None,
     alignment: int = 64,
     split_max_size: int = 0,
@@ -299,6 +300,16 @@ def convert_gguf_to_planar_int8(
     # nvfp4 carries an external per-tensor .scale; leave it untouched rather than
     # dequantizing without its sibling scale.
     known_codecs = set(kq.codecs()) - {"nvfp4"}
+    if keep_codecs:
+        valid_codecs = set(kq.codecs())
+        drop = {c.strip().lower() for c in keep_codecs if c.strip()}
+        unknown = sorted(drop - valid_codecs)
+        if unknown:
+            raise ValueError(
+                f"Unknown codec(s) in keep_codecs: {', '.join(unknown)}. "
+                f"Valid codecs: {', '.join(sorted(valid_codecs))}."
+            )
+        known_codecs -= drop
     use_gpu = mx.metal.is_available() and not os.environ.get("KQUANT_FORCE_CPU")
 
     dst = Path(dst_path)
@@ -407,8 +418,8 @@ def convert_gguf_to_planar_int8(
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=(
-            "Convert a GGUF model (F32/F16/BF16 or K-quant) into a Planar "
-            "INT8 GGUF (GGML_TYPE_I8 + .qscale)."
+            "Convert a GGUF model (float or kq codec, except nvfp4) into a "
+            "Planar INT8 GGUF (GGML_TYPE_I8 + .qscale)."
         )
     )
     ap.add_argument("src", help="Source GGUF path (or first shard of a split GGUF)")
@@ -441,6 +452,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Additional regex of tensor names to keep in source dtype.",
     )
     ap.add_argument(
+        "--keep-codecs",
+        default=None,
+        help=(
+            "Comma-separated GGML codec names to keep verbatim instead of "
+            "re-quantizing to planar int8 (e.g. 'mxfp4' or 'mxfp4,q3_k')."
+        ),
+    )
+    ap.add_argument(
         "--alignment",
         type=int,
         default=64,
@@ -452,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Suppress progress output.",
     )
     args = ap.parse_args(argv)
+    keep_codecs = args.keep_codecs.split(",") if args.keep_codecs else None
     stats = convert_gguf_to_planar_int8(
         args.src,
         args.dst,
@@ -459,6 +479,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         keep_embed=not args.quantize_embed,
         keep_lm_head=args.keep_lm_head,
         keep_regex=args.keep_regex,
+        keep_codecs=keep_codecs,
         scale_dtype=args.scale_dtype,
         alignment=args.alignment,
         progress=not args.quiet,

@@ -29,7 +29,9 @@ Two layers:
   [docs/kernels.md](docs/kernels.md).
 - **Tooling** (Python) - `mlx-kquant quantize / run / chat / lora / fuse` (plus `verify`, `inspect`,
   `calibrate-imatrix`) and a `loader` that create and run K-quant checkpoints in **MLX-native
-  safetensors** format.
+  safetensors** format, plus `python -m mlx_kquant.convert_int8` (requires `[tools]`, or `gguf`
+  and `numpy`) to convert GGUFs into zero-copy planar INT8 (`GGML_TYPE_I8` + `.qscale`) files;
+  see [docs/kernels.md](docs/kernels.md).
 
 ## Why
 

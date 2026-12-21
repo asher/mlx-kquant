@@ -233,7 +233,8 @@ std::vector<mx::array> expert_tile_map(
 // x_rows (1-D integers, one per sorted row), x is the unsorted rows and
 // sorted row r is x[x_rows[r]]; the NAX kernel reads them in place, and on
 // any other path the op gathers them first. out_scale as gather_qmm's,
-// with the tile's expert. Metal-only.
+// with the tile's expert. relu2_limit, when set, applies clamped squared
+// ReLU (finite, >= 0, non-subnormal; 0 for relu(x)^2). Metal-only.
 mx::array gather_qmm_seg(
     mx::array x,
     mx::array w,
@@ -244,6 +245,7 @@ mx::array gather_qmm_seg(
     int tile_rows = 64,
     std::optional<mx::array> x_rows = std::nullopt,
     std::optional<mx::array> out_scale = std::nullopt,
+    std::optional<float> relu2_limit = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // gather_qmm_seg tile height for `rows` expert-sorted rows over n_experts
@@ -667,7 +669,8 @@ mx::array planar_int8_matmul(
     mx::array w8,
     mx::array w_scales,
     const std::string& mode = "auto",
-    mx::StreamOrDevice s = {});
+    mx::StreamOrDevice s = {},
+    std::optional<float> relu2_limit = std::nullopt);
 
 mx::array planar_int8_moe_glu_gather(
     mx::array x,
@@ -2163,6 +2166,65 @@ std::vector<mx::array> gdn_chunk_gates(
     float norm_eps = 1e-6f,
     mx::StreamOrDevice s = {});
 
+// Chunkwise WY 3-Householder Gated DeltaProduct (GDP) prefill for
+// DK = 128, DV = 64, R = 3 (fuses causal conv1d + SiLU, L2 norm, gates,
+// recurrence, output gate, and per-head RMSNorm). Returns
+// (y [B, T, H, 64], conv_out [B, 3, c_all], state_out [B, H, 64, 128]).
+std::vector<mx::array> gdp_chunk_nax(
+    mx::array xq,
+    mx::array xk,
+    mx::array xv,
+    mx::array conv_in,
+    mx::array conv_w,
+    mx::array alpha,
+    mx::array dt_bias,
+    mx::array ssm_a,
+    mx::array b_logit,
+    mx::array gate,
+    mx::array state_in,
+    mx::array ssm_norm,
+    float decay_min = -4.0f,
+    float q_scale = 0.08838834764831843f,
+    float l2_eps = 1e-6f,
+    float norm_eps = 1e-6f,
+    mx::StreamOrDevice s = {});
+
+class KQuantGdpChunk : public mx::Primitive {
+ public:
+  KQuantGdpChunk(
+      mx::Stream stream,
+      float decay_min,
+      float q_scale,
+      float l2_eps,
+      float norm_eps)
+      : mx::Primitive(stream),
+        decay_min_(decay_min),
+        q_scale_(q_scale),
+        l2_eps_(l2_eps),
+        norm_eps_(norm_eps) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantGdpChunk";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  float decay_min_;
+  float q_scale_;
+  float l2_eps_;
+  float norm_eps_;
+};
+
 // Chunked GDN prefill primitive (see gdn_chunk, gdn_chunk_gates).
 class KQuantGdnChunk : public mx::Primitive {
  public:
@@ -3382,8 +3444,11 @@ class KQuantPlanarInt8Dequant : public mx::Primitive {
 // Planar INT8 dense matmul primitive (see planar_int8_matmul).
 class KQuantPlanarInt8Matmul : public mx::Primitive {
  public:
-  explicit KQuantPlanarInt8Matmul(mx::Stream stream, int mode)
-      : mx::Primitive(stream), mode_(mode) {}
+  explicit KQuantPlanarInt8Matmul(
+      mx::Stream stream,
+      int mode,
+      float relu2_limit = -1.0f)
+      : mx::Primitive(stream), mode_(mode), relu2_limit_(relu2_limit) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -3399,11 +3464,13 @@ class KQuantPlanarInt8Matmul : public mx::Primitive {
     return "KQuantPlanarInt8Matmul";
   }
   bool is_equivalent(const mx::Primitive& other) const override {
-    return mode_ == static_cast<const KQuantPlanarInt8Matmul&>(other).mode_;
+    const auto& o = static_cast<const KQuantPlanarInt8Matmul&>(other);
+    return mode_ == o.mode_ && relu2_limit_ == o.relu2_limit_;
   }
 
  private:
   int mode_;
+  float relu2_limit_;
 };
 
 // Planar INT8 MoE GLU gather primitive (see planar_int8_moe_glu_gather).
@@ -5355,13 +5422,15 @@ class KQuantGatherQMMSeg : public mx::Primitive {
       int group_size,
       int bits,
       int tile_rows,
-      int out_scale_mode = 0)
+      int out_scale_mode = 0,
+      float relu2_limit = -1.0f)
       : mx::Primitive(stream),
         kquant_type_(std::move(kquant_type)),
         group_size_(group_size),
         bits_(bits),
         tile_rows_(tile_rows),
-        out_scale_mode_(out_scale_mode) {}
+        out_scale_mode_(out_scale_mode),
+        relu2_limit_(relu2_limit) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5385,6 +5454,8 @@ class KQuantGatherQMMSeg : public mx::Primitive {
   int tile_rows_;
   // The output scale (kq_out_scale.h), the last input when not 0.
   int out_scale_mode_;
+  // Fused clamped_relu2 limit; < 0 disables, 0 is plain relu^2.
+  float relu2_limit_;
 };
 
 // Encode a float weight tensor into K-quant wire bytes. Multi-output primitive:

@@ -69,7 +69,7 @@ instantiate_kq_dsa_topk_split_all(bfloat16_t, bfloat16_t)
 instantiate_kq_dsa_topk_merge(512, 256);
 instantiate_kq_dsa_topk_merge(2048, 512);
 
-// Decode scorer: heads 4/16/32/64, 16-bit or fp32 head weights.
+// Decode scorer: heads 4/8/16/32/64, 16-bit or fp32 head weights.
 #define instantiate_kq_dsa_indexer_score_decode(tname, dtype, ql, h, hs, wt, ws) \
   instantiate_kernel(                                                               \
       "kq_dsa_indexer_score_decode_" hs ws #tname "_ql" #ql,                        \
@@ -117,10 +117,12 @@ instantiate_kq_dsa_indexer_score_decode_pair_all(bfloat16_t, bfloat16_t);
 instantiate_kq_dsa_indexer_score_decode_all(float16_t, half, 64, "");
 instantiate_kq_dsa_indexer_score_decode_all(float16_t, half, 32, "h32_");
 instantiate_kq_dsa_indexer_score_decode_all(float16_t, half, 16, "h16_");
+instantiate_kq_dsa_indexer_score_decode_all(float16_t, half, 8, "h8_");
 instantiate_kq_dsa_indexer_score_decode_all(float16_t, half, 4, "h4_");
 instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 64, "");
 instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 32, "h32_");
 instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 16, "h16_");
+instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 8, "h8_");
 instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 4, "h4_");
 
 // clang-format on

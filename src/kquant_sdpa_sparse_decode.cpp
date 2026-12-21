@@ -1498,6 +1498,75 @@ void KQuantQSABatchSparseAttend::eval_gpu(
   }
 
   const int G = H / Hkv;
+  if (G >= 16 && (G % 16 == 0) && (H % 16 == 0) && D == 256 &&
+      q.dtype() == kv_dt && kq_is_nax_available() &&
+      kq_env_flag("KQ_QSA_MQA_NAX", 1) != 0 &&
+      static_cast<int64_t>(B) * (H / 16) * L >= 32) {
+    const std::string nkname = "kq_qsa_sparse_mqa_nax_" + kq_type_string(kv_dt);
+    auto nkernel = kq_get_kernel(d, nkname);
+    if (nkernel->maxTotalThreadsPerThreadgroup() >= 256) {
+      struct {
+        int B_chunk;
+        int b0;
+        int H;
+        int Hkv;
+        int G;
+        int L;
+        int D;
+        float scale;
+        int causal;
+        int n_pages;
+        int page_rows;
+        int tail_page;
+        int pages_u32;
+        int bl[4];
+        int len[4];
+        int kb_cap[4];
+        int kt_cap[4];
+      } args{};
+      args.H = H;
+      args.Hkv = Hkv;
+      args.G = G;
+      args.L = L;
+      args.D = D;
+      args.scale = scale_;
+      args.causal = causal_ ? 1 : 0;
+      args.n_pages = n_pages;
+      args.page_rows = page_rows_;
+      args.tail_page = tail_page_ ? 1 : 0;
+      args.pages_u32 = pages.dtype() == mx::uint32 ? 1 : 0;
+
+      auto& ce = mx::metal::get_command_encoder(s);
+      auto cc = ce.start_concurrent();
+      for (int b0 = 0; b0 < B; b0 += 4) {
+        const int chunk = std::min(4, B - b0);
+        args.B_chunk = chunk;
+        args.b0 = b0;
+        for (int j = 0; j < 4; j++) {
+          const int bi = b0 + std::min(j, chunk - 1);
+          args.bl[j] = bls_[bi];
+          args.len[j] = lens_[bi];
+          args.kb_cap[j] = kbs[bi].shape(2);
+          args.kt_cap[j] = kts[bi].shape(2);
+        }
+        ce.set_compute_pipeline_state(nkernel);
+        ce.set_input_array(q, 0);
+        ce.set_output_array(out, 1);
+        ce.set_bytes(args, 2);
+        for (int j = 0; j < 4; j++) {
+          const int bi = b0 + std::min(j, chunk - 1);
+          ce.set_input_array(kbs[bi].size() > 0 ? kbs[bi] : q, 3 + j);
+          ce.set_input_array(kts[bi].size() > 0 ? kts[bi] : q, 7 + j);
+          ce.set_input_array(vbs[bi].size() > 0 ? vbs[bi] : q, 11 + j);
+          ce.set_input_array(vts[bi].size() > 0 ? vts[bi] : q, 15 + j);
+        }
+        ce.set_input_array(pages.size() > 0 ? pages : q, 19);
+        ce.dispatch_threadgroups(
+            MTL::Size(H / 16, chunk, L), MTL::Size(32, 8, 1));
+      }
+      return;
+    }
+  }
   if (G >= 4) {
     int g_tile = 8;
     while (g_tile > 1 && (G % g_tile != 0)) {

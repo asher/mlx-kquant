@@ -883,6 +883,7 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "mode"_a = "auto",
       "stream"_a = nb::none(),
+      "relu2_limit"_a = nb::none(),
       R"(
         Dense matmul y = x @ dequant(w8, w_scales)^T for planar int8
         weights w8 [N, K] with per-channel [N] or grouped [N, G] scales.
@@ -896,6 +897,8 @@ NB_MODULE(_ext, m) {
             w_scales (array): float32, float16 or bfloat16, shape [N] or
                 [N, G] where K / G is a multiple of 32.
             mode (str): "auto", "w8a8", "w8a16" or "qmv".
+            relu2_limit (float | None): optional clamped squared-ReLU epilogue
+                (0 for relu(y)^2, >0 for relu(limit * tanh(y / limit))^2).
 
         Returns:
             array: [..., N] in x.dtype.
@@ -2183,6 +2186,39 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "gdp_chunk_nax",
+      &mlx_kquant::gdp_chunk_nax,
+      "xq"_a,
+      "xk"_a,
+      "xv"_a,
+      "conv_in"_a,
+      "conv_w"_a,
+      "alpha"_a,
+      "dt_bias"_a,
+      "ssm_a"_a,
+      "b_logit"_a,
+      "gate"_a,
+      "state_in"_a,
+      "ssm_norm"_a,
+      nb::kw_only(),
+      "decay_min"_a = -4.0f,
+      "q_scale"_a = 0.08838834764831843f,
+      "l2_eps"_a = 1e-6f,
+      "norm_eps"_a = 1e-6f,
+      "stream"_a = nb::none(),
+      R"(
+        Chunkwise WY 3-Householder Gated DeltaProduct (GDP) prefill for
+        DK=128, DV=64, R=3. Fuses causal conv1d + SiLU (KW=4), L2 norm,
+        softplus decay and sigmoid beta, 3-step Householder WY recurrence,
+        SiLU output gating, and per-head RMSNorm. On GPU, requires
+        nax_available() and bfloat16/float16 activations (CPU accepts
+        float16/bfloat16/float32). decay_min < 0 clamps log_g to
+        [decay_min, 0]; q_scale multiplies L2-normalized q; l2_eps stabilizes
+        q/k L2 normalization; norm_eps stabilizes output RMSNorm. Returns
+        (y [B, T, H, 64], conv_out [B, 3, c_all], state_out [B, H, 64, 128]).
+      )");
+
+  m.def(
       "gdn_chunk",
       &mlx_kquant::gdn_chunk,
       "q"_a,
@@ -2796,7 +2832,7 @@ NB_MODULE(_ext, m) {
         scores the finite min.
 
         Args:
-            queries (array): [B, H, qL, 128], H in {4, 16, 32, 64}, qL in
+            queries (array): [B, H, qL, 128], H in {4, 8, 16, 32, 64}, qL in
                 [1, 8], float16/bfloat16.
             keys (array): the pooled indexer key cache [B, P, 128].
             weights (array): per-head query weights [B, qL, H]. float32
@@ -2838,7 +2874,7 @@ NB_MODULE(_ext, m) {
         slab, and bitonic-merged into the global top-k.
 
         Args:
-            queries (array): [B, H, M, 128] fp16/bf16, H in {4, 16, 32, 64}.
+            queries (array): [B, H, M, 128] fp16/bf16, H in {4, 8, 16, 32, 64}.
             keys (array): [B, 1, N, 128] fp16/bf16, N >= topk.
             weights (array): [B, M, H] or [B, H, M, 1] fp16/bf16/fp32.
             topk (int): 512 or 2048. Default 512.
@@ -5084,7 +5120,11 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Batched sparse segmented attention over B independent (kb, kt, vb, vt)
-        caches using per-(batch, query) selected page lists [B, L, n_pages].
+        caches using per-(batch, query) selected page lists [B, L, n_pages]
+        in int32 or uint32 (negative int32 entries are skipped). On tensor-op
+        GPUs, G >= 16 (multiple of 16), H % 16 == 0, D == 256, matching
+        q/cache dtype, and B * (H // 16) * L >= 32 dispatch to the NAX MQA
+        kernel unless KQ_QSA_MQA_NAX=0.
       )");
 
   m.def(
@@ -5101,7 +5141,8 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Batched sparse indexer scoring and radix top-k over B independent
-        segmented (base, tail) pooled block caches, returning int32 [B, L, topk].
+        segmented (base, tail) pooled block caches, returning int32 [B, L, topk]
+        for H in {4, 8, 16, 32, 64}.
       )");
 
   m.def(
@@ -5292,6 +5333,7 @@ NB_MODULE(_ext, m) {
       "tile_rows"_a = 64,
       "x_rows"_a = nb::none(),
       "out_scale"_a = nb::none(),
+      "relu2_limit"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         Segment-walking gather GEMM for expert-sorted MoE prefill.
@@ -5319,6 +5361,10 @@ NB_MODULE(_ext, m) {
                 reads the rows in place; the other paths gather them first.
             out_scale (array, optional): as for gather_qmm, the row of
                 each tile's expert.
+            relu2_limit (float, optional): if set, applies clamped squared
+                ReLU (relu(limit * tanh(x / limit))^2 for limit > 0, or
+                relu(x)^2 for limit == 0). Must be finite, >= 0, and
+                non-subnormal.
 
         Returns:
             array: [rows, out_dims], one row per sorted row (x.dtype,

@@ -1217,9 +1217,10 @@ mx::array dsa_indexer_score_decode(
   const int B = queries.shape(0);
   const int H = queries.shape(1);
   const int QL = queries.shape(2);
-  if ((H != 64 && H != 32 && H != 16 && H != 4) || queries.shape(3) != 128) {
+  if ((H != 64 && H != 32 && H != 16 && H != 8 && H != 4) ||
+      queries.shape(3) != 128) {
     std::ostringstream msg;
-    msg << "[mlx_kquant.dsa_indexer_score_decode] expected 4, 16, 32 or 64 "
+    msg << "[mlx_kquant.dsa_indexer_score_decode] expected 4, 8, 16, 32 or 64 "
         << "indexer heads of dim 128, got " << queries.shape() << ".";
     throw std::invalid_argument(msg.str());
   }
@@ -1366,11 +1367,12 @@ mx::array dsa_indexer_scores(
         << weights.shape() << ".";
     throw std::invalid_argument(msg.str());
   }
-  if ((queries.shape(1) != 4 && queries.shape(1) != 16 &&
-       queries.shape(1) != 32 && queries.shape(1) != 64) ||
+  if ((queries.shape(1) != 4 && queries.shape(1) != 8 &&
+       queries.shape(1) != 16 && queries.shape(1) != 32 &&
+       queries.shape(1) != 64) ||
       queries.shape(3) != 128) {
     std::ostringstream msg;
-    msg << "[mlx_kquant.dsa_indexer_scores] expected 4, 16, 32 or 64 indexer "
+    msg << "[mlx_kquant.dsa_indexer_scores] expected 4, 8, 16, 32 or 64 indexer "
         << "heads of dim 128, got " << queries.shape() << ".";
     throw std::invalid_argument(msg.str());
   }
@@ -1634,9 +1636,10 @@ mx::array dsa_indexer_topk(
   const int H = queries.shape(1);
   const int M = queries.shape(2);
   const int N = keys.shape(2);
-  if ((H != 4 && H != 16 && H != 32 && H != 64) || queries.shape(3) != 128) {
+  if ((H != 4 && H != 8 && H != 16 && H != 32 && H != 64) ||
+      queries.shape(3) != 128) {
     std::ostringstream msg;
-    msg << "[mlx_kquant.dsa_indexer_topk] expected 4, 16, 32 or 64 indexer "
+    msg << "[mlx_kquant.dsa_indexer_topk] expected 4, 8, 16, 32 or 64 indexer "
         << "heads of dim 128, got " << queries.shape() << ".";
     throw std::invalid_argument(msg.str());
   }
@@ -1752,9 +1755,9 @@ mx::array qsa_batch_sparse_select(
   const int QL = queries.shape(2);
   const int D = queries.shape(3);
   if (B <= 0 || QL < 1 || QL > 8 || D != 128 ||
-      (H != 4 && H != 16 && H != 32 && H != 64)) {
+      (H != 4 && H != 8 && H != 16 && H != 32 && H != 64)) {
     throw std::invalid_argument(
-        op + " expected B>0, H in {4,16,32,64}, 1<=L<=8 and D=128.");
+        op + " expected B>0, H in {4,8,16,32,64}, 1<=L<=8 and D=128.");
   }
   if (queries.dtype() != mx::float16 && queries.dtype() != mx::bfloat16) {
     throw std::invalid_argument(op + " queries must be float16 or bfloat16.");

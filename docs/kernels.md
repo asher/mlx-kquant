@@ -99,9 +99,10 @@ two leave on the table (single-row decode, expert-sorted prefill, fused bias/mix
 - `planar_int8_matmul`, `planar_int8_glu_matmul`, `planar_int8_moe_glu_gather`,
   `planar_int8_gather_qmv_mix`, `planar_int8_gather_seg`, `planar_int8_gather_seg_glu` -
   row-major signed `int8` weights (`GGML_TYPE_I8`) with separate float scales (`.qscale`,
-  per-channel or grouped in multiples of 32), running native INT8 NAX prefill tiles on M5+ GPUs
-  with ALU and CPU fallbacks. `python -m mlx_kquant.convert_int8 src.gguf dst.gguf` streams a
-  single or split GGUF into this zero-copy format.
+  per-channel or grouped in multiples of 32), running native INT8 NAX prefill tiles on M5 and
+  later GPUs with ALU and CPU fallbacks. With the `[tools]` extra (or `gguf` and `numpy`),
+  `python -m mlx_kquant.convert_int8 src.gguf dst.gguf` streams a single or split GGUF into
+  this zero-copy format (pass `--keep-codecs mxfp4` to preserve low-bit routed experts).
 
 On NAX GPUs, `quantized_matmul` transpose (decode-orientation) shapes route by row count M and
 output width N. Per-row qmv serves M 2 up to a per-codec limit, the mat-vec paths (`mv_ext`,
