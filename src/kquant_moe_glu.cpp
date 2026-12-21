@@ -1173,11 +1173,12 @@ inline bool kq_moe_shexp_dense_forced() {
 // per row on the qf loops), and from 7 rows the route's three dispatches cost
 // more than they save beside them (Qwen3.8-Flash-Next verify forward on M5
 // Max), so the route stands down there unless KQ_MOE_SHEXP_DENSE is set. On
-// >40-core GPUs the fused kernels stay faster below 7 rows and the dense
-// route wins from 7 rows (8 rows for the q5_k half-lane down at K <= 512,
-// which stays on qf_mix_q5 through 7 rows). A score-mixed down (mix) asks
-// about its own grouped kernel: its floor and form levers, and the qf_shape
-// of its call (kq_moe_group_form).
+// >40-core GPUs the fused kernels stay faster below 7 rows, and through 8
+// rows on small qf score-mixed downs (N * K <= 1M, unless
+// KQ_MOE_GROUP_QF=0); GLUs, larger experts, and wider calls take the dense
+// route from 7 rows (or KQ_GRP_GLU_MIN_T at large N * K). A score-mixed down
+// (mix) asks about its own grouped kernel: its floor and form levers, and the
+// qf_shape of its call (kq_moe_group_form).
 inline bool kq_moe_shexp_dense(
     int T,
     const std::string& t,
@@ -1197,10 +1198,18 @@ inline bool kq_moe_shexp_dense(
         kq_qf_shexp_ok(t, st, K) && kq_qf_half16(t, K, T)) {
       return false;
     }
-    const int min_t = (int64_t)N * K >= KQ_MOE_LARGE_ELEMS
-        ? KQ_GRP_GLU_MIN_T
-        : KQ_GRP_DENSE_OFF_MIN_T;
-    return T >= min_t;
+    if ((int64_t)N * K >= KQ_MOE_LARGE_ELEMS) {
+      return T >= KQ_GRP_GLU_MIN_T;
+    }
+    if (T < KQ_GRP_DENSE_OFF_MIN_T) {
+      return false;
+    }
+    if (mix && T <= 8 && (int64_t)N * K <= (1LL << 20) && qf_shape &&
+        kq_moe_qf(t, N, K) && kq_qf_shexp_ok(t, st, K) &&
+        kq_env_lever_from("KQ_MOE_GROUP_QF", -1, 0) != 0) {
+      return false;
+    }
+    return true;
   }
   if (unset && T >= KQ_GRP_DENSE_OFF_MIN_T && !kq_moe_c64_grp_off(t) &&
       (mix ? kq_moe_group_mix(T) : kq_moe_group_glu(T)) &&

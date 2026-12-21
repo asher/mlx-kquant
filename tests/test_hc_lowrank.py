@@ -673,13 +673,22 @@ def _mix_codec_case(R, D, LR, h_dtype, half_dtype, down, inject, up):
         rtol=INJ_TOL[inj_dtype],
         atol=1e-5,
     )
-    # A row's bits do not depend on the rows of the call (from 2 rows: the
-    # folded q8_0 form takes another epilogue for one row).
-    n = min(R, 2)
-    for r in (0, R - n):
-        m1, i1 = kq.hc_lowrank_mix(h[r : r + n], gamma, *ws, EPS, **kw)
-        assert mx.array_equal(m1, mixed[r : r + n]), r
-        assert mx.array_equal(i1, inj[r : r + n]), r
+    # A row's bits do not depend on the rows of the call from 2 rows within
+    # a front split band (one row takes another epilogue; on >40-core GPUs
+    # sps=2 runs through 6 rows and sps=1 past that, else sps=1 from 2 rows).
+    sps2_rows = 6 if kq.gpu_core_count() > 40 else 1
+    if R <= sps2_rows:
+        n = min(R, 2)
+        for r in (0, R - n):
+            m1, i1 = kq.hc_lowrank_mix(h[r : r + n], gamma, *ws, EPS, **kw)
+            assert mx.array_equal(m1, mixed[r : r + n]), r
+            assert mx.array_equal(i1, inj[r : r + n]), r
+    else:
+        span = sps2_rows + 1
+        for r in (0, R - span):
+            m1, i1 = kq.hc_lowrank_mix(h[r : r + span], gamma, *ws, EPS, **kw)
+            assert mx.array_equal(m1, mixed[r : r + span]), r
+            assert mx.array_equal(i1, inj[r : r + span]), r
 
 
 @pytest.mark.parametrize("role", ["down", "inject", "up"])
@@ -744,7 +753,9 @@ def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
     dispatches, not three) at every row count, the rows a front
     threadgroup takes included; KQ_HC_MIX_FN=2 takes the q8_0 up's folded
     front instead, within the bound test_hc_lowrank_mix_folded_norm holds
-    that fold to, and a row keeps its bits from 2 rows up."""
+    that fold to; from 2 rows within a front split band (one row takes
+    another epilogue; sps=2 through 6 rows on >40-core GPUs, else sps=1
+    from 2 rows), a row keeps its bits."""
     h, gamma, ws, _ = _mk_codecs(
         83, R, 2560, 320, mx.float32, mx.bfloat16, "q8_0", "f32", up
     )
@@ -776,8 +787,11 @@ def test_hc_lowrank_mix_fold_for_codec_up(R, up, mixed_dtype, monkeypatch):
     d = np.abs(np.array(folded[0].astype(mx.float32)) - want)
     scale = max(float(np.abs(want).mean()), 1.0)
     assert float(d.max()) < 1e-2 * scale and float(d.mean()) < 1e-4 * scale
-    # From 2 rows: one row takes another front split, with other bits.
-    n = min(R, 2)
+    # From 2 rows within the same front split band (one row takes another
+    # epilogue; sps=2 through 6 rows on >40-core GPUs, else sps=1 from 2
+    # rows), a row keeps its bits.
+    sps2_rows = 6 if kq.gpu_core_count() > 40 else 1
+    n = min(R, 2) if R <= sps2_rows else sps2_rows + 1
     for r in (0, R - n):
         m1, i1 = mix(h[r : r + n])
         assert mx.array_equal(m1, folded[0][r : r + n]), r
@@ -1015,6 +1029,96 @@ def test_hc_lowrank_mix_combine_fold(down, inject, up, half_dtype, out_f32, R):
     assert mx.array_equal(_bits16(got_mh), _bits16(got_m.astype(half_dtype)))
     assert mx.array_equal(got_ih, got_i)
     assert mx.array_equal(got_hnh, got_hn)
+
+
+@pytest.mark.parametrize("D,LR", [(2560, 320), (4096, 32)], ids=["wide", "wrap"])
+@pytest.mark.parametrize("h_f32", [True, False], ids=["h_f32", "h_half"])
+@pytest.mark.parametrize("R", [3, 4, 6, 8])
+def test_hc_lowrank_mix_combine_fold_wide_hn(D, LR, h_f32, R):
+    """Distributed hn_out writes across tg.x chunks (including wrap-around
+    when D / 256 > LR / NO + 1) match separate combine + hc_lowrank_mix for
+    both float32 and half streams across the r2_o4_s2 short-row band."""
+    h_dt = mx.float32 if h_f32 else mx.float16
+    h, gamma, ws, _ = _mk_codecs(131, R, D, LR, h_dt, mx.float16, "f16", "f16", "f16")
+    kw = _types("f16", "f16", "f16")
+    mx.random.seed(132)
+    prev_out = (mx.random.normal((R, D)) * 0.5).astype(mx.float16)
+    prev_inj = (mx.random.normal((R, HC)) * 0.5 + 1.0).astype(mx.float32)
+    hn_ref = (
+        h.astype(mx.float32)
+        + prev_out[:, None, :].astype(mx.float32) * prev_inj[..., None]
+    ).astype(h_dt)
+    want_m, want_i = kq.hc_lowrank_mix(hn_ref, gamma, *ws, EPS, **kw)
+    got_m, got_i, got_hn = kq.hc_lowrank_mix(
+        h, gamma, *ws, EPS, combine_out=prev_out, combine_inj=prev_inj, **kw
+    )
+    mx.eval(want_m, want_i, hn_ref, got_m, got_i, got_hn)
+    assert got_hn.dtype == h_dt and got_hn.shape == h.shape
+    assert mx.array_equal(got_hn, hn_ref)
+    assert mx.array_equal(got_i, want_i)
+    assert mx.array_equal(got_m, want_m)
+
+
+def test_hc_lowrank_mix_front_cutoffs_core_count_gate():
+    """On <=40-core GPUs, front_fn keeps main's row cutoffs (r2_o4 from 7
+    rows, sps=1 from 2 rows); on >40-core GPUs, it uses r2_o4 from 3 rows
+    and sps=2 through 6 rows."""
+    import subprocess
+    import sys
+
+    script = r"""
+import os, sys, mlx.core as mx, mlx_kquant as kq
+mx.random.seed(141)
+h = mx.random.normal((8, 4, 2560)).astype(mx.float32) * 0.2
+g = mx.random.normal((4 * 2560,)).astype(mx.bfloat16) * 0.2
+wd, _ = kq.quantize(mx.random.normal((320, 4 * 2560)) * 0.05, "q8_0")
+wi = mx.random.normal((4, 4 * 2560)).astype(mx.float32) * 0.05
+wu, _ = kq.quantize(mx.random.normal((4 * 2560, 320)) * 0.05, "q8_0")
+mx.eval(h, g, wd, wi, wu)
+def first_pso(r):
+    kq.hc_lowrank_mix(h[:r], g, wd, wi, wu, 1e-6)
+    mx.synchronize()
+    kq.encoder_trace_begin()
+    out = kq.hc_lowrank_mix(h[:r], g, wd, wi, wu, 1e-6)
+    mx.async_eval(*out)
+    lines = kq.encoder_trace_end()
+    mx.eval(*out)
+    return next(ln[4:] for ln in lines if ln.startswith("pso "))
+for r in (2, 3, 6, 7):
+    print(f"{r}:{first_pso(r)}")
+"""
+    for cores, want in (
+        ("40", {2: "_r1_o4_", 3: "_r1_o4_", 6: "_r1_o4_", 7: "_r2_o4_"}),
+        ("80", {2: "_r1_o4_s2_", 3: "_r2_o4_s2_", 6: "_r2_o4_s2_", 7: "_r2_o4_"}),
+    ):
+        env = {
+            **os.environ,
+            "KQ_GPU_CORES": cores,
+            # Force the folded front on non-NAX GPUs (CI's paravirtual GPU).
+            "KQ_HC_EPI_LPR": "8",
+            "KQ_HC_MIX_FN": "1",
+        }
+        for k in (
+            "KQ_HC_FRONT_FN_RB",
+            "KQ_HC_FRONT_FN_NO",
+            "KQ_HC_FRONT_FN_SPS",
+            "KQ_HC_FRONT_MMA",
+        ):
+            env.pop(k, None)
+        r = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        assert r.returncode == 0, r.stderr[-2000:]
+        got = dict(ln.split(":", 1) for ln in r.stdout.strip().splitlines())
+        for rows, sub in want.items():
+            name = got[str(rows)]
+            assert sub in name, (cores, rows, sub, name)
+            if sub == "_r2_o4_":
+                assert "_s2_" not in name, (cores, rows, name)
 
 
 @pytest.mark.parametrize("R", [1, 4, 16])

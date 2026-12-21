@@ -685,6 +685,7 @@ template <typename H, int RB, int NO, int SPS = 1>
       result[v][r] = 0.0f;
     }
   }
+  const int hn_tgs = LR / NO + 1;
   for (int kk = sp * 256 + int(simd_lid) * 8; kk < D; kk += 256 * SPS) {
     float4 g0, g1;
     g0 = float4(
@@ -730,7 +731,7 @@ template <typename H, int RB, int NO, int SPS = 1>
         if (kq_hc_h_half) {
           const vec<H, 4> y0 = vec<H, 4>(h0);
           const vec<H, 4> y1 = vec<H, 4>(h1);
-          if (!down && v < cnt) {
+          if (((kk >> 8) % hn_tgs) == int(tg.x) && v < cnt) {
             device H* hnrh =
                 ((device H*)hn_out) + int64_t(r0 + v) * K + s * D + kk;
             *(device vec<H, 4>*)(hnrh) = y0;
@@ -738,7 +739,7 @@ template <typename H, int RB, int NO, int SPS = 1>
           }
           h0 = float4(y0);
           h1 = float4(y1);
-        } else if (!down && v < cnt) {
+        } else if (((kk >> 8) % hn_tgs) == int(tg.x) && v < cnt) {
           device float* hnr = hns + int64_t(r0 + v) * K + kk;
           *(device packed_float4*)(hnr) = packed_float4(h0);
           *(device packed_float4*)(hnr + 4) = packed_float4(h1);

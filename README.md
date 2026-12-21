@@ -337,8 +337,9 @@ All optional; the defaults are right for normal use.
   for its shared slots. Half-float (`bf16`, `f16`) shared experts stay fused. Unset on GPUs of 40
   cores or fewer, the route stands down from 7 rows where the grouped gather runs and wherever the
   tiled down runs. Unset on GPUs with more than 40 cores, the fused kernels keep the shared expert
-  below 7 rows and the dense route runs from 7 rows (8 rows for q5_k half-lane downs of K 512 or
-  less). Set explicitly, the lever overrides those defaults. Read per call. A/B lever.
+  below 7 rows and the dense route runs from 7 rows (from 8 rows for q5_k half-lane downs of K 512
+  or less, and from 9 rows for small qf score-mixed downs with N * K up to 1M unless
+  KQ_MOE_GROUP_QF=0). Set explicitly, the lever overrides those defaults. Read per call. A/B lever.
 - `KQ_MOE_MIX_FORM=loop|sp|dd` - on Metal, force the kernel form of the score-mixed MoE down
   gathers (`gather_qmv_mix_kq`, `gather_qmv_mix_ns_kq`) where it applies: `loop` runs every expert
   slot in one thread, `sp` gives each slot its own simdgroup pair, `dd` is the dedupe row-pair

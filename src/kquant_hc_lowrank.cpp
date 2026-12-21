@@ -419,14 +419,16 @@ void hclr_epilogue_gpu(
 
 // The folded-norm front (kq_hc_lowrank_front_fn): float32 streams, q8_0
 // down, float32 inject. KQ_HC_FRONT_FN_RB (1, 2, 4 or 8) sets the rows a
-// threadgroup takes (default 8 at >= 32 rows, 4 above 16 rows, 2 above
-// HC_FRONT_FN_RB2_ROWS rows, else 1) and KQ_HC_FRONT_FN_NO (4 or 8) its
-// down outputs; a row's bits depend on neither. KQ_HC_FRONT_FN_SPS (1, 2 or 4,
-// RB 1 or 2 with 4 outputs) sets the simdgroups on a stream: 2 up to
-// HC_FRONT_FN_SPS2_ROWS rows, where it is faster, else 1. Each count gives
-// other bits.
-constexpr int HC_FRONT_FN_RB2_ROWS = 6;
-constexpr int HC_FRONT_FN_SPS2_ROWS = 1;
+// threadgroup takes (default 8 at >= 32 rows, 4 above 16 rows, 2 above 2
+// rows on >40-core GPUs else above 6 rows, else 1) and KQ_HC_FRONT_FN_NO
+// (4 or 8) its down outputs; a row's bits depend on neither.
+// KQ_HC_FRONT_FN_SPS (1, 2 or 4, RB 1 or 2 with 4 outputs) sets the
+// simdgroups on a stream: 2 up to 6 rows on >40-core GPUs (else 1 row),
+// where it is faster, else 1. Each count gives other bits.
+constexpr int HC_FRONT_FN_RB2_ROWS_LEGACY = 6;
+constexpr int HC_FRONT_FN_SPS2_ROWS_LEGACY = 1;
+constexpr int HC_FRONT_FN_RB2_ROWS_WIDE = 2;
+constexpr int HC_FRONT_FN_SPS2_ROWS_WIDE = 6;
 constexpr int HC_EPI_MMA_ROWS = 2;
 constexpr int HC_FRONT_FN_NO = 4;
 
@@ -484,8 +486,13 @@ void hclr_front_fn_gpu(
         MTL::Size(LR / 8 + 1, 1, 1), MTL::Size(32 * 8, 1, 1));
     return;
   }
+  const bool wide_gpu = gpu_core_count() > kq_tuned_cores;
+  const int rb2_rows =
+      wide_gpu ? HC_FRONT_FN_RB2_ROWS_WIDE : HC_FRONT_FN_RB2_ROWS_LEGACY;
+  const int sps2_rows =
+      wide_gpu ? HC_FRONT_FN_SPS2_ROWS_WIDE : HC_FRONT_FN_SPS2_ROWS_LEGACY;
   const int rb_def =
-      rows >= 32 ? 8 : (rows > 16 ? 4 : (rows > HC_FRONT_FN_RB2_ROWS ? 2 : 1));
+      rows >= 32 ? 8 : (rows > 16 ? 4 : (rows > rb2_rows ? 2 : 1));
   int rb = kq_env_lever_from("KQ_HC_FRONT_FN_RB", rb_def, 1);
   rb = rb >= 8 ? 8 : rb >= 4 ? 4 : rb >= 2 ? 2 : 1;
   while (rb > 1 && rb / 2 >= rows) {
@@ -493,8 +500,8 @@ void hclr_front_fn_gpu(
   }
   const int no =
       kq_env_lever_from("KQ_HC_FRONT_FN_NO", HC_FRONT_FN_NO, 1) >= 8 ? 8 : 4;
-  int sps = kq_env_lever_from(
-      "KQ_HC_FRONT_FN_SPS", rows <= HC_FRONT_FN_SPS2_ROWS ? 2 : 1, 1);
+  int sps =
+      kq_env_lever_from("KQ_HC_FRONT_FN_SPS", rows <= sps2_rows ? 2 : 1, 1);
   sps = (no != 4 || rb > 2) ? 1 : sps >= 4 ? 4 : sps >= 2 ? 2 : 1;
   const std::string base = "kq_hc_lowrank_front_fn_r" + std::to_string(rb) +
       "_o" + std::to_string(no) + (sps > 1 ? "_s" + std::to_string(sps) : "") +
