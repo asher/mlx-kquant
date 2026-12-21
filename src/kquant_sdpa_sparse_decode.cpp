@@ -1500,6 +1500,7 @@ void KQuantQSABatchSparseAttend::eval_gpu(
   const int G = H / Hkv;
   if (G >= 16 && (G % 16 == 0) && (H % 16 == 0) && D == 256 &&
       q.dtype() == kv_dt && kq_is_nax_available() &&
+      kq_env_flag("KQ_QSA_MQA_NAX", 1) != 0 &&
       static_cast<int64_t>(B) * (H / 16) * L >= 32) {
     const std::string nkname = "kq_qsa_sparse_mqa_nax_" + kq_type_string(kv_dt);
     auto nkernel = kq_get_kernel(d, nkname);

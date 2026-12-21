@@ -2958,16 +2958,17 @@ mx::array planar_int8_matmul(
 
   // On NAX GPUs, keep W8A8 prefill fast when M > rows_max_m (or mode == w8a8)
   // and apply relu2 via MLX ops after the GEMM.
+  const bool use_nax = kq_pi8_use_nax();
   const bool half_x = x.dtype() == mx::bfloat16 || x.dtype() == mx::float16;
   const bool can_w8a8 = sg.grouped || K <= kMaxGroupLen;
   const int rows_max_m = (w8.shape(0) <= 1024 || K <= 512) ? 128 : 64;
-  const bool want_w8a8 = s.device == mx::Device::gpu && kq_pi8_use_nax() &&
-      can_w8a8 &&
+  const bool want_w8a8 = s.device == mx::Device::gpu && use_nax && can_w8a8 &&
       (mode_id == 1 ||
        (mode_id == 0 && (M > rows_max_m || (!half_x && M > 16))));
+  const bool non_w8a8_handles_relu2 = !use_nax || !half_x || mode_id == 3 ||
+      ((mode_id == 0 || mode_id == 2) && M <= 128);
   const bool prim_handles_relu2 = rl >= 0.0f && !want_w8a8 &&
-      (M == 1 || (half_x && M <= 128) || mode_id == 3 ||
-       s.device == mx::Device::cpu);
+      (s.device == mx::Device::cpu || non_w8a8_handles_relu2);
 
   auto shape = replace_last_dim(x.shape(), w8.shape(0));
   auto dtype = x.dtype();

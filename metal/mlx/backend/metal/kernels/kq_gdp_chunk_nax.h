@@ -13,6 +13,7 @@
 #include <metal_stdlib>
 #include <metal_tensor>
 
+#include "mlx/backend/metal/kernels/kq_x16.h"
 #include "mlx/backend/metal/kernels/utils.h"
 
 using namespace metal;
@@ -72,16 +73,6 @@ gdp_log_decay(float a_val, float dt_b, float ssm_a, float decay_min) {
   return lg;
 }
 
-METAL_FUNC short2 nax_home(ushort l) {
-  return short2(
-      short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
-}
-
-template <typename T>
-METAL_FUNC float4 load_f4(const device T* p) {
-  return float4(*reinterpret_cast<const device metal::vec<T, 4>*>(p));
-}
-
 } // namespace kq_gdp
 
 // Stage 1: Conv1d + SiLU + L2-norm + decay/beta across all (H, NC, B).
@@ -137,7 +128,7 @@ template <typename T>
   const device T* conv_b = conv_in + ulong(b) * NS * Call;
 
   const ulong cq_loc = ulong(h) * DK + tid;
-  const float4 cw_q = load_f4(conv_w + cq_loc * TAPS);
+  const float4 cw_q = kq_ld4(conv_w + cq_loc * TAPS);
   ulong ck_loc[3];
   ulong cv_loc[3];
   float4 cw_k[3];
@@ -145,10 +136,10 @@ template <typename T>
 #pragma clang loop unroll(full)
   for (uint u = 0u; u < NH; ++u) {
     ck_loc[u] = (ulong(u) * H + h) * DK + tid;
-    cw_k[u] = load_f4(conv_w + (Cq + ck_loc[u]) * TAPS);
+    cw_k[u] = kq_ld4(conv_w + (Cq + ck_loc[u]) * TAPS);
     if (tid < DV) {
       cv_loc[u] = (ulong(u) * H + h) * DV + tid;
-      cw_v[u] = load_f4(conv_w + (Cq + Ck + cv_loc[u]) * TAPS);
+      cw_v[u] = kq_ld4(conv_w + (Cq + Ck + cv_loc[u]) * TAPS);
     }
   }
 
@@ -343,7 +334,7 @@ template <typename T>
       reinterpret_cast<device const float*>(scr + a.off_bt) + k_base;
   device float* Gend_buf = reinterpret_cast<device float*>(scr + a.off_gend);
 
-  threadgroup float Arena[C * C + 32u * 32u];
+  alignas(16) threadgroup float Arena[C * C + 32u * 32u];
   threadgroup float* Tm = Arena;
   threadgroup float* Tmp = Arena + C * C;
   threadgroup float Gp[C];
@@ -452,6 +443,11 @@ template <typename T>
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  tensor<
+      threadgroup float,
+      extents<int32_t, int32_t(C), int32_t(C)>,
+      tensor_inline>
+      t_tm(Tm, extents<int32_t, int32_t(C), int32_t(C)>());
   {
     // Off-diagonal 16x16 blocks: T10 = -T11 @ A10 @ T00, T32 = -T33 @ A32 @
     // T22.
@@ -462,12 +458,9 @@ template <typename T>
       const uint pair_id = sg >> 1;
       const uint r_hi = (pair_id * 2u + 1u) * 16u;
       const uint c_lo = (pair_id * 2u) * 16u;
-      tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> t_a(
-          Tm + r_hi * C + c_lo, dextents<int32_t, 2>(C, 16));
-      tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> t_lo(
-          Tm + c_lo * C + c_lo, dextents<int32_t, 2>(C, 16));
-      tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> t_hi(
-          Tm + r_hi * C + r_hi, dextents<int32_t, 2>(C, 16));
+      auto t_a = t_tm.slice(int(c_lo), int(r_hi));
+      auto t_lo = t_tm.slice(int(c_lo), int(c_lo));
+      auto t_hi = t_tm.slice(int(r_hi), int(r_hi));
       tensor<threadgroup float, extents<int32_t, 16, 16>, tensor_inline> t_b(
           Tmp + pair_id * 256u, extents<int32_t, 16, 16>());
       op16.run(t_a, t_lo, t_b);
@@ -491,17 +484,14 @@ template <typename T>
     constexpr auto d32 = matmul2d_descriptor(
         32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply);
     matmul2d<d32, execution_simdgroups<4>> op32;
-    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> t_a21(
-        Tm + 32u * C, dextents<int32_t, 2>(C, 32));
-    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> t_t11(
-        Tm, dextents<int32_t, 2>(C, 32));
+    auto t_a21 = t_tm.slice(0, 32);
+    auto t_t11 = t_tm.slice(0, 0);
     tensor<threadgroup float, extents<int32_t, 32, 32>, tensor_inline> t_tmp(
         Tmp, extents<int32_t, 32, 32>());
     op32.run(t_a21, t_t11, t_tmp);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> t_t22(
-        Tm + 32u * C + 32u, dextents<int32_t, 2>(C, 32));
+    auto t_t22 = t_tm.slice(32, 32);
     auto ls = t_t22.slice(0, 0);
     auto rs = t_tmp.slice(0, 0);
     auto neg_t21 = op32.template get_destination_cooperative_tensor<
@@ -614,8 +604,9 @@ template <typename T>
       *(threadgroup bfloat4*)(KV_sm + p * 64u + c_ld) = ks_reg[ti];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tw_out(
-        W_c + d0, dextents<int32_t, 2>(DK, C));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tw_full(
+        W_c, dextents<int32_t, 2>(DK, C));
+    auto tw_out = tw_full.slice(d0, 0);
     op_64.run(tt, tkv_sm, tw_out);
     if (half_d == 0u) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -641,11 +632,10 @@ template <typename T>
     const constant KqGdpChunkArgs& a [[buffer(10)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
     uint tid [[thread_index_in_threadgroup]]) {
   using namespace kq_gdp;
   constexpr uint C = C_STEP;
-  constexpr uint LD = 36u;
+  constexpr int32_t LD = 40;
   const uint sub = tg.x;
   const uint h = tg.y;
   const uint b = tg.z;
@@ -659,7 +649,6 @@ template <typename T>
   const uint bh = b * H + h;
   const uint q_pad = NC * C_QT;
   const uint k_pad = NC * C;
-  const short2 hm = nax_home(ushort(lane));
 
   device const bfloat* Qd_h =
       reinterpret_cast<device const bfloat*>(scr + a.off_q) +
@@ -679,8 +668,8 @@ template <typename T>
   device const float* Gend_h =
       reinterpret_cast<device const float*>(scr + a.off_gend) + ulong(bh) * NC;
 
-  threadgroup bfloat Hb[DK * LD];
-  threadgroup bfloat Unet[C * LD];
+  alignas(16) threadgroup bfloat Hb[DK * uint(LD)];
+  alignas(16) threadgroup bfloat Unet[C * uint(LD)];
 
   using namespace mpp::tensor_ops;
   constexpr auto shape_nn = matmul2d_descriptor(
@@ -709,65 +698,21 @@ template <typename T>
   const device float* S_in = state_in + ulong(bh) * (DV * DK);
   auto load_h = [&](thread metal::remove_addrspace_t<decltype(h0)>& hh,
                     uint dkb) {
-    const uint k_a = dkb + uint(hm.y);
-    const uint k_b = k_a + 8u;
-    const uint v_a = v0 + uint(hm.x);
-    const uint v_b = v_a + 16u;
-#pragma unroll
-    for (short e = 0; e < 4; ++e) {
-      hh[e] = S_in[ulong(v_a + uint(e)) * DK + k_a];
-      hh[4 + e] = S_in[ulong(v_a + uint(e)) * DK + k_b];
-      hh[8 + e] = S_in[ulong(v_b + uint(e)) * DK + k_a];
-      hh[12 + e] = S_in[ulong(v_b + uint(e)) * DK + k_b];
+#pragma clang loop unroll(full)
+    for (ushort i = 0; i < hh.get_capacity(); ++i) {
+      if (hh.is_valid_element(i)) {
+        auto idx = hh.get_multidimensional_index(i);
+        hh[i] = S_in[ulong(v0 + uint(idx[0])) * DK + dkb + uint(idx[1])];
+      }
     }
   };
   load_h(h0, dk0);
   load_h(h1, dk0 + 16u);
 
-  auto load_tg_r = [&](thread metal::remove_addrspace_t<decltype(right)>& dst_r,
-                       threadgroup const bfloat* bp,
-                       uint k0) {
-    threadgroup const bfloat* q0 = bp + (k0 + uint(hm.y)) * LD + uint(hm.x);
-    threadgroup const bfloat* q1 = q0 + 16u;
-    const bfloat4 a0 = *(threadgroup const bfloat4*)q0;
-    const bfloat4 a1 = *(threadgroup const bfloat4*)(q0 + 8u * LD);
-    const bfloat4 b0 = *(threadgroup const bfloat4*)q1;
-    const bfloat4 b1 = *(threadgroup const bfloat4*)(q1 + 8u * LD);
-    dst_r[0] = a0[0];
-    dst_r[1] = a0[1];
-    dst_r[2] = a0[2];
-    dst_r[3] = a0[3];
-    dst_r[4] = a1[0];
-    dst_r[5] = a1[1];
-    dst_r[6] = a1[2];
-    dst_r[7] = a1[3];
-    dst_r[8] = b0[0];
-    dst_r[9] = b0[1];
-    dst_r[10] = b0[2];
-    dst_r[11] = b0[3];
-    dst_r[12] = b1[0];
-    dst_r[13] = b1[1];
-    dst_r[14] = b1[2];
-    dst_r[15] = b1[3];
-  };
-  auto load_dev_l = [&](thread metal::remove_addrspace_t<decltype(left)>& dst_l,
-                        device const bfloat* mat,
-                        uint ld,
-                        uint r0,
-                        uint k0) {
-    device const bfloat* p0 =
-        mat + ulong(r0 + uint(hm.y)) * ld + k0 + uint(hm.x);
-    const bfloat4 v0b = *(device const bfloat4*)p0;
-    const bfloat4 v1b = *(device const bfloat4*)(p0 + 8u * ld);
-    dst_l[0] = v0b[0];
-    dst_l[1] = v0b[1];
-    dst_l[2] = v0b[2];
-    dst_l[3] = v0b[3];
-    dst_l[4] = v1b[0];
-    dst_l[5] = v1b[1];
-    dst_l[6] = v1b[2];
-    dst_l[7] = v1b[3];
-  };
+  tensor<threadgroup bfloat, extents<int32_t, LD, int32_t(DK)>, tensor_inline>
+      t_hb(Hb, extents<int32_t, LD, int32_t(DK)>());
+  tensor<threadgroup bfloat, extents<int32_t, LD, int32_t(C)>, tensor_inline>
+      t_unet(Unet, extents<int32_t, LD, int32_t(C)>());
 
   const ulong b_tok = ulong(b) * T_len;
   const ulong HDV = ulong(H) * DV;
@@ -775,16 +720,15 @@ template <typename T>
   for (uint ch = 0u; ch < NC; ++ch) {
     auto stage_h = [&](const thread metal::remove_addrspace_t<decltype(h0)>& hh,
                        uint dkb) {
-      threadgroup bfloat* qa = Hb + (dkb + uint(hm.y)) * LD + uint(hm.x);
-      threadgroup bfloat* qb = qa + 8u * LD;
-      *(threadgroup bfloat4*)qa =
-          bfloat4(bfloat(hh[0]), bfloat(hh[1]), bfloat(hh[2]), bfloat(hh[3]));
-      *(threadgroup bfloat4*)(qa + 16u) =
-          bfloat4(bfloat(hh[8]), bfloat(hh[9]), bfloat(hh[10]), bfloat(hh[11]));
-      *(threadgroup bfloat4*)qb =
-          bfloat4(bfloat(hh[4]), bfloat(hh[5]), bfloat(hh[6]), bfloat(hh[7]));
-      *(threadgroup bfloat4*)(qb + 16u) = bfloat4(
-          bfloat(hh[12]), bfloat(hh[13]), bfloat(hh[14]), bfloat(hh[15]));
+      auto h_bf = op.template get_destination_cooperative_tensor<
+          metal::remove_addrspace_t<decltype(left)>,
+          metal::remove_addrspace_t<decltype(right)>,
+          bfloat>();
+#pragma clang loop unroll(full)
+      for (ushort i = 0; i < hh.get_capacity(); ++i) {
+        h_bf[i] = bfloat(hh[i]);
+      }
+      h_bf.store(t_hb.slice(0, int(dkb)));
     };
     stage_h(h0, dk0);
     stage_h(h1, dk0 + 16u);
@@ -795,6 +739,38 @@ template <typename T>
     device const bfloat* Qd_c = Qd_h + ulong(ch) * C_QT * DK;
     device const bfloat* KdT_c = KdT_h + ulong(ch) * DK * C;
     device const bfloat* M_c = M_h + ulong(ch) * C_QT * C;
+    tensor<
+        device bfloat,
+        extents<int32_t, int32_t(DK), int32_t(C)>,
+        tensor_inline>
+        t_w(const_cast<device bfloat*>(W_c),
+            extents<int32_t, int32_t(DK), int32_t(C)>());
+    tensor<
+        device bfloat,
+        extents<int32_t, int32_t(DK), int32_t(C_QT)>,
+        tensor_inline>
+        t_qd(
+            const_cast<device bfloat*>(Qd_c),
+            extents<int32_t, int32_t(DK), int32_t(C_QT)>());
+    tensor<
+        device bfloat,
+        extents<int32_t, int32_t(DV), int32_t(C)>,
+        tensor_inline>
+        t_u(const_cast<device bfloat*>(U_c),
+            extents<int32_t, int32_t(DV), int32_t(C)>());
+    tensor<
+        device bfloat,
+        extents<int32_t, int32_t(C), int32_t(C_QT)>,
+        tensor_inline>
+        t_m(const_cast<device bfloat*>(M_c),
+            extents<int32_t, int32_t(C), int32_t(C_QT)>());
+    tensor<
+        device bfloat,
+        extents<int32_t, int32_t(C), int32_t(DK)>,
+        tensor_inline>
+        t_kdt(
+            const_cast<device bfloat*>(KdT_c),
+            extents<int32_t, int32_t(C), int32_t(DK)>());
 
     auto u_acc = op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(left)>,
@@ -811,79 +787,48 @@ template <typename T>
     }
 
     for (uint k0 = 0u; k0 < DK; k0 += 16u) {
-      load_tg_r(right, Hb, k0);
-      load_dev_l(left, W_c, DK, r_sg, k0);
+      right.load(t_hb.slice(0, int(k0)));
+      left.load(t_w.slice(int(k0), int(r_sg)));
       op.run(left, right, u_acc);
       if (sg < 2u) {
-        load_dev_l(left, Qd_c, DK, r_sg, k0);
+        left.load(t_qd.slice(int(k0), int(r_sg)));
         op.run(left, right, o_acc);
       }
     }
     {
-      const uint ra = r_sg + uint(hm.y);
-      const uint rb = ra + 8u;
-      const uint ca = uint(hm.x);
-      const uint cb = ca + 16u;
-      device const bfloat* ua = U_c + ulong(ra) * DV + v0;
-      device const bfloat* ub = U_c + ulong(rb) * DV + v0;
-      threadgroup bfloat* da = Unet + ra * LD;
-      threadgroup bfloat* db = Unet + rb * LD;
-      *(threadgroup bfloat4*)(da + ca) = bfloat4(
-          float4(*(device const bfloat4*)(ua + ca)) -
-          float4(u_acc[0], u_acc[1], u_acc[2], u_acc[3]));
-      *(threadgroup bfloat4*)(da + cb) = bfloat4(
-          float4(*(device const bfloat4*)(ua + cb)) -
-          float4(u_acc[8], u_acc[9], u_acc[10], u_acc[11]));
-      *(threadgroup bfloat4*)(db + ca) = bfloat4(
-          float4(*(device const bfloat4*)(ub + ca)) -
-          float4(u_acc[4], u_acc[5], u_acc[6], u_acc[7]));
-      *(threadgroup bfloat4*)(db + cb) = bfloat4(
-          float4(*(device const bfloat4*)(ub + cb)) -
-          float4(u_acc[12], u_acc[13], u_acc[14], u_acc[15]));
+      auto u_bf = op.template get_destination_cooperative_tensor<
+          metal::remove_addrspace_t<decltype(left)>,
+          metal::remove_addrspace_t<decltype(right)>,
+          bfloat>();
+      u_bf.load(t_u.slice(int(v0), int(r_sg)));
+#pragma clang loop unroll(full)
+      for (ushort i = 0; i < u_acc.get_capacity(); ++i) {
+        u_bf[i] = bfloat(float(u_bf[i]) - u_acc[i]);
+      }
+      u_bf.store(t_unet.slice(0, int(r_sg)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < 2u) {
       const uint t_lim = (sg == 0u) ? 48u : 64u;
       for (uint t0 = 0u; t0 < t_lim; t0 += 16u) {
-        load_dev_l(left, M_c, C, r_sg, t0);
-        load_tg_r(right, Unet, t0);
+        left.load(t_m.slice(int(t0), int(r_sg)));
+        right.load(t_unet.slice(0, int(t0)));
         op.run(left, right, o_acc);
       }
-      const uint ra = r_sg + uint(hm.y);
-      const uint rb = ra + 8u;
-      const uint ca = v0 + uint(hm.x);
-      const uint cb = ca + 16u;
-      if (ra < C_TOK) {
-        const uint tc = ch * C_TOK + ra;
-        if (tc < T_len) {
-          const ulong tok = b_tok + tc;
-          const device T* gp = gate + tok * HDV + ulong(h) * DV;
-          device T* up = tmp_u + tok * HDV + ulong(h) * DV;
-#pragma unroll
-          for (short e = 0; e < 4; ++e) {
-            up[ca + uint(e)] =
-                T(float(bfloat(o_acc[e])) * gdp_silu(float(gp[ca + uint(e)])));
-            up[cb + uint(e)] =
-                T(float(bfloat(o_acc[8 + e])) *
-                  gdp_silu(float(gp[cb + uint(e)])));
-          }
-        }
-      }
-      if (rb < C_TOK) {
-        const uint tc = ch * C_TOK + rb;
-        if (tc < T_len) {
-          const ulong tok = b_tok + tc;
-          const device T* gp = gate + tok * HDV + ulong(h) * DV;
-          device T* up = tmp_u + tok * HDV + ulong(h) * DV;
-#pragma unroll
-          for (short e = 0; e < 4; ++e) {
-            up[ca + uint(e)] =
-                T(float(bfloat(o_acc[4 + e])) *
-                  gdp_silu(float(gp[ca + uint(e)])));
-            up[cb + uint(e)] =
-                T(float(bfloat(o_acc[12 + e])) *
-                  gdp_silu(float(gp[cb + uint(e)])));
+#pragma clang loop unroll(full)
+      for (ushort i = 0; i < o_acc.get_capacity(); ++i) {
+        if (o_acc.is_valid_element(i)) {
+          auto idx = o_acc.get_multidimensional_index(i);
+          const uint r = r_sg + uint(idx[1]);
+          if (r < C_TOK) {
+            const uint tc = ch * C_TOK + r;
+            if (tc < T_len) {
+              const uint c = v0 + uint(idx[0]);
+              const ulong off = (b_tok + tc) * HDV + ulong(h) * DV + c;
+              tmp_u[off] =
+                  T(float(bfloat(o_acc[i])) * gdp_silu(float(gate[off])));
+            }
           }
         }
       }
@@ -896,10 +841,10 @@ template <typename T>
       h1[e] *= g_end;
     }
     for (uint t0 = 0u; t0 < C; t0 += 16u) {
-      load_tg_r(right, Unet, t0);
-      load_dev_l(left, KdT_c, C, dk0, t0);
+      right.load(t_unet.slice(0, int(t0)));
+      left.load(t_kdt.slice(int(t0), int(dk0)));
       op.run(left, right, h0);
-      load_dev_l(left, KdT_c, C, dk0 + 16u, t0);
+      left.load(t_kdt.slice(int(t0), int(dk0 + 16u)));
       op.run(left, right, h1);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -908,16 +853,12 @@ template <typename T>
   device float* S_out = state_out + ulong(bh) * (DV * DK);
   auto store_h = [&](const thread metal::remove_addrspace_t<decltype(h0)>& hh,
                      uint dkb) {
-    const uint k_a = dkb + uint(hm.y);
-    const uint k_b = k_a + 8u;
-    const uint v_a = v0 + uint(hm.x);
-    const uint v_b = v_a + 16u;
-#pragma unroll
-    for (short e = 0; e < 4; ++e) {
-      S_out[ulong(v_a + uint(e)) * DK + k_a] = hh[e];
-      S_out[ulong(v_a + uint(e)) * DK + k_b] = hh[4 + e];
-      S_out[ulong(v_b + uint(e)) * DK + k_a] = hh[8 + e];
-      S_out[ulong(v_b + uint(e)) * DK + k_b] = hh[12 + e];
+#pragma clang loop unroll(full)
+    for (ushort i = 0; i < hh.get_capacity(); ++i) {
+      if (hh.is_valid_element(i)) {
+        auto idx = hh.get_multidimensional_index(i);
+        S_out[ulong(v0 + uint(idx[0])) * DK + dkb + uint(idx[1])] = hh[i];
+      }
     }
   };
   store_h(h0, dk0);

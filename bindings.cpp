@@ -2210,7 +2210,11 @@ NB_MODULE(_ext, m) {
         Chunkwise WY 3-Householder Gated DeltaProduct (GDP) prefill for
         DK=128, DV=64, R=3. Fuses causal conv1d + SiLU (KW=4), L2 norm,
         softplus decay and sigmoid beta, 3-step Householder WY recurrence,
-        SiLU output gating, and per-head RMSNorm. Returns
+        SiLU output gating, and per-head RMSNorm. On GPU, requires
+        nax_available() and bfloat16/float16 activations (CPU accepts
+        float16/bfloat16/float32). decay_min < 0 clamps log_g to
+        [decay_min, 0]; q_scale multiplies L2-normalized q; l2_eps stabilizes
+        q/k L2 normalization; norm_eps stabilizes output RMSNorm. Returns
         (y [B, T, H, 64], conv_out [B, 3, c_all], state_out [B, H, 64, 128]).
       )");
 
@@ -5116,7 +5120,11 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Batched sparse segmented attention over B independent (kb, kt, vb, vt)
-        caches using per-(batch, query) selected page lists [B, L, n_pages].
+        caches using per-(batch, query) selected page lists [B, L, n_pages]
+        in int32 or uint32 (negative int32 entries are skipped). On tensor-op
+        GPUs, G >= 16 (multiple of 16), H % 16 == 0, D == 256, matching
+        q/cache dtype, and B * (H // 16) * L >= 32 dispatch to the NAX MQA
+        kernel unless KQ_QSA_MQA_NAX=0.
       )");
 
   m.def(
@@ -5325,7 +5333,7 @@ NB_MODULE(_ext, m) {
       "tile_rows"_a = 64,
       "x_rows"_a = nb::none(),
       "out_scale"_a = nb::none(),
-      "relu2_limit"_a = -1.0f,
+      "relu2_limit"_a = nb::none(),
       "stream"_a = nb::none(),
       R"(
         Segment-walking gather GEMM for expert-sorted MoE prefill.
@@ -5353,9 +5361,10 @@ NB_MODULE(_ext, m) {
                 reads the rows in place; the other paths gather them first.
             out_scale (array, optional): as for gather_qmm, the row of
                 each tile's expert.
-            relu2_limit (float): optional fused clamped_relu2 epilogue limit
-                ``relu(limit * tanh(x / limit))^2`` (0 for ``relu(x)^2``,
-                negative to disable).
+            relu2_limit (float, optional): if set, applies clamped squared
+                ReLU (relu(limit * tanh(x / limit))^2 for limit > 0, or
+                relu(x)^2 for limit == 0). Must be finite, >= 0, and
+                non-subnormal.
 
         Returns:
             array: [rows, out_dims], one row per sorted row (x.dtype,

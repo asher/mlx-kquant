@@ -233,7 +233,8 @@ std::vector<mx::array> expert_tile_map(
 // x_rows (1-D integers, one per sorted row), x is the unsorted rows and
 // sorted row r is x[x_rows[r]]; the NAX kernel reads them in place, and on
 // any other path the op gathers them first. out_scale as gather_qmm's,
-// with the tile's expert. Metal-only.
+// with the tile's expert. relu2_limit, when set, applies clamped squared
+// ReLU (finite, >= 0, non-subnormal; 0 for relu(x)^2). Metal-only.
 mx::array gather_qmm_seg(
     mx::array x,
     mx::array w,
@@ -244,7 +245,7 @@ mx::array gather_qmm_seg(
     int tile_rows = 64,
     std::optional<mx::array> x_rows = std::nullopt,
     std::optional<mx::array> out_scale = std::nullopt,
-    float relu2_limit = -1.0f,
+    std::optional<float> relu2_limit = std::nullopt,
     mx::StreamOrDevice s = {});
 
 // gather_qmm_seg tile height for `rows` expert-sorted rows over n_experts

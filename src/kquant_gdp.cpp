@@ -548,6 +548,7 @@ void KQuantGdpChunk::eval_gpu(
 
   // Stage 2: WY prep + block-16/32 inversion.
   ce.set_compute_pipeline_state(k_wy);
+  ce.set_input_array(scr, 0);
   ce.set_output_array(scr, 0);
   ce.set_bytes(args, 1);
   ce.dispatch_threadgroups(MTL::Size(H, NC, B), MTL::Size(128, 1, 1));
@@ -572,6 +573,7 @@ void KQuantGdpChunk::eval_gpu(
       std::max<size_t>(1, k_norm->maxTotalThreadsPerThreadgroup() / 32);
   const size_t nsg = std::min<size_t>({static_cast<size_t>(H), 8, max_sg});
   ce.set_compute_pipeline_state(k_norm);
+  ce.set_input_array(y, 0);
   ce.set_output_array(y, 0);
   ce.set_input_array(ssm_norm, 1);
   ce.set_bytes(args, 2);
@@ -653,6 +655,14 @@ std::vector<mx::array> gdp_chunk_nax(
   if (dt != mx::bfloat16 && dt != mx::float16 && dt != mx::float32) {
     throw std::invalid_argument(
         op + " xq dtype must be bfloat16, float16, or float32.");
+  }
+  if (!std::isfinite(decay_min) || !std::isfinite(q_scale) ||
+      !std::isfinite(l2_eps) || !std::isfinite(norm_eps) || l2_eps <= 0.0f ||
+      norm_eps <= 0.0f) {
+    throw std::invalid_argument(
+        op +
+        " decay_min and q_scale must be finite; l2_eps and norm_eps must be "
+        "finite and positive.");
   }
 
   auto s = mx::to_stream(s_);

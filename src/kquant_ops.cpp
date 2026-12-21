@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <sstream>
@@ -1003,8 +1004,21 @@ mx::array gather_qmm_seg(
     int tile_rows,
     std::optional<mx::array> x_rows,
     std::optional<mx::array> out_scale,
-    float relu2_limit,
+    std::optional<float> relu2_limit,
     mx::StreamOrDevice s_) {
+  float rl = -1.0f;
+  if (relu2_limit.has_value()) {
+    rl = *relu2_limit;
+    if (!std::isfinite(rl) || rl < 0.0f ||
+        (rl > 0.0f && !std::isfinite(1.0f / rl))) {
+      throw std::invalid_argument(
+          "[mlx_kquant.gather_qmm_seg] relu2_limit must be finite, >= 0, and "
+          "non-subnormal, or None.");
+    }
+    if (rl == 0.0f) {
+      rl = 0.0f;
+    }
+  }
   if (w.dtype() != mx::uint8) {
     throw std::invalid_argument(
         "[mlx_kquant.gather_qmm_seg] w must be uint8 (raw GGUF wire bytes).");
@@ -1118,7 +1132,7 @@ mx::array gather_qmm_seg(
   nax_ok = s.device == mx::Device::gpu &&
       kq_seg_nax_ok(kquant_type, x.shape(-1)) && out_type != mx::float32;
 #endif
-  const bool fuse_relu2 = relu2_limit >= 0.0f && nax_ok;
+  const bool fuse_relu2 = rl >= 0.0f && nax_ok;
   auto out = mx::array(
       mx::Shape{rows, w.shape(1)},
       out_type,
@@ -1129,16 +1143,14 @@ mx::array gather_qmm_seg(
           codec->bits,
           tile_rows,
           out_scale_mode,
-          fuse_relu2 ? relu2_limit : -1.0f),
+          fuse_relu2 ? rl : -1.0f),
       std::move(inputs));
-  if (relu2_limit >= 0.0f && !fuse_relu2) {
+  if (rl >= 0.0f && !fuse_relu2) {
     auto xf = mx::astype(out, mx::float32, s);
-    if (relu2_limit > 0.0f) {
+    if (rl > 0.0f) {
       xf = mx::multiply(
-          mx::tanh(
-              mx::multiply(xf, mx::array(1.0f / relu2_limit, mx::float32), s),
-              s),
-          mx::array(relu2_limit, mx::float32),
+          mx::tanh(mx::multiply(xf, mx::array(1.0f / rl, mx::float32), s), s),
+          mx::array(rl, mx::float32),
           s);
     }
     auto yf = mx::maximum(xf, mx::array(0.0f, mx::float32), s);

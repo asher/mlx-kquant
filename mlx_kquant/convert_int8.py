@@ -301,7 +301,14 @@ def convert_gguf_to_planar_int8(
     # dequantizing without its sibling scale.
     known_codecs = set(kq.codecs()) - {"nvfp4"}
     if keep_codecs:
+        valid_codecs = set(kq.codecs())
         drop = {c.strip().lower() for c in keep_codecs if c.strip()}
+        unknown = sorted(drop - valid_codecs)
+        if unknown:
+            raise ValueError(
+                f"Unknown codec(s) in keep_codecs: {', '.join(unknown)}. "
+                f"Valid codecs: {', '.join(sorted(valid_codecs))}."
+            )
         known_codecs -= drop
     use_gpu = mx.metal.is_available() and not os.environ.get("KQUANT_FORCE_CPU")
 

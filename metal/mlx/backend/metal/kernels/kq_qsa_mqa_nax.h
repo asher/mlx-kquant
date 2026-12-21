@@ -98,8 +98,8 @@ template <typename T>
 
   // Stage Q [16 heads, 256] (8 KB) into sm_q so matmul2d reads contiguous rows.
   // Total TGSM: 16 KB (sm_kv) + 8 KB (sm_q) + 2 KB (sm_s) + 1 KB (sm_p) + 64 B.
-  threadgroup T sm_kv[BK * D];
-  threadgroup T sm_q[G * D];
+  alignas(16) threadgroup T sm_kv[BK * D];
+  alignas(16) threadgroup T sm_q[G * D];
   threadgroup float sm_s[G * BK];
   threadgroup T sm_p[G * BK];
   threadgroup float sm_a[G];

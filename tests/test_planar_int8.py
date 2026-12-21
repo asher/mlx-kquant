@@ -1784,10 +1784,13 @@ def _ref_relu2(y: np.ndarray, limit: float) -> np.ndarray:
     "m,mode",
     [
         (1, "auto"),
+        (1, "w8a16"),
         (4, "auto"),
         (8, "auto"),
+        (16, "w8a16"),
         (17, "auto"),
         (65, "w8a8"),
+        (65, "w8a16"),
         (130, "auto"),
         (4, "qmv"),
     ],
@@ -1854,6 +1857,19 @@ def test_planar_int8_matmul_relu2_limit_validation():
     )
     mx.eval(raw_c, got_c)
     assert _rel_err(got_c, _ref_relu2(np.array(raw_c.astype(mx.float32)), 16.0)) < 3e-2
+
+    # mode="w8a8" with per-channel K > kMaxGroupLen (133120) falls back to w8a16.
+    w_long, ws_long = _make_weights(rng, (32, 133152), None, mx.float32)
+    x_long = mx.array(
+        rng.standard_normal((1, 4, 133152)).astype(np.float32) * 0.05
+    ).astype(mx.bfloat16)
+    mx.eval(x_long)
+    raw_l = kq.planar_int8_matmul(x_long, w_long, ws_long, mode="w8a8")
+    got_l = kq.planar_int8_matmul(
+        x_long, w_long, ws_long, mode="w8a8", relu2_limit=16.0
+    )
+    mx.eval(raw_l, got_l)
+    assert _rel_err(got_l, _ref_relu2(np.array(raw_l.astype(mx.float32)), 16.0)) < 3e-2
 
     if mx.default_device() == mx.gpu and not os.environ.get("KQUANT_FORCE_CPU"):
         env = dict(os.environ, KQ_DISABLE_NAX="1")

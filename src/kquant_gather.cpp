@@ -1491,9 +1491,10 @@ void KQuantGatherQMMSeg::eval_gpu(
 
   // NAX variant: one dequant + one MMA pass per expert-major tile (the
   // steel simdgroup-MMA kernel below is the pre-NAX fallback). The op only
-  // passes a row map where kq_seg_nax_ok held.
+  // passes a row map or relu2_limit_ >= 0 where kq_seg_nax_ok held.
   const bool xmap = inputs.size() - (os ? 1 : 0) == 6;
-  if (xmap || (kq_seg_nax_ok(kquant_type_, K) && x.dtype() != mx::float32)) {
+  if (xmap || relu2_limit_ >= 0.0f ||
+      (kq_seg_nax_ok(kquant_type_, K) && x.dtype() != mx::float32)) {
     const bool align_N = aligned;
     const bool align_K = true;
     // A 128-row tile runs 4 x 2 simdgroups of 32 x 32, the 64-row tile 2 x 2.

@@ -5587,15 +5587,17 @@ METAL_FUNC void kq_gather_qmm_seg_nax_tgp_impl(
             STEEL_PRAGMA_UNROLL
             for (short e = 0; e < DTile::kElemsPerFrag; ++e) {
               float xf = Dsub[mi].val_frags[f][e];
-              if (xf <= 0.0f) {
-                Dsub[mi].val_frags[f][e] = 0.0f;
-              } else {
-                if (lim > 0.0f) {
-                  const float t = metal::min(xf * inv, 10.0f);
-                  const float e2 = metal::fast::exp2(2.8853900817779268f * t);
-                  xf = (1.0f - 2.0f / (1.0f + e2)) * lim;
+              if (!metal::isnan(xf)) {
+                if (xf <= 0.0f) {
+                  xf = 0.0f;
+                } else {
+                  if (lim > 0.0f) {
+                    const float t = metal::clamp(xf * inv, -20.0f, 20.0f);
+                    xf = metal::precise::tanh(t) * lim;
+                  }
+                  xf = xf * xf;
                 }
-                Dsub[mi].val_frags[f][e] = xf * xf;
+                Dsub[mi].val_frags[f][e] = xf;
               }
             }
           }
