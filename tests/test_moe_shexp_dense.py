@@ -299,3 +299,103 @@ def test_one_token_keeps_fused_kernels(wires, tmp_path):
     o, log = _run(wires, str(tmp_path / "out.npz"), (1,), {})
     assert "kq_moe_shexp_glu_pre" not in log
     _check(np.load(wires), o, (1,))
+
+
+@pytest.mark.parametrize(
+    "case,t,cores,grp_qf,want_dense",
+    [
+        ("q4_mix", 7, "80", None, False),
+        ("q4_mix", 8, "80", None, False),
+        ("q4_mix", 9, "80", None, True),
+        ("q4_mix_large", 7, "80", None, True),
+        ("q4_mix2", 7, "80", None, True),
+        ("q4_mix", 7, "80", "0", True),
+        ("q4_mix", 7, "40", None, True),
+        ("q4_glu", 7, "80", None, True),
+        ("q6_glu", 7, "80", None, True),
+    ],
+)
+def test_shexp_dense_auto_past_40_cores_qf_gate(case, t, cores, grp_qf, want_dense):
+    """Above 40 cores, small qf score-mixed downs (N * K <= 1M) stay fused
+    through T=8 when qf_shape holds and KQ_MOE_GROUP_QF is not 0, while T=9,
+    larger downs, GLUs, non-qf codecs, qf_shape=False, and KQ_MOE_GROUP_QF=0
+    take the dense route from T=7."""
+    script = r"""
+import sys, mlx.core as mx, mlx_kquant as kq
+case, t = sys.argv[1], int(sys.argv[2])
+mx.random.seed(7)
+E, N, K, R = 4, 512, 512, 2
+def mk(shape, codec):
+    w, _ = kq.quantize(mx.random.normal(shape) * 0.1, codec)
+    mx.eval(w)
+    return w
+if case == "q4_glu":
+    gw, uw = mk((E, N, K), "q4_k"), mk((E, N, K), "q4_k")
+    sg, su = mk((N, K), "q5_k"), mk((N, K), "q5_k")
+    x = mx.random.normal((t, K)).astype(mx.float16) * 0.2
+    ind = mx.zeros((t, R), dtype=mx.uint32)
+    y = kq.moe_glu_gather_shexp_kq(
+        x, gw, uw, sg, su, "q4_k", ind,
+        act="silu", shexp_kquant_type="q5_k", shexp_up_kquant_type="q5_k",
+    )
+elif case == "q6_glu":
+    gw, uw = mk((E, N, K), "q6_k"), mk((E, N, K), "q6_k")
+    sg, su = mk((N, K), "q6_k"), mk((N, K), "q6_k")
+    x = mx.random.normal((t, K)).astype(mx.float16) * 0.2
+    ind = mx.zeros((t, R), dtype=mx.uint32)
+    y = kq.moe_glu_gather_shexp_kq(
+        x, gw, uw, sg, su, "q6_k", ind,
+        act="silu", shexp_kquant_type="q6_k", shexp_up_kquant_type="q6_k",
+    )
+elif case == "q4_mix":
+    dw, sd = mk((E, 2048, 512), "q4_k"), mk((2048, 512), "q8_0")
+    h = mx.random.normal((t, R + 1, 512)).astype(mx.float16) * 0.2
+    ind = mx.zeros((t, R), dtype=mx.uint32)
+    sc = mx.ones((t, R), dtype=mx.float32) * 0.25
+    y = kq.gather_qmv_mix_kq(
+        h, dw, sd, "q4_k", ind, sc, shexp_kquant_type="q8_0"
+    )
+elif case == "q4_mix_large":
+    dw, sd = mk((E, 2048, 768), "q4_k"), mk((2048, 768), "q8_0")
+    h = mx.random.normal((t, R + 1, 768)).astype(mx.float16) * 0.2
+    ind = mx.zeros((t, R), dtype=mx.uint32)
+    sc = mx.ones((t, R), dtype=mx.float32) * 0.25
+    y = kq.gather_qmv_mix_kq(
+        h, dw, sd, "q4_k", ind, sc, shexp_kquant_type="q8_0"
+    )
+else:
+    dw, sd = mk((E, K, N), "q4_k"), mk((K, 2 * N), "q5_k")
+    h = mx.random.normal((t, R + 2, N)).astype(mx.float16) * 0.2
+    ind = mx.zeros((t, R), dtype=mx.uint32)
+    sc = mx.ones((t, R), dtype=mx.float32) * 0.25
+    y = kq.gather_qmv_mix_kq(
+        h, dw, sd, "q4_k", ind, sc, shexp_kquant_type="q5_k"
+    )
+mx.eval(y)
+"""
+    env = {
+        **os.environ,
+        "KQ_MOE_NX_LOG": "1",
+        "KQ_QMM_LOG": "1",
+        "KQ_GPU_CORES": cores,
+    }
+    env.pop("KQ_MOE_SHEXP_DENSE", None)
+    if grp_qf is None:
+        env.pop("KQ_MOE_GROUP_QF", None)
+    else:
+        env["KQ_MOE_GROUP_QF"] = grp_qf
+    r = subprocess.run(
+        [sys.executable, "-c", script, case, str(t)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    if case in ("q4_mix", "q4_mix_large"):
+        hit = "kquant_q8_0_" in r.stderr
+    elif case == "q4_mix2":
+        hit = "kquant_q5_k_" in r.stderr
+    else:
+        hit = "kq_moe_shexp_glu_pre_" in r.stderr
+    assert hit == want_dense, (case, t, cores, grp_qf, want_dense, r.stderr)

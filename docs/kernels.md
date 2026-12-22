@@ -1828,8 +1828,9 @@ dense route stands down for that gather because the grouped kernels read the sha
 eight rows. A call that keeps its plain kernels keeps the route, and a score-mixed down with a
 shared expert wider than one slot has no qf kernel, so where the grouped Ext down takes it the
 shared slots run there from 7 rows. On GPUs with more than 40 cores, quantized shared experts stay
-fused below 7 rows and take the dense route from 7 rows (8 rows for q5_k half-lane downs of K 512
-or less), while half-float (`bf16`, `f16`) shared experts stay fused.
+fused below 7 rows and take the dense route from 7 rows (from 8 rows for q5_k half-lane downs of K
+512 or less, and from 9 rows for small qf score-mixed downs with N * K up to 1M unless
+KQ_MOE_GROUP_QF=0), while half-float (`bf16`, `f16`) shared experts stay fused.
 
 From 8 rows on GPUs with the tensor-op units, `gather_qmv_mix_kq` and `gather_qmv_mix_ns_kq` sort
 their pairs by expert into tiles of up to eight (`kq_moe_tile.h`): a plan dispatch sorts the pairs

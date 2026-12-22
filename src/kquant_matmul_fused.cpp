@@ -224,6 +224,11 @@ bool glu_log() {
   return glu_tune_live() ? kq_getenv("KQ_QMM_LOG") != nullptr : cached;
 }
 
+mx::array dummy_scales() {
+  static const uint8_t zero = 0;
+  return mx::array(&zero, mx::Shape{1}, mx::uint8);
+}
+
 // The product from quantized_matmul and stock ops. The op builds this
 // where it has no fused kernel, and the gradient of the fused kernel is
 // the gradient of this.
@@ -234,7 +239,7 @@ mx::array glu_composed(
     const std::string& kquant_type,
     int act,
     mx::Stream s) {
-  auto scales = mx::zeros({1}, mx::uint8, s);
+  auto scales = dummy_scales();
   auto g = quantized_matmul(
       x,
       w_gate,
@@ -542,7 +547,7 @@ std::vector<mx::array> multi_composed(
     const std::string& kquant_type,
     const std::vector<std::optional<mx::array>>& out_scales,
     mx::Stream s) {
-  auto scales = mx::zeros({1}, mx::uint8, s);
+  auto scales = dummy_scales();
   std::vector<mx::array> out;
   out.reserve(weights.size());
   for (size_t i = 0; i < weights.size(); ++i) {
@@ -727,7 +732,7 @@ std::vector<mx::array> quantized_matmul_multi(
   std::vector<mx::array> inputs;
   inputs.reserve(weights.size() + 2);
   inputs.push_back(mx::contiguous(mx::astype(x, out_type, s), false, s));
-  inputs.push_back(mx::zeros({1}, mx::uint8, s));
+  inputs.push_back(dummy_scales());
   std::vector<mx::Shape> shapes;
   std::vector<mx::Dtype> dtypes;
   for (auto& w : weights) {

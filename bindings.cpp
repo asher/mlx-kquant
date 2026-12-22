@@ -4282,8 +4282,9 @@ NB_MODULE(_ext, m) {
         float32 or half-float inject, where the epilogue runs its simdgroup
         kernel (KQ_HC_EPI_LPR, by default on GPUs with the tensor-op units),
         the norm folds into the front: two dispatches, whose bits differ from
-        the three ops' at rounding level and at one row from those at more
-        rows. KQ_HC_MIX_FN=0 keeps the three ops. Each weight may also be
+        the three ops' at rounding level, at one row from those at more rows
+        and, on GPUs with more than 40 cores, at 2 to 6 rows from those at 7
+        or more. KQ_HC_MIX_FN=0 keeps the three ops. Each weight may also be
         wire of any kquant type of hc_lowrank_mix_codecs() or a float32,
         float16 or bfloat16 array. When combine_out and combine_inj are
         passed on float32 or half-float streams, the preceding residual

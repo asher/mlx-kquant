@@ -111,10 +111,10 @@ def _rel(a, b):
     return float(np.linalg.norm(a - b) / (np.linalg.norm(b) + 1e-30))
 
 
-def _composed(x, wg, wu, codec, activation="silu"):
+def _composed(x, wg, wu, codec, activation="silu", scales=None):
     """The form a caller writes without the op. Where the op has no fused
     kernel it builds this, bit for bit."""
-    s = mx.zeros((1,), dtype=mx.uint8)
+    s = mx.zeros((1,), dtype=mx.uint8) if scales is None else scales
     g = kq.quantized_matmul(x, wg, s, codec, True)
     u = kq.quantized_matmul(x, wu, s, codec, True)
     act = nn.gelu_approx if activation == "gelu_tanh" else nn.silu
@@ -347,7 +347,8 @@ def test_glu_unfused_ops_follow_the_compile_switch(activation):
     for on in (True, False, True, False):
         (mx.enable_compile if on else mx.disable_compile)()
         y = kq.quantized_matmul_glu(x, wg, wu, "q4_k", activation)
-        ref = _composed(x, wg, wu, "q4_k", activation)
+        # dummy_scales() builds the unused scale byte without Broadcast/Full.
+        ref = _composed(x, wg, wu, "q4_k", activation, mx.array([0], dtype=mx.uint8))
         kinds = _node_kinds(y)
         want = _node_kinds(ref)
         if on and activation == "gelu_tanh" and mx.default_device() == mx.gpu:

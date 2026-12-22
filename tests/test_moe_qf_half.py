@@ -106,8 +106,9 @@ def test_half_lane_layout_gives_the_pair_layout_s_bytes(k, sx, dtype):
     default and the loop kernel give the same bytes at 1 to 7 rows, with and
     without the shared slot's score. The half-lane launch has a simdgroup a
     routed slot and the shared pair (10 simdgroups for 9 slots), or the
-    routed slots alone where the dense route took the shared expert (8 from
-    4 rows). The default runs the pair at one row."""
+    routed slots alone where the dense route took the shared expert (from
+    4 rows on GPUs of 40 cores or fewer, past 8 rows above 40 cores for
+    N * K <= 1M). The default runs the pair at one row."""
     got = {arm: _child(sx, k, dtype, env) for arm, env in _ARMS.items()}
     want = got["loop"][0]
     assert all(got[a][0] == want for a in ("half", "pair", "default")), (k, sx, dtype)
@@ -116,7 +117,7 @@ def test_half_lane_layout_gives_the_pair_layout_s_bytes(k, sx, dtype):
     rows = (1, 2, 3, 4, 7)
     import mlx_kquant as kq
 
-    dense_min = 7 if kq.gpu_core_count() > 40 else 4
+    dense_min = 9 if kq.gpu_core_count() > 40 else 4
     half = {(sp, m, 10 if m < dense_min else 8) for m in rows}
     pair = {(sp, m, 18 if m < dense_min else 16) for m in rows}
     assert got["half"][1] == half, sorted(got["half"][1])
