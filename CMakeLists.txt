@@ -23,6 +23,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(BUILD_SHARED_LIBS "Build extensions as a shared library" ON)
 option(KQ_PROBE_KERNELS "Build the probe tiles of kernels under measurement" OFF)
+set(KQ_PREBUILT_METALLIB "" CACHE FILEPATH "Optional prebuilt mlx_kquant.metallib to copy instead of compiling")
 
 # ----------------------------- Dependencies -----------------------------
 # Pick the right interpreter. mlx.extension.CMakeBuild invokes cmake WITHOUT
@@ -98,26 +99,9 @@ endif()
 # links `mlx` (below).
 
 # ----------------------------- gguflib (GGUF parser) -----------------------------
-# antirez/gguf-tools single-file GGUF parser, for the C++ kq.load_gguf loader.
-# PIN: a ref new enough to define GGUF_TYPE_Q5_0/Q5_1/Q2_K..Q6_K + correct
-# K-quant block sizes (older refs only know Q4_0/Q4_1/Q8_0).
-include(FetchContent)
-FetchContent_Declare(
-  gguflib
-  GIT_REPOSITORY https://github.com/antirez/gguf-tools/
-  GIT_TAG fdfafbed766db0a1e9019b07994cd88f133d1aab
-  # The pinned ref only knows GGML types up to BF16 (30); a tensor of any newer
-  # codec trips gguf_get_tensor's `>= GGUF_TYPE_COUNT` guard and truncates the
-  # tensor list. Teach the parser the post-BF16 type block-geometry (incl. the
-  # MXFP4/NVFP4 float codecs MLX has native kernels for). Idempotent; see script.
-  PATCH_COMMAND ${CMAKE_COMMAND} -DGGUFLIB_DIR=<SOURCE_DIR>
-                -P ${CMAKE_CURRENT_LIST_DIR}/cmake/patch-gguflib.cmake)
-FetchContent_MakeAvailable(gguflib)
-# The PATCH_COMMAND stamp ignores script edits; re-apply on every configure so
-# warm build trees pick them up.
-execute_process(COMMAND ${CMAKE_COMMAND} -DGGUFLIB_DIR=${gguflib_SOURCE_DIR}
-                        -P ${CMAKE_CURRENT_LIST_DIR}/cmake/patch-gguflib.cmake
-                COMMAND_ERROR_IS_FATAL ANY)
+# Vendored antirez/gguf-tools single-file GGUF parser (see third_party/gguflib/README.md)
+# for the C++ kq.load_gguf loader, kept in-tree so clean builds stay offline.
+set(gguflib_SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/third_party/gguflib)
 add_library(gguflib STATIC ${gguflib_SOURCE_DIR}/fp16.c
                            ${gguflib_SOURCE_DIR}/gguflib.c)
 # Hidden visibility so the gguf_* symbols stay LOCAL to whichever image links
@@ -263,6 +247,16 @@ endif()
 # repo's kq_*.h + quantized_utils.h (which adds load_vector) win;
 # steel/gemm/*, utils.h, etc. fall through to the stock wheel headers.
 if(MLX_BUILD_METAL)
+  set(KQ_METALLIB ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/mlx_kquant.metallib)
+  if(KQ_PREBUILT_METALLIB AND EXISTS "${KQ_PREBUILT_METALLIB}")
+    add_custom_command(
+      OUTPUT ${KQ_METALLIB}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+      COMMAND ${CMAKE_COMMAND} -E copy "${KQ_PREBUILT_METALLIB}" "${KQ_METALLIB}"
+      DEPENDS "${KQ_PREBUILT_METALLIB}"
+      COMMENT "Using cached mlx_kquant.metallib"
+      VERBATIM)
+  else()
   # Probe tiles are measured against the shipped ones and stay out of a
   # release metallib.
   set(KQ_PROBE_METAL_SOURCES "")
@@ -377,13 +371,13 @@ if(MLX_BUILD_METAL)
     list(APPEND KQ_AIR_FILES ${air})
   endforeach()
 
-  set(KQ_METALLIB ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/mlx_kquant.metallib)
   add_custom_command(
     OUTPUT ${KQ_METALLIB}
     COMMAND xcrun -sdk macosx metal ${KQ_AIR_FILES} -o ${KQ_METALLIB}
     DEPENDS ${KQ_AIR_FILES}
     COMMENT "Linking mlx_kquant.metallib"
     VERBATIM)
+  endif()
   add_custom_target(mlx_kquant_metallib DEPENDS ${KQ_METALLIB})
 
   add_dependencies(mlx_kquant_ext mlx_kquant_metallib)

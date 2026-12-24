@@ -1,0 +1,73 @@
+name: gate
+
+# Sets the gate/gpu commit status of a pull request from the GPU gate
+# results that scripts/gate.py records on a Mac and pushes to origin as
+# refs/kq-gate/<tree>/<run>. ci.yml calls it on pull requests.
+# Pushing results alone starts no workflow, so after a later push of
+# results, or for a pull request from a fork, refresh the status with:
+#
+#   gh workflow run gate.yml -f pr=<number>
+#
+# The results come from this repository's refs, never a fork's. The job
+# reads only git objects and never checks out or executes pull request code.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request whose gate/gpu status to refresh
+        required: true
+
+jobs:
+  gate-status:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch pull request head and gate refs
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr || github.event.pull_request.number }}
+        run: |
+          gh api "repos/$GH_REPO/pulls/$PR" --jq '"head=\(.head.sha)", "base=\(.base.sha)", "repo=\(.head.repo.full_name)"' >> "$GITHUB_OUTPUT"
+          git fetch --quiet origin "+refs/pull/$PR/head:refs/remotes/pr/head" "+refs/kq-gate/*:refs/kq-gate/*"
+      - name: Decide
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          BASE: ${{ steps.pr.outputs.base }}
+        run: |
+          python3 scripts/gate.py decide --head "$HEAD_SHA" --base "$BASE" | tee status.json
+      - name: Post
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, subprocess
+          s = json.load(open("status.json"))
+          subprocess.run(
+              [
+                  "gh", "api",
+                  f"repos/{os.environ['GH_REPO']}/statuses/{os.environ['HEAD_SHA']}",
+                  "-f", f"state={s['state']}",
+                  "-f", f"context={s['context']}",
+                  "-f", f"description={s['description']}",
+                  "-f", f"target_url={os.environ['RUN_URL']}",
+              ],
+              check=True,
+              stdout=subprocess.DEVNULL,
+          )
+          print(f"{s['context']}: {s['state']}, {s['description']}")
+          EOF

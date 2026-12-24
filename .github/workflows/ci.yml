@@ -15,6 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/gate.yml
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: read
+
   lint:
     name: lint + doc-lint
     if: github.event_name != 'schedule'

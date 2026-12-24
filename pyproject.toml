@@ -88,7 +88,7 @@ filterwarnings = [
 [tool.ruff]
 line-length = 88
 target-version = "py311"
-extend-exclude = ["build", "tests/fixtures"]
+extend-exclude = ["build", "tests/fixtures", "third_party"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B"]
