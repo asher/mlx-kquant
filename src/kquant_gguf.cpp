@@ -1,6 +1,6 @@
 // GGUF loader implementation: metadata walk, get_shape, direct-dtype tensors,
 // and the K-quant wire-byte load path. gguflib is the antirez/gguf-tools
-// single-file parser (FetchContent-pinned in CMake); it mmaps the file, so
+// single-file parser (vendored in third_party/gguflib); it mmaps the file, so
 // tensor.weights_data points into the mmap. By default each tensor is a NO-COPY
 // view over that mmap (see try_zero_copy_array); with zero_copy=false it is
 // memcpy'd out via the array(It, shape, dtype) constructor (one memcpy,
@@ -839,8 +839,9 @@ GgufLoadResult load_gguf(
   // only when the last viewing array is freed. With zero_copy=false no array
   // captures it, so it is closed when this local ref drops on return.
   // Read-only mapping (default PROT_READ/MAP_SHARED; see KQ_GGUF_MMAP in
-  // cmake/patch-gguflib.cmake): tensor pages stay clean, evictable file-cache
-  // pages and the source file can never be written through a zero-copy view.
+  // third_party/gguflib/gguflib.c): tensor pages stay clean, evictable
+  // file-cache pages and the source file can never be written through a
+  // zero-copy view.
   std::shared_ptr<gguf_ctx> ctx(gguf_open_ro(path.c_str()), gguf_close);
   if (!ctx) {
     throw std::runtime_error("[load_gguf] gguf_open_ro failed for " + path);

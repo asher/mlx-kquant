@@ -4,7 +4,7 @@ include setup.py
 include bindings.cpp
 recursive-include src *.cpp *.h
 recursive-include metal *.metal *.h
-recursive-include cmake *.cmake
+recursive-include third_party *.c *.h LICENSE README.md
 
 # Project metadata and tooling.
 include LICENSE

@@ -1,22 +1,144 @@
 name: release
 
-# Tag-triggered build + publish. Push a vX.Y.Z tag (matching
-# mlx_kquant/_version.py) to build macOS arm64 wheels and publish to PyPI via
-# trusted publishing (no API token stored).
+# Tag-triggered verification and PyPI publish via Trusted Publishing (OIDC).
 #
-# Prerequisites (one-time, before the first real release):
-#   * a PyPI project + a Trusted Publisher entry for this repo/workflow;
-#   * a GitHub Environment named "pypi" (optionally with required reviewers);
-#   * a wheel validated on a clean machine (see [tool.cibuildwheel] note).
+# Normal release flow (zero GitHub macOS runners):
+#   1. On a Mac: `python scripts/gate.py run --full`, then
+#      `python scripts/build-wheels.py --out dist/`, then `git push` (carries
+#      refs/kq-gate/* including the recorded wheel SHA-256 manifest).
+#   2. Create a draft GitHub Release for vX.Y.Z and attach the four wheels and
+#      the sdist from dist/.
+#   3. Push tag vX.Y.Z. This workflow fetches refs/kq-gate/*, locates the draft
+#      release by listing releases (GET /releases/tags/{tag} returns 404 on
+#      drafts), downloads its 5 assets, verifies every SHA-256 sum and wheel
+#      size against the gated commit, publishes to PyPI via OIDC, and publishes
+#      the GitHub Release.
+#
+# Manual fallback / cutover check: run workflow_dispatch with
+# `cibuildwheel_check: true` to build wheels on macos-26 and upload them as an
+# artifact for file-list comparison against the local build.
 
 on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      cibuildwheel_check:
+        description: "Build wheels on macos-26 via cibuildwheel (artifact only, no publish)"
+        type: boolean
+        default: false
 
 jobs:
-  build-wheels:
-    name: build wheels (macos arm64)
+  verify-draft:
+    name: verify local wheels and sdist
+    if: ${{ !inputs.cibuildwheel_check && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release_id: ${{ steps.fetch.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Fetch gate and wheel manifest refs
+        run: |
+          git fetch --quiet origin "+refs/kq-gate/*:refs/kq-gate/*"
+      - name: Locate draft release and download artifacts
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, pathlib, subprocess
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          token = os.environ["GH_TOKEN"]
+
+          # GET /releases/tags/{tag} returns 404 for draft releases; paginate list.
+          proc = subprocess.run(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          pages = json.loads(proc.stdout)
+          releases = [r for page in pages for r in page]
+          matches = [
+              r for r in releases
+              if r.get("tag_name") == tag and r.get("draft") is True
+          ]
+          if len(matches) != 1:
+              raise SystemExit(
+                  f"expected exactly 1 draft release for tag {tag}, found {len(matches)}; "
+                  "ensure one draft release with the 4 wheels and sdist exists before pushing the tag"
+              )
+          rel = matches[0]
+          dist = pathlib.Path("dist")
+          dist.mkdir(parents=True, exist_ok=True)
+          assets = rel.get("assets") or []
+          for asset in assets:
+              name = asset["name"]
+              if not name.endswith((".whl", ".tar.gz")):
+                  continue
+              # Use curl so Authorization is stripped across GitHub's 302 asset redirect.
+              subprocess.run(
+                  [
+                      "curl", "-fsSL",
+                      "-H", f"Authorization: Bearer {token}",
+                      "-H", "Accept: application/octet-stream",
+                      "-o", str(dist / name),
+                      asset["url"],
+                  ],
+                  check=True,
+              )
+              print(f"downloaded {name} ({(dist / name).stat().st_size} bytes)")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"release_id={rel['id']}\n")
+          EOF
+      - name: Verify SHA-256 sums, sizes and gate status
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 scripts/gate.py verify-wheels --tag "$TAG" --dir dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-dist
+          path: dist/*
+
+  publish:
+    name: publish to PyPI and GitHub Release
+    needs: [verify-draft]
+    if: ${{ !inputs.cibuildwheel_check && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Publish draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.verify-draft.outputs.release_id }}
+        run: |
+          gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false --jq '.html_url'
+
+  cibuildwheel-check:
+    name: cross-check wheels via cibuildwheel (macos arm64)
+    if: ${{ inputs.cibuildwheel_check }}
     runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: "26.2"
@@ -25,59 +147,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Verify tag matches package version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          tag_version="${GITHUB_REF_NAME#v}"
-          pkg_version=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('mlx_kquant/_version.py').read()).group(1))")
-          if [ "$tag_version" != "$pkg_version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match mlx_kquant/_version.py ($pkg_version)"
-            exit 1
-          fi
-      # v3.1.0+ is required for cp314; older versions drop it silently.
       - name: Build wheels
         uses: pypa/cibuildwheel@v4.1.1
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels
+          name: cibuildwheel-check-wheels
           path: ./wheelhouse/*.whl
-
-  build-sdist:
-    name: build sdist
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Verify tag matches package version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          tag_version="${GITHUB_REF_NAME#v}"
-          pkg_version=$(python3 -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('mlx_kquant/_version.py').read()).group(1))")
-          if [ "$tag_version" != "$pkg_version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match mlx_kquant/_version.py ($pkg_version)"
-            exit 1
-          fi
-      - name: Build sdist
-        run: |
-          python -m pip install --upgrade pip build
-          python -m build --sdist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sdist
-          path: ./dist/*.tar.gz
-
-  publish:
-    name: publish to PyPI
-    needs: [build-wheels, build-sdist]
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write  # trusted publishing
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true   # pull both the wheels and sdist artifacts into dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
