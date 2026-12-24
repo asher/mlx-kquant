@@ -6,6 +6,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.1]
+
+### Changed
+- First PyPI release targeting `mlx==0.33.0` (replaces unpublished `0.7.0` tag) and moves the hosted macOS CI job to manual `workflow_dispatch` in favor of `gate/gpu`.
+
 ## [0.7.0]
 
 ### Added
