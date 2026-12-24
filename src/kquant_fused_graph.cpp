@@ -76,8 +76,6 @@ struct FusedNode {
   std::vector<int> out;
   std::vector<mx::Shape> shapes;
   std::vector<mx::Dtype> dtypes;
-  // The default an SDPA node reads MLX_SDPA_PAD_HEAD_DIM with, or -1.
-  int pad_default{-1};
 };
 
 struct DirectState;
@@ -484,6 +482,7 @@ enum : unsigned {
   kCfgSdpa = 2, // MLX_SDPA_BLOCKS
   kCfgConv = 4, // the MLX_CONV_* keys
   kCfgConvUnfold = 8, // MLX_CONV_UNFOLD_TILE_ROWS alone
+  kCfgSdpaPad = 16, // MLX_SDPA_PAD_HEAD_DIM
 };
 
 struct DirectState {
@@ -493,9 +492,6 @@ struct DirectState {
   std::vector<std::string> unlisted;
   unsigned epoch{0};
   unsigned cfg_keys{0};
-  // The default each SDPA node that reads MLX_SDPA_PAD_HEAD_DIM reads it
-  // with, in node order.
-  std::vector<int> pad_defaults;
   // The values of those keys the state was learned under.
   std::vector<int> cfg;
   std::unique_ptr<DirectTrace> first;
@@ -1040,7 +1036,8 @@ void direct_reset(DirectState& s) {
 //   MLX_SDPA_D512_MIN_KL and the TF32 read of SDPA's use_fallback are read
 //   when the graph is built, so the tape fixes them.
 //   MLX_BFS_MAX_WIDTH orders the eval walk, outside any primitive.
-//   MLX_GATED_DELTA_* and MLX_SDPA_VJP_* belong to primitives off the list.
+//   MLX_ENABLE_INT8_QMM, MLX_GATED_DELTA_* and MLX_SDPA_VJP_* belong to
+//   primitives off the list.
 //   MLX_METAL_FAST_SYNCH, MLX_METAL_RUNTIME_COMPILE and the residency keys
 //   choose no kernel.
 // No kq primitive on the list reads mlx config; kq's levers are keyed by
@@ -1055,7 +1052,7 @@ void direct_reset(DirectState& s) {
 // The keys are read once per call, or once per bound_call_chain: a chain
 // encodes its steps with no eval between them, as one eval would.
 struct DirectCfgReads {
-  enum { kTf32, kBlocks, kPad0, kPad1, kWino, kWinoWs, kWinoTb, kUnfold, kN };
+  enum { kTf32, kBlocks, kPad, kWino, kWinoWs, kWinoTb, kUnfold, kN };
   int val[kN];
   unsigned have{0};
 
@@ -1080,8 +1077,8 @@ void direct_config(
   if (s.cfg_keys & kCfgSdpa) {
     v.push_back(r.get(R::kBlocks, "MLX_SDPA_BLOCKS", 0));
   }
-  for (int d : s.pad_defaults) {
-    v.push_back(r.get(d ? R::kPad1 : R::kPad0, "MLX_SDPA_PAD_HEAD_DIM", d));
+  if (s.cfg_keys & kCfgSdpaPad) {
+    v.push_back(r.get(R::kPad, "MLX_SDPA_PAD_HEAD_DIM", -1));
   }
   if (s.cfg_keys & kCfgConv) {
     v.push_back(r.get(R::kWino, "MLX_CONV_WINOGRAD", 1));
@@ -1098,36 +1095,24 @@ void direct_config(const DirectState& s, std::vector<int>& v) {
   direct_config(s, v, r);
 }
 
-// The default an SDPA node reads MLX_SDPA_PAD_HEAD_DIM with, or -1 when its
-// eval does not read it. mlx 0.32.5 reads it for full attention (more than
-// 8 queries) of head dim 72 or 80 in half precision on NAX with no
-// logsumexp output (ScaledDotProductAttention::eval_gpu, then
-// sdpa_full_self_attention_metal), with a default of 1 for 512 queries and
-// keys or more, no mask, no sinks and no causal mask, else 0.
-int sdpa_pad_default(const mx::array& a) {
+// Whether an SDPA node reads MLX_SDPA_PAD_HEAD_DIM. mlx 0.33.0 reads it
+// with default -1 (auto) for full attention (more than 8 queries) of head
+// dim 72 or 80 in half precision on NAX with no logsumexp output.
+bool sdpa_uses_pad_key(const mx::array& a) {
   // By name: libmlx exports no typeinfo for the class to dynamic_cast with.
   if (std::strcmp(a.primitive().name(), "ScaledDotProductAttention") != 0) {
-    return -1;
+    return false;
   }
-  const auto& p =
-      static_cast<const mx::fast::ScaledDotProductAttention&>(a.primitive());
   const auto& in = a.inputs();
   if (in.size() < 3 || a.outputs().size() != 1 || a.size() == 0 ||
       !mx::metal::is_nax_available()) {
-    return -1;
+    return false;
   }
   const mx::array& q = in[0];
   const mx::array& k = in[1];
-  if (q.ndim() != 4 || k.ndim() != 4 || q.shape(2) <= 8 ||
-      (q.shape(3) != 72 && q.shape(3) != 80) ||
-      (q.dtype() != mx::float16 && q.dtype() != mx::bfloat16)) {
-    return -1;
-  }
-  const auto st = p.state();
-  const bool causal = std::get<2>(st);
-  const bool sinks = std::get<3>(st);
-  const bool mask = in.size() > size_t(3 + sinks);
-  return q.shape(2) >= 512 && k.shape(2) >= 512 && !causal && !mask && !sinks;
+  return q.ndim() == 4 && k.ndim() == 4 && q.shape(2) > 8 &&
+      (q.shape(3) == 72 || q.shape(3) == 80) &&
+      (q.dtype() == mx::float16 || q.dtype() == mx::bfloat16);
 }
 
 // Learned state against the levers and the mlx config this thread reads
@@ -1152,7 +1137,7 @@ bool direct_same_layout(const DirectInput& a, const DirectInput& b) {
 // aggregate initializers, which leave a struct's padding unset: it holds
 // whatever the stack held and differs between two evals of one key. No
 // kernel reads it. The recording zeroes it, so the records of one key carry
-// the same bytes. The structs with padding, at mlx 0.32.5:
+// the same bytes. The structs with padding, at mlx 0.33.0:
 //   - steel::GEMMParams (steel/gemm/params.h), bound at buffer 4 by a
 //     Matmul, by a Convolution that runs a GEMM, and by the blocked
 //     attention of head dim 512 that a ScaledDotProductAttention runs on a
@@ -1198,7 +1183,7 @@ static_assert(ConvPad<3>::tail_at == 221);
 // A field moved into padding keeps every size and offset above, so the
 // ranges are pinned to the mlx they were read from too.
 static_assert(
-    MLX_VERSION_NUMERIC == 32005,
+    MLX_VERSION_NUMERIC == 33000,
     "read the padding of steel::GEMMParams and MLXConvParams again");
 
 void direct_clear_padding(
@@ -1247,7 +1232,7 @@ std::unique_ptr<DirectTrace> direct_record(
       sel_registerName("init"));
   // The outputs mlx registers during the run are this tape's: a buffer
   // bound and never registered was filled on the host.
-  std::unordered_set<const void*> before;
+  decltype(ce.all_outputs_) before;
   std::swap(before, ce.all_outputs_);
   const size_t sizes0 = ce.buffer_sizes_;
   DirectRecorder* outer = g_recorder;
@@ -1279,7 +1264,8 @@ std::unique_ptr<DirectTrace> direct_record(
     return tr;
   }
   restore();
-  std::unordered_set<const void*> written = ce.all_outputs_;
+  std::unordered_set<const void*> written(
+      ce.all_outputs_.begin(), ce.all_outputs_.end());
   ce.all_outputs_.insert(before.begin(), before.end());
   tr->sizes = ce.buffer_sizes_ - sizes0;
   if (!rec.bad.empty()) {
@@ -2334,8 +2320,8 @@ std::shared_ptr<const FusedTape> fuse_graph(
         } else if (name == "ScaledDotProductAttention") {
           const auto& q = a.inputs()[0];
           cfg_keys |= (f32 ? kCfgTf32 : 0u) |
-              (q.ndim() == 4 && q.shape(2) <= 8 ? kCfgSdpa : 0u);
-          n.pad_default = sdpa_pad_default(a);
+              (q.ndim() == 4 && q.shape(2) <= 8 ? kCfgSdpa : 0u) |
+              (sdpa_uses_pad_key(a) ? kCfgSdpaPad : 0u);
         }
       }
 #endif
@@ -2521,12 +2507,6 @@ std::shared_ptr<const FusedTape> fuse_graph(
     t->dstate->epoch = kq_env_epoch();
     // The values come with the first call, on the thread that makes it.
     t->dstate->cfg_keys = cfg_keys;
-    // In the order the nodes run, as a plain run reads the key.
-    for (auto& n : t->nodes) {
-      if (n.pad_default >= 0) {
-        t->dstate->pad_defaults.push_back(n.pad_default);
-      }
-    }
     for (auto& n : t->nodes) {
       std::string name = n.prim->name();
       auto& u = t->dstate->unlisted;

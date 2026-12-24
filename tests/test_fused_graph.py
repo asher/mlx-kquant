@@ -731,12 +731,11 @@ def _in_child(code):
 @pytest.mark.skipif(
     no_metal() or not kq.nax_available(), reason="mlx pads head dims on NAX GPUs only"
 )
-@pytest.mark.parametrize(("q_len", "k_len", "first"), [(16, 64, 0), (512, 512, 1)])
-def test_mlx_keeps_the_first_default_of_the_sdpa_pad_key(q_len, k_len, first):
-    # mlx 0.32.5 reads the key for full attention of head dim 72 or 80 in
-    # half precision on NAX, with a default of 1 for long unmasked calls and
-    # 0 for others, and stores the first value it reads: the key then reads
-    # that value for every later call, whatever its own default.
+@pytest.mark.parametrize(("q_len", "k_len"), [(16, 64), (512, 512)])
+def test_mlx_reads_sdpa_pad_key_with_auto_default(q_len, k_len):
+    # mlx 0.33.0 fixed the 0.32.5 default-latch defect: full attention of head
+    # dim 72 or 80 in half precision on NAX now reads the key with default -1
+    # (auto), so neither a short nor a long first call latches 0 or 1.
     out = _in_child(
         f"""
         def qkv(n, seed):
@@ -748,7 +747,7 @@ def test_mlx_keeps_the_first_default_of_the_sdpa_pad_key(q_len, k_len, first):
         print(json.dumps([mx.config.get({_PAD_KEY!r}, d) for d in (0, 1)]))
         """
     )
-    assert json.loads(out.strip().splitlines()[-1]) == [first, first]
+    assert json.loads(out.strip().splitlines()[-1]) == [-1, -1]
 
 
 @metal
@@ -1006,8 +1005,9 @@ def test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run():
     assert direct_nodes == plain_nodes
     attn = [n for n in plain_nodes if n == "ScaledDotProductAttention"]
     assert len(attn) == 2, plain_nodes
-    # The unmasked attention runs first and stores its default.
-    assert plain == [1, 1]
+    # mlx 0.33.0 reads the pad key with default -1 (auto), and a direct call
+    # stores the same auto default as a plain run.
+    assert plain == [-1, -1]
     assert direct == plain
 
 
@@ -1055,7 +1055,7 @@ def test_asking_a_record_before_its_first_call_leaves_the_pad_key_unset(cache_on
     )
     state, held = json.loads(out.strip().splitlines()[-1])
     if ask == "call":
-        assert held == 1
+        assert held == -1
         return
     assert state == ("new" if cache_on else "waiting")
     assert held == 2

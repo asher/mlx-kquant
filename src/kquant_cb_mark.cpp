@@ -267,7 +267,10 @@ bool add_residency_set(ResidencySets& rs) {
   if (!set) {
     return false;
   }
-  rs.sets_.push_back(ResidencySets::Set{std::move(set), 0});
+  auto entry = std::make_shared<ResidencySets::Set>();
+  entry->set = std::move(set);
+  entry->size = 0;
+  rs.sets_.push_back(std::move(entry));
   rs.num_sets_.store(rs.sets_.size(), std::memory_order_release);
   return true;
 }
@@ -281,14 +284,14 @@ uint32_t choose_residency_set(ResidencySets& rs, size_t bytes) {
   uint32_t empty = none;
   uint32_t emptiest = 0;
   for (uint32_t i = 0; i < none; ++i) {
-    const size_t size = rs.sets_[i].size;
+    const size_t size = rs.sets_[i]->size;
     if (size + bytes <= rs.max_bytes_per_set_) {
       return i;
     }
     if (i != 0 && size == 0 && empty == none) {
       empty = i;
     }
-    if (size < rs.sets_[emptiest].size) {
+    if (size < rs.sets_[emptiest]->size) {
       emptiest = i;
     }
   }
@@ -323,11 +326,12 @@ void kq_residency_join(void* mtl_buffer) {
   }
   const uint32_t idx = choose_residency_set(rs, bytes);
   auto& s = rs.sets_[idx];
-  s.set->addAllocation(buf);
-  s.size += bytes;
+  std::lock_guard<std::mutex> slk(s->mtx);
+  s->set->addAllocation(buf);
+  s->size += bytes;
   rs.total_wired_ += bytes;
   it->second.set_id = idx;
-  s.set->commit();
+  s->set->commit();
 #else
   (void)mtl_buffer;
 #endif
@@ -351,10 +355,11 @@ void kq_residency_leave(void* mtl_buffer) {
   // of its set, and a raise puts it in one again.
   if (it->second.set_id != ResidencySets::kNoSet) {
     auto& s = rs.sets_[it->second.set_id];
-    s.set->removeAllocation(buf);
-    s.size -= it->second.bytes;
+    std::lock_guard<std::mutex> slk(s->mtx);
+    s->set->removeAllocation(buf);
+    s->size -= it->second.bytes;
     rs.total_wired_ -= it->second.bytes;
-    s.set->commit();
+    s->set->commit();
   }
   rs.buf_to_set_.erase(it);
 #else
@@ -372,7 +377,8 @@ int64_t kq_residency_metal_bytes() {
   std::lock_guard<std::mutex> lk(rs.mtx_);
   int64_t bytes = 0;
   for (auto& s : rs.sets_) {
-    bytes += static_cast<int64_t>(s.set->allocatedSize());
+    std::lock_guard<std::mutex> slk(s->mtx);
+    bytes += static_cast<int64_t>(s->set->allocatedSize());
   }
   return bytes;
 #else

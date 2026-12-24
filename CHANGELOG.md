@@ -15,6 +15,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `--keep-codecs` option on `convert_gguf_to_planar_int8` to keep selected codecs (such as `mxfp4`) untouched for hybrid planar INT8 GGUFs.
 
 ### Changed
+- Require `mlx==0.33.0`.
 - `hc_lowrank_mix` is faster at 2 to 6 rows on M5 and later GPUs with more than 40 cores. On those GPUs, low bits now differ between calls of 6 rows or fewer and calls of 7 or more.
 - Small score-mixed MoE down projections (up to 1M weights per expert) are faster at 7 and 8 rows on GPUs with more than 40 cores.
 
