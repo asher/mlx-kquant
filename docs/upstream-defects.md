@@ -7,8 +7,8 @@ defect.
 
 ## `mx.addmm` misreads a first argument of one column on the GPU
 
-- Dependency: mlx 0.32.2, 0.32.3 and 0.32.5, GPU streams, measured on 0.32.3 and 0.32.5. The
-  CPU stream is right.
+- Dependency: mlx 0.32.2, 0.32.3, 0.32.5 and 0.33.0, GPU streams, measured on 0.32.3, 0.32.5
+  and 0.33.0. The CPU stream is right.
 - Affected: `mx.addmm(c, a, b)` whose result has one column and more than one row, so c is
   [..., M, 1] with M above 1, when c is a view whose M values are not consecutive in memory: a
   column of a wider array, every second row of a taller one, reversed rows, a transposed row.
@@ -197,8 +197,8 @@ died of SIGBUS.
 
 ## mlx binds its GEMM and convolution parameters with padding unset
 
-- Dependency: mlx 0.32.3 and 0.32.5, GPU streams, measured on the matmul in both. The convolution
-  layouts are read from the headers each wheel ships.
+- Dependency: mlx 0.32.3, 0.32.5 and 0.33.0, GPU streams, measured on the matmul in 0.32.3 and
+  0.32.5. The convolution and GEMM parameter layouts in 0.33.0 headers match 0.32.5.
 - Affected: a matmul that mlx runs on its steel GEMM kernels, alone or behind a convolution,
   which take `steel::GEMMParams` at buffer 4; the blocked attention that mlx 0.32.5 runs under
   `ScaledDotProductAttention` on a GPU without NAX (M1 to M4) for causal float16 or bfloat16
@@ -249,6 +249,8 @@ at bytes 68 to 71 of a `Convolution bytes 3` line.
 
 - Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 had no `mx.config`: it read the
   environment variable on each call (`env::get_var`) with the same default, and stored nothing.
+  Fixed in mlx 0.33.0, measured with the repro below: mlx now reads `MLX_SDPA_PAD_HEAD_DIM` with
+  default `-1` (auto), so neither a short nor a long first call latches `0` or `1`.
 - Affected: `mx.fast.scaled_dot_product_attention` calls that run on mlx's fused full-attention
   kernel (`sdpa_full_self_attention_metal`, more than 8 queries) with head dim 72 or 80 in float16
   or bfloat16 on a NAX GPU and no logsumexp output, in a process that has not set the key, by the
@@ -280,18 +282,13 @@ mx.eval(mx.fast.scaled_dot_product_attention(q, k, v, scale=80**-0.5))
 print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a long call now reads 0, not its default 1
 ```
 
-- Guard: none, as no result is wrong. A direct record of `fuse_graph` reads the key for each such
-  attention node with the default mlx 0.32.5 passes there (`sdpa_pad_default` in
-  `src/kquant_fused_graph.cpp`), so the replay runs the kernel a plain run of the graph runs. Those
-  reads go through `config::get` and store the key too: `direct_config` runs when the output of a
-  `fused_call` is evaluated, before the record runs and again after a recording, and in
-  `fused_direct_info`, `fused_bind` and `bound_call`. One of them can be the first read of the
-  process. It stores the value mlx's own read of that node would store; only the moment differs.
-- Test: `test_mlx_keeps_the_first_default_of_the_sdpa_pad_key` in `tests/test_fused_graph.py`. In a
-  fresh process it runs a short call first, or a long one, and reads the key back with either
-  default: 0 after the short call, 1 after the long one.
-  `test_direct_follows_an_mlx_config_change[sdpa-pad]` runs in a fresh process, so the stored key
-  does not reach the other tests.
+- Guard: none, as no result is wrong. A direct record of `fuse_graph` reads the key with the
+  auto default `-1` that mlx 0.33.0 passes (`sdpa_uses_pad_key` in `src/kquant_fused_graph.cpp`),
+  so the replay runs the kernel a plain run runs and follows `MLX_SDPA_PAD_HEAD_DIM` overrides.
+- Test: `test_mlx_reads_sdpa_pad_key_with_auto_default` and
+  `test_direct_reads_the_sdpa_pad_key_in_the_order_the_nodes_run` in `tests/test_fused_graph.py`.
+  `test_direct_follows_an_mlx_config_change[sdpa-pad]` runs in a fresh process, so any stored
+  override does not reach the other tests.
 
 ## mlx leaves the buffers of `allocator::make_buffer` out of its residency sets
 

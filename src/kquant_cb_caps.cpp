@@ -13,8 +13,8 @@
 #include <list>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 // set_cb_caps reads the global caps past the calling thread's own caps by
 // taking its keys out of the thread's scoped entry for the read, which
@@ -84,13 +84,15 @@ std::pair<int, int> global_caps() {
   }
   struct Hide {
     ThreadCaps& c;
+    mx::config::ConfigDict saved;
     explicit Hide(ThreadCaps& caps) : c(caps) {
-      c.scope.it_->erase(kOpsKey);
-      c.scope.it_->erase(kMbKey);
+      saved = std::move(*c.scope.it_);
+      c.scope.it_->clear();
+      mx::config::clear_cached_configs();
     }
     ~Hide() {
-      (*c.scope.it_)[kOpsKey] = c.max_ops;
-      (*c.scope.it_)[kMbKey] = c.max_mb;
+      *c.scope.it_ = std::move(saved);
+      mx::config::clear_cached_configs();
     }
   } hide(*t_caps);
   return effective_caps();
