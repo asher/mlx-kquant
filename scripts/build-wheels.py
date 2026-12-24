@@ -549,7 +549,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"recorded wheel manifest {ref}", flush=True)
         print(
             "Push it with `git push` (after `scripts/gate.py setup`), "
-            "attach dist/*.whl and dist/*.tar.gz to a draft release, and push the tag.",
+            "then create and publish the GitHub release with "
+            "dist/*.whl and dist/*.tar.gz attached.",
             flush=True,
         )
     return 0
