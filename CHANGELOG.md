@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0]
+
 ### Added
 - `gdp_chunk_nax` Metal chunkwise WY recurrence op for NemoChonk gated delta product prefill (`DK=128, DV=64, R=3, C_TOK=21`).
 - `kq_qsa_sparse_mqa_nax` NAX sparse MQA attention path in `qsa_batch_sparse_attend` for `G >= 16` multiples of 16 and `D=256`.
@@ -15,7 +17,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `--keep-codecs` option on `convert_gguf_to_planar_int8` to keep selected codecs (such as `mxfp4`) untouched for hybrid planar INT8 GGUFs.
 
 ### Changed
-- Require `mlx==0.33.0`.
+- Requires `mlx==0.33.0` (was `0.32.5`). Environments pinned to `mlx 0.32.5` stay on `mlx-kquant` 0.6.x.
 - `hc_lowrank_mix` is faster at 2 to 6 rows on M5 and later GPUs with more than 40 cores. On those GPUs, low bits now differ between calls of 6 rows or fewer and calls of 7 or more.
 - Small score-mixed MoE down projections (up to 1M weights per expert) are faster at 7 and 8 rows on GPUs with more than 40 cores.
 
