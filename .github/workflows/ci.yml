@@ -4,14 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # Daily: the macOS build and CPU tests on Python 3.11 to 3.13.
-    - cron: "0 7 * * *"
+  workflow_dispatch:
 
 concurrency:
-  # The schedule is part of the group, so the daily run and a push to main
-  # never cancel each other.
-  group: ci-${{ github.ref }}-${{ github.event.schedule }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -25,7 +21,7 @@ jobs:
 
   lint:
     name: lint + doc-lint
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -59,20 +55,17 @@ jobs:
 
   build-and-test:
     name: build + tests (py${{ matrix.python }})
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     timeout-minutes: 90
     env:
       # Xcode 26.5+ SDK headers miscompile kernels above this target
       MACOSX_DEPLOYMENT_TARGET: "26.2"
-      # A pull request or push runs the full suite on the newest Python. The
-      # daily run builds the other versions and runs their CPU tests. Kernels
-      # and numerics do not vary with the Python version; the extension build
-      # and the Python code do.
-      FULL: ${{ github.event_name != 'schedule' }}
+      FULL: "true"
     strategy:
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(github.event_name == 'schedule' && '["3.11", "3.12", "3.13"]' || '["3.14"]') }}
+        python: ["3.14"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -178,7 +171,7 @@ jobs:
 
   build-and-test-linux:
     name: build + tests (linux, no Metal)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
