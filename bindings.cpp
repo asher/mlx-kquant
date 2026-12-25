@@ -1696,14 +1696,19 @@ NB_MODULE(_ext, m) {
       "base"_a = 0.0f,
       "scale"_a = 1.0f,
       "apply_rope"_a = true,
+      "traditional"_a = true,
+      "rotary_dims"_a = 0,
       "stream"_a = nb::none(),
       R"(
-        Per-head RMSNorm and optional interleaved RoPE of attention q and k
-        in one dispatch: y = rms_norm(x, w, eps) over the head dim, then
-        optionally each interleaved pair (y[2i], y[2i + 1]) rotates by
-        cos/sin tables or directly from int32 offsets and rope base/scale.
-        Outputs are written in the attention layout [B, H, L, D], so no
-        transpose copy follows. f32 math with one round at the write.
+        Per-head RMSNorm and optional RoPE of attention q and k in one
+        dispatch: y = rms_norm(x, w, eps) over the head dim, then optionally
+        interleaved (traditional=True) or split-half (traditional=False) RoPE
+        over the first rotary_dims channels via cos/sin tables or directly
+        from int32 offsets and rope base/scale. Outputs are written in the
+        attention layout [B, H, L, D], so no transpose copy follows.
+        Traditional mode runs f32 math with one round at the write;
+        non-traditional mode rounds to the input dtype after rms_norm to
+        match mx.fast.rms_norm followed by mx.fast.rope.
 
         q and k may have different head counts (GQA) and are read through
         their strides, so slices of one fused qkv output need no copy. On the
@@ -1717,15 +1722,18 @@ NB_MODULE(_ext, m) {
             k (array): [B, L, Hk, D], matching batch, length, head dim and dtype.
             q_w (array): [D] q norm weight, any float dtype.
             k_w (array): [D] k norm weight, any float dtype.
-            cos (array, optional): [L, D / 2] per-row cosines, any float dtype.
-            sin (array, optional): [L, D / 2] per-row sines.
+            cos (array, optional): [L, rotary_dims / 2] per-row cosines.
+            sin (array, optional): [L, rotary_dims / 2] per-row sines.
             eps (float): norm epsilon.
             offsets (array, optional): int32 scalar, [1] or [B] starting
-                positions for direct interleaved RoPE.
+                positions for direct RoPE.
             base (float): RoPE theta base (required > 0 when using offsets).
             scale (float): RoPE position scale (default 1.0).
             apply_rope (bool): when False, skip rotation and run fused Q/K
                 RMSNorm and layout transpose only.
+            traditional (bool): True for interleaved pairs, False for
+                split-half (NeoX) RoPE.
+            rotary_dims (int): channels rotated (0 means full head dim D).
 
         Returns:
             tuple(array, array): q [B, Hq, L, D] and k [B, Hk, L, D] as
@@ -3764,17 +3772,18 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       R"(
-        moe_router_topk on the logits x @ weight.T, which the op computes
-        in float32 with the skinny_matmul kernels: two dispatches and no
-        logits array, in place of a cast, a matmul and the router. The
-        logits differ from an mlx matmul's at rounding level, so two
-        experts whose scores are that close may swap.
+        moe_router_topk on the logits x @ weight.T, computed by the op in
+        float32: a single dispatch at decode for float32 weights (MMA) or
+        float16/bfloat16 weights with K % 128 == 0 (lane), and two dispatches
+        otherwise, with no exposed logits array. The logits differ from an
+        mlx matmul's at rounding level, so two experts whose scores are that
+        close may swap.
 
         Args:
             x (array): activations [T, D], float32/float16/bfloat16;
-                T <= 16, D a multiple of 4.
-            weight (array): float32 router weight [E + shared_gate, D],
-                the shared-gate row last; E <= 1024.
+                T <= 32, D a multiple of 4.
+            weight (array): float32/float16/bfloat16 router weight
+                [E + shared_gate, D], the shared-gate row last; E <= 1024.
             top_k, norm_topk_prob, shared_gate, per_expert_scale, bias,
             scoring, scale: as for moe_router_topk.
 
@@ -3925,7 +3934,7 @@ NB_MODULE(_ext, m) {
       &mlx_kquant::add_rmsnorm_norm,
       "h"_a,
       "residual"_a,
-      "weight"_a,
+      "weight"_a.none(),
       "next_weight"_a,
       "eps"_a,
       "scale"_a = nb::none(),
@@ -3933,9 +3942,11 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       R"(
-        Post-norm residual plus the norm that reads it next, in one
-        dispatch. It computes out = (residual + rms_norm(h, weight)) * scale
-        and rms_norm(out, next_weight). Every step rounds to the input dtype
+        Residual add (with optional post-norm on h) plus the norm that reads
+        it next, in one dispatch. It computes
+        out = (residual + rms_norm(h, weight)) * scale (or
+        out = (residual + h) * scale when weight is None) and
+        rms_norm(out, next_weight). Every step rounds to the input dtype
         where the unfused mx.fast.rms_norm, add and multiply ops round, so
         both outputs are bit-identical to that composition. CPU streams,
         rows wider than 16384 and GPUs whose pipeline cannot hold the
@@ -3944,7 +3955,8 @@ NB_MODULE(_ext, m) {
         Args:
             h (array): [..., D], float16/bfloat16.
             residual (array): same shape and dtype as h.
-            weight (array): [D] norm weight for h, same dtype as h.
+            weight (array, optional): [D] norm weight for h, same dtype as h,
+                or None to add h directly without a post-norm.
             next_weight (array): [D] norm weight for out, same dtype as h.
             eps (float): rms_norm epsilon for h.
             scale (array, optional): size-1 scalar multiplying the sum, same

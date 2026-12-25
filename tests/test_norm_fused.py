@@ -236,6 +236,66 @@ def test_add_rmsnorm_norm_uses_kernel(d):
     assert "RMSNorm" not in dot.replace("KQuantAddRMSNormNorm", "")
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("d", [64, 256, 2816, 4096, 16384])
+@pytest.mark.parametrize("with_scale", [False, True])
+def test_add_rmsnorm_norm_plain_residual(dtype, d, with_scale):
+    """weight=None skips the post-branch RMSNorm and computes
+    out = (residual + h) * scale and mx.fast.rms_norm(out, next_weight, next_eps)
+    bit-exact on GPU and CPU."""
+    mx.random.seed(41 + d)
+    h = mx.random.normal((1, 2, d)).astype(dtype)
+    res = mx.random.normal((1, 2, d)).astype(dtype)
+    wn = (1.0 + 0.1 * mx.random.normal((d,))).astype(dtype)
+    sc = mx.array([0.75], dtype=dtype) if with_scale else None
+    next_eps = 1e-5
+    mx.eval(h, res, wn)
+    if sc is not None:
+        mx.eval(sc)
+
+    got_out, got_xn = kq.add_rmsnorm_norm(
+        h, res, None, wn, EPS, scale=sc, next_eps=next_eps
+    )
+    ref_out = res + h
+    if sc is not None:
+        ref_out = ref_out * sc
+    ref_xn = mx.fast.rms_norm(ref_out, wn, next_eps)
+    mx.eval(got_out, got_xn, ref_out, ref_xn)
+    assert mx.array_equal(got_out, ref_out).item()
+    assert mx.array_equal(got_xn, ref_xn).item()
+
+    # CPU stream leg matches too.
+    co, cx = kq.add_rmsnorm_norm(
+        h, res, None, wn, EPS, scale=sc, next_eps=next_eps, stream=mx.cpu
+    )
+    with mx.stream(mx.cpu):
+        ro = res + h
+        if sc is not None:
+            ro = ro * sc
+        rx = mx.fast.rms_norm(ro, wn, next_eps)
+    mx.eval(co, cx, ro, rx)
+    assert mx.array_equal(co, ro).item()
+    assert mx.array_equal(cx, rx).item()
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")),
+    reason="the fused kernel is Metal-only; CPU streams build the unfused ops.",
+)
+def test_add_rmsnorm_norm_plain_uses_kernel():
+    mx.random.seed(43)
+    h = mx.random.normal((1, 1, 4096)).astype(mx.bfloat16)
+    res = mx.random.normal((1, 1, 4096)).astype(mx.bfloat16)
+    wn = mx.ones((4096,), dtype=mx.bfloat16)
+    out = kq.add_rmsnorm_norm(h, res, None, wn, EPS)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "g.dot")
+        mx.export_to_dot(path, *out)
+        dot = open(path).read()
+    assert "KQuantAddRMSNormNorm" in dot
+    assert "RMSNorm" not in dot.replace("KQuantAddRMSNormNorm", "")
+
+
 def test_validation_errors():
     h = mx.zeros((2, 64), dtype=mx.bfloat16)
     w = mx.ones((64,), dtype=mx.bfloat16)

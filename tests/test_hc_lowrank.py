@@ -1646,3 +1646,47 @@ def test_hc_lowrank_mix_tiled_mma_rows(R, with_combine, h_dtype, monkeypatch):
         assert mx.array_equal(one[1][0], got[1][r]), (R, r)
         if with_combine:
             assert mx.array_equal(one[2][0], got[2][r]), (R, r)
+
+
+def test_hc_lowrank_front_shape_fc_parity():
+    """KQ_SHAPE_FC=0 and KQ_SHAPE_FC=1 give identical bits for
+    hc_lowrank_front and hc_lowrank_mix (checked in a child process because
+    KQ_SHAPE_FC is read once per process)."""
+    code = """
+import os, mlx.core as mx, mlx_kquant as kq, numpy as np
+mx.random.seed(71)
+R, D, LR = 4, 256, 64
+h = mx.random.normal((R, 4, D)).astype(mx.float32)
+gamma = (1.0 + 0.1 * mx.random.normal((4 * D,))).astype(mx.bfloat16)
+w = mx.random.normal((LR, 4 * D)).astype(mx.float32)
+wd, _ = kq.quantize(w, "q8_0")
+wu_f = mx.random.normal((4 * D, LR)).astype(mx.float32)
+wu, _ = kq.quantize(wu_f, "q8_0")
+wi = (mx.random.normal((4, 4 * D)) * 0.02).astype(mx.float32)
+xn = kq.hc_lowrank_norm(h, gamma, 1e-6)
+lo, inj = kq.hc_lowrank_front(xn, wd, wi, mx.bfloat16)
+m, mi = kq.hc_lowrank_mix(h, gamma, wd, wi, wu, 1e-6)
+mx.eval(lo, inj, m, mi)
+out = [
+    np.asarray(lo.astype(mx.float32)).tobytes().hex(),
+    np.asarray(inj).tobytes().hex(),
+    np.asarray(m).tobytes().hex(),
+    np.asarray(mi).tobytes().hex(),
+]
+print("|".join(out))
+"""
+    import subprocess
+    import sys
+
+    outs = {}
+    for flag in ("0", "1"):
+        env = {**os.environ, "KQ_SHAPE_FC": flag}
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        outs[flag] = res.stdout.strip().splitlines()[-1]
+    assert outs["0"] == outs["1"]

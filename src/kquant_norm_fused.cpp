@@ -205,23 +205,27 @@ void KQuantRMSNorm2Add::eval_gpu(
 
 namespace {
 
-// D and the scale flag are function constants 330 and 331, so the pipeline
-// is keyed by width and scale as well as dtype and chunk count.
+// D, the scale flag and the post-norm flag are function constants 330 to 332,
+// so the pipeline is keyed by width, scale and post-norm as well as dtype
+// and chunk count.
 MTL::ComputePipelineState* add_rmsnorm_norm_kernel(
     mx::metal::Device& d,
     mx::Dtype dt,
     int D,
-    bool has_scale) {
+    bool has_scale,
+    bool has_post) {
   const int C = add_rmsnorm_norm_layout(D).second;
   const std::string kname = add_rmsnorm_norm_kname(dt, C);
   int d_const = D;
   bool scale_const = has_scale;
+  bool post_const = has_post;
   mx::metal::MTLFCList func_consts = {
       {&d_const, MTL::DataType::DataTypeInt, 330},
       {&scale_const, MTL::DataType::DataTypeBool, 331},
+      {&post_const, MTL::DataType::DataTypeBool, 332},
   };
-  const std::string hash_name =
-      kname + "_d" + std::to_string(D) + (has_scale ? "_s" : "");
+  const std::string hash_name = kname + "_d" + std::to_string(D) +
+      (has_scale ? "_s" : "") + (has_post ? "" : "_np");
   return kq_get_kernel(d, kname, hash_name, func_consts);
 }
 
@@ -237,13 +241,15 @@ void KQuantAddRMSNormNorm::eval_gpu(
   }
 
   const auto& h = inputs[0];
-  // scale must be a bound buffer even when unused; h stands in.
-  const auto& lscale = has_scale_ ? inputs[4] : inputs[0];
+  // Unused optional buffers bind h as a placeholder.
+  const auto& w = has_post_ ? inputs[2] : inputs[0];
+  const auto& w_next = inputs[has_post_ ? 3 : 2];
+  const auto& lscale = has_scale_ ? inputs[has_post_ ? 4 : 3] : inputs[0];
   int D = h.shape(-1);
   int T = int(h.size() / D);
   const int threads = add_rmsnorm_norm_layout(D).first;
 
-  auto kernel = add_rmsnorm_norm_kernel(d, h.dtype(), D, has_scale_);
+  auto kernel = add_rmsnorm_norm_kernel(d, h.dtype(), D, has_scale_, has_post_);
   // The op checked this at build time; a narrower pipeline would silently
   // skip rows here.
   if (int(kernel->maxTotalThreadsPerThreadgroup()) < threads) {
@@ -254,8 +260,8 @@ void KQuantAddRMSNormNorm::eval_gpu(
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(h, 0);
   ce.set_input_array(inputs[1], 1);
-  ce.set_input_array(inputs[2], 2);
-  ce.set_input_array(inputs[3], 3);
+  ce.set_input_array(w, 2);
+  ce.set_input_array(w_next, 3);
   ce.set_input_array(lscale, 4);
   ce.set_output_array(outputs[0], 5);
   ce.set_output_array(outputs[1], 6);
@@ -272,9 +278,10 @@ bool add_rmsnorm_norm_fits(
     int D,
     mx::Dtype dt,
     bool has_scale,
+    bool has_post,
     const mx::Stream& s) {
   auto& d = mx::metal::device(s.device);
-  auto kernel = add_rmsnorm_norm_kernel(d, dt, D, has_scale);
+  auto kernel = add_rmsnorm_norm_kernel(d, dt, D, has_scale, has_post);
   return int(kernel->maxTotalThreadsPerThreadgroup()) >=
       add_rmsnorm_norm_layout(D).first;
 }
@@ -291,7 +298,7 @@ void KQuantAddRMSNormNorm::eval_gpu(
 
 namespace {
 
-bool add_rmsnorm_norm_fits(int, mx::Dtype, bool, const mx::Stream&) {
+bool add_rmsnorm_norm_fits(int, mx::Dtype, bool, bool, const mx::Stream&) {
   return false;
 }
 
@@ -620,7 +627,7 @@ void KQuantAddRMSNormNorm::eval_cpu(
 bool KQuantAddRMSNormNorm::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantAddRMSNormNorm&>(other);
   return eps_ == o.eps_ && next_eps_ == o.next_eps_ &&
-      has_scale_ == o.has_scale_;
+      has_scale_ == o.has_scale_ && has_post_ == o.has_post_;
 }
 
 std::vector<mx::Shape> KQuantAddRMSNormNorm::output_shapes(
@@ -631,7 +638,7 @@ std::vector<mx::Shape> KQuantAddRMSNormNorm::output_shapes(
 std::vector<mx::array> add_rmsnorm_norm(
     mx::array h,
     mx::array residual,
-    mx::array weight,
+    const std::optional<mx::array>& weight,
     mx::array next_weight,
     float eps,
     const std::optional<mx::array>& scale,
@@ -648,9 +655,13 @@ std::vector<mx::array> add_rmsnorm_norm(
   }
   const int D = h.shape(-1);
   const float eps_next = next_eps.value_or(eps);
+  const bool has_post = weight.has_value();
   auto h_c = prep_act(h, op, "h", s);
   auto r_c = prep_act(residual, op, "residual", s);
-  auto w_c = prep_norm_weight(weight, h, D, op, "weight", s);
+  std::optional<mx::array> w_c;
+  if (has_post) {
+    w_c = prep_norm_weight(*weight, h, D, op, "weight", s);
+  }
   auto wn_c = prep_norm_weight(next_weight, h, D, op, "next_weight", s);
   std::optional<mx::array> sc_c;
   if (scale.has_value()) {
@@ -667,16 +678,20 @@ std::vector<mx::array> add_rmsnorm_norm(
   }
 
   if (s.device.type == mx::Device::DeviceType::cpu || D > kAddRMSNormNormMaxD ||
-      !add_rmsnorm_norm_fits(D, h.dtype(), scale.has_value(), s)) {
-    auto out = mx::add(r_c, mx::fast::rms_norm(h_c, w_c, eps, s), s);
+      !add_rmsnorm_norm_fits(D, h.dtype(), scale.has_value(), has_post, s)) {
+    auto out = has_post ? mx::add(r_c, mx::fast::rms_norm(h_c, *w_c, eps, s), s)
+                        : mx::add(r_c, h_c, s);
     if (sc_c.has_value()) {
       out = mx::multiply(out, *sc_c, s);
     }
     return {out, mx::fast::rms_norm(out, wn_c, eps_next, s)};
   }
 
-  std::vector<mx::array> inputs = {
-      std::move(h_c), std::move(r_c), std::move(w_c), std::move(wn_c)};
+  std::vector<mx::array> inputs = {std::move(h_c), std::move(r_c)};
+  if (has_post) {
+    inputs.push_back(std::move(*w_c));
+  }
+  inputs.push_back(std::move(wn_c));
   if (sc_c.has_value()) {
     inputs.push_back(*sc_c);
   }
@@ -684,7 +699,7 @@ std::vector<mx::array> add_rmsnorm_norm(
       {h.shape(), h.shape()},
       {h.dtype(), h.dtype()},
       std::make_shared<KQuantAddRMSNormNorm>(
-          s, eps, eps_next, scale.has_value()),
+          s, eps, eps_next, scale.has_value(), has_post),
       std::move(inputs));
 }
 
