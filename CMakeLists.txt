@@ -170,6 +170,7 @@ target_sources(
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_fused_graph.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_route_shed.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_kv_append.cpp
+         ${CMAKE_CURRENT_LIST_DIR}/src/kquant_kv_pool.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_file_rows.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_skinny_mv.cpp
          ${CMAKE_CURRENT_LIST_DIR}/src/kquant_gather.cpp
@@ -318,6 +319,7 @@ if(MLX_BUILD_METAL)
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_hc_lowrank.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_route_shed.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_kv_append.metal
+    ${CMAKE_CURRENT_LIST_DIR}/metal/kq_kv_pool.metal
     ${CMAKE_CURRENT_LIST_DIR}/metal/kq_skinny_mv.metal
     ${KQ_PROBE_METAL_SOURCES})
 

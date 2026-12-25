@@ -6,6 +6,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Paged KV pool primitives (`KVStream`, `KVPoolRef`, `kv_append_strided`, `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_copy_rows`, and `kv_pool_fill`) with 64-bit offsets, CPU eval paths, host input guards, and direct graph replay support for `kv_append_strided`.
+- CPU and non-Metal fallback in `arena_alloc` when no-copy Metal buffer wrapping is unavailable.
+
 ## [0.7.2]
 
 ### Added

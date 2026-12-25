@@ -5145,6 +5145,322 @@ class KQuantKVAppendBatch : public mx::Primitive {
   std::vector<int64_t> offsets_;
 };
 
+// Stream descriptor for a paged KV pool layer. Each stream occupies a
+// head-major region [heads, extent_pages * pool_page_rows / tokens_per_row,
+// width] of dtype inside every slab.
+struct KVStream {
+  int heads;
+  int width;
+  int tokens_per_row;
+  mx::Dtype dtype;
+};
+
+// Layer-level reference to a paged KV pool: up to 16 slab extents, flattened
+// [extent][stream] byte offsets, an int32 page table [T, C], and a 1-D int32
+// parameter block holding table rows and lengths.
+struct KVPoolRef {
+  std::vector<mx::array> slabs;
+  std::vector<int64_t> extent_pages;
+  std::vector<int64_t> region_offsets;
+  mx::array table;
+  int pool_page_rows;
+  std::vector<KVStream> streams;
+  mx::array params;
+  int row_slot;
+  int len_slot;
+};
+
+// Head-strided in-place KV append: buf has strides
+// [H * head_stride, head_stride, width, 1] at any byte offset. Shares buf via
+// 1-arg copy_shared_buffer and writes x into rows [offset, offset + n).
+mx::array kv_append_strided(
+    mx::array buf,
+    mx::array x,
+    int64_t offset,
+    mx::StreamOrDevice s = {},
+    const std::optional<mx::array>& params = std::nullopt,
+    int offset_slot = 0);
+
+// Zero-copy strided view of [row0, row0 + rows) in one stream of one slab.
+mx::array kv_pool_view(
+    mx::array slab,
+    int64_t extent_pages,
+    int pool_page_rows,
+    const KVStream& stream,
+    int64_t region_offset,
+    int64_t row0,
+    int64_t rows,
+    mx::StreamOrDevice s = {});
+
+// Multi-stream gather over a layer's slabs for token rows [start, start +
+// count).
+std::vector<mx::array> kv_pool_gather(
+    const KVPoolRef& pool,
+    int64_t start,
+    int64_t count,
+    mx::StreamOrDevice s = {});
+
+// Multi-stream scatter into a layer's slabs at token offset start. Returns
+// every slab sharing its buffer.
+std::vector<mx::array> kv_pool_scatter(
+    const KVPoolRef& pool,
+    std::vector<mx::array> xs,
+    int64_t start,
+    mx::StreamOrDevice s = {});
+
+// Multi-extent parallel row copy across all streams. moves is int32 [n, 3] of
+// (src_page, dst_page, rows). All dst_page entries in one call must be
+// distinct and disjoint from all src_page entries; callers with overlapping
+// moves must split them into non-overlapping waves. Returns every slab sharing
+// its buffer.
+std::vector<mx::array> kv_pool_copy_rows(
+    std::vector<mx::array> slabs,
+    std::vector<int64_t> extent_pages,
+    std::vector<int64_t> region_offsets,
+    std::vector<KVStream> streams,
+    mx::array moves,
+    int pool_page_rows,
+    mx::StreamOrDevice s = {});
+
+// Multi-extent 0xFF audit fill across all streams. ranges is int32 [n, 3] of
+// (page, first_row, rows). Returns every slab sharing its buffer.
+std::vector<mx::array> kv_pool_fill(
+    std::vector<mx::array> slabs,
+    std::vector<int64_t> extent_pages,
+    std::vector<int64_t> region_offsets,
+    std::vector<KVStream> streams,
+    mx::array ranges,
+    int pool_page_rows,
+    mx::StreamOrDevice s = {});
+
+class KQuantKVAppendStrided : public mx::Primitive {
+ public:
+  KQuantKVAppendStrided(mx::Stream stream, int64_t offset, int param_slot = -1)
+      : mx::Primitive(stream), offset_(offset), param_slot_(param_slot) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVAppendStrided";
+  }
+  int param_input(int n_inputs) const {
+    return param_slot_ >= 0 ? n_inputs - 1 : -1;
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  int64_t offset_;
+  int param_slot_;
+};
+
+class KQuantKVPoolView : public mx::Primitive {
+ public:
+  KQuantKVPoolView(
+      mx::Stream stream,
+      int64_t extent_pages,
+      int pool_page_rows,
+      KVStream kv_stream,
+      int64_t region_offset,
+      int64_t row0,
+      int64_t rows)
+      : mx::Primitive(stream),
+        extent_pages_(extent_pages),
+        pool_page_rows_(pool_page_rows),
+        kv_stream_(kv_stream),
+        region_offset_(region_offset),
+        row0_(row0),
+        rows_(rows) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVPoolView";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  void eval_view(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) const;
+
+  int64_t extent_pages_;
+  int pool_page_rows_;
+  KVStream kv_stream_;
+  int64_t region_offset_;
+  int64_t row0_;
+  int64_t rows_;
+};
+
+class KQuantKVPoolGather : public mx::Primitive {
+ public:
+  KQuantKVPoolGather(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      std::vector<KVStream> streams,
+      int pool_page_rows,
+      int row_slot,
+      int64_t start,
+      int64_t count)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        streams_(std::move(streams)),
+        pool_page_rows_(pool_page_rows),
+        row_slot_(row_slot),
+        start_(start),
+        count_(count) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVPoolGather";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  std::vector<KVStream> streams_;
+  int pool_page_rows_;
+  int row_slot_;
+  int64_t start_;
+  int64_t count_;
+};
+
+class KQuantKVPoolScatter : public mx::Primitive {
+ public:
+  KQuantKVPoolScatter(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      std::vector<KVStream> streams,
+      int pool_page_rows,
+      int row_slot,
+      int64_t start,
+      int64_t count)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        streams_(std::move(streams)),
+        pool_page_rows_(pool_page_rows),
+        row_slot_(row_slot),
+        start_(start),
+        count_(count) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVPoolScatter";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  std::vector<KVStream> streams_;
+  int pool_page_rows_;
+  int row_slot_;
+  int64_t start_;
+  int64_t count_;
+};
+
+class KQuantKVPoolCopyRows : public mx::Primitive {
+ public:
+  KQuantKVPoolCopyRows(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      std::vector<KVStream> streams,
+      int pool_page_rows)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        streams_(std::move(streams)),
+        pool_page_rows_(pool_page_rows) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVPoolCopyRows";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  std::vector<KVStream> streams_;
+  int pool_page_rows_;
+};
+
+class KQuantKVPoolFill : public mx::Primitive {
+ public:
+  KQuantKVPoolFill(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      std::vector<KVStream> streams,
+      int pool_page_rows)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        streams_(std::move(streams)),
+        pool_page_rows_(pool_page_rows) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  const char* name() const override {
+    return "KQuantKVPoolFill";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  std::vector<KVStream> streams_;
+  int pool_page_rows_;
+};
+
 // In-place slot scatter write: copies row m of x [M, ...] into row slots[m]
 // of row-contiguous pool buf [Cap, ...] and returns a shared-buffer view.
 mx::array slot_write(

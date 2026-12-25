@@ -120,6 +120,9 @@ int host_param_input(const mx::Primitive& p, int n_inputs) {
   if (auto* a = dynamic_cast<const KQuantKVAppend*>(&p)) {
     return a->param_input(n_inputs);
   }
+  if (auto* a = dynamic_cast<const KQuantKVAppendStrided*>(&p)) {
+    return a->param_input(n_inputs);
+  }
   if (auto* a = dynamic_cast<const KQuantSDPAPagedRows*>(&p)) {
     return a->param_input(n_inputs);
   }
@@ -891,9 +894,10 @@ Class direct_proxy_class() {
 //     boundary by its layout; the row and expert ids stay on the GPU),
 //     KQuantMoeStoreGLU
 //     and KQuantMoeStoreDown (the same; the slot table is read on the GPU),
-//     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
-//     KQuantKVAppend (shape, layout, levers, their own state, and values of a
-//     parameter block they declare with kq_param_site), KQuantMatrixDense
+//     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows,
+//     KQuantKVAppend and KQuantKVAppendStrided (shape, layout, levers, their
+//     own state, and values of a parameter block they declare with
+//     kq_param_site), KQuantMatrixDense
 //     (as Contiguous: the input's layout decides between a view and a copy,
 //     the copy's arguments its shape and strides), KQuantQmvNorm and
 //     KQuantQmvNormPair (route by shape, levers and the alignment of x and
@@ -979,6 +983,7 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQSdpaSparseDecode",
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
+      "KQuantKVAppendStrided",
       "KQuantSlotWrite",
       "KQuantGdnDecodeSlotted",
       "KQuantSDPAGQA",
