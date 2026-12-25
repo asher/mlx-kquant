@@ -5172,7 +5172,9 @@ struct KVPoolRef {
 
 // Head-strided in-place KV append: buf has strides
 // [H * head_stride, head_stride, width, 1] at any byte offset. Shares buf via
-// 1-arg copy_shared_buffer and writes x into rows [offset, offset + n).
+// 1-arg copy_shared_buffer and writes x into rows [offset, offset + n). Every
+// array sharing the underlying buffer sees the write; the caller must ensure no
+// other holder reads or writes the rows being appended.
 mx::array kv_append_strided(
     mx::array buf,
     mx::array x,
@@ -5193,15 +5195,18 @@ mx::array kv_pool_view(
     mx::StreamOrDevice s = {});
 
 // Multi-stream gather over a layer's slabs for token rows [start, start +
-// count).
+// count). Unmapped or out-of-bounds page entries read as 0xFF bytes (NaN in
+// float streams, all bits set in integer streams).
 std::vector<mx::array> kv_pool_gather(
     const KVPoolRef& pool,
     int64_t start,
     int64_t count,
     mx::StreamOrDevice s = {});
 
-// Multi-stream scatter into a layer's slabs at token offset start. Returns
-// every slab sharing its buffer.
+// Multi-stream scatter into a layer's slabs at token offset start. Writes in
+// place and returns every slab sharing its buffer; the caller must ensure no
+// other holder reads or writes the destination rows. Validates target pages on
+// the host when table and params are evaluated.
 std::vector<mx::array> kv_pool_scatter(
     const KVPoolRef& pool,
     std::vector<mx::array> xs,
@@ -5211,8 +5216,10 @@ std::vector<mx::array> kv_pool_scatter(
 // Multi-extent parallel row copy across all streams. moves is int32 [n, 3] of
 // (src_page, dst_page, rows). All dst_page entries in one call must be
 // distinct and disjoint from all src_page entries; callers with overlapping
-// moves must split them into non-overlapping waves. Returns every slab sharing
-// its buffer.
+// moves must split them into non-overlapping waves. Writes in place and returns
+// every slab sharing its buffer; the caller must ensure no other holder reads
+// or writes the destination rows. Validates page bounds and overlap on the host
+// when moves is evaluated.
 std::vector<mx::array> kv_pool_copy_rows(
     std::vector<mx::array> slabs,
     std::vector<int64_t> extent_pages,
@@ -5223,7 +5230,9 @@ std::vector<mx::array> kv_pool_copy_rows(
     mx::StreamOrDevice s = {});
 
 // Multi-extent 0xFF audit fill across all streams. ranges is int32 [n, 3] of
-// (page, first_row, rows). Returns every slab sharing its buffer.
+// (page, first_row, rows). Writes in place and returns every slab sharing its
+// buffer; the caller must ensure no other holder reads or writes the filled
+// rows. Validates page and row bounds on the host when ranges is evaluated.
 std::vector<mx::array> kv_pool_fill(
     std::vector<mx::array> slabs,
     std::vector<int64_t> extent_pages,

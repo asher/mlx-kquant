@@ -88,19 +88,19 @@ template <typename T>
   const int64_t row_in_page = logical_row - page_idx * a.stream_page_rows;
   if (trow < 0 || trow >= a.table_rows || page_idx < 0 ||
       page_idx >= a.table_cols) {
-    out[out_idx] = T(0);
+    out[out_idx] = static_cast<T>(~T(0));
     return;
   }
   const int32_t pid = table[int64_t(trow) * a.table_cols + page_idx];
   if (pid < 0) {
-    out[out_idx] = T(0);
+    out[out_idx] = static_cast<T>(~T(0));
     return;
   }
   const int32_t ext = pid >> 20;
   const int32_t slot = pid & 0xFFFFF;
   if (ext < 0 || ext >= a.n_extents || slot < 0 ||
       int64_t(slot) >= a.extent_pages[ext]) {
-    out[out_idx] = T(0);
+    out[out_idx] = static_cast<T>(~T(0));
     return;
   }
   const device uint8_t* slabs[16] = {

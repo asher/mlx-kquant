@@ -5142,7 +5142,9 @@ NB_MODULE(_ext, m) {
         [H * head_stride, head_stride, width, 1] with head_stride >= capacity *
         width, at any itemsize-aligned byte offset. Writes x [B, H, n, width]
         into rows [offset, offset + n) in place and returns an array sharing
-        buf's buffer, offset, and strides. With params (evaluated int32 vector)
+        buf's buffer, offset, and strides. Every array sharing the underlying
+        buffer sees the write; the caller must ensure no other holder reads or
+        writes the rows being appended. With params (evaluated int32 vector)
         the offset is read from params[offset_slot] at encode time.
       )");
 
@@ -5174,7 +5176,8 @@ NB_MODULE(_ext, m) {
       R"(
         Gather logical token rows [start, start + count) across all streams of
         a paged KV pool row into contiguous [1, heads, count / tokens_per_row,
-        width] arrays.
+        width] arrays. Unmapped or out-of-bounds page entries return 0xFF bytes
+        (NaN in float streams, all bits set in integer streams).
       )");
 
   m.def(
@@ -5187,8 +5190,10 @@ NB_MODULE(_ext, m) {
       "stream"_a = nb::none(),
       R"(
         Scatter per-stream [1, heads, rows, width] arrays into a paged KV pool
-        row starting at logical token offset start. Returns every slab sharing
-        its buffer.
+        row starting at logical token offset start. Writes in place and returns
+        every slab sharing its buffer; the caller must ensure no other holder
+        reads or writes the destination rows. Validates target pages on the
+        host when table and params are evaluated.
       )");
 
   m.def(
@@ -5206,8 +5211,10 @@ NB_MODULE(_ext, m) {
         Copy rows across paged KV pool slabs in parallel for all streams.
         moves is an int32 [n, 3] array of (src_page, dst_page, rows). All
         dst_page entries in one call must be distinct and disjoint from all
-        src_page entries; split overlapping moves into separate waves. Returns
-        every slab sharing its buffer.
+        src_page entries; split overlapping moves into separate waves. Writes
+        in place and returns every slab sharing its buffer; the caller must
+        ensure no other holder reads or writes the destination rows. Validates
+        page bounds and move disjointness on the host when moves is evaluated.
       )");
 
   m.def(
@@ -5224,8 +5231,10 @@ NB_MODULE(_ext, m) {
       R"(
         Fill paged KV pool rows with 0xFF across all streams (NaN in float
         dtypes, all bits set in integer streams). ranges is an int32 [n, 3]
-        array of (page, first_row, rows). Returns every slab sharing its
-        buffer.
+        array of (page, first_row, rows). Writes in place and returns every
+        slab sharing its buffer; the caller must ensure no other holder reads
+        or writes the filled rows. Validates page and row bounds on the host
+        when ranges is evaluated.
       )");
 
   m.def(

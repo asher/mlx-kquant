@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -261,6 +262,127 @@ bool aliases_any_slab(
     }
   }
   return false;
+}
+
+void validate_pid_host(
+    int32_t pid,
+    const std::vector<int64_t>& extent_pages,
+    const std::string& op,
+    const char* what) {
+  if (pid < 0) {
+    throw std::invalid_argument(
+        op + " " + what + " must be mapped (got negative page id).");
+  }
+  const int32_t ext = pid >> kKVPoolSlotBits;
+  const int32_t slot = pid & kKVPoolSlotMask;
+  if (ext < 0 || static_cast<size_t>(ext) >= extent_pages.size() || slot < 0 ||
+      static_cast<int64_t>(slot) >= extent_pages[ext]) {
+    throw std::invalid_argument(
+        op + " " + what + " (extent " + std::to_string(ext) + ", slot " +
+        std::to_string(slot) + ") is out of bounds.");
+  }
+}
+
+void validate_scatter_pages_host(
+    const mx::array& table,
+    const mx::array& params,
+    int row_slot,
+    int64_t start,
+    int64_t count,
+    int pool_page_rows,
+    const std::vector<int64_t>& extent_pages,
+    const std::string& op) {
+  if (count <= 0 || !table.is_available() || !params.is_available()) {
+    return;
+  }
+  const int64_t T = table.shape(0);
+  const int64_t C = table.shape(1);
+  const int64_t trow = static_cast<int64_t>(params.data<int32_t>()[row_slot]);
+  if (trow < 0 || trow >= T) {
+    throw std::invalid_argument(
+        op + " params[row_slot] (" + std::to_string(trow) +
+        ") is out of table row bounds.");
+  }
+  const int32_t* tp = table.data<int32_t>();
+  const int64_t p0 = start / pool_page_rows;
+  const int64_t p1 = (start + count - 1) / pool_page_rows;
+  for (int64_t p = p0; p <= p1; ++p) {
+    validate_pid_host(tp[trow * C + p], extent_pages, op, "target page");
+  }
+}
+
+void validate_moves_host(
+    const mx::array& moves,
+    const std::vector<int64_t>& extent_pages,
+    int pool_page_rows,
+    const std::string& op) {
+  if (!moves.is_available() || moves.shape(0) == 0) {
+    return;
+  }
+  const int64_t n = moves.shape(0);
+  const int32_t* mp = moves.data<int32_t>();
+  const bool contig = moves.flags().row_contiguous;
+  auto at = [&](int64_t idx) -> int32_t {
+    return contig ? mp[idx]
+                  : mp[elem_to_loc64(idx, moves.shape(), moves.strides())];
+  };
+  std::unordered_set<int32_t> srcs;
+  std::unordered_set<int32_t> dsts;
+  srcs.reserve(static_cast<size_t>(n));
+  dsts.reserve(static_cast<size_t>(n));
+  for (int64_t i = 0; i < n; ++i) {
+    const int32_t src_pid = at(i * 3 + 0);
+    const int32_t dst_pid = at(i * 3 + 1);
+    const int32_t rows = at(i * 3 + 2);
+    validate_pid_host(src_pid, extent_pages, op, "moves src_page");
+    validate_pid_host(dst_pid, extent_pages, op, "moves dst_page");
+    if (rows < 0 || rows > pool_page_rows) {
+      throw std::invalid_argument(
+          op + " moves rows must lie in [0, pool_page_rows].");
+    }
+    if (rows > 0 && src_pid != dst_pid) {
+      if (!dsts.insert(dst_pid).second) {
+        throw std::invalid_argument(op + " moves has duplicate dst_page.");
+      }
+      srcs.insert(src_pid);
+    }
+  }
+  for (int32_t d : dsts) {
+    if (srcs.count(d) != 0) {
+      throw std::invalid_argument(
+          op + " moves has overlapping src_page and dst_page.");
+    }
+  }
+}
+
+void validate_ranges_host(
+    const mx::array& ranges,
+    const std::vector<int64_t>& extent_pages,
+    int pool_page_rows,
+    const std::string& op) {
+  if (!ranges.is_available() || ranges.shape(0) == 0) {
+    return;
+  }
+  const int64_t n = ranges.shape(0);
+  const int32_t* rp = ranges.data<int32_t>();
+  const bool contig = ranges.flags().row_contiguous;
+  auto at = [&](int64_t idx) -> int32_t {
+    return contig ? rp[idx]
+                  : rp[elem_to_loc64(idx, ranges.shape(), ranges.strides())];
+  };
+  for (int64_t i = 0; i < n; ++i) {
+    const int32_t pid = at(i * 3 + 0);
+    const int32_t first_row = at(i * 3 + 1);
+    const int32_t rows = at(i * 3 + 2);
+    validate_pid_host(pid, extent_pages, op, "ranges page");
+    if (first_row < 0 || rows < 0 || first_row > pool_page_rows ||
+        rows > pool_page_rows - first_row) {
+      throw std::invalid_argument(
+          op +
+          " ranges [first_row, first_row + rows) must lie within "
+          "[0, pool_page_rows].");
+    }
+  }
 }
 
 #ifdef _METAL_
@@ -812,19 +934,19 @@ void KQuantKVPoolGather::eval_cpu(
           const int64_t page_idx = logical_row / spr;
           const int64_t row_in_page = logical_row - page_idx * spr;
           if (trow < 0 || trow >= T || page_idx < 0 || page_idx >= C) {
-            std::memset(dst, 0, static_cast<size_t>(row_bytes));
+            std::memset(dst, 0xFF, static_cast<size_t>(row_bytes));
             continue;
           }
           const int32_t pid = tp[trow * C + page_idx];
           if (pid < 0) {
-            std::memset(dst, 0, static_cast<size_t>(row_bytes));
+            std::memset(dst, 0xFF, static_cast<size_t>(row_bytes));
             continue;
           }
           const int32_t ext = pid >> kKVPoolSlotBits;
           const int32_t slot = pid & kKVPoolSlotMask;
           if (ext < 0 || static_cast<size_t>(ext) >= n_extents_c || slot < 0 ||
               static_cast<int64_t>(slot) >= extent_pages[ext]) {
-            std::memset(dst, 0, static_cast<size_t>(row_bytes));
+            std::memset(dst, 0xFF, static_cast<size_t>(row_bytes));
             continue;
           }
           const int64_t extent_rows = extent_pages[ext] * spr;
@@ -911,6 +1033,15 @@ void KQuantKVPoolScatter::eval_gpu(
   const auto& params_in = inputs[n_extents + 1];
   kq_check_row_major(table_in, op + " table");
   kq_check_row_major(params_in, op + " params");
+  validate_scatter_pages_host(
+      table_in,
+      params_in,
+      row_slot_,
+      start_,
+      count_,
+      pool_page_rows_,
+      extent_pages_,
+      op);
 
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
@@ -1032,6 +1163,15 @@ void KQuantKVPoolScatter::eval_cpu(
   const auto& params = inputs[n_extents + 1];
   kq_check_row_major(table, op + " table");
   kq_check_row_major(params, op + " params");
+  validate_scatter_pages_host(
+      table,
+      params,
+      row_slot_,
+      start_,
+      count_,
+      pool_page_rows_,
+      extent_pages_,
+      op);
 
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
@@ -1224,6 +1364,15 @@ std::vector<mx::array> kv_pool_scatter(
     throw std::invalid_argument(
         op + " [start, start + count) must lie within table capacity.");
   }
+  validate_scatter_pages_host(
+      pool.table,
+      pool.params,
+      pool.row_slot,
+      start,
+      count,
+      pool.pool_page_rows,
+      pool.extent_pages,
+      op);
   std::vector<mx::Shape> out_shapes;
   std::vector<mx::Dtype> out_dtypes;
   out_shapes.reserve(pool.slabs.size());
@@ -1275,10 +1424,15 @@ void eval_pool_copy_or_fill_gpu(
   const size_t n_extents = extent_pages.size();
   const size_t n_streams = streams.size();
   check_slabs_at_eval(inputs, n_extents, streams, op);
+  const auto& ops_in = inputs[n_extents];
+  if (fill_mode) {
+    validate_ranges_host(ops_in, extent_pages, pool_page_rows, op);
+  } else {
+    validate_moves_host(ops_in, extent_pages, pool_page_rows, op);
+  }
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
   }
-  const auto& ops_in = inputs[n_extents];
   const int64_t n_ops = ops_in.shape(0);
   if (n_ops == 0) {
     return;
@@ -1324,8 +1478,9 @@ void eval_pool_copy_or_fill_gpu(
     const int32_t unit_bytes = aligned4 ? 4 : 1;
     const int64_t gx_i64 = row_bytes / unit_bytes;
     const int64_t gy_i64 = static_cast<int64_t>(st.heads) * spr;
-    if (gx_i64 > UINT32_MAX || gy_i64 > UINT32_MAX || n_ops > UINT32_MAX) {
-      throw std::invalid_argument(op + " dispatch grid exceeds uint32 limit.");
+    if (gx_i64 > UINT32_MAX || gy_i64 > UINT32_MAX ||
+        n_ops > std::numeric_limits<int32_t>::max()) {
+      throw std::invalid_argument(op + " dispatch grid exceeds limit.");
     }
     Args args{};
     for (size_t e = 0; e < 16; ++e) {
@@ -1372,10 +1527,15 @@ void eval_pool_copy_or_fill_cpu(
     const std::string& op) {
   const size_t n_extents = extent_pages_in.size();
   check_slabs_at_eval(inputs, n_extents, streams_in, op);
+  const auto& ops_in = inputs[n_extents];
+  if (fill_mode) {
+    validate_ranges_host(ops_in, extent_pages_in, pool_page_rows, op);
+  } else {
+    validate_moves_host(ops_in, extent_pages_in, pool_page_rows, op);
+  }
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
   }
-  const auto& ops_in = inputs[n_extents];
   if (ops_in.shape(0) == 0) {
     return;
   }
@@ -1590,6 +1750,7 @@ std::vector<mx::array> kv_pool_copy_rows(
   if (moves.ndim() != 2 || moves.shape(1) != 3 || moves.dtype() != mx::int32) {
     throw std::invalid_argument(op + " moves must be an int32 array [n, 3].");
   }
+  validate_moves_host(moves, extent_pages, pool_page_rows, op);
   std::vector<mx::Shape> out_shapes;
   std::vector<mx::Dtype> out_dtypes;
   out_shapes.reserve(slabs.size());
@@ -1630,6 +1791,7 @@ std::vector<mx::array> kv_pool_fill(
       ranges.dtype() != mx::int32) {
     throw std::invalid_argument(op + " ranges must be an int32 array [n, 3].");
   }
+  validate_ranges_host(ranges, extent_pages, pool_page_rows, op);
   std::vector<mx::Shape> out_shapes;
   std::vector<mx::Dtype> out_dtypes;
   out_shapes.reserve(slabs.size());

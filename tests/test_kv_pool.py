@@ -7,8 +7,7 @@ Covers:
 - Non-zero slab offsets, transposed scatter inputs, self-aliasing scatter,
   unmapped (-1) table entries, and intra-/inter-extent page moves.
 - Explicit CPU path parity against the default device.
-- 64-bit byte offsets past 2 GiB (gated on KQUANT_BIG_TESTS or checked via
-  uint8 large slab arithmetic when memory permits).
+- 64-bit byte offsets past 4 GiB (gated on KQUANT_BIG_TESTS).
 """
 
 from __future__ import annotations
@@ -173,11 +172,19 @@ def test_multi_stream_scatter_and_gather(n_extents):
         rc = sub_count // st.tokens_per_row
         np.testing.assert_array_equal(_bits(g), _bits(ref[:, :, r0 : r0 + rc, :]))
 
-    # Unmapped page returns zeros on gather.
+    # Unmapped page returns 0xFF bytes on gather (NaN in float streams, all
+    # bits set in integer streams) on both default device and CPU.
     unmapped = kq.kv_pool_gather(pool3, n_pages * P, 16)
-    mx.eval(*unmapped)
-    for u in unmapped:
-        assert np.all(_bits(u) == 0)
+    unmapped_cpu = kq.kv_pool_gather(pool3, n_pages * P, 16, stream=mx.cpu)
+    mx.eval(*unmapped, *unmapped_cpu)
+    for u, uc, st in zip(unmapped, unmapped_cpu, streams, strict=True):
+        all_ff = {1: 0xFF, 2: 0xFFFF, 4: 0xFFFFFFFF}[st.dtype.size]
+        u_dt = {1: mx.uint8, 2: mx.uint16, 4: mx.uint32}[st.dtype.size]
+        if st.dtype in (mx.float16, mx.bfloat16, mx.float32):
+            assert bool(mx.all(mx.isnan(u)).item())
+            assert bool(mx.all(mx.isnan(uc)).item())
+        assert np.all(np.array(u.view(u_dt)) == all_ff)
+        assert np.all(np.array(uc.view(u_dt)) == all_ff)
 
     # Explicit CPU gather matches GPU gather bit-for-bit.
     got_cpu = kq.kv_pool_gather(pool3, sub_start, sub_count, stream=mx.cpu)
@@ -462,19 +469,128 @@ def test_empty_count_and_empty_ops():
     assert kq.buffer_id(f0[0]) == kq.buffer_id(slabs[0])
 
 
+def test_noncontiguous_and_slab_aliasing_moves_and_ranges():
+    # Exercises non-contiguous and slab-aliasing moves/ranges snapshot paths
+    # on both default device and CPU.
+    P, ep, H, D = 16, 4, 2, 8
+    streams = [kq.KVStream(H, D, 1, mx.float16)]
+    for device in (mx.default_device(), mx.cpu):
+        slabs, roffs, table, _arr, _mv, host_table = _build_pool(
+            [ep], P, streams, table_rows=2, table_cols=4
+        )
+        host_table[0, 0] = _pid(0, 0)
+        host_table[1, 0] = _pid(0, 1)
+        host_table[1, 1] = _pid(0, 2)
+        params = mx.array([0, 1], dtype=mx.int32)
+        mx.eval(params)
+
+        x0 = _rand((1, H, P, D), mx.float16, seed=71)
+        mx.eval(x0)
+        pool0 = kq.KVPoolRef(slabs, [ep], roffs, table, P, streams, params, 0)
+        slabs = kq.kv_pool_scatter(pool0, [x0], 0, stream=device)
+        mx.eval(*slabs)
+
+        # Non-contiguous moves (strided slice along axis 0; invalid middle row
+        # catches any code path that ignores strides).
+        moves_padded = mx.array(
+            [
+                [_pid(0, 0), _pid(0, 1), P],
+                [-1, -1, -1],
+                [_pid(0, 0), _pid(0, 2), P],
+            ],
+            dtype=mx.int32,
+        )
+        mx.eval(moves_padded)
+        moves_strided = moves_padded[::2]
+        mx.eval(moves_strided)
+        slabs = kq.kv_pool_copy_rows(
+            slabs, [ep], roffs, streams, moves_strided, P, stream=device
+        )
+        mx.eval(*slabs)
+
+        pool1 = kq.KVPoolRef(slabs, [ep], roffs, table, P, streams, params, 1)
+        got = kq.kv_pool_gather(pool1, 0, 2 * P, stream=device)
+        mx.eval(*got)
+        np.testing.assert_array_equal(_bits(got[0][:, :, :P, :]), _bits(x0))
+        np.testing.assert_array_equal(_bits(got[0][:, :, P:, :]), _bits(x0))
+
+        # Slab-aliasing ranges (stored inside an unused page of the slab itself).
+        rng_vals = mx.array([[_pid(0, 1), 0, 4]], dtype=mx.int32)
+        mx.eval(rng_vals)
+        # Embed rng_vals into a scratch tail region of a larger slab.
+        i32_spec = kq.KVStream(1, 3, 1, mx.int32)
+        big_slab = mx.concatenate([slabs[0], mx.zeros((64,), dtype=mx.uint8)])
+        mx.eval(big_slab)
+        tail_off = slabs[0].nbytes
+        tail_off = (tail_off + 3) & ~3
+        tail_view = kq.kv_pool_view(
+            big_slab, 1, 1, i32_spec, tail_off, 0, 1, stream=device
+        )
+        mx.eval(tail_view)
+        tail_written = kq.kv_append_strided(
+            tail_view, rng_vals.reshape(1, 1, 1, 3), 0, stream=device
+        )
+        mx.eval(tail_written)
+        aliased_ranges = tail_written.reshape(1, 3)
+        mx.eval(aliased_ranges)
+        assert kq.buffer_id(aliased_ranges) == kq.buffer_id(big_slab)
+
+        # Also test genuinely non-contiguous ranges (3 rows sliced [::2] -> 2
+        # rows with stride (6, 1) and an invalid skipped middle row).
+        out_slabs = kq.kv_pool_fill(
+            [big_slab], [ep], roffs, streams, aliased_ranges, P, stream=device
+        )
+        mx.eval(*out_slabs)
+        ranges_padded = mx.array(
+            [
+                [_pid(0, 2), 4, 4],
+                [-1, -1, -1],
+                [_pid(0, 2), 12, 2],
+            ],
+            dtype=mx.int32,
+        )
+        mx.eval(ranges_padded)
+        ranges_strided = ranges_padded[::2]
+        mx.eval(ranges_strided)
+        out_slabs = kq.kv_pool_fill(
+            out_slabs, [ep], roffs, streams, ranges_strided, P, stream=device
+        )
+        mx.eval(*out_slabs)
+
+        pool2 = kq.KVPoolRef(out_slabs, [ep], roffs, table, P, streams, params, 1)
+        got2 = kq.kv_pool_gather(pool2, 0, 2 * P, stream=device)
+        mx.eval(*got2)
+        assert bool(mx.all(mx.isnan(got2[0][:, :, :4, :])).item())
+        np.testing.assert_array_equal(
+            _bits(got2[0][:, :, 4:P, :]), _bits(x0[:, :, 4:, :])
+        )
+        np.testing.assert_array_equal(
+            _bits(got2[0][:, :, P : P + 4, :]), _bits(x0[:, :, :4, :])
+        )
+        assert bool(mx.all(mx.isnan(got2[0][:, :, P + 4 : P + 8, :])).item())
+        np.testing.assert_array_equal(
+            _bits(got2[0][:, :, P + 8 : P + 12, :]), _bits(x0[:, :, 8:12, :])
+        )
+        assert bool(mx.all(mx.isnan(got2[0][:, :, P + 12 : P + 14, :])).item())
+        np.testing.assert_array_equal(
+            _bits(got2[0][:, :, P + 14 :, :]), _bits(x0[:, :, 14:, :])
+        )
+
+
 @pytest.mark.skipif(
     not os.environ.get("KQUANT_BIG_TESTS"),
-    reason="allocates > 2 GiB slab (set KQUANT_BIG_TESTS=1 to run)",
+    reason="allocates > 4 GiB slab (set KQUANT_BIG_TESTS=1 to run)",
 )
-def test_64bit_offsets_past_2gb():
-    # Places the second stream past INT32_MAX bytes (> 2 GiB) and verifies
+def test_64bit_offsets_past_4gb():
+    # Places the stream strictly past UINT32_MAX bytes (> 4 GiB) and verifies
     # view, kv_append_strided, gather, scatter, copy_rows, and fill all
-    # address cleanly in 64-bit offsets.
+    # address cleanly with 64-bit offsets (catching both signed 2 GiB and
+    # unsigned 4 GiB truncation).
     P = 128
     H, D = 2, 64
     ep = 4
     stream_bytes = H * ep * P * D * 2
-    high_off = (1 << 31) + 4096  # strictly > INT32_MAX, 4096-byte aligned
+    high_off = (1 << 32) + 4096  # strictly > UINT32_MAX, 4096-byte aligned
     total_bytes = ((high_off + stream_bytes + 4095) // 4096) * 4096
     slab = mx.zeros((total_bytes // 4096, 4096), dtype=mx.uint8)
     mx.eval(slab)
@@ -495,7 +611,7 @@ def test_64bit_offsets_past_2gb():
     slabs = kq.kv_pool_scatter(pool, [x], 0)
     mx.eval(*slabs)
 
-    # View + kv_append_strided past 2 GiB.
+    # View + kv_append_strided past 4 GiB.
     v = kq.kv_pool_view(slabs[0], ep, P, streams[0], high_off, P, P)
     x_new = _rand((1, H, 2, D), mx.bfloat16, seed=100)
     mx.eval(v, x_new)

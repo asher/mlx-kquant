@@ -154,12 +154,52 @@ def test_kv_append_strided_params_guards():
     with pytest.raises(ValueError, match="within buf"):
         mx.eval(out_neg)
 
+    # Non-contiguous params caught by kq_param_value at eval
+    p_strided = mx.array([0, 1, 2, 3], dtype=mx.int32)[::2]
+    mx.eval(p_strided)
+    out_sp = kq.kv_append_strided(buf, x, 0, params=p_strided, offset_slot=0)
+    with pytest.raises(ValueError, match="contiguous"):
+        mx.eval(out_sp)
+
     # Unsupported itemsize (8 bytes)
     buf64 = mx.zeros((1, 2, 16, 8), dtype=mx.uint64)
     x64 = mx.ones((1, 2, 1, 8), dtype=mx.uint64)
     mx.eval(buf64, x64)
     with pytest.raises(ValueError, match="1, 2 or 4"):
         kq.kv_append_strided(buf64, x64, 0)
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="direct replay requires the Metal device",
+)
+def test_kv_append_strided_param_ranges_out_of_bounds_refused():
+    # param_ranges exceeding kq_param_site hi = cap - n must be refused by direct
+    # replay so a replay can never write past buf.
+    buf = mx.zeros((1, 2, 16, 8), dtype=mx.float16)
+    x = mx.ones((1, 2, 4, 8), dtype=mx.float16)
+    p = mx.array([2], dtype=mx.int32)
+    mx.eval(buf, x, p)
+    was = kq.env_cache(True)
+    handle = None
+    try:
+        # cap - n == 12, so hi == 13 runs past the primitive's allowed range.
+        handle = kq.fuse_graph(
+            [buf, x, p],
+            [kq.kv_append_strided(buf, x, 2, params=p, offset_slot=0)],
+            direct=True,
+            params=2,
+            param_ranges=[(0, 0, 13)],
+        )
+        out = kq.fused_call(handle, [buf, x, p])[0]
+        mx.eval(out)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "refused", info
+        assert "range" in info["reason"], info
+    finally:
+        if handle is not None:
+            kq.fuse_release(handle)
+        kq.env_cache(was)
 
 
 # ---------------------------------------------------------------------------
@@ -179,9 +219,13 @@ def test_kv_pool_view_guards():
     with pytest.raises(ValueError, match="pool_page_rows"):
         kq.kv_pool_view(slab, 2, 0, st, 0, 0, 4)
 
-    # Bad stream descriptors
+    # Bad stream descriptors (heads, width, tokens_per_row, divisibility, itemsize)
     with pytest.raises(ValueError, match="positive"):
         kq.kv_pool_view(slab, 2, 16, kq.KVStream(0, 8, 1, mx.float16), 0, 0, 4)
+    with pytest.raises(ValueError, match="positive"):
+        kq.kv_pool_view(slab, 2, 16, kq.KVStream(2, 0, 1, mx.float16), 0, 0, 4)
+    with pytest.raises(ValueError, match="positive"):
+        kq.kv_pool_view(slab, 2, 16, kq.KVStream(2, 8, 0, mx.float16), 0, 0, 4)
     with pytest.raises(ValueError, match="divisible"):
         kq.kv_pool_view(slab, 2, 16, kq.KVStream(2, 8, 3, mx.float16), 0, 0, 4)
     with pytest.raises(ValueError, match="1, 2 or 4"):
@@ -215,11 +259,17 @@ def test_kv_pool_view_guards():
     with pytest.raises(ValueError, match="row-contiguous"):
         mx.eval(v_bad)
 
-    # Misaligned slab byte offset
+    # Misaligned slab byte offset (eager and lazy)
     misaligned = mx.zeros((slab.nbytes + 4,), dtype=mx.uint8)[1 : slab.nbytes + 1]
     mx.eval(misaligned)
     with pytest.raises(ValueError, match="aligned"):
         kq.kv_pool_view(misaligned, 2, 16, st, 0, 0, 4)
+    lazy_misaligned = (mx.zeros((slab.nbytes + 4,), dtype=mx.uint8) + 0)[
+        1 : slab.nbytes + 1
+    ]
+    v_mis = kq.kv_pool_view(lazy_misaligned, 2, 16, st, 0, 0, 4)
+    with pytest.raises(ValueError, match="aligned"):
+        mx.eval(v_mis)
 
 
 # ---------------------------------------------------------------------------
@@ -245,19 +295,102 @@ def test_kv_pool_gather_and_scatter_guards():
             4,
         )
 
-    # Mismatched extent_pages / region_offsets / empty streams
+    # Mismatched extent_pages / region_offsets / empty streams / slab bounds
     with pytest.raises(ValueError, match="extent_pages"):
         kq.kv_pool_gather(
             kq.KVPoolRef([slab], [2, 2], roffs, table, 16, streams, params, 0, 1), 0, 4
+        )
+    with pytest.raises(ValueError, match="extent_pages"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef([slab], [0], roffs, table, 16, streams, params, 0, 1), 0, 4
+        )
+    with pytest.raises(ValueError, match="extent_pages"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef(
+                [slab], [(1 << 20) + 1], roffs, table, 16, streams, params, 0, 1
+            ),
+            0,
+            4,
         )
     with pytest.raises(ValueError, match="region_offsets"):
         kq.kv_pool_gather(
             kq.KVPoolRef([slab], eps, [0], table, 16, streams, params, 0, 1), 0, 4
         )
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef([slab], eps, [-2, roffs[1]], table, 16, streams, params, 0, 1),
+            0,
+            4,
+        )
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef([slab], eps, [1, roffs[1]], table, 16, streams, params, 0, 1),
+            0,
+            4,
+        )
+    with pytest.raises(ValueError, match="exceeds slab"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef(
+                [slab], eps, [0, slab.nbytes], table, 16, streams, params, 0, 1
+            ),
+            0,
+            4,
+        )
     with pytest.raises(ValueError, match="streams"):
         kq.kv_pool_gather(
             kq.KVPoolRef([slab], eps, [], table, 16, [], params, 0, 1), 0, 4
         )
+
+    # Non-contiguous and misaligned slabs (eager and lazy) on gather & scatter
+    x_ok = mx.zeros((1, 2, 4, 8), mx.float16)
+    mx.eval(x_ok)
+    strided_slab = mx.zeros((4 * slab.nbytes,), mx.uint8)[::2]
+    misaligned_slab = mx.zeros((slab.nbytes + 4,), mx.uint8)[1 : slab.nbytes + 1]
+    mx.eval(strided_slab, misaligned_slab)
+    with pytest.raises(ValueError, match="row-contiguous"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef([strided_slab], eps, roffs, table, 16, streams, params, 0, 1),
+            0,
+            4,
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef(
+                [misaligned_slab], eps, roffs, table, 16, streams, params, 0, 1
+            ),
+            0,
+            4,
+        )
+    with pytest.raises(ValueError, match="row-contiguous"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef([strided_slab], eps, roffs, table, 16, streams, params, 0, 1),
+            [x_ok, x_ok],
+            0,
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef(
+                [misaligned_slab], eps, roffs, table, 16, streams, params, 0, 1
+            ),
+            [x_ok, x_ok],
+            0,
+        )
+    lazy_strided_s = (mx.zeros((4 * slab.nbytes,), mx.uint8) + 0)[::2]
+    out_ls = kq.kv_pool_gather(
+        kq.KVPoolRef([lazy_strided_s], eps, roffs, table, 16, streams, params, 0, 1),
+        0,
+        4,
+    )
+    with pytest.raises(ValueError, match="row-contiguous"):
+        mx.eval(*out_ls)
+    lazy_mis_s = (mx.zeros((slab.nbytes + 4,), mx.uint8) + 0)[1 : slab.nbytes + 1]
+    out_ms = kq.kv_pool_scatter(
+        kq.KVPoolRef([lazy_mis_s], eps, roffs, table, 16, streams, params, 0, 1),
+        [x_ok, x_ok],
+        0,
+    )
+    with pytest.raises(ValueError, match="aligned"):
+        mx.eval(*out_ms)
 
     # Bad table shape / empty / dtype / contiguity (eager and lazy)
     with pytest.raises(ValueError, match="table"):
@@ -333,11 +466,27 @@ def test_kv_pool_gather_and_scatter_guards():
     with pytest.raises(ValueError, match="row-contiguous"):
         mx.eval(*out_lt)
 
-    # Bad params / contiguity / row_slot / len_slot
+    # Bad params / empty / wrong dtype / contiguity / row_slot / len_slot
     with pytest.raises(ValueError, match="params"):
         kq.kv_pool_gather(
             kq.KVPoolRef(
                 [slab], eps, roffs, table, 16, streams, mx.zeros((1, 2), mx.int32), 0, 1
+            ),
+            0,
+            4,
+        )
+    with pytest.raises(ValueError, match="params"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef(
+                [slab], eps, roffs, table, 16, streams, mx.zeros((0,), mx.int32), 0, -1
+            ),
+            0,
+            4,
+        )
+    with pytest.raises(ValueError, match="params"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef(
+                [slab], eps, roffs, table, 16, streams, mx.zeros((2,), mx.float32), 0, 1
             ),
             0,
             4,
@@ -360,7 +509,15 @@ def test_kv_pool_gather_and_scatter_guards():
         mx.eval(*out_lp)
     with pytest.raises(ValueError, match="row_slot"):
         kq.kv_pool_gather(
+            kq.KVPoolRef([slab], eps, roffs, table, 16, streams, params, -1, 1), 0, 4
+        )
+    with pytest.raises(ValueError, match="row_slot"):
+        kq.kv_pool_gather(
             kq.KVPoolRef([slab], eps, roffs, table, 16, streams, params, 5, 1), 0, 4
+        )
+    with pytest.raises(ValueError, match="len_slot"):
+        kq.kv_pool_gather(
+            kq.KVPoolRef([slab], eps, roffs, table, 16, streams, params, 0, -2), 0, 4
         )
     with pytest.raises(ValueError, match="len_slot"):
         kq.kv_pool_gather(
@@ -370,6 +527,8 @@ def test_kv_pool_gather_and_scatter_guards():
     # Out-of-bounds start/count
     with pytest.raises(ValueError, match="table capacity"):
         kq.kv_pool_gather(good_pool, -1, 4)
+    with pytest.raises(ValueError, match="table capacity"):
+        kq.kv_pool_gather(good_pool, 0, -1)
     with pytest.raises(ValueError, match="table capacity"):
         kq.kv_pool_gather(good_pool, 30, 4)
 
@@ -385,8 +544,7 @@ def test_kv_pool_gather_and_scatter_guards():
     with pytest.raises(ValueError, match="tokens_per_row"):
         kq.kv_pool_scatter(pooled_pool, [mx.zeros((1, 2, 1, 8), mx.float16)], 2)
 
-    # Scatter-specific guards
-    x_ok = mx.zeros((1, 2, 4, 8), mx.float16)
+    # Scatter-specific guards (including bad target pages / table row)
     with pytest.raises(ValueError, match="xs length"):
         kq.kv_pool_scatter(good_pool, [x_ok], 0)
     with pytest.raises(ValueError, match="shape"):
@@ -395,8 +553,48 @@ def test_kv_pool_gather_and_scatter_guards():
         kq.kv_pool_scatter(good_pool, [x_ok, mx.zeros((1, 2, 4, 8), mx.float32)], 0)
     with pytest.raises(ValueError, match="same number of tokens"):
         kq.kv_pool_scatter(good_pool, [x_ok, mx.zeros((1, 2, 6, 8), mx.float16)], 0)
+    with pytest.raises(ValueError, match="non-negative"):
+        kq.kv_pool_scatter(good_pool, [x_ok, x_ok], -1)
     with pytest.raises(ValueError, match="table capacity"):
         kq.kv_pool_scatter(good_pool, [x_ok, x_ok], 30)
+
+    # Scatter to unmapped (-1), OOB extent/slot, or OOB table row raises
+    bad_t_unmapped = mx.array([[-1, _pid(0, 1)]], dtype=mx.int32)
+    bad_t_oob_slot = mx.array([[_pid(0, 9), _pid(0, 1)]], dtype=mx.int32)
+    bad_t_oob_ext = mx.array([[_pid(2, 0), _pid(0, 1)]], dtype=mx.int32)
+    bad_p_trow = mx.array([5, 16], dtype=mx.int32)
+    bad_p_neg_trow = mx.array([-1, 16], dtype=mx.int32)
+    mx.eval(bad_t_unmapped, bad_t_oob_slot, bad_t_oob_ext, bad_p_trow, bad_p_neg_trow)
+    with pytest.raises(ValueError, match="mapped"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef([slab], eps, roffs, bad_t_unmapped, 16, streams, params, 0, 1),
+            [x_ok, x_ok],
+            0,
+        )
+    with pytest.raises(ValueError, match="out of bounds"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef([slab], eps, roffs, bad_t_oob_slot, 16, streams, params, 0, 1),
+            [x_ok, x_ok],
+            0,
+        )
+    with pytest.raises(ValueError, match="out of bounds"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef([slab], eps, roffs, bad_t_oob_ext, 16, streams, params, 0, 1),
+            [x_ok, x_ok],
+            0,
+        )
+    with pytest.raises(ValueError, match="table row bounds"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef([slab], eps, roffs, table, 16, streams, bad_p_trow, 0, 1),
+            [x_ok, x_ok],
+            0,
+        )
+    with pytest.raises(ValueError, match="table row bounds"):
+        kq.kv_pool_scatter(
+            kq.KVPoolRef([slab], eps, roffs, table, 16, streams, bad_p_neg_trow, 0, 1),
+            [x_ok, x_ok],
+            0,
+        )
 
 
 def test_kv_pool_copy_rows_and_fill_guards():
@@ -416,19 +614,93 @@ def test_kv_pool_copy_rows_and_fill_guards():
     with pytest.raises(ValueError, match="ranges"):
         kq.kv_pool_fill([slab], eps, roffs, streams, mx.zeros((2, 3), mx.uint32), 16)
 
-    # Non-contiguous slab caught at eval even if constructed lazily
+    # Non-contiguous and misaligned slabs caught at build and eval
+    misaligned = mx.zeros((slab.nbytes + 4,), mx.uint8)[1 : slab.nbytes + 1]
+    mx.eval(misaligned)
+    with pytest.raises(ValueError, match="aligned"):
+        kq.kv_pool_copy_rows(
+            [misaligned], eps, roffs, streams, mx.zeros((0, 3), mx.int32), 16
+        )
+    with pytest.raises(ValueError, match="aligned"):
+        kq.kv_pool_fill(
+            [misaligned], eps, roffs, streams, mx.zeros((0, 3), mx.int32), 16
+        )
     lazy_bad_slab = (mx.zeros((4 * slab.nbytes,), mx.uint8) + 0)[::2]
     out_c = kq.kv_pool_copy_rows(
-        [lazy_bad_slab], eps, roffs, streams, mx.zeros((1, 3), mx.int32), 16
+        [lazy_bad_slab], eps, roffs, streams, mx.zeros((0, 3), mx.int32), 16
     )
     with pytest.raises(ValueError, match="row-contiguous"):
         mx.eval(*out_c)
     lazy_bad_slab2 = (mx.zeros((4 * slab.nbytes,), mx.uint8) + 0)[::2]
     out_f = kq.kv_pool_fill(
-        [lazy_bad_slab2], eps, roffs, streams, mx.zeros((1, 3), mx.int32), 16
+        [lazy_bad_slab2], eps, roffs, streams, mx.zeros((0, 3), mx.int32), 16
     )
     with pytest.raises(ValueError, match="row-contiguous"):
         mx.eval(*out_f)
+
+    # Bad page ids, OOB rows, and overlapping moves rejected on host
+    for bad_moves, pat in [
+        ([[-1, _pid(0, 1), 4]], "mapped"),
+        ([[_pid(0, 0), -1, 4]], "mapped"),
+        ([[_pid(0, 0), _pid(0, 5), 4]], "out of bounds"),
+        ([[_pid(1, 0), _pid(0, 1), 4]], "out of bounds"),
+        ([[_pid(0, 0), _pid(0, 1), -1]], "moves rows"),
+        ([[_pid(0, 0), _pid(0, 1), 17]], "moves rows"),
+        # Duplicate dst_page
+        ([[_pid(0, 0), _pid(0, 1), 4], [_pid(0, 0), _pid(0, 1), 4]], "duplicate"),
+        # Swap (overlapping src_page and dst_page)
+        ([[_pid(0, 0), _pid(0, 1), 4], [_pid(0, 1), _pid(0, 0), 4]], "overlapping"),
+    ]:
+        m = mx.array(bad_moves, dtype=mx.int32)
+        mx.eval(m)
+        with pytest.raises(ValueError, match=pat):
+            kq.kv_pool_copy_rows([slab], eps, roffs, streams, m, 16)
+
+    # Chain overlap (p0 -> p1 and p1 -> p2) on a 3-page slab
+    slab3, eps3, roffs3, streams3, _, _ = _valid_pool(P=16, ep=3)
+    chain = mx.array(
+        [[_pid(0, 0), _pid(0, 1), 16], [_pid(0, 1), _pid(0, 2), 16]], dtype=mx.int32
+    )
+    mx.eval(chain)
+    with pytest.raises(ValueError, match="overlapping"):
+        kq.kv_pool_copy_rows([slab3], eps3, roffs3, streams3, chain, 16)
+
+    # Bad ranges (page id, first_row, rows bounds) rejected on host
+    for bad_ranges, pat in [
+        ([[-1, 0, 4]], "mapped"),
+        ([[_pid(0, 5), 0, 4]], "out of bounds"),
+        ([[_pid(2, 0), 0, 4]], "out of bounds"),
+        ([[_pid(0, 0), -1, 4]], "first_row"),
+        ([[_pid(0, 0), 0, -1]], "first_row"),
+        ([[_pid(0, 0), 12, 8]], "first_row"),
+    ]:
+        r = mx.array(bad_ranges, dtype=mx.int32)
+        mx.eval(r)
+        with pytest.raises(ValueError, match=pat):
+            kq.kv_pool_fill([slab], eps, roffs, streams, r, 16)
+
+    # Strided non-contiguous invalid moves and ranges rejected via strided lookup
+    strided_bad_moves = mx.array(
+        [
+            [_pid(0, 0), _pid(0, 1), 4],
+            [_pid(0, 0), _pid(0, 1), 0],
+            [_pid(0, 0), _pid(0, 9), 4],
+        ],
+        dtype=mx.int32,
+    )[::2]
+    strided_bad_ranges = mx.array(
+        [
+            [_pid(0, 0), 0, 4],
+            [_pid(0, 0), 0, 0],
+            [_pid(0, 0), 12, 8],
+        ],
+        dtype=mx.int32,
+    )[::2]
+    mx.eval(strided_bad_moves, strided_bad_ranges)
+    with pytest.raises(ValueError, match="out of bounds"):
+        kq.kv_pool_copy_rows([slab], eps, roffs, streams, strided_bad_moves, 16)
+    with pytest.raises(ValueError, match="first_row"):
+        kq.kv_pool_fill([slab], eps, roffs, streams, strided_bad_ranges, 16)
 
 
 # ---------------------------------------------------------------------------
