@@ -360,4 +360,6 @@ instantiate_kernel("kq_moe_router_matmul_topk_f1_float", kq_moe_router_matmul_to
 instantiate_kernel("kq_moe_router_matmul_topk_f1_kq_x16", kq_moe_router_matmul_topk, kq_x16, 1)
 instantiate_kernel("kq_moe_router_matmul_topk_f2_float", kq_moe_router_matmul_topk, float, 2)
 instantiate_kernel("kq_moe_router_matmul_topk_f2_kq_x16", kq_moe_router_matmul_topk, kq_x16, 2)
+instantiate_kernel("kq_moe_router_lane_matmul_topk_kq_x16", kq_moe_router_lane_matmul_topk, kq_x16)
+instantiate_kernel("kq_moe_router_lane_logits_kq_x16", kq_moe_router_lane_logits, kq_x16)
     // clang-format on

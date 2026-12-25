@@ -3954,18 +3954,22 @@ METAL_FUNC float kq_router_jth(const thread float* v, int n, int J, uint lid) {
   return cur;
 }
 
-template <typename T, bool COHERENT>
+template <typename T, int SPACE>
 struct kq_router_ptr {
   typedef const device T* ctype;
 };
 template <typename T>
-struct kq_router_ptr<T, true> {
+struct kq_router_ptr<T, 1> {
   typedef const device coherent(device) T* ctype;
 };
+template <typename T>
+struct kq_router_ptr<T, 2> {
+  typedef const threadgroup T* ctype;
+};
 
-template <typename T, bool COHERENT>
+template <typename T, int SPACE>
 inline void kq_moe_router_topk_row(
-    typename kq_router_ptr<T, COHERENT>::ctype lrow,
+    typename kq_router_ptr<T, SPACE>::ctype lrow,
     device uint32_t* indices,
     device float* scores,
     const int E,
@@ -4321,7 +4325,7 @@ template <typename T>
   threadgroup uint win_i[KQ_ROUTER_MAX_R];
 
   const device T* lrow = logits + (int64_t)tid * (E + SHARED);
-  kq_moe_router_topk_row<T, false>(
+  kq_moe_router_topk_row<T, 0>(
       lrow,
       indices,
       scores,
@@ -4533,7 +4537,7 @@ template <typename XT, int F>
     if (t > 0) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    kq_moe_router_topk_row<float, true>(
+    kq_moe_router_topk_row<float, 1>(
         logits + (int64_t)t * N,
         indices,
         scores,
@@ -4561,6 +4565,197 @@ template <typename XT, int F>
         eqm,
         win_v,
         win_i);
+  }
+}
+
+// Function constant 475: half-float weight dtype for the lane router kernels
+// (true = bfloat16, false = float16).
+constant bool kq_router_w_bf16_fc [[function_constant(475)]];
+constant bool kq_router_w_bf16 =
+    is_function_constant_defined(kq_router_w_bf16_fc) && kq_router_w_bf16_fc;
+
+METAL_FUNC float4 kq_router_ld4_half(const device uint16_t* p) {
+  if (kq_router_w_bf16) {
+    const vec<bfloat16_t, 4> v =
+        *reinterpret_cast<const device vec<bfloat16_t, 4>*>(p);
+    return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+  }
+  const vec<half, 4> v = *reinterpret_cast<const device vec<half, 4>*>(p);
+  return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+}
+
+// Single-dispatch fused half-weight lane router for T == 1 and K % 128 == 0.
+// Each simdgroup computes one expert logit in float32 (lane l over columns
+// l * 4 + 128 * i, shuffle-down reduction). The last arriving threadgroup
+// resets arrive[0] to zero (direct Metal replay) and runs top-k in dynamic
+// threadgroup memory.
+template <typename XT>
+[[kernel]] void kq_moe_router_lane_matmul_topk(
+    const device XT* x [[buffer(0)]],
+    const device uint16_t* w [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    device atomic_uint* arrive [[buffer(3)]],
+    device uint32_t* indices [[buffer(4)]],
+    device float* scores [[buffer(5)]],
+    const constant int& K_rt [[buffer(6)]],
+    const constant int& E_rt [[buffer(7)]],
+    const constant int& R_rt [[buffer(8)]],
+    const constant int& NORM_rt [[buffer(9)]],
+    const constant int& SHARED_rt [[buffer(10)]],
+    const device float* pes [[buffer(11)]],
+    const constant int& HAS_PES_rt [[buffer(12)]],
+    const device float* bias [[buffer(13)]],
+    const constant int& HAS_BIAS_rt [[buffer(14)]],
+    const constant int& SCORING_rt [[buffer(15)]],
+    const constant float& SCALE [[buffer(16)]],
+    const constant int& list_cap [[buffer(17)]],
+    threadgroup uint* scratch [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int NT = 256;
+  constexpr int NSG = 8;
+  const int E = KQ_SHAPE(0, E_rt);
+  const int R = KQ_SHAPE(1, R_rt);
+  const int NORM = KQ_SHAPE(2, NORM_rt);
+  const int SHARED = KQ_SHAPE(3, SHARED_rt);
+  const int HAS_PES = KQ_SHAPE(4, HAS_PES_rt);
+  const int HAS_BIAS = KQ_SHAPE(5, HAS_BIAS_rt);
+  const int SCORING = KQ_SHAPE(6, SCORING_rt);
+  const int K = KQ_SHAPE(7, K_rt);
+  const int N = E + SHARED;
+  const int n_tgs = (N + 7) / 8;
+
+  const int sg = int(tg) * NSG + int(simd_gid);
+  if (sg < N) {
+    const device uint16_t* wr = w + (int64_t)sg * K;
+    float r = 0.0f;
+    for (int i = 0; i < K / 128; ++i) {
+      const int bn = int(simd_lid) * 4 + i * 128;
+      const float4 wv = kq_router_ld4_half(wr + bn);
+      const float4 xv = kq_ld4(x + bn);
+      r += wv.x * xv.x;
+      r += wv.y * xv.y;
+      r += wv.z * xv.z;
+      r += wv.w * xv.w;
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+      r += simd_shuffle_down(r, sn);
+    }
+    if (simd_lid == 0) {
+      atomic_store_explicit(
+          (device atomic_float*)logits + sg, r, memory_order_relaxed);
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup uint last_flag[1];
+  if (lid == 0u) {
+    atomic_thread_fence(
+        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint prev =
+        atomic_fetch_add_explicit(arrive, 1u, memory_order_relaxed);
+    const uint last = (prev == uint(n_tgs - 1)) ? 1u : 0u;
+    if (last != 0u) {
+      atomic_store_explicit(arrive, 0u, memory_order_relaxed);
+    }
+    last_flag[0] = last;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (last_flag[0] == 0u) {
+    return;
+  }
+  atomic_thread_fence(
+      mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+  threadgroup float red_m[NSG];
+  threadgroup float red_s[NSG];
+  threadgroup float sg_t[NSG];
+  threadgroup atomic_uint n_mem[2];
+  threadgroup atomic_uint eqm[KQ_ROUTER_MAX_E / 32];
+  threadgroup float win_v[KQ_ROUTER_MAX_R];
+  threadgroup uint win_i[KQ_ROUTER_MAX_R];
+  threadgroup float4* mem_v4 = reinterpret_cast<threadgroup float4*>(scratch);
+  threadgroup uint4* mem_i4 =
+      reinterpret_cast<threadgroup uint4*>(scratch + list_cap);
+  threadgroup float* mem_p =
+      reinterpret_cast<threadgroup float*>(scratch + 2 * list_cap);
+  threadgroup float* lrow =
+      reinterpret_cast<threadgroup float*>(scratch + 3 * list_cap);
+  for (int e = int(lid); e < N; e += NT) {
+    lrow[e] = atomic_load_explicit(
+        (device atomic_float*)logits + e, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  kq_moe_router_topk_row<float, 2>(
+      lrow,
+      indices,
+      scores,
+      E,
+      R,
+      NORM,
+      SHARED,
+      pes,
+      HAS_PES,
+      bias,
+      HAS_BIAS,
+      SCORING,
+      SCALE,
+      0u,
+      lid,
+      simd_gid,
+      simd_lid,
+      red_m,
+      red_s,
+      sg_t,
+      mem_v4,
+      mem_i4,
+      mem_p,
+      n_mem,
+      eqm,
+      win_v,
+      win_i);
+}
+
+// Multi-row half-weight lane logits for T > 1 (fed into kq_moe_router_topk):
+// each simdgroup computes one (row, expert) logit in the exact same reduction
+// order as kq_moe_router_lane_matmul_topk.
+template <typename XT>
+[[kernel]] void kq_moe_router_lane_logits(
+    const device XT* x [[buffer(0)]],
+    const device uint16_t* w [[buffer(1)]],
+    device float* logits [[buffer(2)]],
+    const constant int& T [[buffer(3)]],
+    const constant int& N_rt [[buffer(4)]],
+    const constant int& K_rt [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int N = KQ_SHAPE(0, N_rt);
+  const int K = KQ_SHAPE(1, K_rt);
+  const int sg = int(tg) * 8 + int(simd_gid);
+  if (sg >= N * T) {
+    return;
+  }
+  const device uint16_t* wr = w + (int64_t)(sg % N) * K;
+  const device XT* xr = x + (int64_t)(sg / N) * K;
+  float r = 0.0f;
+  for (int i = 0; i < K / 128; ++i) {
+    const int bn = int(simd_lid) * 4 + i * 128;
+    const float4 wv = kq_router_ld4_half(wr + bn);
+    const float4 xv = kq_ld4(xr + bn);
+    r += wv.x * xv.x;
+    r += wv.y * xv.y;
+    r += wv.z * xv.z;
+    r += wv.w * xv.w;
+  }
+  for (ushort sn = 16; sn >= 1; sn >>= 1) {
+    r += simd_shuffle_down(r, sn);
+  }
+  if (simd_lid == 0) {
+    logits[sg] = r;
   }
 }
 

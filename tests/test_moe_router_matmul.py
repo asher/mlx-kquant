@@ -245,7 +245,11 @@ def test_router_matmul_topk_bad_operands():
     with pytest.raises(ValueError):
         kq.moe_router_matmul_topk(mx.zeros((17, 256), mx.bfloat16), w, 4, True)
     with pytest.raises(ValueError):
-        kq.moe_router_matmul_topk(x, w.astype(mx.bfloat16), 4, True)  # half weight
+        kq.moe_router_matmul_topk(x, w.astype(mx.int32), 4, True)  # non-float weight
+    with pytest.raises(ValueError):
+        kq.moe_router_matmul_topk(
+            mx.zeros((33, 256), mx.bfloat16), w.astype(mx.bfloat16), 4, True
+        )
     with pytest.raises(ValueError):
         kq.moe_router_matmul_topk(x, w[:, :128], 4, True)  # D mismatch
     with pytest.raises(ValueError):

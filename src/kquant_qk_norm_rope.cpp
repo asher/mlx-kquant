@@ -16,6 +16,7 @@
 #include "kquant.h"
 #include "kquant_internal.h" // kq_type_string
 
+#include "mlx/fast.h"
 #include "mlx/ops.h"
 
 #ifdef _METAL_
@@ -35,40 +36,79 @@ bool qknr_kernel_dim(int D) {
   return D == 64 || D == 96 || D == 128 || D == 256;
 }
 
-// f32 rms_norm over the last axis, then optional interleaved pair rotation,
-// rounded once to the input dtype and written as [B, H, L, D].
-// cos/sin are either empty (norm-only), [L, P] (shared table), or [B_or_1, L,
-// P] (from direct base + offsets).
+// Non-interleaved (NeoX split-half) kernel needs half = rotary_dims / 2 to be
+// a power-of-2 multiple (1, 2, 4 or 8) of EPL = D / 16 so simd_shuffle_xor
+// pairs every half in registers with zero threadgroup memory.
+bool qknr_neox_kernel_ok(int D, int rotary_dims) {
+  const int epl = D / 16;
+  const int half = rotary_dims / 2;
+  if (half <= 0 || half % epl != 0) {
+    return false;
+  }
+  const int lanes = half / epl;
+  return lanes == 1 || lanes == 2 || lanes == 4 || lanes == 8;
+}
+
+// f32 rms_norm over the last axis, then optional interleaved or split-half
+// RoPE, written as [B, H, L, D]. cos/sin are either empty (norm-only),
+// [L, P] (shared table), or [B_or_1, L, P] (from direct base + offsets).
 mx::array qknr_compose(
     const mx::array& x,
     const mx::array& w,
     const std::optional<mx::array>& cos,
     const std::optional<mx::array>& sin,
     float eps,
+    bool traditional,
+    int rotary_dims,
     mx::Stream s) {
   const int B = x.shape(0);
   const int L = x.shape(1);
   const int H = x.shape(2);
   const int D = x.shape(3);
-  const int P = D / 2;
-  auto xf = mx::astype(x, mx::float32, s);
-  auto wf = w.dtype() == mx::float32 ? w : mx::astype(w, mx::float32, s);
-  auto ms = mx::mean(mx::square(xf, s), -1, true, s);
-  auto inv = mx::rsqrt(mx::add(ms, mx::array(eps, mx::float32), s), s);
-  auto y = mx::multiply(mx::multiply(xf, inv, s), wf, s);
+  const int RD = rotary_dims > 0 ? rotary_dims : D;
+  const int P = RD / 2;
+  mx::array y = [&] {
+    if (!traditional) {
+      auto wn = w.dtype() == x.dtype() ? w : mx::astype(w, x.dtype(), s);
+      return mx::astype(mx::fast::rms_norm(x, wn, eps, s), mx::float32, s);
+    }
+    auto xf = mx::astype(x, mx::float32, s);
+    auto wf = w.dtype() == mx::float32 ? w : mx::astype(w, mx::float32, s);
+    auto ms = mx::mean(mx::square(xf, s), -1, true, s);
+    auto inv = mx::rsqrt(mx::add(ms, mx::array(eps, mx::float32), s), s);
+    return mx::multiply(mx::multiply(xf, inv, s), wf, s);
+  }();
   mx::array o = y;
   if (cos.has_value()) {
-    y = mx::reshape(y, {B, L, H, P, 2}, s);
-    auto y0 = mx::reshape(
-        mx::slice(y, {0, 0, 0, 0, 0}, {B, L, H, P, 1}, s), {B, L, H, P}, s);
-    auto y1 = mx::reshape(
-        mx::slice(y, {0, 0, 0, 0, 1}, {B, L, H, P, 2}, s), {B, L, H, P}, s);
     const int cb = cos->ndim() == 3 ? cos->shape(0) : 1;
     auto c = mx::reshape(*cos, {cb, L, 1, P}, s);
     auto sn = mx::reshape(*sin, {cb, L, 1, P}, s);
-    auto o0 = mx::subtract(mx::multiply(y0, c, s), mx::multiply(y1, sn, s), s);
-    auto o1 = mx::add(mx::multiply(y0, sn, s), mx::multiply(y1, c, s), s);
-    o = mx::reshape(mx::stack({o0, o1}, -1, s), {B, L, H, D}, s);
+    auto y_rot = RD == D ? y : mx::slice(y, {0, 0, 0, 0}, {B, L, H, RD}, s);
+    mx::array rot = y_rot;
+    if (traditional) {
+      auto yr = mx::reshape(y_rot, {B, L, H, P, 2}, s);
+      auto y0 = mx::reshape(
+          mx::slice(yr, {0, 0, 0, 0, 0}, {B, L, H, P, 1}, s), {B, L, H, P}, s);
+      auto y1 = mx::reshape(
+          mx::slice(yr, {0, 0, 0, 0, 1}, {B, L, H, P, 2}, s), {B, L, H, P}, s);
+      auto o0 =
+          mx::subtract(mx::multiply(y0, c, s), mx::multiply(y1, sn, s), s);
+      auto o1 = mx::add(mx::multiply(y0, sn, s), mx::multiply(y1, c, s), s);
+      rot = mx::reshape(mx::stack({o0, o1}, -1, s), {B, L, H, RD}, s);
+    } else {
+      auto y0 = mx::slice(y_rot, {0, 0, 0, 0}, {B, L, H, P}, s);
+      auto y1 = mx::slice(y_rot, {0, 0, 0, P}, {B, L, H, RD}, s);
+      auto o0 =
+          mx::subtract(mx::multiply(y0, c, s), mx::multiply(y1, sn, s), s);
+      auto o1 = mx::add(mx::multiply(y0, sn, s), mx::multiply(y1, c, s), s);
+      rot = mx::concatenate({o0, o1}, -1, s);
+    }
+    if (RD < D) {
+      auto tail = mx::slice(y, {0, 0, 0, RD}, {B, L, H, D}, s);
+      o = mx::concatenate({rot, tail}, -1, s);
+    } else {
+      o = rot;
+    }
   }
   o = mx::astype(o, x.dtype(), s);
   return mx::contiguous(mx::transpose(o, {0, 2, 1, 3}, s), false, s);
@@ -122,7 +162,7 @@ struct KQQkNormRopeParams {
   float eps;
   float neg_log2_base_step;
   float rope_scale;
-  int32_t pad;
+  int32_t rotary_dims;
 };
 
 // Elements per vector load: a lane holds D / 16 elements and loads them 4
@@ -186,11 +226,12 @@ void KQuantQkNormRope::eval_gpu(
   bool vec = qknr_vec_ok(q, vw) && qknr_vec_ok(k, vw);
   int rope_mode = rope_mode_;
   bool w_f32 = inputs[2].dtype() == mx::float32;
+  const bool direct_rope = rope_mode == 1 || rope_mode == 3;
   const int off_stride =
-      (rope_mode == 1 && inputs[4].ndim() == 1 && inputs[4].shape(0) > 1) ? 1
-                                                                          : 0;
-  const float neg_log2_step = rope_mode == 1
-      ? static_cast<float>(-std::log2(double(base_)) / double(D / 2))
+      (direct_rope && inputs[4].ndim() == 1 && inputs[4].shape(0) > 1) ? 1 : 0;
+  const int rd = rotary_dims_ > 0 ? rotary_dims_ : D;
+  const float neg_log2_step = direct_rope
+      ? static_cast<float>(-std::log2(double(base_)) / double(rd / 2))
       : 0.0f;
   KQQkNormRopeParams p{
       q.strides(0),
@@ -208,14 +249,18 @@ void KQuantQkNormRope::eval_gpu(
       eps_,
       neg_log2_step,
       scale_,
-      0};
+      rd};
 
+  const int rows = B * L;
+  const int passes = (Hq + Hk + 1) / 2;
+  bool one_pass = rows <= 64;
   const std::string kname =
       "kq_qk_norm_rope_" + kq_type_string(q.dtype()) + "_" + std::to_string(D);
   mx::metal::MTLFCList func_consts = {
       {&vec, MTL::DataType::DataTypeBool, 350},
       {&rope_mode, MTL::DataType::DataTypeInt, 351},
       {&w_f32, MTL::DataType::DataTypeBool, 352},
+      {&one_pass, MTL::DataType::DataTypeBool, 353},
   };
   std::string hash = kname + (vec ? "_vec" : "_strided");
   if (rope_mode != 0) {
@@ -224,9 +269,13 @@ void KQuantQkNormRope::eval_gpu(
   if (!w_f32) {
     hash += "_wt";
   }
+  if (one_pass) {
+    hash += "_op";
+  }
   auto kernel = kq_get_kernel(d, kname, hash, func_consts);
   const int cap = std::min(int(kernel->maxTotalThreadsPerThreadgroup()), 1024);
-  const int nsg = qknr_simdgroups(Hq + Hk, B * L, cap / 32);
+  const int grid_y = one_pass ? passes : 1;
+  const int nsg = one_pass ? 1 : qknr_simdgroups(Hq + Hk, rows, cap / 32);
 
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
@@ -239,9 +288,9 @@ void KQuantQkNormRope::eval_gpu(
   ce.set_output_array(outputs[0], 6);
   ce.set_output_array(outputs[1], 7);
   ce.set_bytes(p, 8);
-  ce.set_input_array(rope_mode == 1 ? inputs[4] : inputs[2], 9);
+  ce.set_input_array(direct_rope ? inputs[4] : inputs[2], 9);
   ce.dispatch_threadgroups(
-      MTL::Size(size_t(B) * L, 1, 1), MTL::Size(nsg * 32, 1, 1));
+      MTL::Size(size_t(rows), size_t(grid_y), 1), MTL::Size(nsg * 32, 1, 1));
 }
 
 #else // !_METAL_
@@ -264,7 +313,7 @@ void KQuantQkNormRope::eval_cpu(
 bool KQuantQkNormRope::is_equivalent(const mx::Primitive& other) const {
   const auto& o = static_cast<const KQuantQkNormRope&>(other);
   return eps_ == o.eps_ && rope_mode_ == o.rope_mode_ && base_ == o.base_ &&
-      scale_ == o.scale_;
+      scale_ == o.scale_ && rotary_dims_ == o.rotary_dims_;
 }
 
 std::vector<mx::Shape> KQuantQkNormRope::output_shapes(
@@ -288,6 +337,8 @@ std::pair<mx::array, mx::array> qk_norm_rope(
     float base,
     float scale,
     bool apply_rope,
+    bool traditional,
+    int rotary_dims,
     mx::StreamOrDevice s_) {
   auto s = mx::to_stream(s_);
   const std::string op = "[mlx_kquant.qk_norm_rope]";
@@ -314,6 +365,11 @@ std::pair<mx::array, mx::array> qk_norm_rope(
   if (D < 2 || D % 2 != 0) {
     throw std::invalid_argument(op + " head dim must be even.");
   }
+  const int rd = rotary_dims == 0 ? D : rotary_dims;
+  if (apply_rope && (rd < 2 || rd > D || rd % 2 != 0)) {
+    throw std::invalid_argument(
+        op + " rotary_dims must be even and in [2, D].");
+  }
   for (const auto* w : {&q_w, &k_w}) {
     if (w->ndim() != 1 || w->shape(0) != D ||
         !mx::issubdtype(w->dtype(), mx::floating)) {
@@ -329,18 +385,18 @@ std::pair<mx::array, mx::array> qk_norm_rope(
           op +
           " apply_rope=False cannot be combined with cos, sin or offsets.");
     }
-    rope_mode = 2;
+    rope_mode = traditional ? 2 : 4;
   } else if (cos.has_value() || sin.has_value()) {
     if (!cos.has_value() || !sin.has_value() || offsets.has_value()) {
       throw std::invalid_argument(
           op + " pass both cos and sin, or pass offsets with base.");
     }
     for (const auto* t : {&*cos, &*sin}) {
-      if (t->ndim() != 2 || t->shape(0) != L || t->shape(1) != D / 2 ||
+      if (t->ndim() != 2 || t->shape(0) != L || t->shape(1) != rd / 2 ||
           !mx::issubdtype(t->dtype(), mx::floating)) {
         throw std::invalid_argument(
-            op + " cos and sin must be floating [L, D / 2] = [" +
-            std::to_string(L) + ", " + std::to_string(D / 2) + "].");
+            op + " cos and sin must be floating [L, rotary_dims / 2] = [" +
+            std::to_string(L) + ", " + std::to_string(rd / 2) + "].");
       }
     }
     rope_mode = 0;
@@ -362,7 +418,7 @@ std::pair<mx::array, mx::array> qk_norm_rope(
       throw std::invalid_argument(
           op + " offsets must be scalar or [1] or [B].");
     }
-    rope_mode = 1;
+    rope_mode = traditional ? 1 : 3;
   } else {
     throw std::invalid_argument(
         op + " pass cos and sin, offsets with base, or apply_rope=False.");
@@ -374,21 +430,26 @@ std::pair<mx::array, mx::array> qk_norm_rope(
         : mx::contiguous(mx::astype(a, mx::float32, s), false, s);
   };
 
-  if (s.device.type == mx::Device::DeviceType::cpu || !qknr_kernel_dim(D)) {
+  const bool gpu_kernel_ok = s.device.type != mx::Device::DeviceType::cpu &&
+      qknr_kernel_dim(D) &&
+      (rope_mode == 2 || rope_mode == 4 ||
+       (rope_mode == 3 && qknr_neox_kernel_ok(D, rd)) ||
+       (traditional && rd == D));
+  if (!gpu_kernel_ok) {
     auto qw_c = f32(q_w);
     auto kw_c = f32(k_w);
     std::optional<mx::array> cos_c, sin_c;
     if (rope_mode == 0) {
       cos_c = f32(*cos);
       sin_c = f32(*sin);
-    } else if (rope_mode == 1) {
-      auto tabs = qknr_direct_tables(*offsets, L, D / 2, base, scale, s);
+    } else if (rope_mode == 1 || rope_mode == 3) {
+      auto tabs = qknr_direct_tables(*offsets, L, rd / 2, base, scale, s);
       cos_c = std::move(tabs.first);
       sin_c = std::move(tabs.second);
     }
     return {
-        qknr_compose(q, qw_c, cos_c, sin_c, eps, s),
-        qknr_compose(k, kw_c, cos_c, sin_c, eps, s)};
+        qknr_compose(q, qw_c, cos_c, sin_c, eps, traditional, rd, s),
+        qknr_compose(k, kw_c, cos_c, sin_c, eps, traditional, rd, s)};
   }
 
   // Keep matching native-dtype weights on GPU without an astype dispatch.
@@ -404,7 +465,7 @@ std::pair<mx::array, mx::array> qk_norm_rope(
   if (rope_mode == 0) {
     inputs.push_back(f32(*cos));
     inputs.push_back(f32(*sin));
-  } else if (rope_mode == 1) {
+  } else if (rope_mode == 1 || rope_mode == 3) {
     inputs.push_back(mx::contiguous(*offsets, false, s));
   }
 
@@ -413,7 +474,7 @@ std::pair<mx::array, mx::array> qk_norm_rope(
   auto outs = mx::array::make_arrays(
       {q_shape, k_shape},
       {dt, dt},
-      std::make_shared<KQuantQkNormRope>(s, eps, rope_mode, base, scale),
+      std::make_shared<KQuantQkNormRope>(s, eps, rope_mode, base, scale, rd),
       std::move(inputs));
   return {outs[0], outs[1]};
 }

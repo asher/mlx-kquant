@@ -6,6 +6,16 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.2]
+
+### Added
+- Half-float (`float16`/`bfloat16`) weight support and 1 to 32 row lane kernels in `moe_router_matmul_topk`, with single-dispatch direct-replay counter reset at `T == 1`.
+- Non-interleaved split-half (`traditional=False`) and partial `rotary_dims` direct RoPE plus parallel-head one-pass decode dispatch in `qk_norm_rope`.
+- Optional `weight=None` plain residual handoff mode in `add_rmsnorm_norm`.
+
+### Changed
+- `hc_lowrank_front` and `hc_lowrank_front_fn` specialize `D` and `LR` with `KQ_SHAPE` function constants.
+
 ## [0.7.1]
 
 ### Changed

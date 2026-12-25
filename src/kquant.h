@@ -1348,16 +1348,17 @@ mx::array rmsnorm2_add(
     mx::StreamOrDevice s = {});
 
 // {out, rms_norm(out, next_weight)} with out = (residual + rms_norm(h,
-// weight)) * scale, which is a post-norm residual and the norm that reads it
-// next in one dispatch. Unlike the ops above, every step rounds to the
-// activation dtype where the unfused mx::fast::rms_norm / add / multiply
-// composition rounds, so both outputs are bit-identical to it. next_eps
-// defaults to eps. CPU streams, rows wider than 16384 and GPUs whose pipeline
-// cannot hold the threadgroup build that composition instead.
+// weight)) * scale (or out = (residual + h) * scale when weight is absent),
+// which is a residual add and the norm that reads it next in one dispatch.
+// Unlike the ops above, every step rounds to the activation dtype where the
+// unfused mx::fast::rms_norm / add / multiply composition rounds, so both
+// outputs are bit-identical to it. next_eps defaults to eps. CPU streams,
+// rows wider than 16384 and GPUs whose pipeline cannot hold the threadgroup
+// build that composition instead.
 std::vector<mx::array> add_rmsnorm_norm(
     mx::array h,
     mx::array residual,
-    mx::array weight,
+    const std::optional<mx::array>& weight,
     mx::array next_weight,
     float eps,
     const std::optional<mx::array>& scale = std::nullopt,
@@ -2616,6 +2617,8 @@ std::pair<mx::array, mx::array> qk_norm_rope(
     float base = 0.0f,
     float scale = 1.0f,
     bool apply_rope = true,
+    bool traditional = true,
+    int rotary_dims = 0,
     mx::StreamOrDevice s = {});
 
 // Fused qk norm and RoPE primitive (see qk_norm_rope). Inference-only.
@@ -2626,12 +2629,14 @@ class KQuantQkNormRope : public mx::Primitive {
       float eps,
       int rope_mode = 0,
       float base = 0.0f,
-      float scale = 1.0f)
+      float scale = 1.0f,
+      int rotary_dims = 0)
       : mx::Primitive(stream),
         eps_(eps),
         rope_mode_(rope_mode),
         base_(base),
-        scale_(scale) {}
+        scale_(scale),
+        rotary_dims_(rotary_dims) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -2653,6 +2658,7 @@ class KQuantQkNormRope : public mx::Primitive {
   int rope_mode_;
   float base_;
   float scale_;
+  int rotary_dims_;
 };
 
 // GLU product of two quantized matmuls that share x:
@@ -4750,11 +4756,13 @@ class KQuantAddRMSNormNorm : public mx::Primitive {
       mx::Stream stream,
       float eps,
       float next_eps,
-      bool has_scale)
+      bool has_scale,
+      bool has_post = true)
       : mx::Primitive(stream),
         eps_(eps),
         next_eps_(next_eps),
-        has_scale_(has_scale) {}
+        has_scale_(has_scale),
+        has_post_(has_post) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -4775,6 +4783,7 @@ class KQuantAddRMSNormNorm : public mx::Primitive {
   float eps_;
   float next_eps_;
   bool has_scale_;
+  bool has_post_;
 };
 
 // Fused hyper-connection glue primitives (see hc_front_reduce and friends).

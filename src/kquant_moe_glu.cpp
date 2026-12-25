@@ -2668,10 +2668,81 @@ void KQuantMoERouterTopK::eval_gpu(
   int R = top_k_;
   int NORM = norm_ ? 1 : 0;
 
+  // Half-float weight lane router: single dispatch at T == 1 (using
+  // kq_direct_counter for direct Metal replay), or lane logits + top-k at
+  // T > 1. Exact float32 lane reduction order matching across all T.
+  const bool half_w = matmul_ && inputs[1].dtype() != mx::float32;
+  if (half_w && inputs[0].shape(0) == 1) {
+    const int N = inputs[1].shape(0);
+    const int E = N - SHARED;
+    const mx::array x =
+        kq_x_aligned_gpu(inputs[0], s, "moe_router_matmul_topk x");
+    const mx::array w =
+        kq_x_aligned_gpu(inputs[1], s, "moe_router_matmul_topk weight");
+    const int K = x.shape(1);
+    const bool w_bf16 = w.dtype() == mx::bfloat16;
+    const std::string kname =
+        "kq_moe_router_lane_matmul_topk_" + kq_type_string(x.dtype());
+    mx::metal::MTLFCList fc = {{&w_bf16, MTL::DataType::DataTypeBool, 475}};
+    auto kernel = kq_get_kernel_shaped(
+        d,
+        kname,
+        {E, R, NORM, SHARED, HAS_PES, HAS_BIAS, SCORING, K},
+        kname + (w_bf16 ? "_wbf" : "_wf16"),
+        fc);
+    if (int(kernel->maxTotalThreadsPerThreadgroup()) >= 256) {
+      const int n_tgs = (N + 7) / 8;
+      mx::array logits({1, N}, mx::float32, nullptr, {});
+      mx::array arrive({1}, mx::uint32, nullptr, {});
+      logits.set_data(mx::allocator::malloc(logits.nbytes()));
+      arrive.set_data(mx::allocator::malloc(arrive.nbytes()));
+      std::memset(arrive.data<uint32_t>(), 0, arrive.nbytes());
+
+      const auto& pes = has_pes_ ? inputs[2] : logits;
+      const auto& bias = has_bias_ ? inputs[2 + (has_pes_ ? 1 : 0)] : logits;
+      const int list_cap = std::max((E + 3) & ~3, 32);
+      const size_t lrow_words = (size_t)((N + 3) & ~3);
+      const size_t tg_bytes =
+          (3 * (size_t)list_cap + lrow_words) * sizeof(uint32_t);
+
+      kq_moe_log_kname(kname, int(kernel->maxTotalThreadsPerThreadgroup()));
+      auto& ce = mx::metal::get_command_encoder(s);
+      ce.add_temporary(logits);
+      ce.add_temporary(arrive);
+      kq_direct_counter(arrive);
+      ce.set_compute_pipeline_state(kernel);
+      ce.set_threadgroup_memory_length(tg_bytes, 0);
+      ce.set_input_array(x, 0);
+      ce.set_input_array(w, 1);
+      ce.set_output_array(logits, 2);
+      ce.set_output_array(arrive, 3);
+      ce.set_output_array(indices, 4);
+      ce.set_output_array(scores, 5);
+      ce.set_bytes(K, 6);
+      ce.set_bytes(E, 7);
+      ce.set_bytes(R, 8);
+      ce.set_bytes(NORM, 9);
+      ce.set_bytes(SHARED, 10);
+      ce.set_input_array(pes, 11);
+      ce.set_bytes(HAS_PES, 12);
+      ce.set_input_array(bias, 13);
+      ce.set_bytes(HAS_BIAS, 14);
+      ce.set_bytes(SCORING, 15);
+      ce.set_bytes(SCALE, 16);
+      ce.set_bytes(list_cap, 17);
+      MTL::Size group_dims(256, 1, 1);
+      MTL::Size grid_dims(n_tgs, 1, 1);
+      kq_log_dispatch(kname, x, scores, grid_dims, group_dims);
+      ce.dispatch_threadgroups(grid_dims, group_dims);
+      return;
+    }
+  }
+
   // Single-dispatch fused MMA matmul + top-k when skinny_matmul uses the
   // MMA form (same reduction order, so outputs stay bit-identical to
   // moe_router_topk(skinny_matmul(x, w)) while eliminating the 2nd dispatch).
-  if (matmul_ && kq_skinny_use_mma(inputs[0].shape(1))) {
+  if (matmul_ && !half_w && inputs[0].shape(0) <= 16 &&
+      kq_skinny_use_mma(inputs[0].shape(1))) {
     const int T = inputs[0].shape(0);
     const int N = inputs[1].shape(0);
     const int E = N - SHARED;
@@ -2735,7 +2806,8 @@ void KQuantMoERouterTopK::eval_gpu(
   }
 
   // The kernel reads logits as dense rows: a view with other strides is
-  // copied first. With matmul the skinny matmul kernels write them.
+  // copied first. With matmul the skinny matmul or half-weight lane kernels
+  // write them.
   const mx::array logits = [&] {
     if (!matmul_) {
       return kq_row_major_gpu(inputs[0], s);
@@ -2746,7 +2818,34 @@ void KQuantMoERouterTopK::eval_gpu(
         kq_x_aligned_gpu(inputs[1], s, "moe_router_matmul_topk weight");
     mx::array l({x.shape(0), w.shape(0)}, mx::float32, nullptr, {});
     l.set_data(mx::allocator::malloc(l.nbytes()));
-    kq_skinny_mv_gpu(d, s, x, w, l);
+    if (half_w) {
+      const int T = x.shape(0);
+      const int N = w.shape(0);
+      const int K = x.shape(1);
+      const bool w_bf16 = w.dtype() == mx::bfloat16;
+      const std::string lname =
+          "kq_moe_router_lane_logits_" + kq_type_string(x.dtype());
+      mx::metal::MTLFCList fc = {{&w_bf16, MTL::DataType::DataTypeBool, 475}};
+      auto lkern = kq_get_kernel_shaped(
+          d, lname, {N, K}, lname + (w_bf16 ? "_wbf" : "_wf16"), fc);
+      if (int(lkern->maxTotalThreadsPerThreadgroup()) < 256) {
+        throw std::runtime_error(
+            "[mlx_kquant.moe_router_matmul_topk] lane logits pipeline "
+            "threadgroup limit below 256.");
+      }
+      auto& ce = mx::metal::get_command_encoder(s);
+      ce.set_compute_pipeline_state(lkern);
+      ce.set_input_array(x, 0);
+      ce.set_input_array(w, 1);
+      ce.set_output_array(l, 2);
+      ce.set_bytes(T, 3);
+      ce.set_bytes(N, 4);
+      ce.set_bytes(K, 5);
+      ce.dispatch_threadgroups(
+          MTL::Size((N * T + 7) / 8, 1, 1), MTL::Size(256, 1, 1));
+    } else {
+      kq_skinny_mv_gpu(d, s, x, w, l);
+    }
     mx::metal::get_command_encoder(s).add_temporary(l);
     return l;
   }();
@@ -2994,9 +3093,13 @@ std::vector<mx::Shape> KQuantMoERouterTopK::output_shapes(
     const std::vector<mx::array>& inputs) {
   int T = inputs[0].shape(0);
   // A shapeless compiled graph comes here without the op's checks.
-  if (matmul_ && (T < 1 || T > 16)) {
-    throw std::invalid_argument(
-        "[mlx_kquant.moe_router_matmul_topk] x must have 1..16 rows.");
+  if (matmul_) {
+    const int max_t = inputs[1].dtype() != mx::float32 ? 32 : 16;
+    if (T < 1 || T > max_t) {
+      throw std::invalid_argument(
+          "[mlx_kquant.moe_router_matmul_topk] x must have 1.." +
+          std::to_string(max_t) + " rows.");
+    }
   }
   return {{T, top_k_}, {T, top_k_ + (shared_ ? 1 : 0)}};
 }
@@ -4307,15 +4410,23 @@ std::vector<mx::array> router_topk_op(
       throw std::invalid_argument(
           std::string(op) + " x must be 2-D [T, D] float32/float16/bfloat16.");
     }
-    if (a.shape(0) < 1 || a.shape(0) > 16 || a.shape(1) % 4 != 0) {
-      throw std::invalid_argument(
-          std::string(op) + " x must have 1..16 rows and D a multiple of 4.");
-    }
-    if (weight->ndim() != 2 || weight->dtype() != mx::float32 ||
-        weight->shape(1) != a.shape(1)) {
+    const auto wdt = weight->dtype();
+    const bool w_ok =
+        wdt == mx::float32 || wdt == mx::float16 || wdt == mx::bfloat16;
+    if (weight->ndim() != 2 || !w_ok || weight->shape(1) != a.shape(1)) {
       throw std::invalid_argument(
           std::string(op) +
-          " weight must be float32 [E + shared_gate, D] with x's D.");
+          " weight must be float32/float16/bfloat16 [E + shared_gate, D] "
+          "with x's D.");
+    }
+    const bool lane_ok =
+        wdt != mx::float32 && a.dtype() != mx::float32 && a.shape(1) % 128 == 0;
+    const int max_t = lane_ok ? 32 : 16;
+    if (a.shape(0) < 1 || a.shape(0) > max_t || a.shape(1) <= 0 ||
+        a.shape(1) % 4 != 0) {
+      throw std::invalid_argument(
+          std::string(op) + " x must have 1.." + std::to_string(max_t) +
+          " rows and positive D a multiple of 4.");
     }
     cols = weight->shape(0);
   } else {
@@ -4340,9 +4451,16 @@ std::vector<mx::array> router_topk_op(
 
   auto a_c = moe_dense_x(a, s);
   int T = a_c.shape(0);
+  const auto a_dt = a_c.dtype();
+  const int a_k = a_c.shape(1);
   std::vector<mx::array> inputs = {std::move(a_c)};
   if (weight != nullptr) {
-    inputs.push_back(kq_row_major_weight(*weight, s));
+    const bool lane_ok =
+        weight->dtype() != mx::float32 && a_dt != mx::float32 && a_k % 128 == 0;
+    const mx::array w_in = (weight->dtype() != mx::float32 && !lane_ok)
+        ? mx::astype(*weight, mx::float32, s)
+        : *weight;
+    inputs.push_back(kq_row_major_weight(w_in, s));
   }
   if (per_expert_scale.has_value()) {
     const auto& pes = *per_expert_scale;

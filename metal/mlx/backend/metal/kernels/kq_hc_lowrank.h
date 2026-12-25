@@ -25,6 +25,8 @@
 // activation half dtype (gamma / lo). When T is half it must equal H, and
 // xn takes the eager double rounding H(H(h * inv) * gamma).
 
+#include "mlx/backend/metal/kernels/kq_shape.h"
+
 #define KQ_HCLR 4
 #define KQ_HCLR_MAX_LRBLK 16
 
@@ -186,8 +188,8 @@ template <typename T, typename H, int RB>
     const device float* w_inject [[buffer(2)]],
     device H* lo [[buffer(3)]],
     device float* inj [[buffer(4)]],
-    const constant int& D [[buffer(5)]],
-    const constant int& LR [[buffer(6)]],
+    const constant int& D_rt [[buffer(5)]],
+    const constant int& LR_rt [[buffer(6)]],
     const constant int& R [[buffer(7)]],
     const device H* gamma [[buffer(8), function_constant(kq_hc_front_norm)]],
     const constant float& eps
@@ -201,6 +203,8 @@ template <typename T, typename H, int RB>
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]) {
   constexpr int U = KqHclrFrontSteps<RB>::u;
+  const int D = KQ_SHAPE(0, D_rt);
+  const int LR = KQ_SHAPE(1, LR_rt);
   const uint tid = tid3.x;
   const uint lane = tid % 32;
   const uint sg = tid / 32;
@@ -643,8 +647,8 @@ template <typename H, int RB, int NO, int SPS = 1>
     device H* lo [[buffer(4)]],
     device float* inj [[buffer(5)]],
     device float* inv_out [[buffer(6)]],
-    const constant int& D [[buffer(7)]],
-    const constant int& LR [[buffer(8)]],
+    const constant int& D_rt [[buffer(7)]],
+    const constant int& LR_rt [[buffer(8)]],
     const constant int& R [[buffer(9)]],
     const constant float& eps [[buffer(10)]],
     const device uint8_t* prev_out
@@ -655,6 +659,8 @@ template <typename H, int RB, int NO, int SPS = 1>
     uint3 tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int D = KQ_SHAPE(0, D_rt);
+  const int LR = KQ_SHAPE(1, LR_rt);
   const int s = int(simd_gid) / SPS;
   const int sp = int(simd_gid) % SPS;
   const int K = KQ_HCLR * D;

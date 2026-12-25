@@ -278,10 +278,15 @@ inline float kq_rms_inv(
   return metal::precise::rsqrt(acc / d + eps);
 }
 
-// The row width and the scale flag are function constants, so each width
-// gets its own pipeline with the chunk bounds folded at pipeline build.
+// The row width, scale flag and post-norm flag are function constants, so
+// each width gets its own pipeline with the chunk bounds folded at pipeline
+// build. Without post-norm (kq_arnn_has_post == false) buffer 2 is unused
+// and out = (residual + h) [* scale].
 constant int kq_arnn_D [[function_constant(330)]];
 constant bool kq_arnn_has_scale [[function_constant(331)]];
+constant bool kq_arnn_has_post_fc [[function_constant(332)]];
+constant bool kq_arnn_has_post =
+    !is_function_constant_defined(kq_arnn_has_post_fc) || kq_arnn_has_post_fc;
 
 template <typename T, int C>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void kq_add_rmsnorm_norm(
@@ -316,17 +321,20 @@ template <typename T, int C>
       const bool ok = idx < uint(D);
       hv[j] = ok ? float(h[row + idx]) : 0.0f;
       rv[j] = ok ? float(residual[row + idx]) : 0.0f;
-      wv[j] = ok ? float(w[idx]) : 0.0f;
+      wv[j] = (kq_arnn_has_post && ok) ? float(w[idx]) : 0.0f;
       wn[j] = ok ? float(w_next[idx]) : 0.0f;
     }
   }
   const float sc = kq_arnn_has_scale ? float(lscale[0]) : 1.0f;
 
-  float acc = 0;
-  for (int j = 0; j < N; j++) {
-    acc += hv[j] * hv[j];
+  float inv = 1.0f;
+  if (kq_arnn_has_post) {
+    float acc = 0;
+    for (int j = 0; j < N; j++) {
+      acc += hv[j] * hv[j];
+    }
+    inv = kq_rms_inv(acc, simd_lid, simd_gid, nsg, d, eps, sums0);
   }
-  const float inv = kq_rms_inv(acc, simd_lid, simd_gid, nsg, d, eps, sums0);
 
   float ov[N];
   float acc_o = 0;
@@ -334,8 +342,10 @@ template <typename T, int C>
     for (int i = 0; i < KQ_NORM_NREADS; i++) {
       const int j = c * KQ_NORM_NREADS + i;
       const uint idx = c * ntg * KQ_NORM_NREADS + lid * KQ_NORM_NREADS + i;
-      const T n = static_cast<T>(wv[j] * float(static_cast<T>(hv[j] * inv)));
-      T o = static_cast<T>(rv[j] + float(n));
+      const float add_v = kq_arnn_has_post
+          ? float(static_cast<T>(wv[j] * float(static_cast<T>(hv[j] * inv))))
+          : hv[j];
+      T o = static_cast<T>(rv[j] + add_v);
       if (kq_arnn_has_scale) {
         o = static_cast<T>(float(o) * sc);
       }

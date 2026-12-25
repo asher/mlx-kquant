@@ -1175,6 +1175,306 @@ def test_mix_q2_0_experts_with_iq4_nl_shared_expert(dtype, t, r, monkeypatch):
     assert _rel(got, want) < REL_BOUND
 
 
+def _lane_sums_np(x, w):
+    """Reference float32 lane reduction order matching kq_moe_router_lane_*."""
+    xa = np.asarray(x.astype(mx.float32), dtype=np.float32)
+    wa = np.asarray(w.astype(mx.float32), dtype=np.float32)
+    T, K = xa.shape
+    N = wa.shape[0]
+    lanes = np.zeros((T, N, 32), dtype=np.float32)
+    for i in range(K // 128):
+        for tn in range(4):
+            c = np.arange(32) * 4 + i * 128 + tn
+            lanes += xa[:, None, c] * wa[None, :, c]
+    for sn in (16, 8, 4, 2, 1):
+        lanes[:, :, : 32 - sn] += lanes[:, :, sn:].copy()
+    return lanes[:, :, 0]
+
+
+@pytest.mark.parametrize("x_dt", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("w_dt", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("shared_gate", [True, False])
+def test_router_matmul_topk_half_weight_lane(x_dt, w_dt, shared_gate):
+    """Half-float weights take the single-dispatch lane kernel at T=1 and
+    lane logits + top-k at T=2..32 with identical per-row bits matching the
+    stated float32 lane reduction order."""
+    rng = np.random.default_rng(101 + int(shared_gate))
+    E, R, K = 128, 8, 512
+    N = E + (1 if shared_gate else 0)
+    w = mx.array((rng.standard_normal((N, K)) * 0.05).astype(np.float32)).astype(w_dt)
+    pes = (
+        mx.array(rng.uniform(0.5, 1.5, size=(E,)).astype(np.float32))
+        if not shared_gate
+        else None
+    )
+    x_all = mx.array((rng.standard_normal((32, K)) * 0.5).astype(np.float32)).astype(
+        x_dt
+    )
+    mx.eval(w, x_all)
+    if pes is not None:
+        mx.eval(pes)
+
+    # T=1 single-dispatch vs numpy lane reduction + moe_router_topk
+    lg_ref = mx.array(_lane_sums_np(x_all, w))
+    for T in (1, 2, 7, 16, 32):
+        inds, sc = kq.moe_router_matmul_topk(
+            x_all[:T],
+            w,
+            R,
+            True,
+            shared_gate=shared_gate,
+            per_expert_scale=pes,
+        )
+        ri, rs = kq.moe_router_topk(
+            lg_ref[:T],
+            R,
+            True,
+            shared_gate=shared_gate,
+            per_expert_scale=pes,
+        )
+        mx.eval(inds, sc, ri, rs)
+        assert mx.array_equal(inds, ri).item(), (x_dt, w_dt, shared_gate, T)
+        if mx.default_device().type == mx.DeviceType.gpu:
+            assert mx.array_equal(sc, rs).item(), (x_dt, w_dt, shared_gate, T)
+        else:
+            np.testing.assert_allclose(np.array(sc), np.array(rs), rtol=1e-4, atol=1e-5)
+
+    # Row-by-row T=1 matches batched T=32 bit-for-bit on GPU.
+    if mx.default_device().type == mx.DeviceType.gpu:
+        i32, s32 = kq.moe_router_matmul_topk(
+            x_all, w, R, True, shared_gate=shared_gate, per_expert_scale=pes
+        )
+        mx.eval(i32, s32)
+        for m in (0, 5, 15, 31):
+            i1, s1 = kq.moe_router_matmul_topk(
+                x_all[m : m + 1],
+                w,
+                R,
+                True,
+                shared_gate=shared_gate,
+                per_expert_scale=pes,
+            )
+            mx.eval(i1, s1)
+            assert mx.array_equal(i1[0], i32[m]).item()
+            assert mx.array_equal(s1[0], s32[m]).item()
+
+
+def test_router_matmul_topk_half_weight_guards_and_views():
+    """Host guards (K%128!=0, f32 x, strided views, T=0/33) behave cleanly."""
+    rng = np.random.default_rng(202)
+    E, R = 64, 4
+    # K not a multiple of 128 falls back to f32 matmul path.
+    K_odd = 192
+    x_odd = mx.array((rng.standard_normal((2, K_odd)) * 0.5).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    w_odd = mx.array(
+        (rng.standard_normal((E + 1, K_odd)) * 0.05).astype(np.float32)
+    ).astype(mx.bfloat16)
+    inds, sc = kq.moe_router_matmul_topk(x_odd, w_odd, R, True)
+    ri, rs = kq.moe_router_matmul_topk(x_odd, w_odd.astype(mx.float32), R, True)
+    mx.eval(inds, sc, ri, rs)
+    assert mx.array_equal(inds, ri).item()
+    np.testing.assert_allclose(np.array(sc), np.array(rs), rtol=1e-5, atol=1e-6)
+
+    # f32 x with half-float weight falls back cleanly.
+    K = 256
+    xf = mx.array((rng.standard_normal((1, K)) * 0.5).astype(np.float32))
+    wh = mx.array((rng.standard_normal((E + 1, K)) * 0.05).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    inds, sc = kq.moe_router_matmul_topk(xf, wh, R, True)
+    ri, rs = kq.moe_router_matmul_topk(xf, wh.astype(mx.float32), R, True)
+    mx.eval(inds, sc, ri, rs)
+    assert mx.array_equal(inds, ri).item()
+    np.testing.assert_allclose(np.array(sc), np.array(rs), rtol=1e-5, atol=1e-6)
+
+    # Strided non-contiguous x and w views match contiguous inputs bit-for-bit.
+    wide_x = mx.array(
+        (rng.standard_normal((1, 2 * K)) * 0.5).astype(np.float32)
+    ).astype(mx.bfloat16)
+    wide_w = mx.array(
+        (rng.standard_normal((E + 1, 2 * K)) * 0.05).astype(np.float32)
+    ).astype(mx.bfloat16)
+    xv, wv = wide_x[:, ::2], wide_w[:, ::2]
+    xc, wc = mx.contiguous(xv), mx.contiguous(wv)
+    mx.eval(wide_x, wide_w, xc, wc)
+    i_v, s_v = kq.moe_router_matmul_topk(xv, wv, R, True)
+    i_c, s_c = kq.moe_router_matmul_topk(xc, wc, R, True)
+    mx.eval(i_v, s_v, i_c, s_c)
+    assert mx.array_equal(i_v, i_c).item()
+    assert mx.array_equal(s_v, s_c).item()
+
+    # T=0 and T=33 are rejected on half-weight lane; T=17 is rejected on
+    # non-lane paths (float32 weight, float32 x, or K%128!=0).
+    with pytest.raises(ValueError):
+        kq.moe_router_matmul_topk(mx.zeros((0, K), dtype=mx.bfloat16), wh, R, True)
+    with pytest.raises(ValueError):
+        kq.moe_router_matmul_topk(mx.zeros((33, K), dtype=mx.bfloat16), wh, R, True)
+    with pytest.raises(ValueError):
+        kq.moe_router_matmul_topk(
+            mx.zeros((17, K), dtype=mx.bfloat16), wh.astype(mx.float32), R, True
+        )
+    with pytest.raises(ValueError):
+        kq.moe_router_matmul_topk(mx.zeros((17, K), dtype=mx.float32), wh, R, True)
+    with pytest.raises(ValueError):
+        kq.moe_router_matmul_topk(
+            mx.zeros((17, K_odd), dtype=mx.bfloat16), w_odd, R, True
+        )
+
+    # Shapeless mx.compile supports 17..32 rows on half-float lane weights.
+    compiled = mx.compile(
+        lambda a: kq.moe_router_matmul_topk(a, wh, R, True), shapeless=True
+    )
+    for t_c in (1, 17, 24, 32):
+        xc_t = mx.array(
+            (rng.standard_normal((t_c, K)) * 0.5).astype(np.float32)
+        ).astype(mx.bfloat16)
+        ci, cs = compiled(xc_t)
+        ei, es = kq.moe_router_matmul_topk(xc_t, wh, R, True)
+        mx.eval(ci, cs, ei, es)
+        assert mx.array_equal(ci, ei).item()
+        assert mx.array_equal(cs, es).item()
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="direct graph replay requires Metal",
+)
+def test_router_matmul_topk_half_weight_direct_replay_cache_zero():
+    """Repeated direct-replay calls under cache_limit=0 reset the arrival
+    counter cleanly and keep bit-exact outputs across distinct inputs."""
+    rng = np.random.default_rng(303)
+    E, R, K = 256, 8, 2048
+    w = mx.array((rng.standard_normal((E + 1, K)) * 0.05).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    xs = [
+        mx.array((rng.standard_normal((1, K)) * 0.5).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        for _ in range(10)
+    ]
+    mx.eval(w, *xs)
+    x0 = xs[0]
+    i0, s0 = kq.moe_router_matmul_topk(x0, w, R, True)
+    handle = kq.fuse_graph([x0], [i0, s0], direct=True)
+    old_limit = mx.set_cache_limit(0)
+    try:
+        for a in xs:
+            gi, gs = kq.fused_call(handle, [a])
+            ri, rs = kq.moe_router_matmul_topk(a, w, R, True)
+            mx.eval(gi, gs, ri, rs)
+            assert mx.array_equal(gi, ri).item()
+            assert mx.array_equal(gs, rs).item()
+    finally:
+        mx.set_cache_limit(old_limit)
+        kq.fuse_release(handle)
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="concurrent GPU streams require Metal",
+)
+def test_router_matmul_topk_half_weight_concurrent_streams():
+    """Eight half-weight T=1 calls in flight across two GPU streams each get
+    their own counter and match eager single-stream outputs bit-for-bit."""
+    rng = np.random.default_rng(404)
+    E, R, K = 256, 8, 2048
+    s2 = mx.new_thread_local_stream(mx.gpu)
+    pairs = []
+    for _ in range(8):
+        x = mx.array((rng.standard_normal((1, K)) * 0.5).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        w = mx.array(
+            (rng.standard_normal((E + 1, K)) * 0.05).astype(np.float32)
+        ).astype(mx.bfloat16)
+        pairs.append((x, w))
+    mx.eval(*[a for p in pairs for a in p])
+    outs = []
+    for i, (x, w) in enumerate(pairs):
+        with mx.stream(s2 if i % 2 else mx.default_stream(mx.gpu)):
+            outs.append(kq.moe_router_matmul_topk(x, w, R, True))
+    mx.eval(outs)
+    for (x, w), (gi, gs) in zip(pairs, outs, strict=True):
+        ri, rs = kq.moe_router_matmul_topk(x, w, R, True)
+        mx.eval(ri, rs)
+        assert mx.array_equal(gi, ri).item()
+        assert mx.array_equal(gs, rs).item()
+
+
+@pytest.mark.skipif(
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="bound_call replay and fault recovery require Metal",
+)
+def test_router_matmul_topk_half_weight_bound_replay_and_fault_recovery():
+    """Half-weight T=1 lane router replays bit-exact under bound_call across
+    multiple inputs, refuses further calls after a simulated command-buffer
+    fault, and recovers cleanly with a fresh bound_session."""
+    from mlx_kquant._ext import _bound_fail
+
+    rng = np.random.default_rng(505)
+    E, R, K = 256, 8, 2048
+    w = mx.array((rng.standard_normal((E + 1, K)) * 0.05).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    xs = [
+        mx.array((rng.standard_normal((1, K)) * 0.5).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+        for _ in range(8)
+    ]
+    mx.eval(w, *xs)
+    kq.env_cache(True)
+    handle = None
+    ses = kq.bound_session()
+    try:
+        i0, s0 = kq.moe_router_matmul_topk(xs[0], w, R, True)
+        handle = kq.fuse_graph([xs[0]], [i0, s0], direct=True, bound=True)
+        # Warm once through fused_call so the direct program learns and enters replay.
+        warm = kq.fused_call(handle, [xs[0]])
+        mx.eval(*warm)
+        assert kq.fused_direct_info(handle).get("state") == "replay"
+
+        for a in xs[:6]:
+            gi, gs = kq.bound_call(ses, handle, [a])
+            assert kq.bound_commit(ses)
+            kq.bound_wait(ses)
+            ri, rs = kq.moe_router_matmul_topk(a, w, R, True)
+            mx.eval(gi, gs, ri, rs)
+            assert mx.array_equal(gi, ri).item()
+            assert mx.array_equal(gs, rs).item()
+
+        # Simulate a GPU command-buffer fault on the session.
+        kq.bound_call(ses, handle, [xs[6]])
+        _bound_fail(ses, "simulated router fault")
+        assert kq.bound_commit(ses)
+        with pytest.raises(RuntimeError, match="simulated router fault"):
+            kq.bound_wait(ses)
+        with pytest.raises(RuntimeError, match="simulated router fault"):
+            kq.bound_call(ses, handle, [xs[7]])
+
+        # A fresh session recovers cleanly with zeroed arrival counter.
+        ses2 = kq.bound_session()
+        try:
+            for a in xs[6:]:
+                gi, gs = kq.bound_call(ses2, handle, [a])
+                assert kq.bound_commit(ses2)
+                kq.bound_wait(ses2)
+                ri, rs = kq.moe_router_matmul_topk(a, w, R, True)
+                mx.eval(gi, gs, ri, rs)
+                assert mx.array_equal(gi, ri).item()
+                assert mx.array_equal(gs, rs).item()
+        finally:
+            kq.bound_session_close(ses2)
+    finally:
+        kq.bound_session_close(ses)
+        if handle is not None:
+            kq.fuse_release(handle)
+        kq.env_cache(False)
+
+
 def test_moe_glu():
     """pytest entry: runs the full codec-matrix sweep."""
     assert main([]) == 0

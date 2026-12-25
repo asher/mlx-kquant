@@ -232,14 +232,11 @@ void hclr_front_gpu(
   }
   const std::string base = "kq_hc_lowrank_front_r" + std::to_string(rb) + "_" +
       kq_type_string(xn.dtype()) + "_" + kq_type_string(lo.dtype());
-  MTL::ComputePipelineState* kernel;
-  if (inv == nullptr && combine_mode == 0) {
-    kernel = kq_get_kernel(d, base);
-  } else {
+  mx::metal::MTLFCList fc;
+  std::string key = base;
+  if (inv != nullptr || combine_mode != 0) {
     static const bool on = true;
     static const int modes[3] = {0, 1, 2};
-    mx::metal::MTLFCList fc;
-    std::string key = base;
     if (inv != nullptr) {
       fc.emplace_back(&on, MTL::DataType::DataTypeBool, kq_fc_hc_front_norm);
       key += "_nrm";
@@ -249,8 +246,9 @@ void hclr_front_gpu(
           &modes[combine_mode], MTL::DataType::DataTypeInt, kq_fc_hc_combine);
       key += "_cm" + std::to_string(combine_mode);
     }
-    kernel = kq_get_kernel(d, base, key, fc);
   }
+  MTL::ComputePipelineState* kernel =
+      kq_get_kernel_shaped(d, base, {D, LR}, key, fc);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(xn, 0);
@@ -506,14 +504,11 @@ void hclr_front_fn_gpu(
   const std::string base = "kq_hc_lowrank_front_fn_r" + std::to_string(rb) +
       "_o" + std::to_string(no) + (sps > 1 ? "_s" + std::to_string(sps) : "") +
       "_" + kq_type_string(gamma.dtype());
-  MTL::ComputePipelineState* kernel;
-  if (!h_half && !down_half && !inj_half && combine_mode == 0) {
-    kernel = kq_get_kernel(d, base);
-  } else {
+  mx::metal::MTLFCList fc;
+  std::string key = base;
+  if (h_half || down_half || inj_half || combine_mode != 0) {
     static const bool on = true;
     static const int modes[3] = {0, 1, 2};
-    mx::metal::MTLFCList fc;
-    std::string key = base;
     if (h_half) {
       fc.emplace_back(&on, MTL::DataType::DataTypeBool, kq_fc_hc_h_half);
       key += "_hh";
@@ -531,8 +526,9 @@ void hclr_front_fn_gpu(
           &modes[combine_mode], MTL::DataType::DataTypeInt, kq_fc_hc_combine);
       key += "_cm" + std::to_string(combine_mode);
     }
-    kernel = kq_get_kernel(d, base, key, fc);
   }
+  MTL::ComputePipelineState* kernel =
+      kq_get_kernel_shaped(d, base, {D, LR}, key, fc);
   auto& ce = mx::metal::get_command_encoder(s);
   ce.set_compute_pipeline_state(kernel);
   bind(ce);

@@ -555,6 +555,112 @@ def test_direct_rope_broadcast_offset_and_mixed_non_f32_weights():
         assert rel <= 5e-3 and np.abs(g - ref).max() <= 4e-2
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "D,rd,B,L,Hq,Hk",
+    [
+        (128, 128, 1, 1, 32, 8),  # Qwen3 decode (one-pass grid.y)
+        (128, 128, 2, 48, 32, 8),  # Qwen3 prefill (multi-pass)
+        (256, 256, 1, 1, 16, 8),  # Gemma-4 SWA decode (one-pass grid.y)
+        (256, 64, 1, 1, 16, 2),  # Qwen4 partial rotary decode
+        (256, 64, 1, 96, 16, 2),  # Qwen4 partial rotary prefill
+        (64, 32, 3, 5, 3, 2),  # odd total_h=5 one-pass + batch offsets
+        (64, 32, 2, 36, 3, 2),  # odd total_h=5 multi-pass (rows=72 > 64)
+        (128, 96, 1, 4, 4, 2),  # unsupported rd falls back cleanly
+    ],
+)
+def test_neox_direct_and_partial_rotary(dtype, D, rd, B, L, Hq, Hk):
+    """traditional=False (split-half NeoX) with full and partial rotary_dims
+    matches stock mx.fast.rms_norm + mx.fast.rope across one-pass decode,
+    multi-pass prefill, odd head counts, and fallback rotary_dims."""
+    rng = np.random.default_rng(D * 7 + rd + L)
+    # Build strided Q slice from fused Q+gate layout.
+    qg = mx.array(rng.standard_normal((B, L, Hq, 2 * D)).astype(np.float32)).astype(
+        dtype
+    )
+    q = mx.split(qg, 2, axis=-1)[0]
+    k = mx.array(rng.standard_normal((B, L, Hk, D)).astype(np.float32)).astype(dtype)
+    q_w, k_w = _weights(D, dtype, D + 3)
+    offs = (
+        mx.array([17 + 13 * i for i in range(B)], dtype=mx.int32)
+        if B > 1
+        else mx.array(512, dtype=mx.int32)
+    )
+    mx.eval(qg, k, q_w, k_w, offs)
+    qo, ko = kq.qk_norm_rope(
+        q,
+        k,
+        q_w,
+        k_w,
+        eps=EPS,
+        offsets=offs,
+        base=1000000.0,
+        scale=1.0,
+        traditional=False,
+        rotary_dims=rd,
+    )
+    ref_q = mx.fast.rope(
+        mx.fast.rms_norm(q, q_w, EPS).transpose(0, 2, 1, 3),
+        rd,
+        traditional=False,
+        base=1000000.0,
+        scale=1.0,
+        offset=offs if B > 1 else int(offs.item()),
+    )
+    ref_k = mx.fast.rope(
+        mx.fast.rms_norm(k, k_w, EPS).transpose(0, 2, 1, 3),
+        rd,
+        traditional=False,
+        base=1000000.0,
+        scale=1.0,
+        offset=offs if B > 1 else int(offs.item()),
+    )
+    mx.eval(qo, ko, ref_q, ref_k)
+    assert qo.shape == ref_q.shape and ko.shape == ref_k.shape
+    tol = 2e-2 if dtype == mx.bfloat16 else 4e-3
+    for got, ref in ((qo, ref_q), (ko, ref_k)):
+        g = np.asarray(got.astype(mx.float32))
+        r = np.asarray(ref.astype(mx.float32))
+        assert np.abs(g - r).max() <= tol * max(float(np.abs(r).max()), 1.0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_neox_nope_and_bad_rotary_dims(dtype):
+    """apply_rope=False with traditional=False matches stock rms_norm +
+    transpose, and invalid rotary_dims are rejected."""
+    rng = np.random.default_rng(505)
+    q = mx.array(rng.standard_normal((1, 4, 8, 128)).astype(np.float32)).astype(dtype)
+    k = mx.array(rng.standard_normal((1, 4, 2, 128)).astype(np.float32)).astype(dtype)
+    q_w, k_w = _weights(128, dtype, 91)
+    mx.eval(q, k, q_w, k_w)
+    qo, ko = kq.qk_norm_rope(
+        q, k, q_w, k_w, eps=EPS, apply_rope=False, traditional=False
+    )
+    rq = mx.fast.rms_norm(q, q_w, EPS).transpose(0, 2, 1, 3)
+    rk = mx.fast.rms_norm(k, k_w, EPS).transpose(0, 2, 1, 3)
+    mx.eval(qo, ko, rq, rk)
+    tol = 2e-2 if dtype == mx.bfloat16 else 4e-3
+    for got, ref in ((qo, rq), (ko, rk)):
+        g = np.asarray(got.astype(mx.float32))
+        r = np.asarray(ref.astype(mx.float32))
+        assert np.abs(g - r).max() <= tol * max(float(np.abs(r).max()), 1.0)
+
+    off = mx.array(0, dtype=mx.int32)
+    for bad_rd in (-2, 1, 63, 130):
+        with pytest.raises(ValueError, match="rotary_dims"):
+            kq.qk_norm_rope(
+                q,
+                k,
+                q_w,
+                k_w,
+                eps=EPS,
+                offsets=off,
+                base=10000.0,
+                traditional=False,
+                rotary_dims=bad_rd,
+            )
+
+
 def test_direct_rope_bad_args():
     q = mx.zeros((2, 4, 8, 64), dtype=mx.bfloat16)
     k = mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16)
