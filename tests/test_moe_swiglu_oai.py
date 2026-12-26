@@ -23,17 +23,19 @@ silu epilogue of the routed GLU gathers to it.
 
 swiglu_oai and situ are checked against an f32 reference. silu and silu_limit (the
 DeepSeek-V4 form), and the down gathers, are checked by value against
-outputs saved from mlx-kquant 0.5.7, the release before swiglu_oai, and
-saved again from 0.5.21, whose gather rewrite moved 26 of them by one
-rounding step in a few elements. Each
+outputs saved from mlx-kquant 0.5.7, the release before swiglu_oai, saved
+again from 0.5.21, whose gather rewrite moved 26 of them by one rounding
+step in a few elements, and saved again from 0.7.1, whose streaming
+IQ2/IQ3 gathers moved 10 of them by one rounding step in one or two
+elements. Each
 order of the two forms runs in its own process (silu forms first, then
 swiglu_oai first), so a pipeline cache entry shared by the two forms fails
 one of them.
 
 The saved outputs are exact on the GPU they were written on and within
-rounding elsewhere; stq1_0 and the streaming iq2/iq3 codecs sum in another
-order than the release, so they are held to the bound everywhere. Write
-them with a build from before the change:
+rounding elsewhere; stq1_0, whose 64-weight step sums in another order
+than the release, is held to the bound everywhere. Write them with a build
+from before the change:
 
   python tests/test_moe_swiglu_oai.py --write-ref tests/fixtures/moe_act_ref.npz
 """
@@ -819,11 +821,6 @@ def test_new_acts_match_reference(runs, order):
     assert not bad, bad
 
 
-_REORDERED_CODECS = frozenset(
-    ("stq1_0", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s")
-)
-
-
 @gpu_only
 @pytest.mark.parametrize("order", ["old_first", "oai_first"])
 def test_older_forms_match_the_release(runs, order):
@@ -842,9 +839,8 @@ def test_older_forms_match_the_release(runs, order):
         a = by_id[key.split("|")[0]]
         want = _f32(ref[key], a["dtype"])
         got = _f32(data[key], a["dtype"])
-        # stq1_0 and streaming iq2/iq3 sum in another order than the release
-        reordered = bool({a["codec"], a["sx"], a["su"]} & _REORDERED_CODECS)
-        if exact and not reordered:
+        # stq1_0 sums its 64-weight step in another order than the release
+        if exact and a["codec"] != "stq1_0":
             assert np.array_equal(got, want), key
         else:
             rel = np.linalg.norm(got - want) / (np.linalg.norm(want) + 1e-6)
