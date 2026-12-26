@@ -577,6 +577,71 @@ def test_noncontiguous_and_slab_aliasing_moves_and_ranges():
         )
 
 
+def test_lazy_computed_table_params_moves_and_ranges():
+    # Valid lazily computed table, params, moves, and ranges (not evaluated
+    # before op construction) must succeed through a single mx.eval on both
+    # the default device and CPU.
+    P, ep, H, D = 16, 4, 2, 8
+    streams = [kq.KVStream(H, D, 1, mx.float16)]
+    slab_bytes = H * ep * P * D * 2
+    old_limit = mx.set_cache_limit(0)
+    try:
+        for device in (mx.default_device(), mx.cpu):
+            for r in range(20):
+                slab = mx.zeros((slab_bytes,), mx.uint8)
+                x = _rand((1, H, P, D), mx.float16, seed=300 + r)
+                mx.eval(slab, x)
+
+                # Build table, params, moves, and ranges lazily via MLX ops.
+                zero = mx.zeros((1,), dtype=mx.int32)
+                t_row0 = mx.concatenate(
+                    [
+                        mx.array([_pid(0, 0)], dtype=mx.int32) + zero,
+                        mx.array([_pid(0, 1)], dtype=mx.int32) + zero,
+                    ]
+                )
+                t_row1 = mx.concatenate(
+                    [
+                        mx.array([_pid(0, 2)], dtype=mx.int32) + zero,
+                        mx.array([_pid(0, 3)], dtype=mx.int32) + zero,
+                    ]
+                )
+                lazy_table = mx.stack([t_row0, t_row1], axis=0)
+                lazy_params = mx.concatenate([zero, zero + 1])
+                lazy_moves = mx.array(
+                    [[_pid(0, 0), _pid(0, 2), P]], dtype=mx.int32
+                ) + mx.zeros((1, 3), dtype=mx.int32)
+                lazy_ranges = mx.array([[_pid(0, 2), 4, 4]], dtype=mx.int32) + mx.zeros(
+                    (1, 3), dtype=mx.int32
+                )
+
+                pool0 = kq.KVPoolRef(
+                    [slab], [ep], [0], lazy_table, P, streams, lazy_params, 0
+                )
+                sc = kq.kv_pool_scatter(pool0, [x], 0, stream=device)
+                cp = kq.kv_pool_copy_rows(
+                    sc, [ep], [0], streams, lazy_moves, P, stream=device
+                )
+                fl = kq.kv_pool_fill(
+                    cp, [ep], [0], streams, lazy_ranges, P, stream=device
+                )
+                pool1 = kq.KVPoolRef(
+                    fl, [ep], [0], lazy_table, P, streams, lazy_params, 1
+                )
+                got = kq.kv_pool_gather(pool1, 0, P, stream=device)
+                mx.eval(*got)
+
+                np.testing.assert_array_equal(
+                    _bits(got[0][:, :, :4, :]), _bits(x[:, :, :4, :])
+                )
+                assert bool(mx.all(mx.isnan(got[0][:, :, 4:8, :])).item())
+                np.testing.assert_array_equal(
+                    _bits(got[0][:, :, 8:, :]), _bits(x[:, :, 8:, :])
+                )
+    finally:
+        mx.set_cache_limit(old_limit)
+
+
 @pytest.mark.skipif(
     not os.environ.get("KQUANT_BIG_TESTS"),
     reason="allocates > 4 GiB slab (set KQUANT_BIG_TESTS=1 to run)",

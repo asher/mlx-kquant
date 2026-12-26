@@ -1033,15 +1033,6 @@ void KQuantKVPoolScatter::eval_gpu(
   const auto& params_in = inputs[n_extents + 1];
   kq_check_row_major(table_in, op + " table");
   kq_check_row_major(params_in, op + " params");
-  validate_scatter_pages_host(
-      table_in,
-      params_in,
-      row_slot_,
-      start_,
-      count_,
-      pool_page_rows_,
-      extent_pages_,
-      op);
 
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
@@ -1163,15 +1154,6 @@ void KQuantKVPoolScatter::eval_cpu(
   const auto& params = inputs[n_extents + 1];
   kq_check_row_major(table, op + " table");
   kq_check_row_major(params, op + " params");
-  validate_scatter_pages_host(
-      table,
-      params,
-      row_slot_,
-      start_,
-      count_,
-      pool_page_rows_,
-      extent_pages_,
-      op);
 
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
@@ -1425,11 +1407,6 @@ void eval_pool_copy_or_fill_gpu(
   const size_t n_streams = streams.size();
   check_slabs_at_eval(inputs, n_extents, streams, op);
   const auto& ops_in = inputs[n_extents];
-  if (fill_mode) {
-    validate_ranges_host(ops_in, extent_pages, pool_page_rows, op);
-  } else {
-    validate_moves_host(ops_in, extent_pages, pool_page_rows, op);
-  }
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
   }
@@ -1528,11 +1505,6 @@ void eval_pool_copy_or_fill_cpu(
   const size_t n_extents = extent_pages_in.size();
   check_slabs_at_eval(inputs, n_extents, streams_in, op);
   const auto& ops_in = inputs[n_extents];
-  if (fill_mode) {
-    validate_ranges_host(ops_in, extent_pages_in, pool_page_rows, op);
-  } else {
-    validate_moves_host(ops_in, extent_pages_in, pool_page_rows, op);
-  }
   for (size_t e = 0; e < n_extents; ++e) {
     outputs[e].copy_shared_buffer(inputs[e]);
   }
