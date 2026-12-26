@@ -23,24 +23,35 @@ import pytest
 import mlx_kquant as kq
 
 metal = pytest.mark.skipif(
-    not mx.metal.is_available(), reason="arena buffers require the Metal allocator"
+    bool(os.environ.get("KQUANT_FORCE_CPU")) or not mx.metal.is_available(),
+    reason="requires the Metal device",
 )
 
 
-@metal
-def test_cpu_write_gpu_read():
+def test_cpu_write_device_read():
     arr, mv = kq.arena_alloc([4, 16])
     assert arr.shape == (4, 16) and arr.dtype == mx.uint8
     assert len(mv) == 64 and not mv.readonly
     mv[:] = bytes(range(64))
     assert mx.all(arr.reshape(-1) == mx.arange(64, dtype=mx.uint8))
-    with mx.stream(mx.gpu):
-        total = arr.astype(mx.uint32).sum()
+    total = arr.astype(mx.uint32).sum()
     mx.eval(total)
     assert total.item() == sum(range(64))
 
 
-@metal
+def test_page_table_int32_view():
+    arr, mv = kq.arena_alloc([8, 16], 4)
+    assert arr.shape == (8, 16) and arr.dtype == mx.uint32
+    assert len(mv) == 8 * 16 * 4 and not mv.readonly
+    host = np.frombuffer(mv, dtype=np.int32).reshape(8, 16)
+    expected = (np.arange(128, dtype=np.int32) - 64).reshape(8, 16)
+    host[...] = expected
+    table = arr.view(mx.int32)
+    got = table + 0
+    mx.eval(got)
+    assert np.array_equal(np.array(got), expected)
+
+
 def test_preadv_lands_in_buffer():
     arr, mv = kq.arena_alloc([256])
     payload = bytes(reversed(range(256)))
@@ -54,24 +65,21 @@ def test_preadv_lands_in_buffer():
         os.close(fd)
         os.unlink(path)
     assert bytes(mv) == payload
-    with mx.stream(mx.gpu):
-        got = arr + 0
+    got = arr + 0
     mx.eval(got)
     assert np.array_equal(np.array(got), np.frombuffer(payload, np.uint8))
 
 
-@metal
 def test_kernel_consumes_arena_wire_bytes():
     # quantize a weight, stage its wire bytes through an arena buffer, and
-    # check the GPU dequantize matches the normal-array path bit-for-bit
+    # check dequantize matches the normal-array path bit-for-bit
     w = mx.random.normal((8, 256))
     wq, sc = kq.quantize(w, "q5_k")
     mx.eval(wq, sc)
     ref = kq.dequantize(wq, sc, "q5_k")
     arr, mv = kq.arena_alloc(list(wq.shape))
     mv[:] = bytes(np.array(wq).reshape(-1))
-    with mx.stream(mx.gpu):
-        got = kq.dequantize(arr, sc, "q5_k")
+    got = kq.dequantize(arr, sc, "q5_k")
     mx.eval(ref, got)
     assert np.array_equal(np.array(ref), np.array(got))
 
@@ -97,12 +105,32 @@ def test_staged_handoff_through_event_pair():
     kq.shared_event_destroy(evt)
 
 
-@metal
 def test_alloc_validation():
     with pytest.raises(ValueError):
         kq.arena_alloc([0, 4])
     with pytest.raises(ValueError):
         kq.arena_alloc([-1])
+    with pytest.raises(ValueError):
+        kq.arena_alloc([4], 3)
+    with pytest.raises(ValueError, match="overflows"):
+        kq.arena_alloc([1 << 30, 1 << 30, 1 << 30])
+
+
+@metal
+def test_residency_lifecycle():
+    if not kq.residency_commit():
+        pytest.skip("no Metal residency set (needs macOS 15)")
+    arr, mv = kq.arena_alloc([128, 64], 4)
+    host = np.frombuffer(mv, dtype=np.int32).reshape(128, 64)
+    expected = np.arange(128 * 64, dtype=np.int32).reshape(128, 64)
+    host[...] = expected
+    assert kq.residency_insert(arr)
+    assert kq.residency_commit()
+    got = arr.view(mx.int32) + 0
+    mx.eval(got)
+    assert np.array_equal(np.array(got), expected)
+    assert kq.residency_erase(arr)
+    assert kq.residency_commit()
 
 
 def _commit_stall():

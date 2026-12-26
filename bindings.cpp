@@ -5082,6 +5082,307 @@ NB_MODULE(_ext, m) {
         buffers at per-row offsets without copying the buffers.
       )");
 
+  nb::class_<mlx_kquant::KVStream>(m, "KVStream")
+      .def(
+          nb::init<int, int, int, mlx::core::Dtype>(),
+          "heads"_a,
+          "width"_a,
+          "tokens_per_row"_a,
+          "dtype"_a)
+      .def_rw("heads", &mlx_kquant::KVStream::heads)
+      .def_rw("width", &mlx_kquant::KVStream::width)
+      .def_rw("tokens_per_row", &mlx_kquant::KVStream::tokens_per_row)
+      .def_rw("dtype", &mlx_kquant::KVStream::dtype);
+
+  nb::class_<mlx_kquant::KVPoolRef>(m, "KVPoolRef")
+      .def(
+          nb::init<
+              std::vector<mlx::core::array>,
+              std::vector<int64_t>,
+              std::vector<int64_t>,
+              mlx::core::array,
+              int,
+              std::vector<mlx_kquant::KVStream>,
+              mlx::core::array,
+              int,
+              int>(),
+          "slabs"_a,
+          "extent_pages"_a,
+          "region_offsets"_a,
+          "table"_a,
+          "pool_page_rows"_a,
+          "streams"_a,
+          "params"_a,
+          "row_slot"_a = 0,
+          "len_slot"_a = -1)
+      .def_rw("slabs", &mlx_kquant::KVPoolRef::slabs)
+      .def_rw("extent_pages", &mlx_kquant::KVPoolRef::extent_pages)
+      .def_rw("region_offsets", &mlx_kquant::KVPoolRef::region_offsets)
+      .def_rw("table", &mlx_kquant::KVPoolRef::table)
+      .def_rw("pool_page_rows", &mlx_kquant::KVPoolRef::pool_page_rows)
+      .def_rw("streams", &mlx_kquant::KVPoolRef::streams)
+      .def_rw("params", &mlx_kquant::KVPoolRef::params)
+      .def_rw("row_slot", &mlx_kquant::KVPoolRef::row_slot)
+      .def_rw("len_slot", &mlx_kquant::KVPoolRef::len_slot);
+
+  m.def(
+      "kv_append_strided",
+      &mlx_kquant::kv_append_strided,
+      "buf"_a,
+      "x"_a,
+      "offset"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      "params"_a = nb::none(),
+      "offset_slot"_a = 0,
+      R"(
+        Append rows to a head-strided KV slab view without copying the buffer.
+
+        buf must have shape [B, H, capacity, width] and strides
+        [H * head_stride, head_stride, width, 1] with head_stride >= capacity *
+        width, at any itemsize-aligned byte offset. Writes x [B, H, n, width]
+        into rows [offset, offset + n) in place and returns an array sharing
+        buf's buffer, offset, and strides. Every array sharing the underlying
+        buffer sees the write; the caller must ensure no other holder reads or
+        writes the rows being appended. With params (evaluated int32 vector)
+        the offset is read from params[offset_slot] at encode time.
+      )");
+
+  m.def(
+      "kv_pool_view",
+      &mlx_kquant::kv_pool_view,
+      "slab"_a,
+      "extent_pages"_a,
+      "pool_page_rows"_a,
+      "kv_stream"_a,
+      "region_offset"_a,
+      "row0"_a,
+      "rows"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Zero-copy strided view [1, heads, rows, width] of stream rows
+        [row0, row0 + rows) inside one slab extent.
+      )");
+
+  m.def(
+      "kv_pool_gather",
+      &mlx_kquant::kv_pool_gather,
+      "pool"_a,
+      "start"_a,
+      "count"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Gather logical token rows [start, start + count) across all streams of
+        a paged KV pool row into contiguous [1, heads, count / tokens_per_row,
+        width] arrays. Unmapped or out-of-bounds page entries return 0xFF bytes
+        (NaN in float streams, all bits set in integer streams).
+      )");
+
+  m.def(
+      "kv_pool_scatter",
+      &mlx_kquant::kv_pool_scatter,
+      "pool"_a,
+      "xs"_a,
+      "start"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Scatter per-stream [1, heads, rows, width] arrays into a paged KV pool
+        row starting at logical token offset start. Writes in place and returns
+        every slab sharing its buffer; the caller must ensure no other holder
+        reads or writes the destination rows. Validates target pages on the
+        host when table and params are evaluated.
+      )");
+
+  m.def(
+      "kv_pool_append",
+      &mlx_kquant::kv_pool_append,
+      "pool"_a,
+      "xs"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Append per-stream [B, heads, rows, width] arrays into a paged KV pool
+        at each batch row's live length (params[len_slot + b] into table row
+        params[row_slot + b]). Writes in place and returns every slab sharing
+        its buffer; the caller must ensure no other holder reads or writes the
+        destination rows. Validates target pages and batch-row disjointness on
+        the host when table and params are evaluated.
+      )");
+
+  m.def(
+      "sdpa_decode_gqa_pool",
+      [](mx::array q,
+         const mlx_kquant::KVPoolRef& pool,
+         float scale,
+         const std::optional<mx::array>& sinks,
+         int splits,
+         int tile_c,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
+         const std::optional<mx::array>& pages,
+         int max_kv_len,
+         bool return_lse,
+         mx::StreamOrDevice s) -> nb::object {
+        if (return_lse) {
+          auto outs = mlx_kquant::sdpa_decode_gqa_pool_lse(
+              std::move(q),
+              pool,
+              scale,
+              sinks,
+              splits,
+              tile_c,
+              starts,
+              ends,
+              pages,
+              max_kv_len,
+              s);
+          return nb::make_tuple(outs[0], outs[1]);
+        }
+        return nb::cast(mlx_kquant::sdpa_decode_gqa_pool(
+            std::move(q),
+            pool,
+            scale,
+            sinks,
+            splits,
+            tile_c,
+            starts,
+            ends,
+            pages,
+            max_kv_len,
+            s));
+      },
+      "q"_a,
+      "pool"_a,
+      "scale"_a,
+      "sinks"_a = nb::none(),
+      "splits"_a = 0,
+      "tile_c"_a = 0,
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
+      "pages"_a = nb::none(),
+      nb::kw_only(),
+      "max_kv_len"_a = 0,
+      "return_lse"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Decode/verify GQA attention over a dense 2-stream (K, V) paged KV pool.
+
+        Takes a KVPoolRef in place of contiguous k and v tensors, with
+        extent-class specialization (1, 4, or 16 bound slabs) and
+        bounds-checked page table reads (p < ceil(row_end / pool_page_rows)).
+        Supports B >= 1, head_dim in {64, 128, 256, 512}, qL in [1, 4],
+        optional sinks, starts, ends (overriding params[len_slot + b]),
+        per-tile pages, and return_lse. When max_kv_len is 0, the capacity
+        bound is computed from the evaluated length array (ends or params).
+      )");
+
+  m.def(
+      "sdpa_fa_verify_pool",
+      [](mx::array q,
+         const mlx_kquant::KVPoolRef& pool,
+         float scale,
+         int q_len,
+         int splits,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
+         int window,
+         int max_kv_len,
+         bool return_lse,
+         mx::StreamOrDevice s) -> nb::object {
+        if (return_lse) {
+          auto outs = mlx_kquant::sdpa_fa_verify_pool_lse(
+              std::move(q),
+              pool,
+              scale,
+              q_len,
+              splits,
+              starts,
+              ends,
+              window,
+              max_kv_len,
+              s);
+          return nb::make_tuple(outs[0], outs[1]);
+        }
+        return nb::cast(mlx_kquant::sdpa_fa_verify_pool(
+            std::move(q),
+            pool,
+            scale,
+            q_len,
+            splits,
+            starts,
+            ends,
+            window,
+            max_kv_len,
+            s));
+      },
+      "q"_a,
+      "pool"_a,
+      "scale"_a,
+      "q_len"_a,
+      "splits"_a = 0,
+      nb::kw_only(),
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
+      "window"_a = 0,
+      "max_kv_len"_a = 0,
+      "return_lse"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Batched speculative-verify attention over a dense 2-stream (K, V) paged
+        KV pool.
+
+        Mirrors sdpa_fa_verify (B >= 1, q_len up to 64 or 32 at head_dim 512,
+        single-dispatch q_chunks, optional per-row starts/ends and sliding
+        window, return_lse) with extent-class specialization (1, 4, or 16 bound
+        slabs) and bounds-checked page table reads (p < ceil(row_end /
+        pool_page_rows)). When max_kv_len is 0, the capacity bound is computed
+        from the evaluated length array (ends or params).
+      )");
+
+  m.def(
+      "kv_pool_copy_rows",
+      &mlx_kquant::kv_pool_copy_rows,
+      "slabs"_a,
+      "extent_pages"_a,
+      "region_offsets"_a,
+      "streams"_a,
+      "moves"_a,
+      "pool_page_rows"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Copy rows across paged KV pool slabs in parallel for all streams.
+        moves is an int32 [n, 3] array of (src_page, dst_page, rows). All
+        dst_page entries in one call must be distinct and disjoint from all
+        src_page entries; split overlapping moves into separate waves. Writes
+        in place and returns every slab sharing its buffer; the caller must
+        ensure no other holder reads or writes the destination rows. Validates
+        page bounds and move disjointness on the host when moves is evaluated.
+      )");
+
+  m.def(
+      "kv_pool_fill",
+      &mlx_kquant::kv_pool_fill,
+      "slabs"_a,
+      "extent_pages"_a,
+      "region_offsets"_a,
+      "streams"_a,
+      "ranges"_a,
+      "pool_page_rows"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Fill paged KV pool rows with 0xFF across all streams (NaN in float
+        dtypes, all bits set in integer streams). ranges is an int32 [n, 3]
+        array of (page, first_row, rows). Writes in place and returns every
+        slab sharing its buffer; the caller must ensure no other holder reads
+        or writes the filled rows. Validates page and row bounds on the host
+        when ranges is evaluated.
+      )");
+
   m.def(
       "slot_write",
       &mlx_kquant::slot_write,

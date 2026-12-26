@@ -10,18 +10,21 @@
 // array. Ordering and coherence come from the event edge - nothing here
 // synchronizes on its own.
 
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 
-#include <sys/mman.h>
-#include <unistd.h>
-
 #include "kquant.h"
 
 #ifdef _METAL_
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/metal.h"
 #endif
 
 namespace mx = mlx::core;
@@ -42,9 +45,33 @@ std::pair<mx::array, uintptr_t> arena_alloc(
       throw std::invalid_argument(
           "[mlx_kquant.arena_alloc] shape dims must be positive.");
     }
-    nbytes *= static_cast<size_t>(d);
+    const size_t dim = static_cast<size_t>(d);
+    if (nbytes > std::numeric_limits<size_t>::max() / dim) {
+      throw std::invalid_argument(
+          "[mlx_kquant.arena_alloc] requested size overflows size_t.");
+    }
+    nbytes *= dim;
+  }
+  auto alloc_cpu_fallback = [&]() -> std::pair<mx::array, uintptr_t> {
+    auto data = mx::allocator::malloc(nbytes);
+    if (data.buffer().ptr() == nullptr) {
+      throw std::runtime_error(
+          "[mlx_kquant.arena_alloc] failed to allocate " +
+          std::to_string(nbytes) + " bytes.");
+    }
+    mx::array arr(std::move(data), shape, dtype);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(arr.data<uint8_t>());
+    return {std::move(arr), addr};
+  };
+#ifdef _METAL_
+  if (!mx::metal::is_available()) {
+    return alloc_cpu_fallback();
   }
   const size_t page = static_cast<size_t>(getpagesize());
+  if (nbytes > std::numeric_limits<size_t>::max() - (page - 1)) {
+    throw std::invalid_argument(
+        "[mlx_kquant.arena_alloc] requested size overflows page alignment.");
+  }
   const size_t alloc_bytes = (nbytes + page - 1) & ~(page - 1);
   // mmap, not malloc: libmalloc keeps a freed block of this size mapped
   // and dirty, so a shrink or an unload would hand the pages to its
@@ -74,6 +101,9 @@ std::pair<mx::array, uintptr_t> arena_alloc(
   };
   mx::array arr(mx::allocator::Data(buf, std::move(del)), shape, dtype);
   return {std::move(arr), reinterpret_cast<uintptr_t>(ptr)};
+#else
+  return alloc_cpu_fallback();
+#endif
 }
 
 #ifdef _METAL_

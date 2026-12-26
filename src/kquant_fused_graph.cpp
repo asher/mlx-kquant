@@ -120,6 +120,9 @@ int host_param_input(const mx::Primitive& p, int n_inputs) {
   if (auto* a = dynamic_cast<const KQuantKVAppend*>(&p)) {
     return a->param_input(n_inputs);
   }
+  if (auto* a = dynamic_cast<const KQuantKVAppendStrided*>(&p)) {
+    return a->param_input(n_inputs);
+  }
   if (auto* a = dynamic_cast<const KQuantSDPAPagedRows*>(&p)) {
     return a->param_input(n_inputs);
   }
@@ -891,9 +894,11 @@ Class direct_proxy_class() {
 //     boundary by its layout; the row and expert ids stay on the GPU),
 //     KQuantMoeStoreGLU
 //     and KQuantMoeStoreDown (the same; the slot table is read on the GPU),
-//     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows and
-//     KQuantKVAppend (shape, layout, levers, their own state, and values of a
-//     parameter block they declare with kq_param_site), KQuantMatrixDense
+//     KQDsaIndexerScoreDecode, KQDsaTopKIndices, KQuantSDPAPagedRows,
+//     KQuantKVAppend, KQuantKVAppendStrided and KQuantKVPoolAppend (shape,
+//     layout, levers, their own state, and values of a parameter block they
+//     declare with kq_param_site; KQuantKVPoolAppend reads page tables and
+//     lengths on GPU), KQuantMatrixDense
 //     (as Contiguous: the input's layout decides between a view and a copy,
 //     the copy's arguments its shape and strides), KQuantQmvNorm and
 //     KQuantQmvNormPair (route by shape, levers and the alignment of x and
@@ -911,9 +916,10 @@ Class direct_proxy_class() {
 //     kq_direct_counter), KQDsaKvQat and KQDsaIndexerQat (route by shape, dtype
 //     and op flags), KQSdpaSparseDecode (route by shape, dtype, NAX/pack
 //     flags and split count, binding safe placeholders for empty optionals),
-//     KQuantSDPAFAVerify (route by shape, dtype, layout, split count and
-//     levers, with starts and ends staying on GPU), KQuantAddRMSNorm and
-//     KQuantAddRMSNormNorm (route by shape, dtype and op flags), and
+//     KQuantSDPAFAVerify, KQuantSDPAGQAPool and KQuantSDPAFAVerifyPool (route
+//     by shape, dtype, layout, extent class, split count and levers, with
+//     page tables, params, starts and ends staying on GPU), KQuantAddRMSNorm
+//     and KQuantAddRMSNormNorm (route by shape, dtype and op flags), and
 //     KQuantQkNormRope (route by shape, dtype, strides/alignment and mode,
 //     with offsets staying on GPU).
 bool direct_listed(const std::string& name, bool bound) {
@@ -979,10 +985,14 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQSdpaSparseDecode",
       "KQuantSDPAPagedRows",
       "KQuantKVAppend",
+      "KQuantKVAppendStrided",
+      "KQuantKVPoolAppend",
       "KQuantSlotWrite",
       "KQuantGdnDecodeSlotted",
       "KQuantSDPAGQA",
+      "KQuantSDPAGQAPool",
       "KQuantSDPAFAVerify",
+      "KQuantSDPAFAVerifyPool",
       "KQuantAddRMSNorm",
       "KQuantAddRMSNormNorm",
       "KQuantQkNormRope",

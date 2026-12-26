@@ -23,9 +23,11 @@ silu epilogue of the routed GLU gathers to it.
 
 swiglu_oai and situ are checked against an f32 reference. silu and silu_limit (the
 DeepSeek-V4 form), and the down gathers, are checked by value against
-outputs saved from mlx-kquant 0.5.7, the release before swiglu_oai, and
-saved again from 0.5.21, whose gather rewrite moved 26 of them by one
-rounding step in a few elements. Each
+outputs saved from mlx-kquant 0.5.7, the release before swiglu_oai, saved
+again from 0.5.21, whose gather rewrite moved 26 of them by one rounding
+step in a few elements, and saved again from 0.7.1, whose streaming
+IQ2/IQ3 gathers moved 10 of them by one rounding step in one or two
+elements. Each
 order of the two forms runs in its own process (silu forms first, then
 swiglu_oai first), so a pipeline cache entry shared by the two forms fails
 one of them.

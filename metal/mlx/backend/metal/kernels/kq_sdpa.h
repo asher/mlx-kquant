@@ -31,12 +31,13 @@ constant bool gqa_cascade [[function_constant(7)]];
 // selected C-row pages (sparse top-k attention) instead of the contiguous
 // [0, N) axis. Compiled out when false.
 #include "mlx/backend/metal/kernels/kq_kvarn_params.h"
+#include "mlx/backend/metal/kernels/kq_sdpa_pool_meta.h"
 
 constant bool gqa_paged [[function_constant(8)]];
 // KVarN-backed KV (kq_kvarn.h records + fp16 rotated stage): keys/values
-// bind as record words with per-record strides, axes and stage bind at
-// buffers 24-27, and tile staging dequantizes in place. The bit widths are
-// function constants so the extraction loops specialize per (k, v) pair;
+// bind as record words with per-record strides, axes and stage bind alongside
+// the folded meta block, and tile staging dequantizes in place. The bit widths
+// are function constants so the extraction loops specialize per (k, v) pair;
 // pipeline hashes must carry a "_kv<k><v>" token. Callers that never set
 // these constants get the compiled-out default (defined-check below), so
 // only the kvarn dispatch site binds the extra buffers. Heads wider than
@@ -54,43 +55,25 @@ constant int kvarn_k_bits =
 constant int kvarn_v_bits =
     is_function_constant_defined(kvarn_v_bits_fc) ? kvarn_v_bits_fc : 6;
 
-// KVarN region map for the decode kernel: keys [0, sink_rows) read stage
-// rows [0, sink_rows); keys [sink_rows, sink_rows + n_rec_keys) read sealed
-// records; later keys read stage rows from live_row0. full_vis lifts the
-// per-query causal clamp (a precision-tail body segment ends before every
-// query's position, so all of its keys are visible at any query width).
-// tail_rows is the per-row form of n_attend for ragged rows (gqa_has_ends):
-// each row's walk stops that many keys short of its own end.
-// Mirrored in kquant_sdpa.cpp; layouts must match field for field.
-struct KQKvarnMeta {
-  int sink_rows;
-  int n_rec_keys;
-  int live_row0;
-  int full_vis;
-  int tail_rows;
-  ulong stage_k_head;
-  ulong stage_v_head;
-};
-
-// K/V batch strides (buffer 30), in the units of the head and seq strides.
-// Rows address as b * batch + h * head, so a batch stride other than
-// n_kv_heads * head (a transposed [B, S, H, D] view) reads the right rows.
-// Mirrored in kquant_sdpa.cpp.
+// K/V batch strides (buffer 30 of kq_sdpa_vector_2pass_1), in the units of the
+// head and seq strides. Rows address as b * batch + h * head, so a batch stride
+// other than n_kv_heads * head (a transposed [B, S, H, D] view) reads the right
+// rows. Mirrored in kquant_sdpa.cpp.
 struct KQKvBatch {
   ulong k;
   ulong v;
 };
 
-// Per-row key ends (buffer 29): row b's keys run [row_start, ends[b]) with
-// the scalar N as the capacity bound, so batched rows may differ in length
-// without right-justification. With kvarn the region map derives per row
-// from its end (rows seal at different times) and kvm.tail_rows leaves the
-// row's last keys to the caller's tail leg. Compiled out when undefined.
+// Per-row key ends: row b's keys run [row_start, ends[b]) with the scalar N as
+// the capacity bound, so batched rows may differ in length without
+// right-justification. With kvarn the region map derives per row from its end
+// (rows seal at different times) and meta.tail_rows leaves the row's last keys
+// to the caller's tail leg. Compiled out when undefined.
 constant bool gqa_has_ends_fc [[function_constant(12)]];
 constant bool gqa_has_ends =
     is_function_constant_defined(gqa_has_ends_fc) ? gqa_has_ends_fc : false;
 
-// Key bounds of kq_sdpa_fa_verify_2pass_1 (buffers 22 and 23), set only by
+// Key bounds of kq_sdpa_fa_verify_2pass_1 (buffers 4 and 5), set only by
 // the fa_verify host path; other users of that kernel leave them undefined,
 // which compiles them out.
 constant bool verify_has_starts_fc [[function_constant(13)]];
@@ -485,36 +468,36 @@ template <typename T, typename PT, int D>
 template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
 [[kernel]] void kq_sdpa_gqa_2pass_1(
     const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    device float* sums [[buffer(4)]],
-    device float* maxs [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant size_t& k_head_stride [[buffer(7)]],
-    const constant size_t& k_seq_stride [[buffer(8)]],
-    const constant size_t& v_head_stride [[buffer(9)]],
-    const constant size_t& v_seq_stride [[buffer(10)]],
-    const constant float& scale [[buffer(11)]],
-    const constant int& q_len [[buffer(12)]],
-    const device int* starts [[buffer(13)]],
-    const device T* k_scales [[buffer(14)]],
-    const device T* k_biases [[buffer(15)]],
-    const device T* v_scales [[buffer(16)]],
-    const device T* v_biases [[buffer(17)]],
-    const constant size_t& ks_head_stride [[buffer(18)]],
-    const constant size_t& ks_seq_stride [[buffer(19)]],
-    const constant size_t& vs_head_stride [[buffer(20)]],
-    const constant size_t& vs_seq_stride [[buffer(21)]],
-    const device int* pages [[buffer(22)]],
-    const constant int& n_pages [[buffer(23)]],
-    const device half* kvarn_axes_k [[buffer(24)]],
-    const device half* kvarn_axes_v [[buffer(25)]],
-    const device half* kvarn_stage_k [[buffer(26)]],
-    const device half* kvarn_stage_v [[buffer(27)]],
-    const constant KQKvarnMeta& kvm [[buffer(28)]],
-    const device int* ends [[buffer(29)]],
-    const constant KQKvBatch& kvb [[buffer(30)]],
+    device float* out [[buffer(1)]],
+    device float* sums [[buffer(2)]],
+    device float* maxs [[buffer(3)]],
+    const device int* starts [[buffer(4)]],
+    const device int* ends [[buffer(5)]],
+    const device int* pages [[buffer(6)]],
+    const constant KQSdpaGqaMeta& meta [[buffer(7)]],
+    const device int32_t* table [[buffer(8)]],
+    const device int32_t* params [[buffer(9)]],
+    const constant KQPoolSDPAMeta& pm [[buffer(10)]],
+    const device uint8_t* aux0 [[buffer(11)]],
+    const device uint8_t* aux1 [[buffer(12)]],
+    const device uint8_t* aux2 [[buffer(13)]],
+    const device uint8_t* aux3 [[buffer(14)]],
+    const device uint8_t* s0 [[buffer(15)]],
+    const device uint8_t* s1 [[buffer(16)]],
+    const device uint8_t* s2 [[buffer(17)]],
+    const device uint8_t* s3 [[buffer(18)]],
+    const device uint8_t* s4 [[buffer(19)]],
+    const device uint8_t* s5 [[buffer(20)]],
+    const device uint8_t* s6 [[buffer(21)]],
+    const device uint8_t* s7 [[buffer(22)]],
+    const device uint8_t* s8 [[buffer(23)]],
+    const device uint8_t* s9 [[buffer(24)]],
+    const device uint8_t* s10 [[buffer(25)]],
+    const device uint8_t* s11 [[buffer(26)]],
+    const device uint8_t* s12 [[buffer(27)]],
+    const device uint8_t* s13 [[buffer(28)]],
+    const device uint8_t* s14 [[buffer(29)]],
+    const device uint8_t* s15 [[buffer(30)]],
     uint3 tptg [[threads_per_threadgroup]],
     uint3 tidtg [[thread_position_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -526,6 +509,30 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
 
   threadgroup T4 sK[C * D4];
   threadgroup T4 sV[C * D4];
+
+  const int N = meta.N;
+  const int q_len = meta.q_len;
+  const int n_pages = meta.n_pages;
+  const float scale = meta.scale;
+  const size_t k_head_stride = size_t(meta.k_head_stride);
+  const size_t k_seq_stride = size_t(meta.k_seq_stride);
+  const size_t v_head_stride = size_t(meta.v_head_stride);
+  const size_t v_seq_stride = size_t(meta.v_seq_stride);
+  const size_t ks_head_stride = size_t(meta.ks_head_stride);
+  const size_t ks_seq_stride = size_t(meta.ks_seq_stride);
+  const size_t vs_head_stride = size_t(meta.vs_head_stride);
+  const size_t vs_seq_stride = size_t(meta.vs_seq_stride);
+
+  const device T* keys = reinterpret_cast<const device T*>(s0);
+  const device T* values = reinterpret_cast<const device T*>(s1);
+  const device T* k_scales = reinterpret_cast<const device T*>(aux0);
+  const device T* k_biases = reinterpret_cast<const device T*>(aux1);
+  const device T* v_scales = reinterpret_cast<const device T*>(aux2);
+  const device T* v_biases = reinterpret_cast<const device T*>(aux3);
+  const device half* kvarn_axes_k = reinterpret_cast<const device half*>(aux0);
+  const device half* kvarn_axes_v = reinterpret_cast<const device half*>(aux1);
+  const device half* kvarn_stage_k = reinterpret_cast<const device half*>(aux2);
+  const device half* kvarn_stage_v = reinterpret_cast<const device half*>(aux3);
 
   const int kv_head_idx = tid.x;
   const int batch_idx = tid.y;
@@ -559,31 +566,44 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
 
   // Per-row key end (ragged batched KV cache): row batch_idx's keys run
   // [row_start, row_end) with N the capacity bound, so rows need not share
-  // a watermark. The body walk stops tail_rows short of row_end (a kvarn
-  // tail merge leaves those keys to the caller's fp16 tail leg) and the
-  // causal clamp below is measured from row_end. With kvarn the region map
-  // follows this row's end, since rows seal at different times. A row whose
-  // body is empty writes the empty partial pass 2 folds at zero weight.
+  // a watermark. In pool_mode, ends[batch_idx] (when gqa_has_ends) or
+  // params[pm.len_slot + batch_idx] sets row_end, and table reads are
+  // bounded by p < ceil(row_end / P).
   int row_end = N;
   int body_end = N;
-  int sink_rows = kvm.sink_rows;
-  int n_rec_keys = kvm.n_rec_keys;
-  if (gqa_has_ends) {
+  int sink_rows = meta.sink_rows;
+  int n_rec_keys = meta.n_rec_keys;
+  bool row_len_oob = false;
+  if (pool_mode) {
+    const int32_t raw_end =
+        gqa_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
+    const int64_t max_tok =
+        metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    row_end = row_len_oob ? 0 : int(raw_end);
+    body_end = max(row_start, row_end);
+  } else if (gqa_has_ends) {
     row_end = clamp(ends[batch_idx], 0, N);
-    body_end = max(row_start, row_end - (gqa_kv_kvarn ? kvm.tail_rows : 0));
+    body_end = max(row_start, row_end - (gqa_kv_kvarn ? meta.tail_rows : 0));
     if (gqa_kv_kvarn) {
-      sink_rows = min(row_end, kvm.live_row0);
+      sink_rows = min(row_end, meta.live_row0);
       n_rec_keys =
-          max(0, (row_end - kvm.live_row0) / KQ_KVARN_GROUP) * KQ_KVARN_GROUP;
+          max(0, (row_end - meta.live_row0) / KQ_KVARN_GROUP) * KQ_KVARN_GROUP;
     }
   }
   const int k1 = min(k0 + chunk, body_end);
+  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
+  const int32_t pool_max_pages = pool_mode
+      ? int32_t((int64_t(row_end) + pm.pool_page_rows - 1) / pm.pool_page_rows)
+      : 0;
 
   // With gqa_kv_q8 the k/v buffers hold packed uint32 wire and the strides
   // arrive in WORDS (D/4 per row); otherwise they hold T elements. The
   // scale, axes and stage operands are batch-contiguous (host-checked).
-  const size_t k_bh = batch_idx * kvb.k + (size_t)kv_head_idx * k_head_stride;
-  const size_t v_bh = batch_idx * kvb.v + (size_t)kv_head_idx * v_head_stride;
+  const size_t k_bh = batch_idx * size_t(meta.k_batch_stride) +
+      (size_t)kv_head_idx * k_head_stride;
+  const size_t v_bh = batch_idx * size_t(meta.v_batch_stride) +
+      (size_t)kv_head_idx * v_head_stride;
   const device T* kbase = keys + k_bh;
   const device T* vbase = values + v_bh;
   const size_t kv_hb = (size_t)(batch_idx * num_kv_heads + kv_head_idx);
@@ -601,7 +621,7 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
       (const device T4*)(queries + ((size_t)q_batch_head_idx * nq + qz0) * D);
   float4 qf[QPS][DP4];
   int lim[QPS]; // highest key each query may attend (its causal position)
-  const bool full_vis = gqa_kv_kvarn && kvm.full_vis != 0;
+  const bool full_vis = gqa_kv_kvarn && meta.full_vis != 0;
   for (short p = 0; p < QPS; p++) {
     const bool active = qz0 + p < nq;
     for (short ii = 0; ii < DP4; ii++) {
@@ -614,9 +634,11 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
   float max_score[QPS];
   float sum_exp_score[QPS];
   float4 lo[QPS][DP4];
+  bool saw_bad_page[QPS];
   for (short p = 0; p < QPS; p++) {
     max_score[p] = Limits<float>::finite_min;
     sum_exp_score[p] = 0;
+    saw_bad_page[p] = pool_mode && row_len_oob;
     for (short ii = 0; ii < DP4; ii++) {
       lo[p][ii] = 0;
     }
@@ -627,7 +649,7 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
 
   // Tile walk: contiguous chunks of the key axis, or (paged) this
   // threadgroup's slice of the selected-page list. A page tile's tail
-  // guard is N itself (pages are C-aligned windows of the full cache).
+  // guard is row_end (N in contiguous mode).
   int t0 = kt0 / C;
   int t1 = (k1 + C - 1) / C;
   const device int* prow = pages;
@@ -637,10 +659,59 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
     t1 = min(t0 + pchunk, n_pages);
     prow = pages + (size_t)(batch_idx * num_kv_heads + kv_head_idx) * n_pages;
   }
-  const int kend = gqa_paged ? N : k1;
+  const int kend = gqa_paged ? row_end : k1;
+
+  int32_t cur_pool_page = -1;
+  bool pool_page_ok = false;
+  const device T* k_page_base = nullptr;
+  const device T* v_page_base = nullptr;
 
   for (int t = t0; t < t1; t++) {
     const int kt = gqa_paged ? prow[t] * C : t * C;
+    const bool tile_in_range = kt >= 0 && kt < kend;
+    int row_in_page0 = 0;
+    if (pool_mode && tile_in_range) {
+      const int32_t p = kt / pm.pool_page_rows;
+      row_in_page0 = kt - p * pm.pool_page_rows;
+      if (p != cur_pool_page) {
+        cur_pool_page = p;
+        pool_page_ok = kq_pool_page_ptrs<T, D>(
+            table,
+            pm,
+            pool_trow,
+            p,
+            pool_max_pages,
+            kv_head_idx,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            k_page_base,
+            v_page_base);
+      }
+      if (!pool_page_ok) {
+        const int tile_lo = gqa_has_starts ? max(kt, row_start) : kt;
+        const int tile_end = min(kt + C, kend) - 1;
+        for (short qp = 0; qp < QPS; qp++) {
+          if (tile_lo <= min(tile_end, lim[qp])) {
+            saw_bad_page[qp] = true;
+          }
+        }
+        continue;
+      }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Cooperative tile load; zero-fill the tail so stale threadgroup data
     // can never reach the accumulators. The q8 path works in uint4 units
@@ -648,22 +719,39 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
     // unit -- 16 consecutive elements never straddle a 64-element group --
     // instead of per-word scalar traffic, which measured ~40% below the
     // fp16 kernel's bandwidth.
-    if (gqa_kv_kvarn) {
+    if (pool_mode) {
+      for (int i = flat; i < C * D4; i += n_threads) {
+        const int row = i / D4;
+        const int col = i % D4;
+        const int kg = kt + row;
+        if (tile_in_range && kg < kend &&
+            (!gqa_has_starts || kg >= row_start)) {
+          const size_t roff = size_t(row_in_page0 + row) * D;
+          sK[i] = ((const device T4*)(k_page_base + roff))[col];
+          sV[i] = ((const device T4*)(v_page_base + roff))[col];
+        } else {
+          sK[i] = T4(T(0));
+          sV[i] = T4(T(0));
+        }
+      }
+    } else if (gqa_kv_kvarn) {
       threadgroup T* sKh = (threadgroup T*)sK;
       threadgroup T* sVh = (threadgroup T*)sV;
       const int rec_end = sink_rows + n_rec_keys;
       const int n_valid = kend - kt;
       if (kt < sink_rows || kt >= rec_end) {
-        const int srow0 = kt < sink_rows ? kt : kvm.live_row0 + (kt - rec_end);
+        const int srow0 = kt < sink_rows ? kt : meta.live_row0 + (kt - rec_end);
         kq_kvarn_stage_rows<T, C, D, D>(
             sKh,
-            kvarn_stage_k + kv_hb * kvm.stage_k_head + (size_t)srow0 * D,
+            kvarn_stage_k + kv_hb * size_t(meta.stage_k_head) +
+                (size_t)srow0 * D,
             n_valid,
             flat,
             n_threads);
         kq_kvarn_stage_rows<T, C, D, D>(
             sVh,
-            kvarn_stage_v + kv_hb * kvm.stage_v_head + (size_t)srow0 * D,
+            kvarn_stage_v + kv_hb * size_t(meta.stage_v_head) +
+                (size_t)srow0 * D,
             n_valid,
             flat,
             n_threads);
@@ -778,8 +866,8 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
           s[p] += simd_shuffle_down(s[p], off);
         }
         s[p] = simd_shuffle(s[p], NL * ty);
-        const bool valid =
-            kg < kend && kg <= lim[p] && (!gqa_has_starts || kg >= row_start);
+        const bool valid = kg >= 0 && kg < kend && kg <= lim[p] &&
+            (!gqa_has_starts || kg >= row_start);
         mqk[p][cc] = valid ? s[p] : Limits<float>::finite_min;
         m_tile[p] = max(m_tile[p], mqk[p][cc]);
       }
@@ -842,15 +930,17 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
 
     const size_t po =
         (((size_t)q_batch_head_idx * nq + qz0 + p) * gqa_splits + split_idx);
+    const float nanf = as_type<float>(0x7fc00000u);
+    const bool bad = pool_mode && saw_bad_page[p];
     if (ty == 0) {
       device float4* out4 = (device float4*)(out + po * D);
       for (short ii = 0; ii < DP4; ii++) {
-        out4[ii * NL + tx] = lo[p][ii];
+        out4[ii * NL + tx] = bad ? float4(nanf) : lo[p][ii];
       }
     }
     if (lane == 0) {
-      sums[po] = sum_exp_score[p];
-      maxs[po] = max_score[p];
+      sums[po] = bad ? nanf : sum_exp_score[p];
+      maxs[po] = bad ? nanf : max_score[p];
     }
   }
 }
@@ -1284,41 +1374,41 @@ METAL_FUNC void kq_fa_stage_rows_q8(
 // sum); an empty split writes (O = 0, sum = 0, max = finite_min) partials
 // that merge with weight zero.
 //
-// With starts (buffer 22) row b's keys begin at starts[b]; with ends (buffer
-// 23) ends[b], clamped to kL, takes the place of kL for row b, and kL only
+// With starts (buffer 4) row b's keys begin at starts[b]; with ends (buffer
+// 5) ends[b], clamped to kL, takes the place of kL for row b, and kL only
 // sizes the splits. Plain K/V only.
 template <typename T, int D, int BQ = 32>
 [[kernel]] void kq_sdpa_fa_verify_2pass_1(
     const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    device float* sums [[buffer(4)]],
-    device float* maxs [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant size_t& k_head_stride [[buffer(7)]],
-    const constant size_t& k_seq_stride [[buffer(8)]],
-    const constant size_t& v_head_stride [[buffer(9)]],
-    const constant size_t& v_seq_stride [[buffer(10)]],
-    const constant float& scale [[buffer(11)]],
-    const constant int& q_len [[buffer(12)]],
-    const constant int& n_rows [[buffer(13)]],
-    const device T* k_scales [[buffer(14)]],
-    const device T* k_biases [[buffer(15)]],
-    const device T* v_scales [[buffer(16)]],
-    const device T* v_biases [[buffer(17)]],
-    const constant size_t& ks_head_stride [[buffer(18)]],
-    const constant size_t& ks_seq_stride [[buffer(19)]],
-    const constant size_t& vs_head_stride [[buffer(20)]],
-    const constant size_t& vs_seq_stride [[buffer(21)]],
-    const device half* kvarn_axes_k [[buffer(24)]],
-    const device half* kvarn_axes_v [[buffer(25)]],
-    const device half* kvarn_stage_k [[buffer(26)]],
-    const device half* kvarn_stage_v [[buffer(27)]],
-    const constant KQKvarnMeta& kvm [[buffer(28)]],
-    const device int* starts [[buffer(22)]],
-    const device int* ends [[buffer(23)]],
-    const constant int& window [[buffer(29)]],
+    device float* out [[buffer(1)]],
+    device float* sums [[buffer(2)]],
+    device float* maxs [[buffer(3)]],
+    const device int* starts [[buffer(4)]],
+    const device int* ends [[buffer(5)]],
+    const constant KQSdpaVerifyMeta& meta [[buffer(6)]],
+    const device int32_t* table [[buffer(7)]],
+    const device int32_t* params [[buffer(8)]],
+    const constant KQPoolSDPAMeta& pm [[buffer(9)]],
+    const device uint8_t* aux0 [[buffer(10)]],
+    const device uint8_t* aux1 [[buffer(11)]],
+    const device uint8_t* aux2 [[buffer(12)]],
+    const device uint8_t* aux3 [[buffer(13)]],
+    const device uint8_t* s0 [[buffer(14)]],
+    const device uint8_t* s1 [[buffer(15)]],
+    const device uint8_t* s2 [[buffer(16)]],
+    const device uint8_t* s3 [[buffer(17)]],
+    const device uint8_t* s4 [[buffer(18)]],
+    const device uint8_t* s5 [[buffer(19)]],
+    const device uint8_t* s6 [[buffer(20)]],
+    const device uint8_t* s7 [[buffer(21)]],
+    const device uint8_t* s8 [[buffer(22)]],
+    const device uint8_t* s9 [[buffer(23)]],
+    const device uint8_t* s10 [[buffer(24)]],
+    const device uint8_t* s11 [[buffer(25)]],
+    const device uint8_t* s12 [[buffer(26)]],
+    const device uint8_t* s13 [[buffer(27)]],
+    const device uint8_t* s14 [[buffer(28)]],
+    const device uint8_t* s15 [[buffer(29)]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1337,6 +1427,31 @@ template <typename T, int D, int BQ = 32>
   // before the V load overwrites it, halving the threadgroup footprint.
   threadgroup T KV_smem[BK * LDS];
 
+  const int N = meta.N;
+  const int q_len = meta.q_len;
+  const int n_rows = meta.n_rows;
+  const int window = meta.window;
+  const float scale = meta.scale;
+  const size_t k_head_stride = size_t(meta.k_head_stride);
+  const size_t k_seq_stride = size_t(meta.k_seq_stride);
+  const size_t v_head_stride = size_t(meta.v_head_stride);
+  const size_t v_seq_stride = size_t(meta.v_seq_stride);
+  const size_t ks_head_stride = size_t(meta.ks_head_stride);
+  const size_t ks_seq_stride = size_t(meta.ks_seq_stride);
+  const size_t vs_head_stride = size_t(meta.vs_head_stride);
+  const size_t vs_seq_stride = size_t(meta.vs_seq_stride);
+
+  const device T* keys = reinterpret_cast<const device T*>(s0);
+  const device T* values = reinterpret_cast<const device T*>(s1);
+  const device T* k_scales = reinterpret_cast<const device T*>(aux0);
+  const device T* k_biases = reinterpret_cast<const device T*>(aux1);
+  const device T* v_scales = reinterpret_cast<const device T*>(aux2);
+  const device T* v_biases = reinterpret_cast<const device T*>(aux3);
+  const device half* kvarn_axes_k = reinterpret_cast<const device half*>(aux0);
+  const device half* kvarn_axes_v = reinterpret_cast<const device half*>(aux1);
+  const device half* kvarn_stage_k = reinterpret_cast<const device half*>(aux2);
+  const device half* kvarn_stage_v = reinterpret_cast<const device half*>(aux3);
+
   const int q_group_idx = tid.x;
   const int batch_idx = tid.y;
   const int split_idx = tid.z;
@@ -1347,13 +1462,28 @@ template <typename T, int D, int BQ = 32>
 
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
-  const int Ne = verify_has_ends ? clamp(ends[batch_idx], 0, N) : N;
+  int Ne = N;
+  bool row_len_oob = false;
+  if (pool_mode) {
+    const int32_t raw_end =
+        verify_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
+    const int64_t max_tok =
+        metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    Ne = row_len_oob ? 0 : int(raw_end);
+  } else if (verify_has_ends) {
+    Ne = clamp(ends[batch_idx], 0, N);
+  }
   const int k_lo_base = verify_has_starts ? max(0, starts[batch_idx]) : 0;
   const int k_win_min = verify_has_window
       ? int(metal::max(int64_t(k_lo_base), int64_t(Ne) - q_len - window + 1))
       : k_lo_base;
   const int k0 = max(split_idx * chunk, k_win_min);
   const int k1 = min(split_idx * chunk + chunk, Ne);
+  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
+  const int32_t pool_max_pages = pool_mode
+      ? int32_t((int64_t(Ne) + pm.pool_page_rows - 1) / pm.pool_page_rows)
+      : 0;
 
   // With gqa_kv_q8 the k/v buffers hold packed uint32 wire and the strides
   // arrive in WORDS (D/4 per row); otherwise they hold T elements.
@@ -1382,9 +1512,9 @@ template <typename T, int D, int BQ = 32>
       (const device uint32_t*)values + kv_hb * v_head_stride;
   const device half* kaxb = kvarn_axes_k + kv_hb * ks_head_stride;
   const device half* vaxb = kvarn_axes_v + kv_hb * vs_head_stride;
-  const device half* stk = kvarn_stage_k + kv_hb * kvm.stage_k_head;
-  const device half* stv = kvarn_stage_v + kv_hb * kvm.stage_v_head;
-  const int rec_end = kvm.sink_rows + kvm.n_rec_keys;
+  const device half* stk = kvarn_stage_k + kv_hb * size_t(meta.stage_k_head);
+  const device half* stv = kvarn_stage_v + kv_hb * size_t(meta.stage_v_head);
+  const int rec_end = meta.sink_rows + meta.n_rec_keys;
 
   // Fragment coordinates: this thread owns row (row0 + sm) and the column
   // pair at sn of every 8x8 fragment.
@@ -1397,7 +1527,7 @@ template <typename T, int D, int BQ = 32>
   // harmless in-range limit; their partials are never written.
   // full_vis (kvarn precision-tail body) lifts the clamp: every walked key
   // precedes every query.
-  const bool full_vis = gqa_kv_kvarn && kvm.full_vis != 0;
+  const bool full_vis = gqa_kv_kvarn && meta.full_vis != 0;
   const int lim = full_vis ? Ne - 1 : Ne - q_len + (row % q_len);
   const int lim_min = full_vis ? Ne - 1 : Ne - q_len; // every row reaches it
   const int lim_lo = verify_has_window
@@ -1427,17 +1557,71 @@ template <typename T, int D, int BQ = 32>
   float max_score = Limits<float>::finite_min;
   float sum_score = 0;
 
-  for (int kt = k0; kt < k1; kt += BK) {
-    const int krem = min(k1 - kt, BK);
+  int32_t cur_pool_page = -1;
+  bool pool_page_ok = false;
+  bool saw_bad_page = pool_mode && row_len_oob;
+  const device T* k_page_base = nullptr;
+  const device T* v_page_base = nullptr;
+
+  for (int kt = k0; kt < k1;) {
+    const int page_step =
+        pool_mode ? (pm.pool_page_rows - (kt % pm.pool_page_rows)) : BK;
+    const int step = min(BK, page_step);
+    const int krem = min(k1 - kt, step);
+    int r_in_page = 0;
+    if (pool_mode) {
+      const int32_t p = kt / pm.pool_page_rows;
+      r_in_page = kt - p * pm.pool_page_rows;
+      if (p != cur_pool_page) {
+        cur_pool_page = p;
+        pool_page_ok = kq_pool_page_ptrs<T, D>(
+            table,
+            pm,
+            pool_trow,
+            p,
+            pool_max_pages,
+            kv_head_idx,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            k_page_base,
+            v_page_base);
+      }
+      if (!pool_page_ok) {
+        const int tile_lo = max(kt, lim_lo);
+        const int tile_hi = min(kt + krem - 1, lim);
+        if (tile_lo <= tile_hi) {
+          saw_bad_page = true;
+        }
+        kt += step;
+        continue;
+      }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gqa_kv_kvarn) {
-      if (kt < kvm.sink_rows || kt >= rec_end) {
+    if (pool_mode) {
+      kq_fa_stage_rows<T, BK, D, LDS, kNWarps * 32>(
+          KV_smem, k_page_base + size_t(r_in_page) * D, D, krem, flat_tid);
+    } else if (gqa_kv_kvarn) {
+      if (kt < meta.sink_rows || kt >= rec_end) {
         const int srow0 =
-            kt < kvm.sink_rows ? kt : kvm.live_row0 + (kt - rec_end);
+            kt < meta.sink_rows ? kt : meta.live_row0 + (kt - rec_end);
         kq_kvarn_stage_rows<T, BK, D, LDS>(
             KV_smem, stk + (size_t)srow0 * D, krem, flat_tid, kNWarps * 32);
       } else {
-        const int rk = kt - kvm.sink_rows;
+        const int rk = kt - meta.sink_rows;
         const int rec = rk >> KQ_KVARN_GROUP_SHIFT;
         const int c0 = rk & (KQ_KVARN_GROUP - 1);
         kq_kvarn_stage_k<T, BK, D, LDS>(
@@ -1502,7 +1686,7 @@ template <typename T, int D, int BQ = 32>
         const int kg = kt + ik * kFragSize + sn;
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < MMAFrag_t::kElemCols; jj++) {
-          if (kg + jj >= k1 || kg + jj > lim ||
+          if (kg + jj >= kt + krem || kg + jj > lim ||
               (verify_has_window && kg + jj < lim_lo)) {
             Stile.frag_at(0, ik)[jj] = Limits<float>::finite_min;
           }
@@ -1511,14 +1695,17 @@ template <typename T, int D, int BQ = 32>
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gqa_kv_kvarn) {
-      if (kt < kvm.sink_rows || kt >= rec_end) {
+    if (pool_mode) {
+      kq_fa_stage_rows<T, BK, D, LDS, kNWarps * 32>(
+          KV_smem, v_page_base + size_t(r_in_page) * D, D, krem, flat_tid);
+    } else if (gqa_kv_kvarn) {
+      if (kt < meta.sink_rows || kt >= rec_end) {
         const int srow0 =
-            kt < kvm.sink_rows ? kt : kvm.live_row0 + (kt - rec_end);
+            kt < meta.sink_rows ? kt : meta.live_row0 + (kt - rec_end);
         kq_kvarn_stage_rows<T, BK, D, LDS>(
             KV_smem, stv + (size_t)srow0 * D, krem, flat_tid, kNWarps * 32);
       } else {
-        const int rk = kt - kvm.sink_rows;
+        const int rk = kt - meta.sink_rows;
         const int rec = rk >> KQ_KVARN_GROUP_SHIFT;
         const int c0 = rk & (KQ_KVARN_GROUP - 1);
         kq_kvarn_stage_v<T, BK, D, LDS>(
@@ -1586,6 +1773,7 @@ template <typename T, int D, int BQ = 32>
             Otile.frag_at(0, id));
       }
     }
+    kt += step;
   }
 
   // Unnormalized partials in the kq_sdpa_gqa_2pass_1 layout. Each row's four
@@ -1593,6 +1781,8 @@ template <typename T, int D, int BQ = 32>
   // the sn == 0 owner writes them, with the max converted to natural log for
   // the shared merge.
   if (row < n_rows) {
+    const float nanf = as_type<float>(0x7fc00000u);
+    const bool bad = pool_mode && saw_bad_page;
     const size_t po =
         ((size_t)q_batch_head_idx * n_rows + row) * gqa_splits + split_idx;
     device float* orow = out + po * D + sn;
@@ -1600,14 +1790,15 @@ template <typename T, int D, int BQ = 32>
     for (short id = 0; id < TD; id++) {
       STEEL_PRAGMA_UNROLL
       for (short jj = 0; jj < MMAFrag_t::kElemCols; jj++) {
-        orow[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
+        orow[id * kFragSize + jj] = bad ? nanf : Otile.frag_at(0, id)[jj];
       }
     }
     if (sn == 0) {
-      sums[po] = sum_score;
-      maxs[po] = max_score == Limits<float>::finite_min
-          ? Limits<float>::finite_min
-          : max_score * M_LN2_F;
+      sums[po] = bad ? nanf : sum_score;
+      maxs[po] = bad
+          ? nanf
+          : (max_score == Limits<float>::finite_min ? Limits<float>::finite_min
+                                                    : max_score * M_LN2_F);
     }
   }
 }
@@ -1631,28 +1822,35 @@ template <typename T, int D, int BQ = 32>
 template <typename T, int D>
 [[kernel]] void kq_sdpa_fa_verify_dsplit_2pass_1(
     const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    device float* sums [[buffer(4)]],
-    device float* maxs [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant size_t& k_head_stride [[buffer(7)]],
-    const constant size_t& k_seq_stride [[buffer(8)]],
-    const constant size_t& v_head_stride [[buffer(9)]],
-    const constant size_t& v_seq_stride [[buffer(10)]],
-    const constant float& scale [[buffer(11)]],
-    const constant int& q_len [[buffer(12)]],
-    const constant int& n_rows [[buffer(13)]],
-    const constant size_t& ks_head_stride [[buffer(18)]],
-    const constant size_t& ks_seq_stride [[buffer(19)]],
-    const constant size_t& vs_head_stride [[buffer(20)]],
-    const constant size_t& vs_seq_stride [[buffer(21)]],
-    const device half* kvarn_axes_k [[buffer(24)]],
-    const device half* kvarn_axes_v [[buffer(25)]],
-    const device half* kvarn_stage_k [[buffer(26)]],
-    const device half* kvarn_stage_v [[buffer(27)]],
-    const constant KQKvarnMeta& kvm [[buffer(28)]],
+    device float* out [[buffer(1)]],
+    device float* sums [[buffer(2)]],
+    device float* maxs [[buffer(3)]],
+    const device int* starts [[buffer(4)]],
+    const device int* ends [[buffer(5)]],
+    const constant KQSdpaVerifyMeta& meta [[buffer(6)]],
+    const device int32_t* table [[buffer(7)]],
+    const device int32_t* params [[buffer(8)]],
+    const constant KQPoolSDPAMeta& pm [[buffer(9)]],
+    const device uint8_t* aux0 [[buffer(10)]],
+    const device uint8_t* aux1 [[buffer(11)]],
+    const device uint8_t* aux2 [[buffer(12)]],
+    const device uint8_t* aux3 [[buffer(13)]],
+    const device uint8_t* s0 [[buffer(14)]],
+    const device uint8_t* s1 [[buffer(15)]],
+    const device uint8_t* s2 [[buffer(16)]],
+    const device uint8_t* s3 [[buffer(17)]],
+    const device uint8_t* s4 [[buffer(18)]],
+    const device uint8_t* s5 [[buffer(19)]],
+    const device uint8_t* s6 [[buffer(20)]],
+    const device uint8_t* s7 [[buffer(21)]],
+    const device uint8_t* s8 [[buffer(22)]],
+    const device uint8_t* s9 [[buffer(23)]],
+    const device uint8_t* s10 [[buffer(24)]],
+    const device uint8_t* s11 [[buffer(25)]],
+    const device uint8_t* s12 [[buffer(26)]],
+    const device uint8_t* s13 [[buffer(27)]],
+    const device uint8_t* s14 [[buffer(28)]],
+    const device uint8_t* s15 [[buffer(29)]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1674,6 +1872,27 @@ template <typename T, int D>
   threadgroup T KV_smem[BK * LDS];
   threadgroup float S_smem[BQ * BK];
 
+  const int N = meta.N;
+  const int q_len = meta.q_len;
+  const int n_rows = meta.n_rows;
+  const int window = meta.window;
+  const float scale = meta.scale;
+  const size_t k_head_stride = size_t(meta.k_head_stride);
+  const size_t k_seq_stride = size_t(meta.k_seq_stride);
+  const size_t v_head_stride = size_t(meta.v_head_stride);
+  const size_t v_seq_stride = size_t(meta.v_seq_stride);
+  const size_t ks_head_stride = size_t(meta.ks_head_stride);
+  const size_t ks_seq_stride = size_t(meta.ks_seq_stride);
+  const size_t vs_head_stride = size_t(meta.vs_head_stride);
+  const size_t vs_seq_stride = size_t(meta.vs_seq_stride);
+
+  const device T* keys = reinterpret_cast<const device T*>(s0);
+  const device T* values = reinterpret_cast<const device T*>(s1);
+  const device half* kvarn_axes_k = reinterpret_cast<const device half*>(aux0);
+  const device half* kvarn_axes_v = reinterpret_cast<const device half*>(aux1);
+  const device half* kvarn_stage_k = reinterpret_cast<const device half*>(aux2);
+  const device half* kvarn_stage_v = reinterpret_cast<const device half*>(aux3);
+
   const int q_group_idx = tid.x;
   const int batch_idx = tid.y;
   const int split_idx = tid.z;
@@ -1684,8 +1903,28 @@ template <typename T, int D>
 
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
-  const int k0 = split_idx * chunk;
-  const int k1 = min(k0 + chunk, N);
+  int Ne = N;
+  bool row_len_oob = false;
+  if (pool_mode) {
+    const int32_t raw_end =
+        verify_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
+    const int64_t max_tok =
+        metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    Ne = row_len_oob ? 0 : int(raw_end);
+  } else if (verify_has_ends) {
+    Ne = clamp(ends[batch_idx], 0, N);
+  }
+  const int k_lo_base = verify_has_starts ? max(0, starts[batch_idx]) : 0;
+  const int k_win_min = verify_has_window
+      ? int(metal::max(int64_t(k_lo_base), int64_t(Ne) - q_len - window + 1))
+      : k_lo_base;
+  const int k0 = max(split_idx * chunk, k_win_min);
+  const int k1 = min(split_idx * chunk + chunk, Ne);
+  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
+  const int32_t pool_max_pages = pool_mode
+      ? int32_t((int64_t(Ne) + pm.pool_page_rows - 1) / pm.pool_page_rows)
+      : 0;
 
   const size_t kv_hb = (size_t)(batch_idx * num_kv_heads + kv_head_idx);
   const device T* kbase =
@@ -1699,9 +1938,9 @@ template <typename T, int D>
       (const device uint32_t*)values + kv_hb * v_head_stride;
   const device half* kaxb = kvarn_axes_k + kv_hb * ks_head_stride;
   const device half* vaxb = kvarn_axes_v + kv_hb * vs_head_stride;
-  const device half* stk = kvarn_stage_k + kv_hb * kvm.stage_k_head;
-  const device half* stv = kvarn_stage_v + kv_hb * kvm.stage_v_head;
-  const int rec_end = kvm.sink_rows + kvm.n_rec_keys;
+  const device half* stk = kvarn_stage_k + kv_hb * size_t(meta.stage_k_head);
+  const device half* stv = kvarn_stage_v + kv_hb * size_t(meta.stage_v_head);
+  const int rec_end = meta.sink_rows + meta.n_rec_keys;
 
   const short dh_half = simd_gid & 1;
   const short strip = simd_gid >> 1;
@@ -1711,9 +1950,15 @@ template <typename T, int D>
   const int row = int(strip) * kFragSize + sm;
   // full_vis (kvarn precision-tail body) lifts the clamp: every walked key
   // precedes every query.
-  const bool full_vis = gqa_kv_kvarn && kvm.full_vis != 0;
-  const int lim = full_vis ? N - 1 : N - q_len + (row % q_len);
-  const int lim_min = full_vis ? N - 1 : N - q_len; // every row reaches it
+  const bool full_vis = gqa_kv_kvarn && meta.full_vis != 0;
+  const int lim = full_vis ? Ne - 1 : Ne - q_len + (row % q_len);
+  const int lim_min = full_vis ? Ne - 1 : Ne - q_len; // every row reaches it
+  const int lim_lo = verify_has_window
+      ? int(metal::max(int64_t(k_lo_base), int64_t(lim) - window + 1))
+      : k_lo_base;
+  const int lo_max = verify_has_window
+      ? int(metal::max(int64_t(-1), int64_t(Ne) - window))
+      : -1;
   const int flat_tid = int(simd_gid) * 32 + int(simd_lid);
 
   // This half's Q columns in float32 fragments (one device read; rows past
@@ -1736,17 +1981,71 @@ template <typename T, int D>
   float max_score = Limits<float>::finite_min;
   float sum_score = 0;
 
-  for (int kt = k0; kt < k1; kt += BK) {
-    const int krem = min(k1 - kt, BK);
+  int32_t cur_pool_page = -1;
+  bool pool_page_ok = false;
+  bool saw_bad_page = pool_mode && row_len_oob;
+  const device T* k_page_base = nullptr;
+  const device T* v_page_base = nullptr;
+
+  for (int kt = k0; kt < k1;) {
+    const int page_step =
+        pool_mode ? (pm.pool_page_rows - (kt % pm.pool_page_rows)) : BK;
+    const int step = min(BK, page_step);
+    const int krem = min(k1 - kt, step);
+    int r_in_page = 0;
+    if (pool_mode) {
+      const int32_t p = kt / pm.pool_page_rows;
+      r_in_page = kt - p * pm.pool_page_rows;
+      if (p != cur_pool_page) {
+        cur_pool_page = p;
+        pool_page_ok = kq_pool_page_ptrs<T, D>(
+            table,
+            pm,
+            pool_trow,
+            p,
+            pool_max_pages,
+            kv_head_idx,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            k_page_base,
+            v_page_base);
+      }
+      if (!pool_page_ok) {
+        const int tile_lo = max(kt, lim_lo);
+        const int tile_hi = min(kt + krem - 1, lim);
+        if (tile_lo <= tile_hi) {
+          saw_bad_page = true;
+        }
+        kt += step;
+        continue;
+      }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gqa_kv_kvarn) {
-      if (kt < kvm.sink_rows || kt >= rec_end) {
+    if (pool_mode) {
+      kq_fa_stage_rows<T, BK, D, LDS, kNWarps * 32>(
+          KV_smem, k_page_base + size_t(r_in_page) * D, D, krem, flat_tid);
+    } else if (gqa_kv_kvarn) {
+      if (kt < meta.sink_rows || kt >= rec_end) {
         const int srow0 =
-            kt < kvm.sink_rows ? kt : kvm.live_row0 + (kt - rec_end);
+            kt < meta.sink_rows ? kt : meta.live_row0 + (kt - rec_end);
         kq_kvarn_stage_rows<T, BK, D, LDS>(
             KV_smem, stk + (size_t)srow0 * D, krem, flat_tid, kNWarps * 32);
       } else {
-        const int rk = kt - kvm.sink_rows;
+        const int rk = kt - meta.sink_rows;
         const int rec = rk >> KQ_KVARN_GROUP_SHIFT;
         const int c0 = rk & (KQ_KVARN_GROUP - 1);
         kq_kvarn_stage_k<T, BK, D, LDS>(
@@ -1822,13 +2121,15 @@ template <typename T, int D>
 
     // Mask. Only the split tail or a tile reaching past kL - qL can mask
     // anything; interior tiles skip the branch.
-    if (krem < BK || kt + BK - 1 > lim_min) {
+    if (krem < BK || kt + BK - 1 > lim_min ||
+        (verify_has_window && kt < lo_max)) {
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
         const int kg = kt + ik * kFragSize + sn;
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < MMAFrag_t::kElemCols; jj++) {
-          if (kg + jj >= k1 || kg + jj > lim) {
+          if (kg + jj >= kt + krem || kg + jj > lim ||
+              (verify_has_window && kg + jj < lim_lo)) {
             Stile.frag_at(0, ik)[jj] = Limits<float>::finite_min;
           }
         }
@@ -1837,14 +2138,17 @@ template <typename T, int D>
 
     // The exchange barriers already ordered every K read before this
     // overwrite; no extra barrier needed.
-    if (gqa_kv_kvarn) {
-      if (kt < kvm.sink_rows || kt >= rec_end) {
+    if (pool_mode) {
+      kq_fa_stage_rows<T, BK, D, LDS, kNWarps * 32>(
+          KV_smem, v_page_base + size_t(r_in_page) * D, D, krem, flat_tid);
+    } else if (gqa_kv_kvarn) {
+      if (kt < meta.sink_rows || kt >= rec_end) {
         const int srow0 =
-            kt < kvm.sink_rows ? kt : kvm.live_row0 + (kt - rec_end);
+            kt < meta.sink_rows ? kt : meta.live_row0 + (kt - rec_end);
         kq_kvarn_stage_rows<T, BK, D, LDS>(
             KV_smem, stv + (size_t)srow0 * D, krem, flat_tid, kNWarps * 32);
       } else {
-        const int rk = kt - kvm.sink_rows;
+        const int rk = kt - meta.sink_rows;
         const int rec = rk >> KQ_KVARN_GROUP_SHIFT;
         const int c0 = rk & (KQ_KVARN_GROUP - 1);
         kq_kvarn_stage_v<T, BK, D, LDS>(
@@ -1905,12 +2209,15 @@ template <typename T, int D>
             Otile.frag_at(0, id));
       }
     }
+    kt += step;
   }
 
   // Unnormalized partials, each half writing its own columns; the sn == 0
   // owner of half 0 writes the row stats (both halves hold identical
   // values), with the max converted to natural log for the shared merge.
   if (row < n_rows) {
+    const float nanf = as_type<float>(0x7fc00000u);
+    const bool bad = pool_mode && saw_bad_page;
     const size_t po =
         ((size_t)q_batch_head_idx * n_rows + row) * gqa_splits + split_idx;
     device float* orow = out + po * D + dh_half * DH + sn;
@@ -1918,14 +2225,15 @@ template <typename T, int D>
     for (short id = 0; id < TDH; id++) {
       STEEL_PRAGMA_UNROLL
       for (short jj = 0; jj < MMAFrag_t::kElemCols; jj++) {
-        orow[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
+        orow[id * kFragSize + jj] = bad ? nanf : Otile.frag_at(0, id)[jj];
       }
     }
     if (dh_half == 0 && sn == 0) {
-      sums[po] = sum_score;
-      maxs[po] = max_score == Limits<float>::finite_min
-          ? Limits<float>::finite_min
-          : max_score * M_LN2_F;
+      sums[po] = bad ? nanf : sum_score;
+      maxs[po] = bad
+          ? nanf
+          : (max_score == Limits<float>::finite_min ? Limits<float>::finite_min
+                                                    : max_score * M_LN2_F);
     }
   }
 }
@@ -1980,12 +2288,24 @@ template <typename T, int D>
   threadgroup float ws2[128];
 
   float m = Limits<float>::finite_min;
+  bool any_nan = false;
   for (int s = simd_lid; s < gqa_splits; s += 32) {
-    m = max(m, maxs[s]);
+    const float ms = maxs[s];
+    if ((as_type<uint>(ms) & 0x7FFFFFFFu) > 0x7F800000u ||
+        (as_type<uint>(sums[s]) & 0x7FFFFFFFu) > 0x7F800000u) {
+      any_nan = true;
+    }
+    m = max(m, ms);
   }
   for (int s = simd_lid; s < splits2; s += 32) {
-    m = max(m, maxs2[s]);
+    const float ms = maxs2[s];
+    if ((as_type<uint>(ms) & 0x7FFFFFFFu) > 0x7F800000u ||
+        (as_type<uint>(sums2[s]) & 0x7FFFFFFFu) > 0x7F800000u) {
+      any_nan = true;
+    }
+    m = max(m, ms);
   }
+  any_nan = simd_any(any_nan);
   m = simd_max(m);
   if (gqa_has_sinks) {
     m = max(m, sinks[head_idx]);
@@ -2021,14 +2341,17 @@ template <typename T, int D>
       acc[e] += w * partials2[s * D + e * 32 + simd_lid];
     }
   }
+  const float nanf = as_type<float>(0x7fc00000u);
   out += base * D;
   for (short e = 0; e < EPT; e++) {
-    out[e * 32 + simd_lid] = static_cast<T>(denom == 0 ? 0.0f : acc[e] / denom);
+    out[e * 32 + simd_lid] =
+        static_cast<T>(any_nan ? nanf : (denom == 0 ? 0.0f : acc[e] / denom));
   }
   // Natural-log softmax normalizer (sinks included when present): the
   // cascade merge weight for combining disjoint key regions.
   if (gqa_write_lse && simd_lid == 0) {
-    out_lse[base] = denom == 0 ? -INFINITY : (fast::log(denom) + m);
+    out_lse[base] =
+        any_nan ? nanf : (denom == 0 ? -INFINITY : (fast::log(denom) + m));
   }
 }
 
