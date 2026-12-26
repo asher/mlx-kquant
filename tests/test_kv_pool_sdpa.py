@@ -2062,3 +2062,271 @@ def test_sdpa_pool_host_guards():
             2,
             max_kv_len=128,
         )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256, 512])
+def test_sdpa_pool_row_len_exceeds_max_kv_len(head_dim):
+    """Eager row lengths past max_kv_len raise ValueError on the host;
+    runtime (lazy) lengths past max_kv_len or < 0 return NaN for that row
+    (in both out and LSE) without corrupting sibling rows."""
+    rng = np.random.default_rng(9100 + head_dim)
+    P = 64
+    B = 3
+    n_kv_heads = 1
+    gqa = 2
+    q_len = 4
+    table_cols = 5  # capacity 320, larger than max_kv_len=256
+    max_kv_len = 256
+    scale = 1.0 / math.sqrt(head_dim)
+    extent_pages = [8, 8]
+    slabs, roffs, streams, _ = _make_dense_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        dtype=mx.float16,
+        table_rows=B,
+        table_cols=table_cols,
+        region_pad=64,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, B, table_cols, [5, 5, 5])
+    # Fill 300 tokens per row so pages past 256 exist and hold valid finite data.
+    k_rows = [
+        mx.array(
+            rng.standard_normal((1, n_kv_heads, 300, head_dim)) * 0.2,
+            dtype=mx.float16,
+        )
+        for _ in range(B)
+    ]
+    v_rows = [
+        mx.array(
+            rng.standard_normal((1, n_kv_heads, 300, head_dim)) * 0.2,
+            dtype=mx.float16,
+        )
+        for _ in range(B)
+    ]
+    mx.eval(*k_rows, *v_rows)
+    slabs = _scatter_batched_kv(
+        slabs, extent_pages, roffs, streams, table, P, k_rows, v_rows, [0, 1, 2]
+    )
+
+    q_gqa = mx.array(
+        rng.standard_normal((B, n_kv_heads * gqa, 1, head_dim)) * 0.2,
+        dtype=mx.float16,
+    )
+    q_ver = mx.array(
+        rng.standard_normal((B, n_kv_heads, gqa * q_len, head_dim)) * 0.2,
+        dtype=mx.float16,
+    )
+    sinks = mx.array([0.4, -0.3], dtype=mx.float32)
+    params_oob = mx.array([0, 1, 2, 200, 257, 180], dtype=mx.int32)
+    ends_oob = mx.array([200, 300, 180], dtype=mx.int32)
+    params_ok = mx.array([0, 1, 2, 200, 200, 180], dtype=mx.int32)
+    mx.eval(q_gqa, q_ver, sinks, params_oob, ends_oob, params_ok)
+
+    # 1) Known lengths past max_kv_len raise on host (via params and via ends)
+    pool_oob_p = kq.KVPoolRef(
+        slabs, extent_pages, roffs, table, P, streams, params_oob, 0, B
+    )
+    pool_ok = kq.KVPoolRef(
+        slabs, extent_pages, roffs, table, P, streams, params_ok, 0, B
+    )
+    with pytest.raises(ValueError, match="exceeds max_kv_len"):
+        kq.sdpa_decode_gqa_pool(q_gqa, pool_oob_p, scale, max_kv_len=max_kv_len)
+    with pytest.raises(ValueError, match="exceeds max_kv_len"):
+        kq.sdpa_fa_verify_pool(q_ver, pool_oob_p, scale, q_len, max_kv_len=max_kv_len)
+    with pytest.raises(ValueError, match="exceeds max_kv_len"):
+        kq.sdpa_decode_gqa_pool(
+            q_gqa, pool_ok, scale, ends=ends_oob, max_kv_len=max_kv_len
+        )
+    with pytest.raises(ValueError, match="exceeds max_kv_len"):
+        kq.sdpa_fa_verify_pool(
+            q_ver, pool_ok, scale, q_len, ends=ends_oob, max_kv_len=max_kv_len
+        )
+
+    # 2) Runtime (lazy) lengths [200, 257, -1] at max_kv_len=256:
+    #    row 0 matches reference; rows 1 (>256) and 2 (<0) return NaN in out & LSE.
+    lazy_params = mx.array([0, 1, 2, 200, 257, -1], dtype=mx.int32) + mx.array(
+        0, dtype=mx.int32
+    )
+    pool_lazy = kq.KVPoolRef(
+        slabs, extent_pages, roffs, table, P, streams, lazy_params, 0, B
+    )
+    og, lg = kq.sdpa_decode_gqa_pool(
+        q_gqa,
+        pool_lazy,
+        scale,
+        splits=2,
+        sinks=sinks,
+        return_lse=True,
+        max_kv_len=max_kv_len,
+    )
+    lazy_params2 = mx.array([0, 1, 2, 200, 300, -1], dtype=mx.int32) + mx.array(
+        0, dtype=mx.int32
+    )
+    pool_lazy2 = kq.KVPoolRef(
+        slabs, extent_pages, roffs, table, P, streams, lazy_params2, 0, B
+    )
+    ov, lv = kq.sdpa_fa_verify_pool(
+        q_ver,
+        pool_lazy2,
+        scale,
+        q_len,
+        splits=2,
+        return_lse=True,
+        max_kv_len=max_kv_len,
+    )
+    mx.eval(og, lg, ov, lv)
+
+    og_np = np.array(og.astype(mx.float32))
+    lg_np = np.array(lg)
+    ov_np = np.array(ov.astype(mx.float32))
+    lv_np = np.array(lv)
+
+    k0_np = np.array(k_rows[0].astype(mx.float32))
+    v0_np = np.array(v_rows[0].astype(mx.float32))
+    ref_g_o, ref_g_l = _ref_sdpa_np(
+        np.array(q_gqa[:1].astype(mx.float32)),
+        k0_np,
+        v0_np,
+        scale,
+        sinks_np=np.array(sinks),
+        ends=[200],
+    )
+    ref_v_o, ref_v_l = _ref_fa_verify_np(
+        np.array(q_ver[:1].astype(mx.float32)),
+        k0_np,
+        v0_np,
+        scale,
+        q_len,
+        ends=[200],
+    )
+    assert np.allclose(og_np[:1], ref_g_o, atol=2e-3, rtol=2e-3)
+    assert np.allclose(lg_np[:1], ref_g_l, atol=2e-3, rtol=2e-3)
+    assert np.allclose(ov_np[:1], ref_v_o, atol=2e-3, rtol=2e-3)
+    assert np.allclose(lv_np[:1], ref_v_l, atol=2e-3, rtol=2e-3)
+    assert np.all(np.isnan(og_np[1:]))
+    assert np.all(np.isnan(lg_np[1:]))
+    assert np.all(np.isnan(ov_np[1:]))
+    assert np.all(np.isnan(lv_np[1:]))
+
+
+@_REQUIRES_METAL
+def test_sdpa_decode_gqa_pool_d512_nax_batched_gpu():
+    """Exercise kq_sdpa_gqa_nax_2pass_1 at head_dim=512 above its
+    kQGqaNaxMinRows=3072 threshold (n_kv_heads * B * kL = 4 * 3 * 320 = 3840)
+    with unequal row lengths, non-zero starts, one unmapped page, and one
+    row exceeding max_kv_len."""
+    rng = np.random.default_rng(9512)
+    P = 64
+    B = 3
+    n_kv_heads = 4
+    gqa = 2
+    D = 512
+    table_cols = 6  # capacity 384
+    max_kv_len = 320  # 4 * 3 * 320 = 3840 >= 3072 -> D=512 NAX kernel
+    scale = 1.0 / math.sqrt(D)
+    extent_pages = [6, 6, 6, 6]
+    slabs, roffs, streams, _ = _make_dense_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=n_kv_heads,
+        head_dim=D,
+        dtype=mx.float16,
+        table_rows=B,
+        table_cols=table_cols,
+        region_pad=64,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, B, table_cols, [6, 6, 6])
+    row_lens = [190, 310, 260]
+    starts_list = [37, 0, 71]
+    k_rows = [
+        mx.array(rng.standard_normal((1, n_kv_heads, 330, D)) * 0.15, dtype=mx.float16)
+        for _ in range(B)
+    ]
+    v_rows = [
+        mx.array(rng.standard_normal((1, n_kv_heads, 330, D)) * 0.15, dtype=mx.float16)
+        for _ in range(B)
+    ]
+    mx.eval(*k_rows, *v_rows)
+    slabs = _scatter_batched_kv(
+        slabs, extent_pages, roffs, streams, table, P, k_rows, v_rows, [0, 1, 2]
+    )
+    k_np = np.stack([np.array(k[0].astype(mx.float32)) for k in k_rows], axis=0)
+    v_np = np.stack([np.array(v[0].astype(mx.float32)) for v in v_rows], axis=0)
+
+    q = mx.array(
+        rng.standard_normal((B, n_kv_heads * gqa, 1, D)) * 0.15, dtype=mx.float16
+    )
+    starts = mx.array(starts_list, dtype=mx.int32)
+    params = mx.array([0, 1, 2] + row_lens, dtype=mx.int32)
+    mx.eval(q, starts, params)
+
+    # A) Valid unequal lengths + non-zero starts on D=512 NAX path
+    pool_ok = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, B)
+    out_ok, lse_ok = kq.sdpa_decode_gqa_pool(
+        q,
+        pool_ok,
+        scale,
+        splits=4,
+        starts=starts,
+        return_lse=True,
+        max_kv_len=max_kv_len,
+    )
+    mx.eval(out_ok, lse_ok)
+    ref_o, ref_l = _ref_sdpa_np(
+        np.array(q.astype(mx.float32)),
+        k_np,
+        v_np,
+        scale,
+        starts=starts_list,
+        ends=row_lens,
+    )
+    assert np.allclose(np.array(out_ok.astype(mx.float32)), ref_o, atol=2e-3, rtol=2e-3)
+    assert np.allclose(np.array(lse_ok), ref_l, atol=2e-3, rtol=2e-3)
+
+    # B) One unmapped page in row 2 (page 3 covers [192, 256), inside [71, 260))
+    bad_tab_np = np.array(table)
+    bad_tab_np[2, 3] = -1
+    lazy_bad_tab = mx.array(bad_tab_np, dtype=mx.int32) + mx.array(0, dtype=mx.int32)
+    pool_bad_pg = kq.KVPoolRef(
+        slabs, extent_pages, roffs, lazy_bad_tab, P, streams, params, 0, B
+    )
+    out_bp, lse_bp = kq.sdpa_decode_gqa_pool(
+        q,
+        pool_bad_pg,
+        scale,
+        splits=4,
+        starts=starts,
+        return_lse=True,
+        max_kv_len=max_kv_len,
+    )
+    mx.eval(out_bp, lse_bp)
+    assert mx.array_equal(out_bp[:2], out_ok[:2])
+    assert mx.array_equal(lse_bp[:2], lse_ok[:2])
+    assert np.all(np.isnan(np.array(out_bp[2].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(lse_bp[2])))
+
+    # C) Row 1 exceeds max_kv_len (321 > 320) with lazy params
+    lazy_oob_p = mx.array([0, 1, 2, 190, 321, 260], dtype=mx.int32) + mx.array(
+        0, dtype=mx.int32
+    )
+    pool_oob = kq.KVPoolRef(
+        slabs, extent_pages, roffs, table, P, streams, lazy_oob_p, 0, B
+    )
+    out_oob, lse_oob = kq.sdpa_decode_gqa_pool(
+        q,
+        pool_oob,
+        scale,
+        splits=4,
+        starts=starts,
+        return_lse=True,
+        max_kv_len=max_kv_len,
+    )
+    mx.eval(out_oob, lse_oob)
+    assert mx.array_equal(out_oob[0], out_ok[0])
+    assert mx.array_equal(lse_oob[0], lse_ok[0])
+    assert np.all(np.isnan(np.array(out_oob[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(lse_oob[1])))
+    assert mx.array_equal(out_oob[2], out_ok[2])
+    assert mx.array_equal(lse_oob[2], lse_ok[2])

@@ -441,12 +441,14 @@ template <typename T>
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   const int k0 = split_idx * chunk;
   int Ne = N;
+  bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         gqa_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    Ne = int(metal::clamp(int64_t(raw_end), int64_t(0), max_tok));
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    Ne = row_len_oob ? 0 : int(raw_end);
   } else if (gqa_has_ends) {
     Ne = clamp(ends[batch_idx], 0, N);
   }
@@ -464,15 +466,18 @@ template <typename T>
   device float* dst = out + po * D + sg * DC + goff;
 
   if (max(k0, row_start) >= k1) {
-    // Empty split: pass 2 folds it at zero weight.
+    // Empty split: pass 2 folds it at zero weight (or NaN if pool row length
+    // exceeded max_kv_len / table capacity).
     if (fm < gqa) {
+      const float nanf = as_type<float>(0x7fc00000u);
+      const bool bad = pool_mode && row_len_oob;
       STEEL_PRAGMA_UNROLL
       for (short cc = 0; cc < 4; cc++) {
-        *(device float4*)(dst + cc * 4) = float4(0);
+        *(device float4*)(dst + cc * 4) = bad ? float4(nanf) : float4(0);
       }
       if (sg == 0 && row_lead) {
-        sums[po] = 0;
-        maxs[po] = Limits<float>::finite_min;
+        sums[po] = bad ? nanf : 0;
+        maxs[po] = bad ? nanf : Limits<float>::finite_min;
       }
     }
     return;
@@ -560,6 +565,8 @@ template <typename T>
           k_tile_base = kp_kbase + goff;
           k_stride_eff = D;
           k_row_off = kp * pm.pool_page_rows;
+        } else {
+          saw_bad_page = true;
         }
       }
       if (load_k) {
@@ -864,12 +871,14 @@ kq_sdpa_fa_verify_2pass_1_nax(
 
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   int Ne = N;
+  bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         verify_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    Ne = int(metal::clamp(int64_t(raw_end), int64_t(0), max_tok));
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    Ne = row_len_oob ? 0 : int(raw_end);
   } else if (verify_has_ends) {
     Ne = clamp(ends[batch_idx], 0, N);
   }
@@ -917,7 +926,7 @@ kq_sdpa_fa_verify_2pass_1_nax(
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
     max_score[i] = Limits<float>::finite_min;
-    saw_bad_page[i] = false;
+    saw_bad_page[i] = pool_mode && row_len_oob;
     lim[i] = Ne - q_len + ((tm + sm + i * 8) % q_len);
     lim_lo[i] = verify_has_window
         ? int(metal::max(int64_t(k_lo_base), int64_t(lim[i]) - window + 1))

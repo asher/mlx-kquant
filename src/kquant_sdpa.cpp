@@ -5081,18 +5081,21 @@ int validate_dense_sdpa_pool(
     resolved_N = static_cast<int>(max_l);
   }
 
-  // Build-time host validation of table entries in [r_start, eff_end) when all
-  // metadata arrays are already evaluated. Never inspects p >= ceil(eff_end/P),
-  // and skips page checks when starts is provided but not yet evaluated.
-  if (!has_pages && pool.table.is_available() && pool.params.is_available() &&
+  // Build-time host validation of row bounds and table entries in
+  // [r_start, eff_end) when metadata arrays are already evaluated. Never
+  // inspects p >= ceil(eff_end/P), and skips page checks when starts is
+  // provided but not yet evaluated or when sparse pages are passed.
+  if (pool.params.is_available() &&
       (!ends.has_value() || ends->is_available())) {
     const int64_t T = pool.table.shape(0);
-    const int32_t* tp = pool.table.data<int32_t>();
     const int32_t* pp = pool.params.data<int32_t>();
     const int32_t* lp = len_arr.data<int32_t>();
     const bool l_contig = len_arr.flags().row_contiguous;
-    const bool can_check_pages = !starts.has_value() || starts->is_available();
-    const bool have_starts = starts.has_value() && starts->is_available();
+    const bool can_check_pages = !has_pages && pool.table.is_available() &&
+        (!starts.has_value() || starts->is_available());
+    const int32_t* tp = can_check_pages ? pool.table.data<int32_t>() : nullptr;
+    const bool have_starts =
+        can_check_pages && starts.has_value() && starts->is_available();
     const int32_t* sp = have_starts ? starts->data<int32_t>() : nullptr;
     const bool s_contig = have_starts ? starts->flags().row_contiguous : true;
     for (int b = 0; b < B; ++b) {
@@ -5111,11 +5114,13 @@ int validate_dense_sdpa_pool(
         throw std::invalid_argument(
             op + "row length is out of table capacity bounds.");
       }
+      if (raw_end > static_cast<int64_t>(resolved_N)) {
+        throw std::invalid_argument(op + "row length exceeds max_kv_len.");
+      }
       if (!can_check_pages) {
         continue;
       }
-      const int64_t eff_end =
-          std::min<int64_t>(raw_end, static_cast<int64_t>(resolved_N));
+      const int64_t eff_end = raw_end;
       int64_t r_start = 0;
       if (have_starts) {
         const int64_t sv = static_cast<int64_t>(
@@ -5248,7 +5253,8 @@ void eval_gqa_pool_cpu_typed(
     const int64_t trow = static_cast<int64_t>(pp[row_slot + b]);
     const int64_t raw_end = ends_ptr ? static_cast<int64_t>(ends_ptr[b])
                                      : static_cast<int64_t>(pp[len_slot + b]);
-    const int64_t row_end = std::clamp<int64_t>(raw_end, 0, max_tok);
+    const bool row_len_oob = raw_end < 0 || raw_end > max_tok;
+    const int64_t row_end = row_len_oob ? 0 : raw_end;
     const int64_t row_start = starts_ptr
         ? std::max<int64_t>(0, static_cast<int64_t>(starts_ptr[b]))
         : 0;
@@ -5267,7 +5273,7 @@ void eval_gqa_pool_cpu_typed(
 
         float m = -std::numeric_limits<float>::infinity();
         float l = 0.0f;
-        bool saw_nan = false;
+        bool saw_nan = row_len_oob;
         std::fill(acc.begin(), acc.end(), 0.0f);
 
         auto attend_key = [&](int64_t kg) {
@@ -5410,7 +5416,8 @@ void eval_fa_verify_pool_cpu_typed(
     const int64_t trow = static_cast<int64_t>(pp[row_slot + b]);
     const int64_t raw_end = ends_ptr ? static_cast<int64_t>(ends_ptr[b])
                                      : static_cast<int64_t>(pp[len_slot + b]);
-    const int64_t Ne = std::clamp<int64_t>(raw_end, 0, max_tok);
+    const bool row_len_oob = raw_end < 0 || raw_end > max_tok;
+    const int64_t Ne = row_len_oob ? 0 : raw_end;
     const int64_t k_lo_base = starts_ptr
         ? std::max<int64_t>(0, static_cast<int64_t>(starts_ptr[b]))
         : 0;
@@ -5430,7 +5437,7 @@ void eval_fa_verify_pool_cpu_typed(
 
         float m = -std::numeric_limits<float>::infinity();
         float l = 0.0f;
-        bool saw_nan = false;
+        bool saw_nan = row_len_oob;
         std::fill(acc.begin(), acc.end(), 0.0f);
 
         for (int64_t kg = lim_lo; kg <= hi; ++kg) {

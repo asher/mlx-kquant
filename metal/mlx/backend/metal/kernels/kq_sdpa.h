@@ -573,12 +573,14 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
   int body_end = N;
   int sink_rows = meta.sink_rows;
   int n_rec_keys = meta.n_rec_keys;
+  bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         gqa_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    row_end = int(metal::clamp(int64_t(raw_end), int64_t(0), max_tok));
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    row_end = row_len_oob ? 0 : int(raw_end);
     body_end = max(row_start, row_end);
   } else if (gqa_has_ends) {
     row_end = clamp(ends[batch_idx], 0, N);
@@ -636,7 +638,7 @@ template <typename T, int D, int C = 32, int NE = 4, int QPS = 1>
   for (short p = 0; p < QPS; p++) {
     max_score[p] = Limits<float>::finite_min;
     sum_exp_score[p] = 0;
-    saw_bad_page[p] = false;
+    saw_bad_page[p] = pool_mode && row_len_oob;
     for (short ii = 0; ii < DP4; ii++) {
       lo[p][ii] = 0;
     }
@@ -1461,12 +1463,14 @@ template <typename T, int D, int BQ = 32>
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   int Ne = N;
+  bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         verify_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    Ne = int(metal::clamp(int64_t(raw_end), int64_t(0), max_tok));
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    Ne = row_len_oob ? 0 : int(raw_end);
   } else if (verify_has_ends) {
     Ne = clamp(ends[batch_idx], 0, N);
   }
@@ -1555,7 +1559,7 @@ template <typename T, int D, int BQ = 32>
 
   int32_t cur_pool_page = -1;
   bool pool_page_ok = false;
-  bool saw_bad_page = false;
+  bool saw_bad_page = pool_mode && row_len_oob;
   const device T* k_page_base = nullptr;
   const device T* v_page_base = nullptr;
 
@@ -1900,12 +1904,14 @@ template <typename T, int D>
   // Contiguous, BK-aligned chunk of the key axis for this threadgroup.
   const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
   int Ne = N;
+  bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         verify_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    Ne = int(metal::clamp(int64_t(raw_end), int64_t(0), max_tok));
+    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    Ne = row_len_oob ? 0 : int(raw_end);
   } else if (verify_has_ends) {
     Ne = clamp(ends[batch_idx], 0, N);
   }
@@ -1977,7 +1983,7 @@ template <typename T, int D>
 
   int32_t cur_pool_page = -1;
   bool pool_page_ok = false;
-  bool saw_bad_page = false;
+  bool saw_bad_page = pool_mode && row_len_oob;
   const device T* k_page_base = nullptr;
   const device T* v_page_base = nullptr;
 
