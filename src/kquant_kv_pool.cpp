@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -308,6 +309,72 @@ void validate_scatter_pages_host(
   const int64_t p1 = (start + count - 1) / pool_page_rows;
   for (int64_t p = p0; p <= p1; ++p) {
     validate_pid_host(tp[trow * C + p], extent_pages, op, "target page");
+  }
+}
+
+void validate_append_pages_host(
+    const mx::array& table,
+    const mx::array& params,
+    int row_slot,
+    int len_slot,
+    int batch_size,
+    int64_t count,
+    int pool_page_rows,
+    const std::vector<KVStream>& streams,
+    const std::vector<int64_t>& extent_pages,
+    const std::string& op) {
+  if (!table.is_available() || !params.is_available()) {
+    return;
+  }
+  const int64_t T = table.shape(0);
+  const int64_t C = table.shape(1);
+  const int64_t max_tokens = C * pool_page_rows;
+  const int32_t* tp = table.data<int32_t>();
+  const int32_t* pp = params.data<int32_t>();
+  std::unordered_map<int32_t, std::vector<std::pair<int64_t, int64_t>>>
+      written_spans;
+  for (int b = 0; b < batch_size; ++b) {
+    const int64_t trow = static_cast<int64_t>(pp[row_slot + b]);
+    if (trow < 0 || trow >= T) {
+      throw std::invalid_argument(
+          op + " params[row_slot + " + std::to_string(b) + "] (" +
+          std::to_string(trow) + ") is out of table row bounds.");
+    }
+    const int64_t start_tok = static_cast<int64_t>(pp[len_slot + b]);
+    if (start_tok < 0 || start_tok > max_tokens ||
+        count > max_tokens - start_tok) {
+      throw std::invalid_argument(
+          op + " [params[len_slot + " + std::to_string(b) +
+          "], +count) exceeds table capacity.");
+    }
+    for (const auto& st : streams) {
+      if (start_tok % st.tokens_per_row != 0) {
+        throw std::invalid_argument(
+            op + " params[len_slot + " + std::to_string(b) +
+            "] must be divisible by stream.tokens_per_row.");
+      }
+    }
+    if (count <= 0) {
+      continue;
+    }
+    const int64_t p0 = start_tok / pool_page_rows;
+    const int64_t p1 = (start_tok + count - 1) / pool_page_rows;
+    for (int64_t p = p0; p <= p1; ++p) {
+      const int32_t pid = tp[trow * C + p];
+      validate_pid_host(pid, extent_pages, op, "target page");
+      const int64_t r0 =
+          std::max(start_tok, p * pool_page_rows) - p * pool_page_rows;
+      const int64_t r1 = std::min(start_tok + count, (p + 1) * pool_page_rows) -
+          p * pool_page_rows;
+      auto& spans = written_spans[pid];
+      for (const auto& prev : spans) {
+        if (!(r1 <= prev.first || prev.second <= r0)) {
+          throw std::invalid_argument(
+              op + " batch rows write overlapping rows of the same page.");
+        }
+      }
+      spans.emplace_back(r0, r1);
+    }
   }
 }
 
@@ -1382,6 +1449,418 @@ std::vector<mx::array> kv_pool_scatter(
           pool.pool_page_rows,
           pool.row_slot,
           start,
+          count),
+      std::move(inputs));
+}
+
+// ============================================================================
+// KQuantKVPoolAppend
+// ============================================================================
+
+#ifdef _METAL_
+
+void KQuantKVPoolAppend::eval_gpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  const std::string op = "[mlx_kquant.kv_pool_append]";
+  auto& s = stream();
+  const size_t n_extents = extent_pages_.size();
+  const size_t n_streams = streams_.size();
+  check_slabs_at_eval(inputs, n_extents, streams_, op);
+  const auto& table_in = inputs[n_extents];
+  const auto& params_in = inputs[n_extents + 1];
+  kq_check_row_major(table_in, op + " table");
+  kq_check_row_major(params_in, op + " params");
+
+  for (size_t e = 0; e < n_extents; ++e) {
+    outputs[e].copy_shared_buffer(inputs[e]);
+  }
+  if (count_ == 0) {
+    return;
+  }
+
+  auto& d = mx::metal::device(s.device);
+  auto& ce = mx::metal::get_command_encoder(s);
+
+  mx::array table = table_in;
+  if (aliases_any_slab(table, outputs, n_extents)) {
+    table = kq_dense_copy_gpu(table, s);
+  }
+  mx::array params = params_in;
+  if (aliases_any_slab(params, outputs, n_extents)) {
+    params = kq_dense_copy_gpu(params, s);
+  }
+
+  struct Args {
+    int64_t region_offsets[16];
+    int64_t extent_rows[16];
+    int64_t extent_pages[16];
+    int64_t x_strides[4];
+    int64_t count_rows;
+    int32_t batch_size;
+    int32_t n_extents;
+    int32_t table_rows;
+    int32_t table_cols;
+    int32_t row_slot;
+    int32_t len_slot;
+    int32_t heads;
+    int32_t width;
+    int32_t stream_page_rows;
+    int32_t tokens_per_row;
+  };
+
+  std::vector<mx::array> x_snaps;
+  x_snaps.reserve(n_streams);
+  for (size_t si = 0; si < n_streams; ++si) {
+    mx::array x = inputs[n_extents + 2 + si];
+    if (aliases_any_slab(x, outputs, n_extents)) {
+      x = kq_dense_copy_gpu(x, s);
+    }
+    x_snaps.push_back(std::move(x));
+  }
+
+  for (size_t si = 0; si < n_streams; ++si) {
+    const auto& st = streams_[si];
+    const auto& x = x_snaps[si];
+    const int64_t tpr = st.tokens_per_row;
+    const int64_t spr = pool_page_rows_ / tpr;
+    const int64_t count_rows = count_ / tpr;
+    const int64_t bh_total = static_cast<int64_t>(batch_size_) * st.heads;
+    if (st.width > UINT32_MAX || count_rows > UINT32_MAX ||
+        bh_total > UINT32_MAX) {
+      throw std::invalid_argument(op + " dispatch grid exceeds limit.");
+    }
+    Args args{};
+    for (size_t e = 0; e < 16; ++e) {
+      const size_t ei = std::min(e, n_extents - 1);
+      args.region_offsets[e] = region_offsets_[ei * n_streams + si];
+      args.extent_rows[e] = extent_pages_[ei] * spr;
+      args.extent_pages[e] = extent_pages_[ei];
+    }
+    for (int i = 0; i < 4; ++i) {
+      args.x_strides[i] = x.strides()[i];
+    }
+    args.count_rows = count_rows;
+    args.batch_size = batch_size_;
+    args.n_extents = static_cast<int32_t>(n_extents);
+    args.table_rows = table.shape(0);
+    args.table_cols = table.shape(1);
+    args.row_slot = row_slot_;
+    args.len_slot = len_slot_;
+    args.heads = st.heads;
+    args.width = st.width;
+    args.stream_page_rows = static_cast<int32_t>(spr);
+    args.tokens_per_row = st.tokens_per_row;
+
+    auto kernel = kq_get_kernel(
+        d, "kq_kv_pool_append_" + std::to_string(mx::size_of(st.dtype)));
+    ce.set_compute_pipeline_state(kernel);
+    for (size_t e = 0; e < 16; ++e) {
+      ce.set_output_array(
+          outputs[std::min(e, n_extents - 1)], static_cast<int>(e));
+    }
+    ce.set_input_array(table, 16);
+    ce.set_input_array(params, 17);
+    ce.set_input_array(x, 18);
+    ce.set_bytes(args, 19);
+    const MTL::Size tg = clamp_tg_3d(
+        static_cast<size_t>(st.width),
+        static_cast<size_t>(count_rows),
+        kernel->maxTotalThreadsPerThreadgroup());
+    ce.dispatch_threads(
+        MTL::Size(
+            static_cast<size_t>(st.width),
+            static_cast<size_t>(count_rows),
+            static_cast<size_t>(bh_total)),
+        tg);
+  }
+}
+
+#else // !_METAL_
+
+void KQuantKVPoolAppend::eval_gpu(
+    const std::vector<mx::array>&,
+    std::vector<mx::array>&) {
+  throw std::runtime_error(
+      "[mlx_kquant.kv_pool_append] GPU eval requires a Metal build.");
+}
+
+#endif // _METAL_
+
+void KQuantKVPoolAppend::eval_cpu(
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs) {
+  const std::string op = "[mlx_kquant.kv_pool_append]";
+  const size_t n_extents = extent_pages_.size();
+  const size_t n_streams = streams_.size();
+  check_slabs_at_eval(inputs, n_extents, streams_, op);
+  const auto& table = inputs[n_extents];
+  const auto& params = inputs[n_extents + 1];
+  kq_check_row_major(table, op + " table");
+  kq_check_row_major(params, op + " params");
+
+  for (size_t e = 0; e < n_extents; ++e) {
+    outputs[e].copy_shared_buffer(inputs[e]);
+  }
+  if (count_ == 0) {
+    return;
+  }
+
+  auto& encoder = mx::cpu::get_command_encoder(stream());
+  for (const auto& in : inputs) {
+    encoder.set_input_array(in);
+  }
+  for (auto& out : outputs) {
+    encoder.set_output_array(out);
+  }
+
+  std::vector<mx::array> outs_w;
+  outs_w.reserve(n_extents);
+  for (size_t e = 0; e < n_extents; ++e) {
+    outs_w.push_back(mx::array::unsafe_weak_copy(outputs[e]));
+  }
+  std::vector<mx::array> xs_w;
+  xs_w.reserve(n_streams);
+  for (size_t si = 0; si < n_streams; ++si) {
+    xs_w.push_back(mx::array::unsafe_weak_copy(inputs[n_extents + 2 + si]));
+  }
+  auto table_w = mx::array::unsafe_weak_copy(table);
+  auto params_w = mx::array::unsafe_weak_copy(params);
+  auto extent_pages = extent_pages_;
+  auto region_offsets = region_offsets_;
+  auto streams = streams_;
+  const int pool_page_rows = pool_page_rows_;
+  const int row_slot = row_slot_;
+  const int len_slot = len_slot_;
+  const int batch_size = batch_size_;
+  const int64_t count = count_;
+
+  encoder.dispatch([outs_w = std::move(outs_w),
+                    xs_w = std::move(xs_w),
+                    table = std::move(table_w),
+                    params = std::move(params_w),
+                    extent_pages = std::move(extent_pages),
+                    region_offsets = std::move(region_offsets),
+                    streams = std::move(streams),
+                    pool_page_rows,
+                    row_slot,
+                    len_slot,
+                    batch_size,
+                    count]() mutable {
+    const size_t n_extents_c = outs_w.size();
+    const size_t n_streams_c = streams.size();
+    const int64_t T = table.shape(0);
+    const int64_t C = table.shape(1);
+    const int32_t* tp = table.data<int32_t>();
+    const int32_t* pp = params.data<int32_t>();
+    std::vector<int32_t> trows(static_cast<size_t>(batch_size));
+    std::vector<int32_t> lens(static_cast<size_t>(batch_size));
+    for (int b = 0; b < batch_size; ++b) {
+      trows[static_cast<size_t>(b)] = pp[row_slot + b];
+      lens[static_cast<size_t>(b)] = pp[len_slot + b];
+    }
+    std::vector<std::vector<int32_t>> table_rows_copy(
+        static_cast<size_t>(batch_size));
+    for (int b = 0; b < batch_size; ++b) {
+      const int64_t trow = static_cast<int64_t>(trows[static_cast<size_t>(b)]);
+      if (trow >= 0 && trow < T) {
+        table_rows_copy[static_cast<size_t>(b)].assign(
+            tp + trow * C, tp + trow * C + C);
+      }
+    }
+    std::vector<char*> slab_ptrs(n_extents_c);
+    for (size_t e = 0; e < n_extents_c; ++e) {
+      slab_ptrs[e] = outs_w[e].data<char>();
+    }
+    std::vector<bool> x_aliased(n_streams_c, false);
+    std::vector<std::vector<char>> x_copies(n_streams_c);
+    for (size_t si = 0; si < n_streams_c; ++si) {
+      const auto& st = streams[si];
+      const auto& x = xs_w[si];
+      if (!aliases_any_slab(x, outs_w, n_extents_c)) {
+        continue;
+      }
+      x_aliased[si] = true;
+      const size_t item = mx::size_of(st.dtype);
+      const int64_t item_i64 = static_cast<int64_t>(item);
+      x_copies[si].resize(x.size() * item);
+      const char* xp_raw = x.data<char>();
+      if (x.flags().row_contiguous) {
+        std::memcpy(x_copies[si].data(), xp_raw, x_copies[si].size());
+      } else {
+        const int64_t xn = static_cast<int64_t>(x.size());
+        for (int64_t i = 0; i < xn; ++i) {
+          const int64_t loc = elem_to_loc64(i, x.shape(), x.strides());
+          std::memcpy(
+              x_copies[si].data() + i * item_i64,
+              xp_raw + loc * item_i64,
+              item);
+        }
+      }
+    }
+    for (size_t si = 0; si < n_streams_c; ++si) {
+      const auto& st = streams[si];
+      const auto& x = xs_w[si];
+      const size_t item = mx::size_of(st.dtype);
+      const int64_t item_i64 = static_cast<int64_t>(item);
+      const int64_t tpr = st.tokens_per_row;
+      const int64_t spr = pool_page_rows / tpr;
+      const int64_t count_rows = count / tpr;
+      const int64_t W = st.width;
+      const bool aliased = x_aliased[si];
+      const char* xp = aliased ? x_copies[si].data() : x.data<char>();
+      const bool x_flat = aliased || x.flags().row_contiguous;
+      for (int b = 0; b < batch_size; ++b) {
+        const auto& trow_vec = table_rows_copy[static_cast<size_t>(b)];
+        if (trow_vec.empty()) {
+          continue;
+        }
+        const int64_t start_tok =
+            static_cast<int64_t>(lens[static_cast<size_t>(b)]);
+        if (start_tok < 0 || (start_tok % tpr) != 0) {
+          continue;
+        }
+        const int64_t start_row = start_tok / tpr;
+        for (int64_t h = 0; h < st.heads; ++h) {
+          for (int64_t r = 0; r < count_rows; ++r) {
+            const int64_t logical_row = start_row + r;
+            const int64_t page_idx = logical_row / spr;
+            const int64_t row_in_page = logical_row - page_idx * spr;
+            if (page_idx < 0 || page_idx >= C) {
+              continue;
+            }
+            const int32_t pid = trow_vec[static_cast<size_t>(page_idx)];
+            if (pid < 0) {
+              continue;
+            }
+            const int32_t ext = pid >> kKVPoolSlotBits;
+            const int32_t slot = pid & kKVPoolSlotMask;
+            if (ext < 0 || static_cast<size_t>(ext) >= n_extents_c ||
+                slot < 0 || static_cast<int64_t>(slot) >= extent_pages[ext]) {
+              continue;
+            }
+            const int64_t extent_rows = extent_pages[ext] * spr;
+            const int64_t phys_row =
+                static_cast<int64_t>(slot) * spr + row_in_page;
+            char* dst = slab_ptrs[ext] +
+                region_offsets[ext * n_streams_c + si] +
+                (h * extent_rows + phys_row) * W * item_i64;
+            if (x_flat) {
+              std::memcpy(
+                  dst,
+                  xp +
+                      ((static_cast<int64_t>(b) * st.heads + h) * count_rows +
+                       r) *
+                          W * item_i64,
+                  static_cast<size_t>(W) * item);
+            } else {
+              for (int64_t d = 0; d < W; ++d) {
+                const int64_t src_loc = b * x.strides()[0] +
+                    h * x.strides()[1] + r * x.strides()[2] +
+                    d * x.strides()[3];
+                std::memcpy(dst + d * item_i64, xp + src_loc * item_i64, item);
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
+std::vector<mx::array> kv_pool_append(
+    const KVPoolRef& pool,
+    std::vector<mx::array> xs,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.kv_pool_append]";
+  validate_pool_ref(pool, op);
+  if (pool.len_slot < 0) {
+    throw std::invalid_argument(
+        op + " pool.len_slot must be non-negative for kv_pool_append.");
+  }
+  if (xs.size() != pool.streams.size()) {
+    throw std::invalid_argument(
+        op + " xs length must match pool.streams length.");
+  }
+  int batch_size = -1;
+  int64_t count = -1;
+  for (size_t si = 0; si < pool.streams.size(); ++si) {
+    const auto& st = pool.streams[si];
+    const auto& x = xs[si];
+    if (x.ndim() != 4 || x.shape(0) < 1 || x.shape(1) != st.heads ||
+        x.shape(3) != st.width) {
+      throw std::invalid_argument(
+          op +
+          " each x must have shape [B, heads, rows, width] with B >= 1 "
+          "matching its stream.");
+    }
+    if (x.dtype() != st.dtype) {
+      throw std::invalid_argument(op + " each x must match its stream dtype.");
+    }
+    if (batch_size < 0) {
+      batch_size = x.shape(0);
+    } else if (x.shape(0) != batch_size) {
+      throw std::invalid_argument(
+          op + " all stream inputs must share batch size B.");
+    }
+    int64_t stream_tokens = 0;
+    if (mul_overflow_i64(x.shape(2), st.tokens_per_row, stream_tokens)) {
+      throw std::invalid_argument(op + " token count overflows int64.");
+    }
+    if (count < 0) {
+      count = stream_tokens;
+    } else if (stream_tokens != count) {
+      throw std::invalid_argument(
+          op + " all stream inputs must cover the same number of tokens.");
+    }
+  }
+  const int64_t n_params = static_cast<int64_t>(pool.params.size());
+  if (static_cast<int64_t>(pool.row_slot) + batch_size > n_params ||
+      static_cast<int64_t>(pool.len_slot) + batch_size > n_params) {
+    throw std::invalid_argument(
+        op + " params must hold B entries from both row_slot and len_slot.");
+  }
+  validate_append_pages_host(
+      pool.table,
+      pool.params,
+      pool.row_slot,
+      pool.len_slot,
+      batch_size,
+      count,
+      pool.pool_page_rows,
+      pool.streams,
+      pool.extent_pages,
+      op);
+
+  std::vector<mx::Shape> out_shapes;
+  std::vector<mx::Dtype> out_dtypes;
+  out_shapes.reserve(pool.slabs.size());
+  out_dtypes.reserve(pool.slabs.size());
+  std::vector<mx::array> inputs;
+  inputs.reserve(pool.slabs.size() + 2 + xs.size());
+  for (const auto& sl : pool.slabs) {
+    out_shapes.push_back(sl.shape());
+    out_dtypes.push_back(sl.dtype());
+    inputs.push_back(sl);
+  }
+  inputs.push_back(pool.table);
+  inputs.push_back(pool.params);
+  for (auto& x : xs) {
+    inputs.push_back(std::move(x));
+  }
+  return mx::array::make_arrays(
+      std::move(out_shapes),
+      std::move(out_dtypes),
+      std::make_shared<KQuantKVPoolAppend>(
+          s,
+          pool.extent_pages,
+          pool.region_offsets,
+          pool.streams,
+          pool.pool_page_rows,
+          pool.row_slot,
+          pool.len_slot,
+          batch_size,
           count),
       std::move(inputs));
 }

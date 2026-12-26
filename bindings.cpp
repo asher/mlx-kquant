@@ -5197,6 +5197,152 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "kv_pool_append",
+      &mlx_kquant::kv_pool_append,
+      "pool"_a,
+      "xs"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Append per-stream [B, heads, rows, width] arrays into a paged KV pool
+        at each batch row's live length (params[len_slot + b] into table row
+        params[row_slot + b]). Writes in place and returns every slab sharing
+        its buffer; the caller must ensure no other holder reads or writes the
+        destination rows. Validates target pages and batch-row disjointness on
+        the host when table and params are evaluated.
+      )");
+
+  m.def(
+      "sdpa_decode_gqa_pool",
+      [](mx::array q,
+         const mlx_kquant::KVPoolRef& pool,
+         float scale,
+         const std::optional<mx::array>& sinks,
+         int splits,
+         int tile_c,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
+         const std::optional<mx::array>& pages,
+         int max_kv_len,
+         bool return_lse,
+         mx::StreamOrDevice s) -> nb::object {
+        if (return_lse) {
+          auto outs = mlx_kquant::sdpa_decode_gqa_pool_lse(
+              std::move(q),
+              pool,
+              scale,
+              sinks,
+              splits,
+              tile_c,
+              starts,
+              ends,
+              pages,
+              max_kv_len,
+              s);
+          return nb::make_tuple(outs[0], outs[1]);
+        }
+        return nb::cast(mlx_kquant::sdpa_decode_gqa_pool(
+            std::move(q),
+            pool,
+            scale,
+            sinks,
+            splits,
+            tile_c,
+            starts,
+            ends,
+            pages,
+            max_kv_len,
+            s));
+      },
+      "q"_a,
+      "pool"_a,
+      "scale"_a,
+      "sinks"_a = nb::none(),
+      "splits"_a = 0,
+      "tile_c"_a = 0,
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
+      "pages"_a = nb::none(),
+      nb::kw_only(),
+      "max_kv_len"_a = 0,
+      "return_lse"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Decode/verify GQA attention over a dense 2-stream (K, V) paged KV pool.
+
+        Takes a KVPoolRef in place of contiguous k and v tensors, with
+        extent-class specialization (1, 4, or 16 bound slabs) and
+        bounds-checked page table reads (p < ceil(row_end / pool_page_rows)).
+        Supports B >= 1, head_dim in {64, 128, 256, 512}, qL in [1, 4],
+        optional sinks, starts, ends (overriding params[len_slot + b]),
+        per-tile pages, and return_lse. When max_kv_len is 0, the capacity
+        bound is computed from the evaluated length array (ends or params).
+      )");
+
+  m.def(
+      "sdpa_fa_verify_pool",
+      [](mx::array q,
+         const mlx_kquant::KVPoolRef& pool,
+         float scale,
+         int q_len,
+         int splits,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
+         int window,
+         int max_kv_len,
+         bool return_lse,
+         mx::StreamOrDevice s) -> nb::object {
+        if (return_lse) {
+          auto outs = mlx_kquant::sdpa_fa_verify_pool_lse(
+              std::move(q),
+              pool,
+              scale,
+              q_len,
+              splits,
+              starts,
+              ends,
+              window,
+              max_kv_len,
+              s);
+          return nb::make_tuple(outs[0], outs[1]);
+        }
+        return nb::cast(mlx_kquant::sdpa_fa_verify_pool(
+            std::move(q),
+            pool,
+            scale,
+            q_len,
+            splits,
+            starts,
+            ends,
+            window,
+            max_kv_len,
+            s));
+      },
+      "q"_a,
+      "pool"_a,
+      "scale"_a,
+      "q_len"_a,
+      "splits"_a = 0,
+      nb::kw_only(),
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
+      "window"_a = 0,
+      "max_kv_len"_a = 0,
+      "return_lse"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Batched speculative-verify attention over a dense 2-stream (K, V) paged
+        KV pool.
+
+        Mirrors sdpa_fa_verify (B >= 1, q_len up to 64 or 32 at head_dim 512,
+        single-dispatch q_chunks, optional per-row starts/ends and sliding
+        window, return_lse) with extent-class specialization (1, 4, or 16 bound
+        slabs) and bounds-checked page table reads (p < ceil(row_end /
+        pool_page_rows)). When max_kv_len is 0, the capacity bound is computed
+        from the evaluated length array (ends or params).
+      )");
+
+  m.def(
       "kv_pool_copy_rows",
       &mlx_kquant::kv_pool_copy_rows,
       "slabs"_a,
