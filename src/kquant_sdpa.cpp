@@ -32,6 +32,12 @@ namespace mx = mlx::core;
 
 namespace mlx_kquant {
 
+namespace {
+
+enum class PoolSDPAMode { Dense, KvQ8, KVarN };
+
+} // namespace
+
 #ifdef _METAL_
 
 namespace {
@@ -71,6 +77,81 @@ array sdpa_q(const array& a, const Stream& s, const char* what) {
 
 array sdpa_rows(const array& a, const Stream& s, const char* what) {
   return kq_strides_aligned_gpu(a, s, what, 4 * static_cast<int>(a.itemsize()));
+}
+
+// KVarN codes [B, Hkv, Gcap, words] uint32: unit last stride, non-negative
+// strides, and 16-byte aligned start/strides for zero-copy views; otherwise
+// copied into an encoder-scoped dense temporary.
+array sdpa_kvarn_codes(const array& a, const Stream& s, const char* what) {
+  if (a.size() == 0) {
+    return a;
+  }
+  if (a.ndim() == 4 && a.strides(0) >= 0 && a.strides(1) >= 0 &&
+      a.strides(2) >= 0 && a.strides(3) == 1) {
+    return sdpa_rows(a, s, what);
+  }
+  if (kq_qmm_log_on()) {
+    std::fprintf(
+        stderr,
+        "[kq align] %s xin=%d\n",
+        what,
+        static_cast<int>(a.offset() % 16));
+  }
+  return kq_dense_copy_gpu(a, s);
+}
+
+// KVarN axes [B, Hkv, Gcap, 3*slices, 128] float16: scalar half loads indexed
+// as (b * Hkv + h) * head_stride + rec * seq_stride + sl * 384 + ... Zero-copy
+// when the inner [3*slices, 128] dims are packed, offset is 2-byte aligned,
+// strides are non-negative, and batch/head are contiguous.
+array sdpa_kvarn_axes(const array& a, const Stream& s, const char* what) {
+  if (a.size() == 0) {
+    return a;
+  }
+  const bool ok = a.ndim() == 5 && a.offset() % 2 == 0 && a.strides(4) == 1 &&
+      a.strides(3) == KQ_KVARN_GROUP && a.strides(2) >= 0 &&
+      a.strides(1) >= 0 && a.strides(0) >= 0 &&
+      (a.shape(0) <= 1 || a.shape(1) <= 1 ||
+       a.strides(0) == static_cast<int64_t>(a.shape(1)) * a.strides(1));
+  if (ok) {
+    return a;
+  }
+  if (kq_qmm_log_on()) {
+    std::fprintf(
+        stderr,
+        "[kq align] %s xin=%d\n",
+        what,
+        static_cast<int>(a.offset() % 2));
+  }
+  return kq_dense_copy_gpu(a, s);
+}
+
+// KVarN stage [B, Hkv, S_rows, D] float16: half4 loads indexed as
+// (b * Hkv + h) * stage_head + srow * D. Zero-copy when rows are packed,
+// offset and head/batch strides are 8-byte (4-half) aligned and non-negative,
+// and batch/head are contiguous.
+array sdpa_kvarn_stage(const array& a, const Stream& s, const char* what) {
+  if (a.size() == 0) {
+    return a;
+  }
+  const bool ok = a.ndim() == 4 && a.offset() % 8 == 0 && a.strides(3) == 1 &&
+      (a.shape(2) <= 1 || a.strides(2) == static_cast<int64_t>(a.shape(3))) &&
+      a.strides(1) >= 0 && a.strides(0) >= 0 &&
+      (a.shape(1) <= 1 || a.strides(1) % 4 == 0) &&
+      (a.shape(0) <= 1 || a.strides(0) % 4 == 0) &&
+      (a.shape(0) <= 1 || a.shape(1) <= 1 ||
+       a.strides(0) == static_cast<int64_t>(a.shape(1)) * a.strides(1));
+  if (ok) {
+    return a;
+  }
+  if (kq_qmm_log_on()) {
+    std::fprintf(
+        stderr,
+        "[kq align] %s xin=%d\n",
+        what,
+        static_cast<int>(a.offset() % 8));
+  }
+  return kq_dense_copy_gpu(a, s);
 }
 
 // Mirror of the Metal-side KQKvBatch (kq_sdpa.h, buffer 30 of
@@ -115,8 +196,9 @@ KQKvBatch kq_kv_batch(const array& k, const array& v) {
 
 // The scale, axes and stage operands of quantized and KVarN caches are
 // addressed as (b * n_kv_heads + h) * head stride, so their batch and head
-// axes must be contiguous with each other. The caches build them that way,
-// and the KVarN ops pack theirs, so for those the check is a guard only.
+// axes must be contiguous with each other. Quantized caches build them that
+// way (checked here), while the KVarN ops read conforming views in place and
+// copy non-conforming layouts in eval_gpu.
 void kq_sdpa_check_batch_heads(const char* op, const array& a) {
   if (a.shape(0) > 1 && a.shape(1) > 1 &&
       a.strides(0) != static_cast<int64_t>(a.shape(1)) * a.strides(1)) {
@@ -472,10 +554,6 @@ void KQuantSDPAGQA::eval_gpu(
     outputs[1].set_data(mx::allocator::malloc(outputs[1].nbytes()));
   }
 
-  kq_sdpa_check_layout("sdpa_decode_gqa", inputs[0], inputs[1], inputs[2]);
-  const mx::array q = sdpa_q(inputs[0], s, "sdpa_decode_gqa q");
-  const mx::array k = sdpa_rows(inputs[1], s, "sdpa_decode_gqa k");
-  const mx::array v = sdpa_rows(inputs[2], s, "sdpa_decode_gqa v");
   const bool sinks = has_sinks_;
   const bool starts = has_starts_;
   const bool kv_q8 = has_kv_q8_;
@@ -485,18 +563,38 @@ void KQuantSDPAGQA::eval_gpu(
   const size_t starts_idx = 3 + (sinks ? 1 : 0);
   const size_t ends_idx = starts_idx + (starts ? 1 : 0);
   const size_t qkv_idx = ends_idx + (ends ? 1 : 0);
-  // The KVarN stages are key and value rows too. A copy dispatches on the
-  // encoder, so each operand is bound before the first kernel is set up.
-  const mx::array stk =
-      kvarn ? sdpa_rows(inputs[qkv_idx + 2], s, "sdpa_decode_gqa stage_k") : q;
-  const mx::array stv =
-      kvarn ? sdpa_rows(inputs[qkv_idx + 3], s, "sdpa_decode_gqa stage_v") : q;
-  if (kv_q8 || kvarn) {
+  if (kvarn) {
+    if (!inputs[0].flags().row_contiguous) {
+      throw std::runtime_error(
+          "[mlx_kquant.sdpa_decode_gqa] q must be row-contiguous.");
+    }
+  } else {
+    kq_sdpa_check_layout("sdpa_decode_gqa", inputs[0], inputs[1], inputs[2]);
+  }
+  const mx::array q = sdpa_q(inputs[0], s, "sdpa_decode_gqa q");
+  const mx::array k = kvarn
+      ? sdpa_kvarn_codes(inputs[1], s, "sdpa_decode_gqa codes_k")
+      : sdpa_rows(inputs[1], s, "sdpa_decode_gqa k");
+  const mx::array v = kvarn
+      ? sdpa_kvarn_codes(inputs[2], s, "sdpa_decode_gqa codes_v")
+      : sdpa_rows(inputs[2], s, "sdpa_decode_gqa v");
+  // KVarN axes and stages are checked/aligned before the first kernel is set up
+  // because a fallback copy dispatches on the encoder.
+  const mx::array axk =
+      kvarn ? sdpa_kvarn_axes(inputs[qkv_idx], s, "sdpa_decode_gqa axes_k") : q;
+  const mx::array axv = kvarn
+      ? sdpa_kvarn_axes(inputs[qkv_idx + 1], s, "sdpa_decode_gqa axes_v")
+      : q;
+  const mx::array stk = kvarn
+      ? sdpa_kvarn_stage(inputs[qkv_idx + 2], s, "sdpa_decode_gqa stage_k")
+      : q;
+  const mx::array stv = kvarn
+      ? sdpa_kvarn_stage(inputs[qkv_idx + 3], s, "sdpa_decode_gqa stage_v")
+      : q;
+  if (kv_q8) {
     for (int i = 0; i < 4; i++) {
       kq_sdpa_check_batch_heads("sdpa_decode_gqa", inputs[qkv_idx + i]);
     }
-  }
-  if (kv_q8) {
     for (int i = 0; i < 4; i += 2) {
       kq_sdpa_check_q8_pair(
           "sdpa_decode_gqa", inputs[qkv_idx + i], inputs[qkv_idx + i + 1]);
@@ -732,8 +830,6 @@ void KQuantSDPAGQA::eval_gpu(
           vsc.shape(1) == 1 ? vsc.strides(0) : vsc.strides(1));
       meta.vs_seq_stride = static_cast<uint64_t>(vsc.strides(2));
     } else if (kvarn) {
-      const auto& axk = inputs[qkv_idx];
-      const auto& axv = inputs[qkv_idx + 1];
       meta.ks_head_stride = static_cast<uint64_t>(
           axk.shape(1) == 1 ? axk.strides(0) : axk.strides(1));
       meta.ks_seq_stride = static_cast<uint64_t>(axk.strides(2));
@@ -770,8 +866,8 @@ void KQuantSDPAGQA::eval_gpu(
         ce.set_input_array(inputs[qkv_idx + i], 11 + i);
       }
     } else if (kvarn) {
-      ce.set_input_array(inputs[qkv_idx], 11);
-      ce.set_input_array(inputs[qkv_idx + 1], 12);
+      ce.set_input_array(axk, 11);
+      ce.set_input_array(axv, 12);
       ce.set_input_array(stk, 13);
       ce.set_input_array(stv, 14);
     } else {
@@ -837,19 +933,32 @@ void KQuantSDPAFAVerify::eval_gpu(
 
   // q is the GQA-folded query tile [B, Hkv * q_chunks, n_rows, D],
   // row-contiguous; k/v [B, Hkv, kL, D] are read in place via their strides.
-  kq_sdpa_check_layout("sdpa_fa_verify", inputs[0], inputs[1], inputs[2]);
+  const bool kvarn = has_kvarn_;
+  if (kvarn) {
+    if (!inputs[0].flags().row_contiguous) {
+      throw std::runtime_error(
+          "[mlx_kquant.sdpa_fa_verify] q must be row-contiguous.");
+    }
+  } else {
+    kq_sdpa_check_layout("sdpa_fa_verify", inputs[0], inputs[1], inputs[2]);
+  }
   const mx::array q = sdpa_q(inputs[0], s, "sdpa_fa_verify q");
-  mx::array k = sdpa_rows(inputs[1], s, "sdpa_fa_verify k");
-  mx::array v = sdpa_rows(inputs[2], s, "sdpa_fa_verify v");
+  mx::array k = kvarn ? sdpa_kvarn_codes(inputs[1], s, "sdpa_fa_verify codes_k")
+                      : sdpa_rows(inputs[1], s, "sdpa_fa_verify k");
+  mx::array v = kvarn ? sdpa_kvarn_codes(inputs[2], s, "sdpa_fa_verify codes_v")
+                      : sdpa_rows(inputs[2], s, "sdpa_fa_verify v");
 
   // With kvarn, k/v are the code slabs and the key count comes from the
   // op; a tail-merge body walks only the first n_attend keys while the
   // region map stays on the full layout (as sdpa_decode_gqa).
-  const bool kvarn = has_kvarn_;
+  const mx::array axk =
+      kvarn ? sdpa_kvarn_axes(inputs[3], s, "sdpa_fa_verify axes_k") : q;
+  const mx::array axv =
+      kvarn ? sdpa_kvarn_axes(inputs[4], s, "sdpa_fa_verify axes_v") : q;
   const mx::array stk =
-      kvarn ? sdpa_rows(inputs[5], s, "sdpa_fa_verify stage_k") : q;
+      kvarn ? sdpa_kvarn_stage(inputs[5], s, "sdpa_fa_verify stage_k") : q;
   const mx::array stv =
-      kvarn ? sdpa_rows(inputs[6], s, "sdpa_fa_verify stage_v") : q;
+      kvarn ? sdpa_kvarn_stage(inputs[6], s, "sdpa_fa_verify stage_v") : q;
   int B = q.shape(0);
   int n_q_groups = q.shape(1);
   int n_kv_heads = k.shape(1);
@@ -873,7 +982,7 @@ void KQuantSDPAFAVerify::eval_gpu(
       kq_env_flag("KQ_FA_VERIFY_NAX", 1) != 0 && kq_is_nax_available();
   // The simdgroup-matrix pass addresses batch b as (b * n_kv_heads + h) *
   // head_stride; copy when a batched view has a different batch stride.
-  if (!nax_pass1 && !kvarn && B > 1 && n_kv_heads > 1) {
+  if (!nax_pass1 && B > 1 && n_kv_heads > 1) {
     if (k.strides(0) != static_cast<int64_t>(n_kv_heads) * k.strides(1)) {
       k = kq_dense_copy_gpu(k, s);
     }
@@ -1043,8 +1152,6 @@ void KQuantSDPAFAVerify::eval_gpu(
     meta.v_head_stride = v_head_stride;
     meta.v_seq_stride = v_seq_stride;
     if (kvarn) {
-      const auto& axk = inputs[3];
-      const auto& axv = inputs[4];
       meta.ks_head_stride = static_cast<uint64_t>(
           axk.shape(1) == 1 ? axk.strides(0) : axk.strides(1));
       meta.ks_seq_stride = static_cast<uint64_t>(axk.strides(2));
@@ -1075,8 +1182,8 @@ void KQuantSDPAFAVerify::eval_gpu(
     ce.set_input_array(q, 8);
     ce.set_bytes(pm0, 9);
     if (kvarn) {
-      ce.set_input_array(inputs[3], 10);
-      ce.set_input_array(inputs[4], 11);
+      ce.set_input_array(axk, 10);
+      ce.set_input_array(axv, 11);
       ce.set_input_array(stk, 12);
       ce.set_input_array(stv, 13);
     } else {
@@ -2254,15 +2361,46 @@ KQPoolSDPAMeta make_pool_sdpa_meta(
     int pool_page_rows,
     const mx::array& table,
     int row_slot,
-    int len_slot) {
+    int len_slot,
+    PoolSDPAMode mode) {
   const size_t n_extents = extent_pages.size();
   KQPoolSDPAMeta pm{};
   for (size_t e = 0; e < 16; ++e) {
     const size_t ei = std::min(e, n_extents - 1);
-    pm.k_region_offsets[e] = static_cast<uint64_t>(region_offsets[ei * 2 + 0]);
-    pm.v_region_offsets[e] = static_cast<uint64_t>(region_offsets[ei * 2 + 1]);
-    pm.extent_rows[e] = static_cast<uint64_t>(extent_pages[ei]) *
-        static_cast<uint64_t>(pool_page_rows);
+    if (mode == PoolSDPAMode::Dense) {
+      pm.k_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 2 + 0]);
+      pm.v_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 2 + 1]);
+      pm.extent_rows[e] = static_cast<uint64_t>(extent_pages[ei]) *
+          static_cast<uint64_t>(pool_page_rows);
+    } else if (mode == PoolSDPAMode::KvQ8) {
+      pm.k_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 6 + 0]);
+      pm.ks_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 6 + 1]);
+      pm.kb_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 6 + 2]);
+      pm.v_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 6 + 3]);
+      pm.vs_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 6 + 4]);
+      pm.vb_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 6 + 5]);
+      pm.extent_rows[e] = static_cast<uint64_t>(extent_pages[ei]) *
+          static_cast<uint64_t>(pool_page_rows);
+    } else {
+      pm.k_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 4 + 0]);
+      pm.ks_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 4 + 1]);
+      pm.v_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 4 + 2]);
+      pm.vs_region_offsets[e] =
+          static_cast<uint64_t>(region_offsets[ei * 4 + 3]);
+      pm.extent_rows[e] = static_cast<uint64_t>(extent_pages[ei]) *
+          static_cast<uint64_t>(pool_page_rows / KQ_KVARN_GROUP);
+    }
     pm.extent_pages[e] = static_cast<uint64_t>(extent_pages[ei]);
   }
   pm.pool_page_rows = pool_page_rows;
@@ -2279,19 +2417,26 @@ bool check_pool_sdpa_slabs_gpu(
     size_t n_extents,
     const std::vector<int64_t>& region_offsets,
     size_t itemsize,
+    PoolSDPAMode mode,
     const char* op) {
-  const size_t min_align = 4 * itemsize;
-  bool nax_aligned = true;
+  const size_t min_align =
+      mode == PoolSDPAMode::Dense ? 4 * itemsize : size_t(16);
+  bool nax_aligned = mode == PoolSDPAMode::Dense;
   for (size_t e = 0; e < n_extents; ++e) {
     const auto& sl = inputs[1 + e];
     kq_check_row_major(sl, std::string(op) + " slab");
     if (sl.offset() % min_align != 0) {
+      if (mode == PoolSDPAMode::Dense) {
+        throw std::invalid_argument(
+            std::string(op) +
+            " slab byte offset must be aligned to 4 * itemsize.");
+      }
       throw std::invalid_argument(
-          std::string(op) +
-          " slab byte offset must be aligned to 4 * itemsize.");
+          std::string(op) + " slab byte offset must be aligned to 16 bytes.");
     }
-    if (sl.offset() % 16 != 0 || region_offsets[e * 2 + 0] % 16 != 0 ||
-        region_offsets[e * 2 + 1] % 16 != 0) {
+    if (nax_aligned &&
+        (sl.offset() % 16 != 0 || region_offsets[e * 2 + 0] % 16 != 0 ||
+         region_offsets[e * 2 + 1] % 16 != 0)) {
       nax_aligned = false;
     }
   }
@@ -2303,7 +2448,11 @@ bool check_pool_sdpa_slabs_gpu(
 void KQuantSDPAGQAPool::eval_gpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
-  const char* op = "[mlx_kquant.sdpa_decode_gqa_pool]";
+  const char* op = has_kvarn_ ? "[mlx_kquant.sdpa_decode_gqa_kvarn_pool]"
+                              : "[mlx_kquant.sdpa_decode_gqa_pool]";
+  const PoolSDPAMode mode = has_kvarn_ ? PoolSDPAMode::KVarN
+      : has_kv_q8_                     ? PoolSDPAMode::KvQ8
+                                       : PoolSDPAMode::Dense;
   auto& s = stream();
   auto& d = mx::metal::device(s.device);
   auto& out = outputs[0];
@@ -2319,7 +2468,7 @@ void KQuantSDPAGQAPool::eval_gpu(
   }
   const mx::array q = sdpa_q(inputs[0], s, "sdpa_decode_gqa_pool q");
   const bool nax_aligned = check_pool_sdpa_slabs_gpu(
-      inputs, n_extents, region_offsets_, q.itemsize(), op);
+      inputs, n_extents, region_offsets_, q.itemsize(), mode, op);
   const auto& table = inputs[1 + n_extents];
   const auto& params = inputs[2 + n_extents];
   kq_check_row_major(table, std::string(op) + " table");
@@ -2330,6 +2479,14 @@ void KQuantSDPAGQAPool::eval_gpu(
   const mx::array& starts_arr = has_starts_ ? inputs[opt_idx++] : q;
   const mx::array& ends_arr = has_ends_ ? inputs[opt_idx++] : q;
   const mx::array& pages_arr = has_pages_ ? inputs[opt_idx++] : q;
+  const mx::array stk = has_kvarn_
+      ? sdpa_kvarn_stage(
+            inputs[opt_idx++], s, "sdpa_decode_gqa_kvarn_pool stage_k")
+      : q;
+  const mx::array stv = has_kvarn_
+      ? sdpa_kvarn_stage(
+            inputs[opt_idx++], s, "sdpa_decode_gqa_kvarn_pool stage_v")
+      : q;
 
   const int B = q.shape(0);
   const int n_q_heads = q.shape(1);
@@ -2342,7 +2499,7 @@ void KQuantSDPAGQAPool::eval_gpu(
   const float scale = scale_;
   const int ext_class = kq_pool_extent_class(n_extents);
 
-  const bool use_nax = kL > 0 && nax_aligned &&
+  const bool use_nax = kL > 0 && nax_aligned && !has_kv_q8_ && !has_kvarn_ &&
       kq_env_flag("KQ_GQA_NAX", 1) != 0 && (D == 512 || D == 128) && qL == 1 &&
       gqa_factor <= 8 && !has_pages_ &&
       size_t(n_kv_heads) * B * kL >=
@@ -2385,17 +2542,19 @@ void KQuantSDPAGQAPool::eval_gpu(
       pool_page_rows_,
       table,
       row_slot_,
-      len_slot_);
+      len_slot_,
+      mode);
 
   std::string ts = kq_type_string(q.dtype());
   bool has_sinks = has_sinks_;
   bool has_starts = has_starts_;
-  bool has_kv_q8 = false;
+  bool has_kv_q8 = has_kv_q8_;
   bool has_lse = write_lse;
   bool has_cascade = false;
   bool has_paged = has_pages_;
-  bool has_kvarn = false;
-  int zero_bits = 0;
+  bool has_kvarn = has_kvarn_;
+  int kvarn_k_bits = has_kvarn_ ? kvarn_k_bits_ : 0;
+  int kvarn_v_bits = has_kvarn_ ? kvarn_v_bits_ : 0;
   bool has_ends = has_ends_;
   int ext_c = ext_class;
   mx::metal::MTLFCList fc = {
@@ -2407,8 +2566,8 @@ void KQuantSDPAGQAPool::eval_gpu(
       {&has_cascade, MTL::DataType::DataTypeBool, 7},
       {&has_paged, MTL::DataType::DataTypeBool, 8},
       {&has_kvarn, MTL::DataType::DataTypeBool, 9},
-      {&zero_bits, MTL::DataType::DataTypeInt, 10},
-      {&zero_bits, MTL::DataType::DataTypeInt, 11},
+      {&kvarn_k_bits, MTL::DataType::DataTypeInt, 10},
+      {&kvarn_v_bits, MTL::DataType::DataTypeInt, 11},
       {&has_ends, MTL::DataType::DataTypeBool, 12},
       {&has_ends, MTL::DataType::DataTypeBool, 14},
       {&ext_c, MTL::DataType::DataTypeInt, 17},
@@ -2423,6 +2582,12 @@ void KQuantSDPAGQAPool::eval_gpu(
         (has_starts ? "_st1" : "_st0") + (has_ends ? "_en1" : "_en0") +
         pool_tag;
     auto kernel = kq_get_kernel(d, kname, hash, fc);
+    if (kernel->maxTotalThreadsPerThreadgroup() < 64) {
+      throw std::runtime_error(
+          std::string(op) +
+          " threadgroup of 64 threads exceeds this GPU's pipeline limit (" +
+          std::to_string(kernel->maxTotalThreadsPerThreadgroup()) + ").");
+    }
     KQSdpaVerifyMeta meta{};
     meta.N = kL;
     meta.q_len = 1;
@@ -2484,7 +2649,11 @@ void KQuantSDPAGQAPool::eval_gpu(
         "_c" + std::to_string(tile_c_) + (qL > 1 ? "_p2" : "");
     std::string hash = kname + "_s" + std::to_string(splits) +
         (has_starts ? "_st1" : "_st0") + (has_ends ? "_en1" : "_en0") +
-        (has_paged ? "_pg" : "") + pool_tag;
+        (has_kv_q8 ? "_q8" : "") + (has_paged ? "_pg" : "") +
+        (has_kvarn ? "_kv" + std::to_string(kvarn_k_bits_) +
+                 std::to_string(kvarn_v_bits_)
+                   : "") +
+        pool_tag;
     auto kernel = kq_get_kernel(d, kname, hash, fc);
     const size_t tg =
         size_t(32) * gqa_factor * (qL > 1 ? size_t((qL + 1) / 2) : 1);
@@ -2499,6 +2668,16 @@ void KQuantSDPAGQAPool::eval_gpu(
     meta.q_len = qL;
     meta.n_pages = n_pages;
     meta.scale = scale;
+    if (has_kvarn_) {
+      const int sink_cap = stk.shape(2) - KQ_KVARN_GROUP;
+      meta.live_row0 = sink_cap;
+      meta.full_vis = kvarn_full_vis_ ? 1 : 0;
+      meta.tail_rows = kvarn_tail_rows_;
+      meta.stage_k_head = static_cast<uint64_t>(
+          stk.shape(1) == 1 ? stk.strides(0) : stk.strides(1));
+      meta.stage_v_head = static_cast<uint64_t>(
+          stv.shape(1) == 1 ? stv.strides(0) : stv.strides(1));
+    }
     ce.set_compute_pipeline_state(kernel);
     ce.set_input_array(q, 0);
     ce.set_output_array(partials, 1);
@@ -2511,8 +2690,15 @@ void KQuantSDPAGQAPool::eval_gpu(
     ce.set_input_array(table, 8);
     ce.set_input_array(params, 9);
     ce.set_bytes(pm, 10);
-    for (int i = 11; i <= 14; ++i) {
-      ce.set_input_array(q, i);
+    if (has_kvarn_) {
+      ce.set_input_array(q, 11);
+      ce.set_input_array(q, 12);
+      ce.set_input_array(stk, 13);
+      ce.set_input_array(stv, 14);
+    } else {
+      for (int i = 11; i <= 14; ++i) {
+        ce.set_input_array(q, i);
+      }
     }
     for (size_t e = 0; e < 16; ++e) {
       ce.set_input_array(
@@ -2556,7 +2742,10 @@ void KQuantSDPAGQAPool::eval_gpu(
 void KQuantSDPAFAVerifyPool::eval_gpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
-  const char* op = "[mlx_kquant.sdpa_fa_verify_pool]";
+  const char* op = has_kvarn_ ? "[mlx_kquant.sdpa_fa_verify_kvarn_pool]"
+                              : "[mlx_kquant.sdpa_fa_verify_pool]";
+  const PoolSDPAMode mode =
+      has_kvarn_ ? PoolSDPAMode::KVarN : PoolSDPAMode::Dense;
   auto& s = stream();
   auto& d = mx::metal::device(s.device);
   auto& out = outputs[0];
@@ -2572,7 +2761,7 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
   }
   const mx::array q = sdpa_q(inputs[0], s, "sdpa_fa_verify_pool q");
   const bool nax_aligned = check_pool_sdpa_slabs_gpu(
-      inputs, n_extents, region_offsets_, q.itemsize(), op);
+      inputs, n_extents, region_offsets_, q.itemsize(), mode, op);
   const auto& table = inputs[1 + n_extents];
   const auto& params = inputs[2 + n_extents];
   kq_check_row_major(table, std::string(op) + " table");
@@ -2581,6 +2770,14 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
   size_t opt_idx = 3 + n_extents;
   const mx::array& starts_arr = has_starts_ ? inputs[opt_idx++] : q;
   const mx::array& ends_arr = has_ends_ ? inputs[opt_idx++] : q;
+  const mx::array stk = has_kvarn_
+      ? sdpa_kvarn_stage(
+            inputs[opt_idx++], s, "sdpa_fa_verify_kvarn_pool stage_k")
+      : q;
+  const mx::array stv = has_kvarn_
+      ? sdpa_kvarn_stage(
+            inputs[opt_idx++], s, "sdpa_fa_verify_kvarn_pool stage_v")
+      : q;
 
   const int B = q.shape(0);
   const int n_q_groups = q.shape(1);
@@ -2593,9 +2790,9 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
   const float scale = scale_;
   const int ext_class = kq_pool_extent_class(n_extents);
 
-  const bool nax_pass1 = kL > 0 && nax_aligned && (D == 256 || D == 128) &&
-      n_rows <= 64 && kq_env_flag("KQ_FA_VERIFY_NAX", 1) != 0 &&
-      kq_is_nax_available();
+  const bool nax_pass1 = kL > 0 && nax_aligned && !has_kvarn_ &&
+      (D == 256 || D == 128) && n_rows <= 64 &&
+      kq_env_flag("KQ_FA_VERIFY_NAX", 1) != 0 && kq_is_nax_available();
 
   int splits = splits_;
   if (splits == 0) {
@@ -2628,7 +2825,8 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
       pool_page_rows_,
       table,
       row_slot_,
-      len_slot_);
+      len_slot_,
+      mode);
 
   std::string ts = kq_type_string(q.dtype());
   bool has_sinks = false;
@@ -2636,8 +2834,9 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
   bool has_lse = write_lse;
   bool has_cascade = false;
   bool no_q8 = false;
-  bool has_kvarn = false;
-  int zero_bits = 0;
+  bool has_kvarn = has_kvarn_;
+  int kvarn_k_bits = has_kvarn_ ? kvarn_k_bits_ : 0;
+  int kvarn_v_bits = has_kvarn_ ? kvarn_v_bits_ : 0;
   bool has_ends = has_ends_;
   bool has_window = window_ > 0 && window_ < kL;
   int ext_c = ext_class;
@@ -2650,8 +2849,8 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
       {&has_lse, MTL::DataType::DataTypeBool, 6},
       {&has_cascade, MTL::DataType::DataTypeBool, 7},
       {&has_kvarn, MTL::DataType::DataTypeBool, 9},
-      {&zero_bits, MTL::DataType::DataTypeInt, 10},
-      {&zero_bits, MTL::DataType::DataTypeInt, 11},
+      {&kvarn_k_bits, MTL::DataType::DataTypeInt, 10},
+      {&kvarn_v_bits, MTL::DataType::DataTypeInt, 11},
       {&has_starts, MTL::DataType::DataTypeBool, 13},
       {&has_ends, MTL::DataType::DataTypeBool, 14},
       {&has_window, MTL::DataType::DataTypeBool, 15},
@@ -2660,8 +2859,11 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
   };
   std::string tag = std::string("_st") + (has_starts ? "1" : "0") + "_en" +
       (has_ends ? "1" : "0") + (has_window ? "_w1" : "") +
-      (q_chunks > 1 ? "_qc" + std::to_string(q_chunks) : "") + "_pe" +
-      std::to_string(ext_class);
+      (q_chunks > 1 ? "_qc" + std::to_string(q_chunks) : "") +
+      (has_kvarn ? "_kv" + std::to_string(kvarn_k_bits_) +
+               std::to_string(kvarn_v_bits_)
+                 : "") +
+      "_pe" + std::to_string(ext_class);
 
   KQSdpaVerifyMeta meta{};
   meta.N = kL;
@@ -2669,6 +2871,16 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
   meta.n_rows = n_rows;
   meta.window = window_;
   meta.scale = scale;
+  if (has_kvarn_) {
+    const int sink_cap = stk.shape(2) - KQ_KVARN_GROUP;
+    meta.live_row0 = sink_cap;
+    meta.full_vis = kvarn_full_vis_ ? 1 : 0;
+    meta.tail_rows = kvarn_tail_rows_;
+    meta.stage_k_head = static_cast<uint64_t>(
+        stk.shape(1) == 1 ? stk.strides(0) : stk.strides(1));
+    meta.stage_v_head = static_cast<uint64_t>(
+        stv.shape(1) == 1 ? stv.strides(0) : stv.strides(1));
+  }
 
   if (nax_pass1) {
     const int wm = (n_rows + 15) / 16;
@@ -2733,8 +2945,15 @@ void KQuantSDPAFAVerifyPool::eval_gpu(
     ce.set_input_array(table, 7);
     ce.set_input_array(params, 8);
     ce.set_bytes(pm, 9);
-    for (int i = 10; i <= 13; ++i) {
-      ce.set_input_array(q, i);
+    if (has_kvarn_) {
+      ce.set_input_array(q, 10);
+      ce.set_input_array(q, 11);
+      ce.set_input_array(stk, 12);
+      ce.set_input_array(stv, 13);
+    } else {
+      for (int i = 10; i <= 13; ++i) {
+        ce.set_input_array(q, i);
+      }
     }
     for (size_t e = 0; e < 16; ++e) {
       ce.set_input_array(
@@ -2780,14 +2999,20 @@ void KQuantSDPAGQAPool::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
   throw std::runtime_error(
-      "[mlx_kquant.sdpa_decode_gqa_pool] requires a Metal build.");
+      std::string(
+          has_kvarn_ ? "[mlx_kquant.sdpa_decode_gqa_kvarn_pool]"
+                     : "[mlx_kquant.sdpa_decode_gqa_pool]") +
+      " requires a Metal build.");
 }
 
 void KQuantSDPAFAVerifyPool::eval_gpu(
     const std::vector<mx::array>&,
     std::vector<mx::array>&) {
   throw std::runtime_error(
-      "[mlx_kquant.sdpa_fa_verify_pool] requires a Metal build.");
+      std::string(
+          has_kvarn_ ? "[mlx_kquant.sdpa_fa_verify_kvarn_pool]"
+                     : "[mlx_kquant.sdpa_fa_verify_pool]") +
+      " requires a Metal build.");
 }
 
 void KQuantSDPAWindow::eval_gpu(
@@ -3455,7 +3680,7 @@ static std::vector<mx::array> sdpa_decode_gqa_kvarn_impl(
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_decode_gqa_kvarn] n must be >= query length.");
   }
-  if (n > sink_cap + (g_cap + 1) * KQ_KVARN_GROUP) {
+  if (n >= sink_cap + (g_cap + 1) * KQ_KVARN_GROUP) {
     throw std::invalid_argument(
         "[mlx_kquant.sdpa_decode_gqa_kvarn] n exceeds the sink + record + "
         "live capacity of the operands.");
@@ -3537,18 +3762,13 @@ static std::vector<mx::array> sdpa_decode_gqa_kvarn_impl(
         " (0 picks it).");
   }
 
-  // Unconditional: layout flags are undefined on unevaluated inputs, and
-  // contiguous() shares an already-packed buffer.
+  // Keep q row-contiguous; codes, axes, and stage pass through without copying
+  // so strided single-run pool views bind zero-copy, with eval_gpu layout
+  // guards copying non-conforming layouts on demand.
   auto q_c = mx::contiguous(q, false, s);
-  auto ck = mx::contiguous(codes_k, false, s);
-  auto cv = mx::contiguous(codes_v, false, s);
-  auto ak = mx::contiguous(axes_k, false, s);
-  auto av = mx::contiguous(axes_v, false, s);
-  auto sk = mx::contiguous(stage_k, false, s);
-  auto sv = mx::contiguous(stage_v, false, s);
 
   std::vector<mx::array> inputs = {
-      std::move(q_c), std::move(ck), std::move(cv)};
+      std::move(q_c), std::move(codes_k), std::move(codes_v)};
   if (sinks.has_value()) {
     auto sink = *sinks;
     if (sink.size() != static_cast<size_t>(n_q_heads)) {
@@ -3587,10 +3807,10 @@ static std::vector<mx::array> sdpa_decode_gqa_kvarn_impl(
     en = mx::reshape(en, {B}, s);
     inputs.push_back(mx::contiguous(en, false, s));
   }
-  inputs.push_back(std::move(ak));
-  inputs.push_back(std::move(av));
-  inputs.push_back(std::move(sk));
-  inputs.push_back(std::move(sv));
+  inputs.push_back(std::move(axes_k));
+  inputs.push_back(std::move(axes_v));
+  inputs.push_back(std::move(stage_k));
+  inputs.push_back(std::move(stage_v));
 
   auto prim = std::make_shared<KQuantSDPAGQA>(
       s,
@@ -4752,7 +4972,7 @@ static std::vector<mx::array> sdpa_fa_verify_kvarn_impl(
   if (n < q_len) {
     throw std::invalid_argument(op + "n must be >= q_len.");
   }
-  if (n > sink_cap + (g_cap + 1) * KQ_KVARN_GROUP) {
+  if (n >= sink_cap + (g_cap + 1) * KQ_KVARN_GROUP) {
     throw std::invalid_argument(
         op + "n exceeds the sink + record + live capacity of the operands.");
   }
@@ -4777,16 +4997,17 @@ static std::vector<mx::array> sdpa_fa_verify_kvarn_impl(
     throw std::invalid_argument(op + "splits must be in [0, 128].");
   }
 
-  // Unconditional: layout flags are undefined on unevaluated inputs, and
-  // contiguous() shares an already-packed buffer.
+  // Keep q row-contiguous; codes, axes, and stage pass through without copying
+  // so strided single-run pool views bind zero-copy, with eval_gpu layout
+  // guards copying non-conforming layouts on demand.
   std::vector<mx::array> inputs = {
       mx::contiguous(q, false, s),
-      mx::contiguous(codes_k, false, s),
-      mx::contiguous(codes_v, false, s),
-      mx::contiguous(axes_k, false, s),
-      mx::contiguous(axes_v, false, s),
-      mx::contiguous(stage_k, false, s),
-      mx::contiguous(stage_v, false, s)};
+      std::move(codes_k),
+      std::move(codes_v),
+      std::move(axes_k),
+      std::move(axes_v),
+      std::move(stage_k),
+      std::move(stage_v)};
   auto prim = std::make_shared<KQuantSDPAFAVerify>(
       s,
       scale,
@@ -4919,11 +5140,16 @@ bool sdpa_add_overflow_i64(int64_t a, int64_t b, int64_t& out) {
   return false;
 }
 
-int validate_dense_sdpa_pool(
+int validate_sdpa_pool(
     const KVPoolRef& pool,
+    PoolSDPAMode mode,
     int B,
     int D,
     mx::Dtype dt,
+    int k_bits,
+    int v_bits,
+    int sink_cap,
+    int tail_rows,
     const std::optional<mx::array>& starts,
     const std::optional<mx::array>& ends,
     bool has_pages,
@@ -4939,34 +5165,103 @@ int validate_dense_sdpa_pool(
     throw std::invalid_argument(
         op + "extent_pages length must match slabs length.");
   }
-  if (pool.streams.size() != 2) {
-    throw std::invalid_argument(
-        op + "dense pool SDPA requires exactly 2 streams (K and V).");
+  const size_t expected_streams = mode == PoolSDPAMode::Dense ? 2
+      : mode == PoolSDPAMode::KvQ8                            ? 6
+                                                              : 4;
+  if (pool.streams.size() != expected_streams) {
+    if (mode == PoolSDPAMode::Dense) {
+      throw std::invalid_argument(
+          op + "dense pool SDPA requires exactly 2 streams (K and V).");
+    } else if (mode == PoolSDPAMode::KvQ8) {
+      throw std::invalid_argument(
+          op +
+          "kv8 pool SDPA requires exactly 6 streams "
+          "(K_w, K_s, K_b, V_w, V_s, V_b).");
+    } else {
+      throw std::invalid_argument(
+          op +
+          "kvarn pool SDPA requires exactly 4 streams "
+          "(codes_k, axes_k, codes_v, axes_v).");
+    }
   }
-  if (pool.region_offsets.size() != n_extents * 2) {
+  if (pool.region_offsets.size() != n_extents * expected_streams) {
     throw std::invalid_argument(
-        op + "region_offsets length must equal len(slabs) * 2.");
+        op + "region_offsets length must equal len(slabs) * len(streams).");
   }
-  if (pool.pool_page_rows <= 0 || pool.pool_page_rows % 32 != 0) {
-    throw std::invalid_argument(
-        op + "pool_page_rows must be a positive multiple of 32.");
+  if (mode == PoolSDPAMode::KVarN) {
+    if (pool.pool_page_rows <= 0 || pool.pool_page_rows % KQ_KVARN_GROUP != 0) {
+      throw std::invalid_argument(
+          op + "pool_page_rows must be a positive multiple of 128 for kvarn.");
+    }
+  } else {
+    if (pool.pool_page_rows <= 0 || pool.pool_page_rows % 32 != 0) {
+      throw std::invalid_argument(
+          op + "pool_page_rows must be a positive multiple of 32.");
+    }
   }
   const int n_kv_heads = pool.streams[0].heads;
   if (n_kv_heads <= 0) {
     throw std::invalid_argument(op + "stream heads must be positive.");
   }
-  for (int si = 0; si < 2; ++si) {
-    const auto& st = pool.streams[si];
-    if (st.heads != n_kv_heads || st.width != D || st.tokens_per_row != 1 ||
-        st.dtype != dt) {
-      throw std::invalid_argument(
-          op +
-          "K and V streams must have tokens_per_row == 1 and share heads, "
-          "head_dim, and q's dtype.");
+  const int64_t item = static_cast<int64_t>(mx::size_of(dt));
+  std::vector<int64_t> stream_align(expected_streams, 0);
+  if (mode == PoolSDPAMode::Dense) {
+    const int64_t min_align = 4 * item;
+    for (int si = 0; si < 2; ++si) {
+      const auto& st = pool.streams[si];
+      if (st.heads != n_kv_heads || st.width != D || st.tokens_per_row != 1 ||
+          st.dtype != dt) {
+        throw std::invalid_argument(
+            op +
+            "K and V streams must have tokens_per_row == 1 and share heads, "
+            "head_dim, and q's dtype.");
+      }
+      stream_align[si] = min_align;
+    }
+  } else if (mode == PoolSDPAMode::KvQ8) {
+    const int w_words = D / 4;
+    const int w_scales = D / 64;
+    for (int si = 0; si < 6; ++si) {
+      const auto& st = pool.streams[si];
+      const bool is_wire = (si == 0 || si == 3);
+      if (st.heads != n_kv_heads || st.tokens_per_row != 1 ||
+          st.dtype != (is_wire ? mx::uint32 : dt) ||
+          st.width != (is_wire ? w_words : w_scales)) {
+        throw std::invalid_argument(
+            op +
+            "kv8 streams must be [K_w, K_s, K_b, V_w, V_s, V_b] with "
+            "tokens_per_row == 1, uint32 wire width D/4, and q-dtype "
+            "scale/bias width D/64.");
+      }
+      stream_align[si] = is_wire ? 16 : item;
+    }
+  } else {
+    const int slices = D / KQ_KVARN_GROUP;
+    const int k_words = slices * KQ_KVARN_SLICE_WORDS_PER_BIT * k_bits;
+    const int v_words = slices * KQ_KVARN_SLICE_WORDS_PER_BIT * v_bits;
+    const int ax_width = slices * KQ_KVARN_AXES_PER_SLICE;
+    for (int si = 0; si < 4; ++si) {
+      const auto& st = pool.streams[si];
+      const bool is_code = (si == 0 || si == 2);
+      const int exp_w = si == 0 ? k_words : si == 2 ? v_words : ax_width;
+      const mx::Dtype exp_dt = is_code ? mx::uint32 : mx::float16;
+      if (st.heads != n_kv_heads || st.tokens_per_row != KQ_KVARN_GROUP ||
+          st.dtype != exp_dt || st.width != exp_w) {
+        throw std::invalid_argument(
+            op +
+            "kvarn streams must be [codes_k, axes_k, codes_v, axes_v] with "
+            "tokens_per_row == 128, uint32 codes width (D/128)*512*bits, "
+            "and float16 axes width (D/128)*384.");
+      }
+      stream_align[si] = is_code ? 16 : 2;
     }
   }
-  const int64_t item = static_cast<int64_t>(mx::size_of(dt));
-  const int64_t min_align = 4 * item;
+
+  const int64_t slab_align =
+      mode == PoolSDPAMode::Dense ? 4 * item : int64_t(16);
+  const int64_t rows_per_page = mode == PoolSDPAMode::KVarN
+      ? (pool.pool_page_rows / KQ_KVARN_GROUP)
+      : pool.pool_page_rows;
   for (size_t e = 0; e < n_extents; ++e) {
     if (pool.extent_pages[e] <= 0 ||
         pool.extent_pages[e] > kSDPAPoolMaxExtentPages) {
@@ -4975,30 +5270,44 @@ int validate_dense_sdpa_pool(
     const auto& sl = pool.slabs[e];
     if (kq_has_layout(sl)) {
       kq_check_row_major(sl, op + "slab");
-      if (sl.offset() % min_align != 0) {
+      if (sl.offset() % slab_align != 0) {
+        if (mode == PoolSDPAMode::Dense) {
+          throw std::invalid_argument(
+              op + "slab byte offset must be aligned to 4 * itemsize.");
+        }
         throw std::invalid_argument(
-            op + "slab byte offset must be aligned to 4 * itemsize.");
+            op + "slab byte offset must be aligned to 16 bytes.");
       }
     }
     int64_t ext_rows = 0;
-    int64_t head_stride = 0;
-    int64_t elems = 0;
-    int64_t rbytes = 0;
-    if (sdpa_mul_overflow_i64(
-            pool.extent_pages[e], pool.pool_page_rows, ext_rows) ||
-        sdpa_mul_overflow_i64(ext_rows, D, head_stride) ||
-        sdpa_mul_overflow_i64(n_kv_heads, head_stride, elems) ||
-        sdpa_mul_overflow_i64(elems, item, rbytes)) {
+    if (sdpa_mul_overflow_i64(pool.extent_pages[e], rows_per_page, ext_rows)) {
       throw std::invalid_argument(op + "stream region size overflows int64.");
     }
     const int64_t slab_bytes = static_cast<int64_t>(sl.nbytes());
-    for (int si = 0; si < 2; ++si) {
-      const int64_t roff = pool.region_offsets[e * 2 + si];
+    for (size_t si = 0; si < expected_streams; ++si) {
+      const auto& st = pool.streams[si];
+      const int64_t st_item = static_cast<int64_t>(mx::size_of(st.dtype));
+      int64_t head_stride = 0;
+      int64_t elems = 0;
+      int64_t rbytes = 0;
+      if (sdpa_mul_overflow_i64(ext_rows, st.width, head_stride) ||
+          sdpa_mul_overflow_i64(n_kv_heads, head_stride, elems) ||
+          sdpa_mul_overflow_i64(elems, st_item, rbytes)) {
+        throw std::invalid_argument(op + "stream region size overflows int64.");
+      }
+      const int64_t roff = pool.region_offsets[e * expected_streams + si];
       int64_t end_bytes = 0;
-      if (roff < 0 || roff % min_align != 0) {
+      if (roff < 0 || roff % stream_align[si] != 0) {
+        if (mode == PoolSDPAMode::Dense) {
+          throw std::invalid_argument(
+              op +
+              "region_offset must be non-negative and aligned to 4 * "
+              "itemsize.");
+        }
         throw std::invalid_argument(
-            op +
-            "region_offset must be non-negative and aligned to 4 * itemsize.");
+            op + "region_offset must be non-negative and aligned to " +
+            std::to_string(stream_align[si]) + " bytes for stream " +
+            std::to_string(si) + ".");
       }
       if (sdpa_add_overflow_i64(roff, rbytes, end_bytes) ||
           end_bytes > slab_bytes) {
@@ -5046,10 +5355,26 @@ int validate_dense_sdpa_pool(
   int64_t max_tokens_i64 = 0;
   if (sdpa_mul_overflow_i64(C, pool.pool_page_rows, max_tokens_i64)) {
     max_tokens_i64 = std::numeric_limits<int32_t>::max();
+  } else if (mode == PoolSDPAMode::KVarN) {
+    int64_t with_sink = 0;
+    if (sdpa_add_overflow_i64(
+            max_tokens_i64,
+            static_cast<int64_t>(sink_cap) + (KQ_KVARN_GROUP - 1),
+            with_sink)) {
+      max_tokens_i64 = std::numeric_limits<int32_t>::max();
+    } else {
+      max_tokens_i64 = with_sink;
+    }
   }
   const int64_t max_tokens =
       std::min<int64_t>(max_tokens_i64, std::numeric_limits<int32_t>::max());
   if (max_kv_len < 0 || static_cast<int64_t>(max_kv_len) > max_tokens) {
+    if (mode == PoolSDPAMode::KVarN) {
+      throw std::invalid_argument(
+          op +
+          "max_kv_len must be in [0, sink_cap + table_cols * pool_page_rows "
+          "+ 127].");
+    }
     throw std::invalid_argument(
         op + "max_kv_len must be in [0, table_cols * pool_page_rows].");
   }
@@ -5074,17 +5399,17 @@ int validate_dense_sdpa_pool(
               : lp[elem_to_loc64(idx, len_arr.shape(), len_arr.strides())]);
       if (v < 0 || v > max_tokens) {
         throw std::invalid_argument(
-            op + "row length must lie in [0, table_cols * pool_page_rows].");
+            op + "row length is out of table capacity bounds.");
       }
       max_l = std::max(max_l, v);
     }
     resolved_N = static_cast<int>(max_l);
   }
 
-  // Build-time host validation of row bounds and table entries in
-  // [r_start, eff_end) when metadata arrays are already evaluated. Never
-  // inspects p >= ceil(eff_end/P), and skips page checks when starts is
-  // provided but not yet evaluated or when sparse pages are passed.
+  // Build-time host validation of row bounds and table entries in the active
+  // range when metadata arrays are already evaluated. Never inspects pages
+  // past the live range, and skips page checks when starts is provided but not
+  // yet evaluated or when sparse pages are passed.
   if (pool.params.is_available() &&
       (!ends.has_value() || ends->is_available())) {
     const int64_t T = pool.table.shape(0);
@@ -5120,7 +5445,6 @@ int validate_dense_sdpa_pool(
       if (!can_check_pages) {
         continue;
       }
-      const int64_t eff_end = raw_end;
       int64_t r_start = 0;
       if (have_starts) {
         const int64_t sv = static_cast<int64_t>(
@@ -5130,15 +5454,31 @@ int validate_dense_sdpa_pool(
         r_start = std::max<int64_t>(0, sv);
       }
       if (window > 0) {
-        const int64_t win_min = eff_end - static_cast<int64_t>(q_len) -
+        const int64_t win_min = raw_end - static_cast<int64_t>(q_len) -
             static_cast<int64_t>(window) + 1;
         r_start = std::max(r_start, win_min);
       }
-      if (r_start >= eff_end) {
-        continue;
+      int64_t p0 = 0;
+      int64_t p1 = -1;
+      if (mode == PoolSDPAMode::KVarN) {
+        const int64_t sink_rows =
+            std::min<int64_t>(raw_end, static_cast<int64_t>(sink_cap));
+        const int64_t n_rec_keys =
+            std::max<int64_t>(0, (raw_end - sink_cap) / KQ_KVARN_GROUP) *
+            KQ_KVARN_GROUP;
+        const int64_t rec_end = sink_rows + n_rec_keys;
+        const int64_t body_end =
+            std::max<int64_t>(0, raw_end - static_cast<int64_t>(tail_rows));
+        const int64_t rec_lo = std::max(r_start, sink_rows);
+        const int64_t rec_hi = std::min(body_end, rec_end);
+        if (rec_lo < rec_hi) {
+          p0 = (rec_lo - sink_rows) / pool.pool_page_rows;
+          p1 = (rec_hi - 1 - sink_rows) / pool.pool_page_rows;
+        }
+      } else if (r_start < raw_end) {
+        p0 = r_start / pool.pool_page_rows;
+        p1 = (raw_end - 1) / pool.pool_page_rows;
       }
-      const int64_t p0 = r_start / pool.pool_page_rows;
-      const int64_t p1 = (eff_end - 1) / pool.pool_page_rows;
       for (int64_t p = p0; p <= p1; ++p) {
         const int32_t pid = tp[trow * C + p];
         if (pid < 0) {
@@ -5172,22 +5512,18 @@ void pool_sdpa_read_row_cpu(
     int64_t key_idx,
     int64_t max_pages,
     int D,
-    const T*& k_out,
-    const T*& v_out,
+    float* k_out,
+    float* v_out,
     bool& ok) {
   const int64_t p = key_idx / pool_page_rows;
   const int64_t r_in_page = key_idx - p * pool_page_rows;
   if (trow < 0 || trow >= T_rows || p < 0 || p >= max_pages || p >= C_cols) {
     ok = false;
-    k_out = nullptr;
-    v_out = nullptr;
     return;
   }
   const int32_t pid = table[trow * C_cols + p];
   if (pid < 0) {
     ok = false;
-    k_out = nullptr;
-    v_out = nullptr;
     return;
   }
   const int32_t ext = pid >> kSDPAPoolSlotBits;
@@ -5195,8 +5531,6 @@ void pool_sdpa_read_row_cpu(
   if (ext < 0 || static_cast<size_t>(ext) >= slab_ptrs.size() || slot < 0 ||
       static_cast<int64_t>(slot) >= extent_pages[ext]) {
     ok = false;
-    k_out = nullptr;
-    v_out = nullptr;
     return;
   }
   const int64_t ext_rows = extent_pages[ext] * pool_page_rows;
@@ -5204,11 +5538,230 @@ void pool_sdpa_read_row_cpu(
       static_cast<int64_t>(slot) * pool_page_rows + r_in_page;
   const int64_t elem_off = (kv_head * ext_rows + phys_row) * D;
   const T* kb =
-      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 2 + 0]);
+      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 2 + 0]) +
+      elem_off;
   const T* vb =
-      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 2 + 1]);
-  k_out = kb + elem_off;
-  v_out = vb + elem_off;
+      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 2 + 1]) +
+      elem_off;
+  for (int d = 0; d < D; ++d) {
+    k_out[d] = static_cast<float>(kb[d]);
+    v_out[d] = static_cast<float>(vb[d]);
+  }
+  ok = true;
+}
+
+template <typename T>
+void pool_sdpa_read_row_q8_cpu(
+    const std::vector<const char*>& slab_ptrs,
+    const std::vector<int64_t>& extent_pages,
+    const std::vector<int64_t>& region_offsets,
+    const int32_t* table,
+    int64_t T_rows,
+    int64_t C_cols,
+    int pool_page_rows,
+    int64_t trow,
+    int64_t kv_head,
+    int64_t key_idx,
+    int64_t max_pages,
+    int D,
+    float* k_out,
+    float* v_out,
+    bool& ok) {
+  const int64_t p = key_idx / pool_page_rows;
+  const int64_t r_in_page = key_idx - p * pool_page_rows;
+  if (trow < 0 || trow >= T_rows || p < 0 || p >= max_pages || p >= C_cols) {
+    ok = false;
+    return;
+  }
+  const int32_t pid = table[trow * C_cols + p];
+  if (pid < 0) {
+    ok = false;
+    return;
+  }
+  const int32_t ext = pid >> kSDPAPoolSlotBits;
+  const int32_t slot = pid & kSDPAPoolSlotMask;
+  if (ext < 0 || static_cast<size_t>(ext) >= slab_ptrs.size() || slot < 0 ||
+      static_cast<int64_t>(slot) >= extent_pages[ext]) {
+    ok = false;
+    return;
+  }
+  const int64_t ext_rows = extent_pages[ext] * pool_page_rows;
+  const int64_t phys_row =
+      static_cast<int64_t>(slot) * pool_page_rows + r_in_page;
+  const int64_t row_idx = kv_head * ext_rows + phys_row;
+  const int64_t w_words = D / 4;
+  const int64_t w_scales = D / 64;
+  const uint32_t* kw = reinterpret_cast<const uint32_t*>(
+                           slab_ptrs[ext] + region_offsets[ext * 6 + 0]) +
+      row_idx * w_words;
+  const T* ks =
+      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 6 + 1]) +
+      row_idx * w_scales;
+  const T* kb =
+      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 6 + 2]) +
+      row_idx * w_scales;
+  const uint32_t* vw = reinterpret_cast<const uint32_t*>(
+                           slab_ptrs[ext] + region_offsets[ext * 6 + 3]) +
+      row_idx * w_words;
+  const T* vs =
+      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 6 + 4]) +
+      row_idx * w_scales;
+  const T* vb =
+      reinterpret_cast<const T*>(slab_ptrs[ext] + region_offsets[ext * 6 + 5]) +
+      row_idx * w_scales;
+  for (int64_t w = 0; w < w_words; ++w) {
+    const int64_t g = (w * 4) / 64;
+    const float ksc = static_cast<float>(ks[g]);
+    const float kbi = static_cast<float>(kb[g]);
+    const float vsc = static_cast<float>(vs[g]);
+    const float vbi = static_cast<float>(vb[g]);
+    const uint32_t kx = kw[w];
+    const uint32_t vx = vw[w];
+    for (int j = 0; j < 4; ++j) {
+      const float kq = static_cast<float>((kx >> (8 * j)) & 0xffu);
+      const float vq = static_cast<float>((vx >> (8 * j)) & 0xffu);
+      k_out[w * 4 + j] = static_cast<float>(static_cast<T>(kq * ksc + kbi));
+      v_out[w * 4 + j] = static_cast<float>(static_cast<T>(vq * vsc + vbi));
+    }
+  }
+  ok = true;
+}
+
+template <typename T>
+void pool_sdpa_read_row_kvarn_cpu(
+    const std::vector<const char*>& slab_ptrs,
+    const std::vector<int64_t>& extent_pages,
+    const std::vector<int64_t>& region_offsets,
+    const int32_t* table,
+    int64_t T_rows,
+    int64_t C_cols,
+    int pool_page_rows,
+    const mx::array& stage_k,
+    const mx::array& stage_v,
+    int b,
+    int64_t trow,
+    int64_t kv_head,
+    int64_t key_idx,
+    int64_t sink_rows,
+    int64_t n_rec_keys,
+    int64_t live_row0,
+    int64_t max_pages,
+    int D,
+    int k_bits,
+    int v_bits,
+    float* k_out,
+    float* v_out,
+    bool& ok) {
+  const int64_t rec_end = sink_rows + n_rec_keys;
+  if (key_idx < sink_rows || key_idx >= rec_end) {
+    const int64_t srow =
+        key_idx < sink_rows ? key_idx : live_row0 + (key_idx - rec_end);
+    const auto* skp = stage_k.data<mx::float16_t>();
+    const auto* svp = stage_v.data<mx::float16_t>();
+    const int64_t kb0 = b * stage_k.strides(0) + kv_head * stage_k.strides(1) +
+        srow * stage_k.strides(2);
+    const int64_t vb0 = b * stage_v.strides(0) + kv_head * stage_v.strides(1) +
+        srow * stage_v.strides(2);
+    const int64_t kds = stage_k.strides(3);
+    const int64_t vds = stage_v.strides(3);
+    for (int d = 0; d < D; ++d) {
+      k_out[d] = static_cast<float>(
+          static_cast<T>(static_cast<float>(skp[kb0 + d * kds])));
+      v_out[d] = static_cast<float>(
+          static_cast<T>(static_cast<float>(svp[vb0 + d * vds])));
+    }
+    ok = true;
+    return;
+  }
+  const int64_t rk = key_idx - sink_rows;
+  const int64_t rec = rk >> KQ_KVARN_GROUP_SHIFT;
+  const int64_t c = rk & (KQ_KVARN_GROUP - 1);
+  const int64_t rec_per_page = pool_page_rows / KQ_KVARN_GROUP;
+  const int64_t p = rec / rec_per_page;
+  const int64_t rec_in_page = rec - p * rec_per_page;
+  if (trow < 0 || trow >= T_rows || p < 0 || p >= max_pages || p >= C_cols) {
+    ok = false;
+    return;
+  }
+  const int32_t pid = table[trow * C_cols + p];
+  if (pid < 0) {
+    ok = false;
+    return;
+  }
+  const int32_t ext = pid >> kSDPAPoolSlotBits;
+  const int32_t slot = pid & kSDPAPoolSlotMask;
+  if (ext < 0 || static_cast<size_t>(ext) >= slab_ptrs.size() || slot < 0 ||
+      static_cast<int64_t>(slot) >= extent_pages[ext]) {
+    ok = false;
+    return;
+  }
+  const int64_t ext_recs = extent_pages[ext] * rec_per_page;
+  const int64_t phys_rec =
+      static_cast<int64_t>(slot) * rec_per_page + rec_in_page;
+  const int64_t rec_idx = kv_head * ext_recs + phys_rec;
+  const int slices = D / KQ_KVARN_GROUP;
+  const int64_t k_rec_words =
+      static_cast<int64_t>(slices) * KQ_KVARN_SLICE_WORDS_PER_BIT * k_bits;
+  const int64_t v_rec_words =
+      static_cast<int64_t>(slices) * KQ_KVARN_SLICE_WORDS_PER_BIT * v_bits;
+  const int64_t ax_elems =
+      static_cast<int64_t>(slices) * KQ_KVARN_AXES_PER_SLICE;
+  const uint32_t* krec = reinterpret_cast<const uint32_t*>(
+                             slab_ptrs[ext] + region_offsets[ext * 4 + 0]) +
+      rec_idx * k_rec_words;
+  const mx::float16_t* kax = reinterpret_cast<const mx::float16_t*>(
+                                 slab_ptrs[ext] + region_offsets[ext * 4 + 1]) +
+      rec_idx * ax_elems;
+  const uint32_t* vrec = reinterpret_cast<const uint32_t*>(
+                             slab_ptrs[ext] + region_offsets[ext * 4 + 2]) +
+      rec_idx * v_rec_words;
+  const mx::float16_t* vax = reinterpret_cast<const mx::float16_t*>(
+                                 slab_ptrs[ext] + region_offsets[ext * 4 + 3]) +
+      rec_idx * ax_elems;
+  const uint32_t kmask = (1u << k_bits) - 1u;
+  const uint32_t vmask = (1u << v_bits) - 1u;
+  for (int sl = 0; sl < slices; ++sl) {
+    const uint32_t* krec_s =
+        krec + static_cast<int64_t>(sl) * KQ_KVARN_SLICE_WORDS_PER_BIT * k_bits;
+    const mx::float16_t* kax_s =
+        kax + static_cast<int64_t>(sl) * KQ_KVARN_AXES_PER_SLICE;
+    const uint32_t* vrec_s =
+        vrec + static_cast<int64_t>(sl) * KQ_KVARN_SLICE_WORDS_PER_BIT * v_bits;
+    const mx::float16_t* vax_s =
+        vax + static_cast<int64_t>(sl) * KQ_KVARN_AXES_PER_SLICE;
+    const float k_other =
+        static_cast<float>(kax_s[2 * KQ_KVARN_GROUP + static_cast<int>(c)]);
+    const float v_sc = static_cast<float>(vax_s[static_cast<int>(c)]);
+    const float v_zp =
+        static_cast<float>(vax_s[KQ_KVARN_GROUP + static_cast<int>(c)]);
+    for (int d_in = 0; d_in < KQ_KVARN_GROUP; ++d_in) {
+      const int k_bit = (d_in * KQ_KVARN_GROUP + static_cast<int>(c)) * k_bits;
+      const int kw = k_bit >> 5;
+      const int ksh = k_bit & 31;
+      uint32_t kq = krec_s[kw] >> ksh;
+      if (ksh + k_bits > 32) {
+        kq |= krec_s[kw + 1] << (32 - ksh);
+      }
+      const float k_val =
+          (static_cast<float>(kq & kmask) * static_cast<float>(kax_s[d_in]) +
+           static_cast<float>(kax_s[KQ_KVARN_GROUP + d_in])) *
+          k_other;
+      k_out[sl * KQ_KVARN_GROUP + d_in] =
+          static_cast<float>(static_cast<T>(k_val));
+
+      const int v_bit = (static_cast<int>(c) * KQ_KVARN_GROUP + d_in) * v_bits;
+      const int vw = v_bit >> 5;
+      const int vsh = v_bit & 31;
+      uint32_t vq = vrec_s[vw] >> vsh;
+      if (vsh + v_bits > 32) {
+        vq |= vrec_s[vw + 1] << (32 - vsh);
+      }
+      const float v_val = (static_cast<float>(vq & vmask) * v_sc + v_zp) *
+          static_cast<float>(vax_s[2 * KQ_KVARN_GROUP + d_in]);
+      v_out[sl * KQ_KVARN_GROUP + d_in] =
+          static_cast<float>(static_cast<T>(v_val));
+    }
+  }
   ok = true;
 }
 
@@ -5224,6 +5777,13 @@ void eval_gqa_pool_cpu_typed(
     const int32_t* starts_ptr,
     const int32_t* ends_ptr,
     const int32_t* pages_ptr,
+    const mx::array& stage_k,
+    const mx::array& stage_v,
+    PoolSDPAMode mode,
+    int k_bits,
+    int v_bits,
+    int kvarn_tail_rows,
+    bool kvarn_full_vis,
     int n_pages,
     int tile_c,
     int pool_page_rows,
@@ -5245,20 +5805,39 @@ void eval_gqa_pool_cpu_typed(
   const int32_t* pp = params.data<int32_t>();
   const T* qp = q.data<T>();
   T* op = out.data<T>();
-  const int64_t max_tok =
-      std::min<int64_t>(max_kv_len, C_cols * pool_page_rows);
+  const int64_t live_row0 = mode == PoolSDPAMode::KVarN
+      ? static_cast<int64_t>(stage_k.shape(2) - KQ_KVARN_GROUP)
+      : 0;
+  const int64_t cap_tok = mode == PoolSDPAMode::KVarN
+      ? (live_row0 + C_cols * pool_page_rows + (KQ_KVARN_GROUP - 1))
+      : (C_cols * pool_page_rows);
+  const int64_t max_tok = std::min<int64_t>(max_kv_len, cap_tok);
 
   std::vector<float> acc(static_cast<size_t>(D));
+  std::vector<float> k_row(static_cast<size_t>(D));
+  std::vector<float> v_row(static_cast<size_t>(D));
   for (int b = 0; b < B; ++b) {
     const int64_t trow = static_cast<int64_t>(pp[row_slot + b]);
     const int64_t raw_end = ends_ptr ? static_cast<int64_t>(ends_ptr[b])
                                      : static_cast<int64_t>(pp[len_slot + b]);
     const bool row_len_oob = raw_end < 0 || raw_end > max_tok;
     const int64_t row_end = row_len_oob ? 0 : raw_end;
+    const int64_t body_end = mode == PoolSDPAMode::KVarN
+        ? std::max<int64_t>(0, row_end - kvarn_tail_rows)
+        : row_end;
+    const int64_t sink_rows =
+        mode == PoolSDPAMode::KVarN ? std::min<int64_t>(row_end, live_row0) : 0;
+    const int64_t n_rec_keys = mode == PoolSDPAMode::KVarN
+        ? std::max<int64_t>(0, (row_end - live_row0) / KQ_KVARN_GROUP) *
+            KQ_KVARN_GROUP
+        : 0;
     const int64_t row_start = starts_ptr
         ? std::max<int64_t>(0, static_cast<int64_t>(starts_ptr[b]))
         : 0;
-    const int64_t max_pages = (row_end + pool_page_rows - 1) / pool_page_rows;
+    const int64_t max_pages =
+        ((mode == PoolSDPAMode::KVarN ? n_rec_keys : row_end) + pool_page_rows -
+         1) /
+        pool_page_rows;
 
     for (int qh = 0; qh < n_q_heads; ++qh) {
       const int kvh = qh / gqa;
@@ -5269,7 +5848,9 @@ void eval_gqa_pool_cpu_typed(
         const size_t q_base =
             ((static_cast<size_t>(b) * n_q_heads + qh) * qL + qi);
         const T* qrow = qp + q_base * D;
-        const int64_t lim = row_end - qL + qi;
+        const int64_t lim = (mode == PoolSDPAMode::KVarN && kvarn_full_vis)
+            ? (row_end - 1)
+            : (row_end - qL + qi);
 
         float m = -std::numeric_limits<float>::infinity();
         float l = 0.0f;
@@ -5277,35 +5858,77 @@ void eval_gqa_pool_cpu_typed(
         std::fill(acc.begin(), acc.end(), 0.0f);
 
         auto attend_key = [&](int64_t kg) {
-          if (kg < 0 || kg >= row_end || kg > lim || kg < row_start) {
+          if (kg < 0 || kg >= body_end || kg > lim || kg < row_start) {
             return;
           }
-          const T* kr = nullptr;
-          const T* vr = nullptr;
           bool ok = false;
-          pool_sdpa_read_row_cpu<T>(
-              slab_ptrs,
-              extent_pages,
-              region_offsets,
-              tp,
-              T_rows,
-              C_cols,
-              pool_page_rows,
-              trow,
-              kvh,
-              kg,
-              max_pages,
-              D,
-              kr,
-              vr,
-              ok);
+          if (mode == PoolSDPAMode::KVarN) {
+            pool_sdpa_read_row_kvarn_cpu<T>(
+                slab_ptrs,
+                extent_pages,
+                region_offsets,
+                tp,
+                T_rows,
+                C_cols,
+                pool_page_rows,
+                stage_k,
+                stage_v,
+                b,
+                trow,
+                kvh,
+                kg,
+                sink_rows,
+                n_rec_keys,
+                live_row0,
+                max_pages,
+                D,
+                k_bits,
+                v_bits,
+                k_row.data(),
+                v_row.data(),
+                ok);
+          } else if (mode == PoolSDPAMode::KvQ8) {
+            pool_sdpa_read_row_q8_cpu<T>(
+                slab_ptrs,
+                extent_pages,
+                region_offsets,
+                tp,
+                T_rows,
+                C_cols,
+                pool_page_rows,
+                trow,
+                kvh,
+                kg,
+                max_pages,
+                D,
+                k_row.data(),
+                v_row.data(),
+                ok);
+          } else {
+            pool_sdpa_read_row_cpu<T>(
+                slab_ptrs,
+                extent_pages,
+                region_offsets,
+                tp,
+                T_rows,
+                C_cols,
+                pool_page_rows,
+                trow,
+                kvh,
+                kg,
+                max_pages,
+                D,
+                k_row.data(),
+                v_row.data(),
+                ok);
+          }
           if (!ok) {
             saw_nan = true;
             return;
           }
           float dot = 0.0f;
           for (int d = 0; d < D; ++d) {
-            dot += static_cast<float>(qrow[d]) * static_cast<float>(kr[d]);
+            dot += static_cast<float>(qrow[d]) * k_row[static_cast<size_t>(d)];
           }
           const float s = dot * scale;
           if (std::isnan(s)) {
@@ -5319,7 +5942,7 @@ void eval_gqa_pool_cpu_typed(
           l = l * factor + w;
           for (int d = 0; d < D; ++d) {
             acc[static_cast<size_t>(d)] = acc[static_cast<size_t>(d)] * factor +
-                w * static_cast<float>(vr[d]);
+                w * v_row[static_cast<size_t>(d)];
           }
           m = new_m;
         };
@@ -5327,7 +5950,7 @@ void eval_gqa_pool_cpu_typed(
         if (prow) {
           for (int pt = 0; pt < n_pages; ++pt) {
             const int64_t kt = static_cast<int64_t>(prow[pt]) * tile_c;
-            if (kt < 0 || kt >= row_end) {
+            if (kt < 0 || kt >= body_end) {
               continue;
             }
             for (int r = 0; r < tile_c; ++r) {
@@ -5335,7 +5958,8 @@ void eval_gqa_pool_cpu_typed(
             }
           }
         } else {
-          for (int64_t kg = row_start; kg <= std::min(lim, row_end - 1); ++kg) {
+          for (int64_t kg = row_start; kg <= std::min(lim, body_end - 1);
+               ++kg) {
             attend_key(kg);
           }
         }
@@ -5387,6 +6011,13 @@ void eval_fa_verify_pool_cpu_typed(
     const mx::array& params,
     const int32_t* starts_ptr,
     const int32_t* ends_ptr,
+    const mx::array& stage_k,
+    const mx::array& stage_v,
+    PoolSDPAMode mode,
+    int k_bits,
+    int v_bits,
+    int kvarn_tail_rows,
+    bool kvarn_full_vis,
     int pool_page_rows,
     int n_kv_heads,
     int row_slot,
@@ -5408,20 +6039,38 @@ void eval_fa_verify_pool_cpu_typed(
   const int32_t* pp = params.data<int32_t>();
   const T* qp = q.data<T>();
   T* op = out.data<T>();
-  const int64_t max_tok =
-      std::min<int64_t>(max_kv_len, C_cols * pool_page_rows);
+  const int64_t live_row0 = mode == PoolSDPAMode::KVarN
+      ? static_cast<int64_t>(stage_k.shape(2) - KQ_KVARN_GROUP)
+      : 0;
+  const int64_t cap_tok = mode == PoolSDPAMode::KVarN
+      ? (live_row0 + C_cols * pool_page_rows + (KQ_KVARN_GROUP - 1))
+      : (C_cols * pool_page_rows);
+  const int64_t max_tok = std::min<int64_t>(max_kv_len, cap_tok);
 
   std::vector<float> acc(static_cast<size_t>(D));
+  std::vector<float> k_row(static_cast<size_t>(D));
+  std::vector<float> v_row(static_cast<size_t>(D));
   for (int b = 0; b < B; ++b) {
     const int64_t trow = static_cast<int64_t>(pp[row_slot + b]);
     const int64_t raw_end = ends_ptr ? static_cast<int64_t>(ends_ptr[b])
                                      : static_cast<int64_t>(pp[len_slot + b]);
     const bool row_len_oob = raw_end < 0 || raw_end > max_tok;
     const int64_t Ne = row_len_oob ? 0 : raw_end;
+    const int64_t body_end = mode == PoolSDPAMode::KVarN
+        ? std::max<int64_t>(0, Ne - kvarn_tail_rows)
+        : Ne;
+    const int64_t sink_rows =
+        mode == PoolSDPAMode::KVarN ? std::min<int64_t>(Ne, live_row0) : 0;
+    const int64_t n_rec_keys = mode == PoolSDPAMode::KVarN
+        ? std::max<int64_t>(0, (Ne - live_row0) / KQ_KVARN_GROUP) *
+            KQ_KVARN_GROUP
+        : 0;
     const int64_t k_lo_base = starts_ptr
         ? std::max<int64_t>(0, static_cast<int64_t>(starts_ptr[b]))
         : 0;
-    const int64_t max_pages = (Ne + pool_page_rows - 1) / pool_page_rows;
+    const int64_t max_pages =
+        ((mode == PoolSDPAMode::KVarN ? n_rec_keys : Ne) + pool_page_rows - 1) /
+        pool_page_rows;
 
     for (int qg = 0; qg < n_q_groups; ++qg) {
       const int kvh = qg / q_chunks;
@@ -5429,11 +6078,13 @@ void eval_fa_verify_pool_cpu_typed(
         const size_t q_base =
             ((static_cast<size_t>(b) * n_q_groups + qg) * n_rows + r);
         const T* qrow = qp + q_base * D;
-        const int64_t lim = Ne - q_len + (r % q_len);
+        const int64_t q_pos = Ne - q_len + (r % q_len);
+        const int64_t lim =
+            (mode == PoolSDPAMode::KVarN && kvarn_full_vis) ? (Ne - 1) : q_pos;
         const int64_t lim_lo = window > 0
-            ? std::max<int64_t>(k_lo_base, lim - window + 1)
+            ? std::max<int64_t>(k_lo_base, q_pos - window + 1)
             : k_lo_base;
-        const int64_t hi = std::min<int64_t>(lim, Ne - 1);
+        const int64_t hi = std::min<int64_t>(lim, body_end - 1);
 
         float m = -std::numeric_limits<float>::infinity();
         float l = 0.0f;
@@ -5441,32 +6092,57 @@ void eval_fa_verify_pool_cpu_typed(
         std::fill(acc.begin(), acc.end(), 0.0f);
 
         for (int64_t kg = lim_lo; kg <= hi; ++kg) {
-          const T* kr = nullptr;
-          const T* vr = nullptr;
           bool ok = false;
-          pool_sdpa_read_row_cpu<T>(
-              slab_ptrs,
-              extent_pages,
-              region_offsets,
-              tp,
-              T_rows,
-              C_cols,
-              pool_page_rows,
-              trow,
-              kvh,
-              kg,
-              max_pages,
-              D,
-              kr,
-              vr,
-              ok);
+          if (mode == PoolSDPAMode::KVarN) {
+            pool_sdpa_read_row_kvarn_cpu<T>(
+                slab_ptrs,
+                extent_pages,
+                region_offsets,
+                tp,
+                T_rows,
+                C_cols,
+                pool_page_rows,
+                stage_k,
+                stage_v,
+                b,
+                trow,
+                kvh,
+                kg,
+                sink_rows,
+                n_rec_keys,
+                live_row0,
+                max_pages,
+                D,
+                k_bits,
+                v_bits,
+                k_row.data(),
+                v_row.data(),
+                ok);
+          } else {
+            pool_sdpa_read_row_cpu<T>(
+                slab_ptrs,
+                extent_pages,
+                region_offsets,
+                tp,
+                T_rows,
+                C_cols,
+                pool_page_rows,
+                trow,
+                kvh,
+                kg,
+                max_pages,
+                D,
+                k_row.data(),
+                v_row.data(),
+                ok);
+          }
           if (!ok) {
             saw_nan = true;
             break;
           }
           float dot = 0.0f;
           for (int d = 0; d < D; ++d) {
-            dot += static_cast<float>(qrow[d]) * static_cast<float>(kr[d]);
+            dot += static_cast<float>(qrow[d]) * k_row[static_cast<size_t>(d)];
           }
           const float s = dot * scale;
           if (std::isnan(s)) {
@@ -5480,7 +6156,7 @@ void eval_fa_verify_pool_cpu_typed(
           l = l * factor + w;
           for (int d = 0; d < D; ++d) {
             acc[static_cast<size_t>(d)] = acc[static_cast<size_t>(d)] * factor +
-                w * static_cast<float>(vr[d]);
+                w * v_row[static_cast<size_t>(d)];
           }
           m = new_m;
         }
@@ -5515,19 +6191,28 @@ void eval_fa_verify_pool_cpu_typed(
 void KQuantSDPAGQAPool::eval_cpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
-  const char* op = "[mlx_kquant.sdpa_decode_gqa_pool]";
+  const char* op = has_kvarn_ ? "[mlx_kquant.sdpa_decode_gqa_kvarn_pool]"
+                              : "[mlx_kquant.sdpa_decode_gqa_pool]";
+  const PoolSDPAMode mode = has_kvarn_ ? PoolSDPAMode::KVarN
+      : has_kv_q8_                     ? PoolSDPAMode::KvQ8
+                                       : PoolSDPAMode::Dense;
   const size_t n_extents = extent_pages_.size();
   const auto& q = inputs[0];
   if (!q.flags().row_contiguous) {
     throw std::runtime_error(std::string(op) + " q must be row-contiguous.");
   }
-  const size_t min_align = 4 * q.itemsize();
+  const size_t min_align =
+      mode == PoolSDPAMode::Dense ? 4 * q.itemsize() : size_t(16);
   for (size_t e = 0; e < n_extents; ++e) {
     kq_check_row_major(inputs[1 + e], std::string(op) + " slab");
     if (inputs[1 + e].offset() % min_align != 0) {
+      if (mode == PoolSDPAMode::Dense) {
+        throw std::invalid_argument(
+            std::string(op) +
+            " slab byte offset must be aligned to 4 * itemsize.");
+      }
       throw std::invalid_argument(
-          std::string(op) +
-          " slab byte offset must be aligned to 4 * itemsize.");
+          std::string(op) + " slab byte offset must be aligned to 16 bytes.");
     }
   }
   const auto& table = inputs[1 + n_extents];
@@ -5565,6 +6250,12 @@ void KQuantSDPAGQAPool::eval_cpu(
   mx::array pages_w = has_pages_
       ? mx::array::unsafe_weak_copy(inputs[opt_idx++])
       : mx::array::unsafe_weak_copy(q);
+  mx::array stage_k_w = has_kvarn_
+      ? mx::array::unsafe_weak_copy(inputs[opt_idx++])
+      : mx::array::unsafe_weak_copy(q);
+  mx::array stage_v_w = has_kvarn_
+      ? mx::array::unsafe_weak_copy(inputs[opt_idx++])
+      : mx::array::unsafe_weak_copy(q);
   mx::array q_w = mx::array::unsafe_weak_copy(q);
   mx::array table_w = mx::array::unsafe_weak_copy(table);
   mx::array params_w = mx::array::unsafe_weak_copy(params);
@@ -5586,6 +6277,10 @@ void KQuantSDPAGQAPool::eval_cpu(
   const bool has_ends = has_ends_;
   const bool has_pages = has_pages_;
   const bool return_lse = return_lse_;
+  const int kvarn_k_bits = kvarn_k_bits_;
+  const int kvarn_v_bits = kvarn_v_bits_;
+  const int kvarn_tail_rows = kvarn_tail_rows_;
+  const bool kvarn_full_vis = kvarn_full_vis_;
 
   encoder.dispatch([q = std::move(q_w),
                     slabs = std::move(slabs_w),
@@ -5595,10 +6290,17 @@ void KQuantSDPAGQAPool::eval_cpu(
                     starts = std::move(starts_w),
                     ends = std::move(ends_w),
                     pages = std::move(pages_w),
+                    stage_k = std::move(stage_k_w),
+                    stage_v = std::move(stage_v_w),
                     out = std::move(out_w),
                     lse = std::move(lse_w),
                     extent_pages = std::move(extent_pages),
                     region_offsets = std::move(region_offsets),
+                    mode,
+                    kvarn_k_bits,
+                    kvarn_v_bits,
+                    kvarn_tail_rows,
+                    kvarn_full_vis,
                     pool_page_rows,
                     n_kv_heads,
                     row_slot,
@@ -5633,6 +6335,13 @@ void KQuantSDPAGQAPool::eval_cpu(
           starts_ptr,
           ends_ptr,
           pages_ptr,
+          stage_k,
+          stage_v,
+          mode,
+          kvarn_k_bits,
+          kvarn_v_bits,
+          kvarn_tail_rows,
+          kvarn_full_vis,
           n_pages,
           tile_c,
           pool_page_rows,
@@ -5655,6 +6364,13 @@ void KQuantSDPAGQAPool::eval_cpu(
           starts_ptr,
           ends_ptr,
           pages_ptr,
+          stage_k,
+          stage_v,
+          mode,
+          kvarn_k_bits,
+          kvarn_v_bits,
+          kvarn_tail_rows,
+          kvarn_full_vis,
           n_pages,
           tile_c,
           pool_page_rows,
@@ -5691,25 +6407,37 @@ bool KQuantSDPAGQAPool::is_equivalent(const mx::Primitive& other) const {
       splits_ == o->splits_ && tile_c_ == o->tile_c_ &&
       has_sinks_ == o->has_sinks_ && has_starts_ == o->has_starts_ &&
       has_ends_ == o->has_ends_ && has_pages_ == o->has_pages_ &&
-      return_lse_ == o->return_lse_;
+      return_lse_ == o->return_lse_ && has_kv_q8_ == o->has_kv_q8_ &&
+      has_kvarn_ == o->has_kvarn_ && kvarn_k_bits_ == o->kvarn_k_bits_ &&
+      kvarn_v_bits_ == o->kvarn_v_bits_ &&
+      kvarn_tail_rows_ == o->kvarn_tail_rows_ &&
+      kvarn_full_vis_ == o->kvarn_full_vis_;
 }
 
 void KQuantSDPAFAVerifyPool::eval_cpu(
     const std::vector<mx::array>& inputs,
     std::vector<mx::array>& outputs) {
-  const char* op = "[mlx_kquant.sdpa_fa_verify_pool]";
+  const char* op = has_kvarn_ ? "[mlx_kquant.sdpa_fa_verify_kvarn_pool]"
+                              : "[mlx_kquant.sdpa_fa_verify_pool]";
+  const PoolSDPAMode mode =
+      has_kvarn_ ? PoolSDPAMode::KVarN : PoolSDPAMode::Dense;
   const size_t n_extents = extent_pages_.size();
   const auto& q = inputs[0];
   if (!q.flags().row_contiguous) {
     throw std::runtime_error(std::string(op) + " q must be row-contiguous.");
   }
-  const size_t min_align = 4 * q.itemsize();
+  const size_t min_align =
+      mode == PoolSDPAMode::Dense ? 4 * q.itemsize() : size_t(16);
   for (size_t e = 0; e < n_extents; ++e) {
     kq_check_row_major(inputs[1 + e], std::string(op) + " slab");
     if (inputs[1 + e].offset() % min_align != 0) {
+      if (mode == PoolSDPAMode::Dense) {
+        throw std::invalid_argument(
+            std::string(op) +
+            " slab byte offset must be aligned to 4 * itemsize.");
+      }
       throw std::invalid_argument(
-          std::string(op) +
-          " slab byte offset must be aligned to 4 * itemsize.");
+          std::string(op) + " slab byte offset must be aligned to 16 bytes.");
     }
   }
   const auto& table = inputs[1 + n_extents];
@@ -5741,6 +6469,12 @@ void KQuantSDPAFAVerifyPool::eval_cpu(
       : mx::array::unsafe_weak_copy(q);
   mx::array ends_w = has_ends_ ? mx::array::unsafe_weak_copy(inputs[opt_idx++])
                                : mx::array::unsafe_weak_copy(q);
+  mx::array stage_k_w = has_kvarn_
+      ? mx::array::unsafe_weak_copy(inputs[opt_idx++])
+      : mx::array::unsafe_weak_copy(q);
+  mx::array stage_v_w = has_kvarn_
+      ? mx::array::unsafe_weak_copy(inputs[opt_idx++])
+      : mx::array::unsafe_weak_copy(q);
   mx::array q_w = mx::array::unsafe_weak_copy(q);
   mx::array table_w = mx::array::unsafe_weak_copy(table);
   mx::array params_w = mx::array::unsafe_weak_copy(params);
@@ -5761,6 +6495,10 @@ void KQuantSDPAFAVerifyPool::eval_cpu(
   const bool has_starts = has_starts_;
   const bool has_ends = has_ends_;
   const bool return_lse = return_lse_;
+  const int kvarn_k_bits = kvarn_k_bits_;
+  const int kvarn_v_bits = kvarn_v_bits_;
+  const int kvarn_tail_rows = kvarn_tail_rows_;
+  const bool kvarn_full_vis = kvarn_full_vis_;
 
   encoder.dispatch([q = std::move(q_w),
                     slabs = std::move(slabs_w),
@@ -5768,10 +6506,17 @@ void KQuantSDPAFAVerifyPool::eval_cpu(
                     params = std::move(params_w),
                     starts = std::move(starts_w),
                     ends = std::move(ends_w),
+                    stage_k = std::move(stage_k_w),
+                    stage_v = std::move(stage_v_w),
                     out = std::move(out_w),
                     lse = std::move(lse_w),
                     extent_pages = std::move(extent_pages),
                     region_offsets = std::move(region_offsets),
+                    mode,
+                    kvarn_k_bits,
+                    kvarn_v_bits,
+                    kvarn_tail_rows,
+                    kvarn_full_vis,
                     pool_page_rows,
                     n_kv_heads,
                     row_slot,
@@ -5800,6 +6545,13 @@ void KQuantSDPAFAVerifyPool::eval_cpu(
           params,
           starts_ptr,
           ends_ptr,
+          stage_k,
+          stage_v,
+          mode,
+          kvarn_k_bits,
+          kvarn_v_bits,
+          kvarn_tail_rows,
+          kvarn_full_vis,
           pool_page_rows,
           n_kv_heads,
           row_slot,
@@ -5820,6 +6572,13 @@ void KQuantSDPAFAVerifyPool::eval_cpu(
           params,
           starts_ptr,
           ends_ptr,
+          stage_k,
+          stage_v,
+          mode,
+          kvarn_k_bits,
+          kvarn_v_bits,
+          kvarn_tail_rows,
+          kvarn_full_vis,
           pool_page_rows,
           n_kv_heads,
           row_slot,
@@ -5855,7 +6614,11 @@ bool KQuantSDPAFAVerifyPool::is_equivalent(const mx::Primitive& other) const {
       max_kv_len_ == o->max_kv_len_ && scale_ == o->scale_ &&
       q_len_ == o->q_len_ && splits_ == o->splits_ &&
       has_starts_ == o->has_starts_ && has_ends_ == o->has_ends_ &&
-      window_ == o->window_ && return_lse_ == o->return_lse_;
+      window_ == o->window_ && return_lse_ == o->return_lse_ &&
+      has_kvarn_ == o->has_kvarn_ && kvarn_k_bits_ == o->kvarn_k_bits_ &&
+      kvarn_v_bits_ == o->kvarn_v_bits_ &&
+      kvarn_tail_rows_ == o->kvarn_tail_rows_ &&
+      kvarn_full_vis_ == o->kvarn_full_vis_;
 }
 
 static std::vector<mx::array> sdpa_decode_gqa_pool_impl(
@@ -5923,8 +6686,33 @@ static std::vector<mx::array> sdpa_decode_gqa_pool_impl(
     }
   }
 
-  const int resolved_N = validate_dense_sdpa_pool(
-      pool, B, D, dt, starts, ends, pages.has_value(), max_kv_len, qL, 0, op);
+  if (pool.streams.size() != 2 && pool.streams.size() != 6) {
+    throw std::invalid_argument(
+        op +
+        "pool must have 2 streams (dense K/V) or 6 streams "
+        "(kv8 K_w/K_s/K_b/V_w/V_s/V_b).");
+  }
+  const bool has_kv_q8 = pool.streams.size() == 6;
+  const PoolSDPAMode mode =
+      has_kv_q8 ? PoolSDPAMode::KvQ8 : PoolSDPAMode::Dense;
+
+  const int resolved_N = validate_sdpa_pool(
+      pool,
+      mode,
+      B,
+      D,
+      dt,
+      /*k_bits=*/0,
+      /*v_bits=*/0,
+      /*sink_cap=*/0,
+      /*tail_rows=*/0,
+      starts,
+      ends,
+      pages.has_value(),
+      max_kv_len,
+      qL,
+      0,
+      op);
   const int n_kv_heads = pool.streams[0].heads;
   if (n_q_heads % n_kv_heads != 0) {
     throw std::invalid_argument(
@@ -6010,7 +6798,8 @@ static std::vector<mx::array> sdpa_decode_gqa_pool_impl(
       starts.has_value(),
       ends.has_value(),
       pages.has_value(),
-      return_lse);
+      return_lse,
+      has_kv_q8);
   auto out_shape = q.shape();
   if (return_lse) {
     mx::Shape lse_shape = {out_shape[0], out_shape[1], out_shape[2]};
@@ -6138,8 +6927,23 @@ static std::vector<mx::array> sdpa_fa_verify_pool_impl(
     }
   }
 
-  const int resolved_N = validate_dense_sdpa_pool(
-      pool, B, D, dt, starts, ends, false, max_kv_len, q_len, window, op);
+  const int resolved_N = validate_sdpa_pool(
+      pool,
+      PoolSDPAMode::Dense,
+      B,
+      D,
+      dt,
+      /*k_bits=*/0,
+      /*v_bits=*/0,
+      /*sink_cap=*/0,
+      /*tail_rows=*/0,
+      starts,
+      ends,
+      false,
+      max_kv_len,
+      q_len,
+      window,
+      op);
   const int n_kv_heads = pool.streams[0].heads;
   if (n_q_groups < n_kv_heads || n_q_groups % n_kv_heads != 0) {
     throw std::invalid_argument(
@@ -6236,6 +7040,536 @@ std::vector<mx::array> sdpa_fa_verify_pool_lse(
       starts,
       ends,
       window,
+      max_kv_len,
+      s_);
+}
+
+static std::vector<mx::array> sdpa_decode_gqa_kvarn_pool_impl(
+    bool return_lse,
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int k_bits,
+    int v_bits,
+    const std::optional<mx::array>& sinks,
+    int splits,
+    int tile_c,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
+    int tail_rows,
+    bool full_visibility,
+    int max_kv_len,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.sdpa_decode_gqa_kvarn_pool] ";
+  for (int bits : {k_bits, v_bits}) {
+    if (!kq_kvarn_bits_ok(bits)) {
+      throw std::invalid_argument(
+          op + "k_bits/v_bits must be one of 2/3/4/5/6/8, got " +
+          std::to_string(bits) + ".");
+    }
+  }
+  if (q.ndim() != 4) {
+    throw std::invalid_argument(op + "q must be 4-D [B, n_q_heads, qL, D].");
+  }
+  const int B = q.shape(0);
+  const int n_q_heads = q.shape(1);
+  const int qL = q.shape(2);
+  const int D = q.shape(3);
+  if (B < 1) {
+    throw std::invalid_argument(op + "batch size must be >= 1.");
+  }
+  if (D != 128 && D != 256 && D != 512) {
+    throw std::invalid_argument(
+        op + "only head_dim 128, 256 or 512 is supported.");
+  }
+  const auto dt = q.dtype();
+  if (dt != mx::float16 && dt != mx::bfloat16) {
+    throw std::invalid_argument(op + "q must be float16 or bfloat16.");
+  }
+  if (qL < 1 || qL > 4) {
+    throw std::invalid_argument(
+        op + "query length must be 1 (decode) to 4 (verify).");
+  }
+  if (splits < 0 || splits > 128) {
+    throw std::invalid_argument(op + "splits must be in [0, 128].");
+  }
+  if (tail_rows < 0) {
+    throw std::invalid_argument(op + "tail_rows must be >= 0.");
+  }
+  if (full_visibility && tail_rows < qL - 1) {
+    throw std::invalid_argument(
+        op + "full_visibility requires tail_rows >= query length - 1.");
+  }
+  for (const auto* a : {&stage_k, &stage_v}) {
+    if (a->ndim() != 4 || a->dtype() != mx::float16 || a->shape(0) != B ||
+        a->shape(3) != D) {
+      throw std::invalid_argument(
+          op + "stage must be float16 [B, n_kv_heads, S_rows, D].");
+    }
+  }
+  const int stage_rows = stage_k.shape(2);
+  if (stage_v.shape(2) != stage_rows || stage_rows < 2 * KQ_KVARN_GROUP ||
+      stage_rows % KQ_KVARN_GROUP != 0) {
+    throw std::invalid_argument(
+        op +
+        "stage rows must match across sides and be a multiple of 128 >= 256 "
+        "(sink groups + live group).");
+  }
+  const int sink_cap = stage_rows - KQ_KVARN_GROUP;
+  if (sinks.has_value() && sinks->size() != static_cast<size_t>(n_q_heads)) {
+    throw std::invalid_argument(op + "sinks must have n_q_heads elements.");
+  }
+  if (starts.has_value()) {
+    if (starts->size() != static_cast<size_t>(B)) {
+      throw std::invalid_argument(
+          op + "starts must have one element per batch row.");
+    }
+    if (starts->dtype() != mx::int32) {
+      throw std::invalid_argument(op + "starts must be int32.");
+    }
+  }
+  if (ends.has_value()) {
+    if (ends->size() != static_cast<size_t>(B)) {
+      throw std::invalid_argument(
+          op + "ends must have one element per batch row.");
+    }
+    if (ends->dtype() != mx::int32) {
+      throw std::invalid_argument(op + "ends must be int32.");
+    }
+  }
+
+  const int resolved_N = validate_sdpa_pool(
+      pool,
+      PoolSDPAMode::KVarN,
+      B,
+      D,
+      dt,
+      k_bits,
+      v_bits,
+      sink_cap,
+      tail_rows,
+      starts,
+      ends,
+      /*has_pages=*/false,
+      max_kv_len,
+      qL,
+      0,
+      op);
+  const int n_kv_heads = pool.streams[0].heads;
+  if (stage_k.shape(1) != n_kv_heads || stage_v.shape(1) != n_kv_heads) {
+    throw std::invalid_argument(
+        op + "stage kv heads must match pool stream heads.");
+  }
+  if (n_q_heads % n_kv_heads != 0) {
+    throw std::invalid_argument(
+        op + "n_q_heads must be a multiple of stream heads.");
+  }
+  const int gqa_factor = n_q_heads / n_kv_heads;
+  if (gqa_factor > 16 || gqa_factor * ((qL + 1) / 2) > 32) {
+    throw std::invalid_argument(
+        op +
+        "gqa_factor must be <= 16 with gqa_factor * ceil(query length / 2) "
+        "<= 32.");
+  }
+  const int default_tile = D == 128 ? 32 : D == 256 ? 16 : 8;
+  if (tile_c == 0) {
+    tile_c = default_tile;
+  }
+  const bool tile_ok = (D == 128 && (tile_c == 32 || tile_c == 16)) ||
+      (D == 256 && (tile_c == 16 || tile_c == 8)) || (D == 512 && tile_c == 8);
+  if (!tile_ok) {
+    throw std::invalid_argument(
+        op +
+        "tile_c must be 32 or 16 at head_dim 128, 16 or 8 at 256, and 8 at "
+        "512 (0 picks the default).");
+  }
+  if (qL > 1 && tile_c != default_tile) {
+    throw std::invalid_argument(
+        op + "query length > 1 needs tile_c " + std::to_string(default_tile) +
+        " at head_dim " + std::to_string(D) + " (0 picks it).");
+  }
+
+  std::vector<mx::array> inputs;
+  inputs.reserve(pool.slabs.size() + 8);
+  inputs.push_back(mx::contiguous(q, false, s));
+  for (const auto& sl : pool.slabs) {
+    inputs.push_back(sl);
+  }
+  inputs.push_back(pool.table);
+  inputs.push_back(pool.params);
+  if (sinks.has_value()) {
+    mx::array sk = mx::reshape(*sinks, {n_q_heads}, s);
+    if (sk.dtype() != mx::float32) {
+      sk = mx::astype(sk, mx::float32, s);
+    }
+    inputs.push_back(mx::contiguous(sk, false, s));
+  }
+  if (starts.has_value()) {
+    inputs.push_back(mx::contiguous(mx::reshape(*starts, {B}, s), false, s));
+  }
+  if (ends.has_value()) {
+    inputs.push_back(mx::contiguous(mx::reshape(*ends, {B}, s), false, s));
+  }
+  inputs.push_back(std::move(stage_k));
+  inputs.push_back(std::move(stage_v));
+
+  auto prim = std::make_shared<KQuantSDPAGQAPool>(
+      s,
+      pool.extent_pages,
+      pool.region_offsets,
+      pool.pool_page_rows,
+      n_kv_heads,
+      pool.row_slot,
+      pool.len_slot,
+      resolved_N,
+      scale,
+      splits,
+      tile_c,
+      sinks.has_value(),
+      starts.has_value(),
+      ends.has_value(),
+      /*has_pages=*/false,
+      return_lse,
+      /*has_kv_q8=*/false,
+      /*has_kvarn=*/true,
+      k_bits,
+      v_bits,
+      tail_rows,
+      full_visibility);
+  auto out_shape = q.shape();
+  if (return_lse) {
+    mx::Shape lse_shape = {out_shape[0], out_shape[1], out_shape[2]};
+    return mx::array::make_arrays(
+        {std::move(out_shape), std::move(lse_shape)},
+        {dt, mx::float32},
+        std::move(prim),
+        std::move(inputs));
+  }
+  return {
+      mx::array(std::move(out_shape), dt, std::move(prim), std::move(inputs))};
+}
+
+mx::array sdpa_decode_gqa_kvarn_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int k_bits,
+    int v_bits,
+    const std::optional<mx::array>& sinks,
+    int splits,
+    int tile_c,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
+    int tail_rows,
+    bool full_visibility,
+    int max_kv_len,
+    mx::StreamOrDevice s_) {
+  return sdpa_decode_gqa_kvarn_pool_impl(
+      false,
+      std::move(q),
+      pool,
+      std::move(stage_k),
+      std::move(stage_v),
+      scale,
+      k_bits,
+      v_bits,
+      sinks,
+      splits,
+      tile_c,
+      starts,
+      ends,
+      tail_rows,
+      full_visibility,
+      max_kv_len,
+      s_)[0];
+}
+
+std::vector<mx::array> sdpa_decode_gqa_kvarn_pool_lse(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int k_bits,
+    int v_bits,
+    const std::optional<mx::array>& sinks,
+    int splits,
+    int tile_c,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
+    int tail_rows,
+    bool full_visibility,
+    int max_kv_len,
+    mx::StreamOrDevice s_) {
+  return sdpa_decode_gqa_kvarn_pool_impl(
+      true,
+      std::move(q),
+      pool,
+      std::move(stage_k),
+      std::move(stage_v),
+      scale,
+      k_bits,
+      v_bits,
+      sinks,
+      splits,
+      tile_c,
+      starts,
+      ends,
+      tail_rows,
+      full_visibility,
+      max_kv_len,
+      s_);
+}
+
+static std::vector<mx::array> sdpa_fa_verify_kvarn_pool_impl(
+    bool return_lse,
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int q_len,
+    int k_bits,
+    int v_bits,
+    int splits,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
+    int window,
+    int tail_rows,
+    bool full_visibility,
+    int max_kv_len,
+    mx::StreamOrDevice s_) {
+  auto s = mx::to_stream(s_);
+  const std::string op = "[mlx_kquant.sdpa_fa_verify_kvarn_pool] ";
+  for (int bits : {k_bits, v_bits}) {
+    if (!kq_kvarn_bits_ok(bits)) {
+      throw std::invalid_argument(
+          op + "k_bits/v_bits must be one of 2/3/4/5/6/8, got " +
+          std::to_string(bits) + ".");
+    }
+  }
+  if (q.ndim() != 4) {
+    throw std::invalid_argument(
+        op + "q must be 4-D [B, n_kv_heads * q_chunks, n_rows, D].");
+  }
+  const int B = q.shape(0);
+  const int n_q_groups = q.shape(1);
+  const int n_rows = q.shape(2);
+  const int D = q.shape(3);
+  if (B < 1) {
+    throw std::invalid_argument(op + "batch size must be >= 1.");
+  }
+  if (D != 128 && D != 256 && D != 512) {
+    throw std::invalid_argument(
+        op + "only head_dim 128, 256 or 512 is supported.");
+  }
+  const auto dt = q.dtype();
+  if (dt != mx::float16 && dt != mx::bfloat16) {
+    throw std::invalid_argument(op + "q must be float16 or bfloat16.");
+  }
+  const int max_rows = D == 512 ? 32 : 64;
+  if (q_len < 1 || q_len > max_rows) {
+    throw std::invalid_argument(
+        op + "q_len must be in [1, " + std::to_string(max_rows) +
+        "] at head_dim " + std::to_string(D) + ".");
+  }
+  if (n_rows < q_len || n_rows > max_rows || n_rows % q_len != 0) {
+    throw std::invalid_argument(
+        op + "folded rows must be a multiple of q_len and <= " +
+        std::to_string(max_rows) + " at head_dim " + std::to_string(D) + ".");
+  }
+  if (splits < 0 || splits > 128) {
+    throw std::invalid_argument(op + "splits must be in [0, 128].");
+  }
+  if (window < 0) {
+    throw std::invalid_argument(op + "window must be >= 0.");
+  }
+  if (tail_rows < 0) {
+    throw std::invalid_argument(op + "tail_rows must be >= 0.");
+  }
+  if (full_visibility && tail_rows < q_len - 1) {
+    throw std::invalid_argument(
+        op + "full_visibility requires tail_rows >= q_len - 1.");
+  }
+  for (const auto* a : {&stage_k, &stage_v}) {
+    if (a->ndim() != 4 || a->dtype() != mx::float16 || a->shape(0) != B ||
+        a->shape(3) != D) {
+      throw std::invalid_argument(
+          op + "stage must be float16 [B, n_kv_heads, S_rows, D].");
+    }
+  }
+  const int stage_rows = stage_k.shape(2);
+  if (stage_v.shape(2) != stage_rows || stage_rows < 2 * KQ_KVARN_GROUP ||
+      stage_rows % KQ_KVARN_GROUP != 0) {
+    throw std::invalid_argument(
+        op +
+        "stage rows must match across sides and be a multiple of 128 >= 256 "
+        "(sink groups + live group).");
+  }
+  const int sink_cap = stage_rows - KQ_KVARN_GROUP;
+  for (const auto* b_opt : {&starts, &ends}) {
+    if (!b_opt->has_value()) {
+      continue;
+    }
+    if ((*b_opt)->dtype() != mx::int32 || (*b_opt)->ndim() != 1 ||
+        (*b_opt)->shape(0) != B) {
+      throw std::invalid_argument(op + "starts and ends must be int32 [B].");
+    }
+  }
+
+  const int resolved_N = validate_sdpa_pool(
+      pool,
+      PoolSDPAMode::KVarN,
+      B,
+      D,
+      dt,
+      k_bits,
+      v_bits,
+      sink_cap,
+      tail_rows,
+      starts,
+      ends,
+      /*has_pages=*/false,
+      max_kv_len,
+      q_len,
+      window,
+      op);
+  const int n_kv_heads = pool.streams[0].heads;
+  if (stage_k.shape(1) != n_kv_heads || stage_v.shape(1) != n_kv_heads) {
+    throw std::invalid_argument(
+        op + "stage kv heads must match pool stream heads.");
+  }
+  if (n_q_groups < n_kv_heads || n_q_groups % n_kv_heads != 0) {
+    throw std::invalid_argument(
+        op + "q heads must be a positive multiple of stream kv heads.");
+  }
+
+  std::vector<mx::array> inputs;
+  inputs.reserve(pool.slabs.size() + 7);
+  inputs.push_back(mx::contiguous(q, false, s));
+  for (const auto& sl : pool.slabs) {
+    inputs.push_back(sl);
+  }
+  inputs.push_back(pool.table);
+  inputs.push_back(pool.params);
+  if (starts.has_value()) {
+    inputs.push_back(mx::contiguous(*starts, false, s));
+  }
+  if (ends.has_value()) {
+    inputs.push_back(mx::contiguous(*ends, false, s));
+  }
+  inputs.push_back(std::move(stage_k));
+  inputs.push_back(std::move(stage_v));
+
+  auto prim = std::make_shared<KQuantSDPAFAVerifyPool>(
+      s,
+      pool.extent_pages,
+      pool.region_offsets,
+      pool.pool_page_rows,
+      n_kv_heads,
+      pool.row_slot,
+      pool.len_slot,
+      resolved_N,
+      scale,
+      q_len,
+      splits,
+      starts.has_value(),
+      ends.has_value(),
+      window,
+      return_lse,
+      /*has_kvarn=*/true,
+      k_bits,
+      v_bits,
+      tail_rows,
+      full_visibility);
+  auto out_shape = q.shape();
+  if (return_lse) {
+    mx::Shape lse_shape = {out_shape[0], out_shape[1], out_shape[2]};
+    return mx::array::make_arrays(
+        {std::move(out_shape), std::move(lse_shape)},
+        {dt, mx::float32},
+        std::move(prim),
+        std::move(inputs));
+  }
+  return {
+      mx::array(std::move(out_shape), dt, std::move(prim), std::move(inputs))};
+}
+
+mx::array sdpa_fa_verify_kvarn_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int q_len,
+    int k_bits,
+    int v_bits,
+    int splits,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
+    int window,
+    int tail_rows,
+    bool full_visibility,
+    int max_kv_len,
+    mx::StreamOrDevice s_) {
+  return sdpa_fa_verify_kvarn_pool_impl(
+      false,
+      std::move(q),
+      pool,
+      std::move(stage_k),
+      std::move(stage_v),
+      scale,
+      q_len,
+      k_bits,
+      v_bits,
+      splits,
+      starts,
+      ends,
+      window,
+      tail_rows,
+      full_visibility,
+      max_kv_len,
+      s_)[0];
+}
+
+std::vector<mx::array> sdpa_fa_verify_kvarn_pool_lse(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int q_len,
+    int k_bits,
+    int v_bits,
+    int splits,
+    const std::optional<mx::array>& starts,
+    const std::optional<mx::array>& ends,
+    int window,
+    int tail_rows,
+    bool full_visibility,
+    int max_kv_len,
+    mx::StreamOrDevice s_) {
+  return sdpa_fa_verify_kvarn_pool_impl(
+      true,
+      std::move(q),
+      pool,
+      std::move(stage_k),
+      std::move(stage_v),
+      scale,
+      q_len,
+      k_bits,
+      v_bits,
+      splits,
+      starts,
+      ends,
+      window,
+      tail_rows,
+      full_visibility,
       max_kv_len,
       s_);
 }

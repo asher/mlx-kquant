@@ -361,10 +361,9 @@ struct KqKvPoolCopyArgs {
     if (pid < 0 || first_tok < 0 || tok_rows <= 0) {
       return;
     }
-    const int64_t r0 = int64_t(first_tok) / a.tokens_per_row;
-    int64_t r1 =
-        (int64_t(first_tok) + int64_t(tok_rows) + a.tokens_per_row - 1) /
-        a.tokens_per_row;
+    const int64_t r0 =
+        (int64_t(first_tok) + a.tokens_per_row - 1) / a.tokens_per_row;
+    int64_t r1 = (int64_t(first_tok) + int64_t(tok_rows)) / a.tokens_per_row;
     if (r1 > a.stream_page_rows) {
       r1 = a.stream_page_rows;
     }

@@ -5243,7 +5243,10 @@ std::vector<mx::array> kv_pool_copy_rows(
 // Multi-extent 0xFF audit fill across all streams. ranges is int32 [n, 3] of
 // (page, first_row, rows). Writes in place and returns every slab sharing its
 // buffer; the caller must ensure no other holder reads or writes the filled
-// rows. Validates page and row bounds on the host when ranges is evaluated.
+// rows. Validates page, row bounds, and tokens_per_row alignment (first_row
+// and rows divisible by each stream's tokens_per_row) on the host when ranges
+// is evaluated; lazy unaligned ranges round inward to fully covered records so
+// live tokens outside the range are never overwritten.
 std::vector<mx::array> kv_pool_fill(
     std::vector<mx::array> slabs,
     std::vector<int64_t> extent_pages,
@@ -5253,12 +5256,24 @@ std::vector<mx::array> kv_pool_fill(
     int pool_page_rows,
     mx::StreamOrDevice s = {});
 
-// Decode/verify GQA attention over a dense 2-stream (K, V) paged KV pool.
+// Decode/verify GQA attention over a dense 2-stream (K, V) or 6-stream
+// affine 8-bit group-64 (kw, ks, kb, vw, vs, vb) paged KV pool.
 // Supports B >= 1, head_dim in {64, 128, 256, 512}, qL in [1, 4], optional
 // sinks, starts, ends (overriding params[len_slot + b]), and per-tile page
 // selection lists (pages). Table loads are bounds-checked against
 // p < ceil(row_end / pool_page_rows). Extent-class specialization selects
 // 1, 4, or 16 slab bindings via function constant 17.
+//
+// max_kv_len is a hard upper bound on every row's length (not a hint):
+// - Pass max_kv_len > 0 whenever ends/params lengths are unevaluated; passing
+//   0 with unevaluated lengths raises ValueError.
+// - Evaluated row lengths outside [0, min(max_kv_len, capacity)] raise
+//   ValueError at build time.
+// - Runtime or direct-replayed row lengths outside [0, min(max_kv_len,
+//   capacity)], as well as unmapped or out-of-bounds pages in the active
+//   range, return NaN in both output and lse for that row.
+// - Rebuild any direct-replayed graph before a row grows past the max_kv_len
+//   the graph was built with.
 mx::array sdpa_decode_gqa_pool(
     mx::array q,
     const KVPoolRef& pool,
@@ -5290,6 +5305,9 @@ std::vector<mx::array> sdpa_decode_gqa_pool_lse(
 // pool. Mirrors sdpa_fa_verify (B >= 1, q_len up to 64 / 32 at D = 512,
 // single-dispatch q_chunks, optional per-row starts/ends and sliding window)
 // with extent-class specialization (1, 4, 16) and bounds-checked table reads.
+//
+// max_kv_len is a hard upper bound on every row's length (same ValueError,
+// runtime NaN, and direct-replay rebuild contract as sdpa_decode_gqa_pool).
 mx::array sdpa_fa_verify_pool(
     mx::array q,
     const KVPoolRef& pool,
@@ -5312,6 +5330,93 @@ std::vector<mx::array> sdpa_fa_verify_pool_lse(
     const std::optional<mx::array>& starts = std::nullopt,
     const std::optional<mx::array>& ends = std::nullopt,
     int window = 0,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+// Decode/verify GQA attention over a 4-stream KVarN sealed-record paged KV
+// pool ([codes_k, axes_k, codes_v, axes_v], tokens_per_row = 128,
+// pool_page_rows % 128 == 0) plus per-row float16 stage_k/stage_v
+// [B, n_kv_heads, sink_cap + 128, D]. Supports B >= 1, D in {128, 256, 512},
+// qL in [1, 4], k_bits/v_bits in {2, 3, 4, 5, 6, 8}, sinks, starts, ends,
+// tail_rows, full_visibility, and max_kv_len (hard bound up to
+// sink_cap + table_cols * pool_page_rows + 127; same ValueError / runtime
+// NaN / direct-replay rebuild contract as sdpa_decode_gqa_pool).
+mx::array sdpa_decode_gqa_kvarn_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int k_bits,
+    int v_bits,
+    const std::optional<mx::array>& sinks = std::nullopt,
+    int splits = 0,
+    int tile_c = 0,
+    const std::optional<mx::array>& starts = std::nullopt,
+    const std::optional<mx::array>& ends = std::nullopt,
+    int tail_rows = 0,
+    bool full_visibility = false,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+// sdpa_decode_gqa_kvarn_pool returning {out, lse}.
+std::vector<mx::array> sdpa_decode_gqa_kvarn_pool_lse(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int k_bits,
+    int v_bits,
+    const std::optional<mx::array>& sinks = std::nullopt,
+    int splits = 0,
+    int tile_c = 0,
+    const std::optional<mx::array>& starts = std::nullopt,
+    const std::optional<mx::array>& ends = std::nullopt,
+    int tail_rows = 0,
+    bool full_visibility = false,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+// Batched speculative-verify attention over a 4-stream KVarN sealed-record
+// paged KV pool plus per-row float16 stage_k/stage_v. Supports B >= 1,
+// D in {128, 256, 512}, q_len up to 64 (32 at D = 512), k_bits/v_bits in
+// {2, 3, 4, 5, 6, 8}, starts, ends, window, tail_rows, full_visibility, and
+// max_kv_len (same hard-bound contract as sdpa_decode_gqa_kvarn_pool).
+mx::array sdpa_fa_verify_kvarn_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int q_len,
+    int k_bits,
+    int v_bits,
+    int splits = 0,
+    const std::optional<mx::array>& starts = std::nullopt,
+    const std::optional<mx::array>& ends = std::nullopt,
+    int window = 0,
+    int tail_rows = 0,
+    bool full_visibility = false,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+// sdpa_fa_verify_kvarn_pool returning {out, lse}.
+std::vector<mx::array> sdpa_fa_verify_kvarn_pool_lse(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array stage_k,
+    mx::array stage_v,
+    float scale,
+    int q_len,
+    int k_bits,
+    int v_bits,
+    int splits = 0,
+    const std::optional<mx::array>& starts = std::nullopt,
+    const std::optional<mx::array>& ends = std::nullopt,
+    int window = 0,
+    int tail_rows = 0,
+    bool full_visibility = false,
     int max_kv_len = 0,
     mx::StreamOrDevice s = {});
 
@@ -5608,7 +5713,13 @@ class KQuantSDPAGQAPool : public mx::Primitive {
       bool has_starts,
       bool has_ends,
       bool has_pages,
-      bool return_lse)
+      bool return_lse,
+      bool has_kv_q8 = false,
+      bool has_kvarn = false,
+      int kvarn_k_bits = 0,
+      int kvarn_v_bits = 0,
+      int kvarn_tail_rows = 0,
+      bool kvarn_full_vis = false)
       : mx::Primitive(stream),
         extent_pages_(std::move(extent_pages)),
         region_offsets_(std::move(region_offsets)),
@@ -5624,7 +5735,13 @@ class KQuantSDPAGQAPool : public mx::Primitive {
         has_starts_(has_starts),
         has_ends_(has_ends),
         has_pages_(has_pages),
-        return_lse_(return_lse) {}
+        return_lse_(return_lse),
+        has_kv_q8_(has_kv_q8),
+        has_kvarn_(has_kvarn),
+        kvarn_k_bits_(kvarn_k_bits),
+        kvarn_v_bits_(kvarn_v_bits),
+        kvarn_tail_rows_(kvarn_tail_rows),
+        kvarn_full_vis_(kvarn_full_vis) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5657,6 +5774,12 @@ class KQuantSDPAGQAPool : public mx::Primitive {
   bool has_ends_;
   bool has_pages_;
   bool return_lse_;
+  bool has_kv_q8_;
+  bool has_kvarn_;
+  int kvarn_k_bits_;
+  int kvarn_v_bits_;
+  int kvarn_tail_rows_;
+  bool kvarn_full_vis_;
 };
 
 class KQuantSDPAFAVerifyPool : public mx::Primitive {
@@ -5676,7 +5799,12 @@ class KQuantSDPAFAVerifyPool : public mx::Primitive {
       bool has_starts,
       bool has_ends,
       int window,
-      bool return_lse)
+      bool return_lse,
+      bool has_kvarn = false,
+      int kvarn_k_bits = 0,
+      int kvarn_v_bits = 0,
+      int kvarn_tail_rows = 0,
+      bool kvarn_full_vis = false)
       : mx::Primitive(stream),
         extent_pages_(std::move(extent_pages)),
         region_offsets_(std::move(region_offsets)),
@@ -5691,7 +5819,12 @@ class KQuantSDPAFAVerifyPool : public mx::Primitive {
         has_starts_(has_starts),
         has_ends_(has_ends),
         window_(window),
-        return_lse_(return_lse) {}
+        return_lse_(return_lse),
+        has_kvarn_(has_kvarn),
+        kvarn_k_bits_(kvarn_k_bits),
+        kvarn_v_bits_(kvarn_v_bits),
+        kvarn_tail_rows_(kvarn_tail_rows),
+        kvarn_full_vis_(kvarn_full_vis) {}
 
   void eval_cpu(
       const std::vector<mx::array>& inputs,
@@ -5723,6 +5856,11 @@ class KQuantSDPAFAVerifyPool : public mx::Primitive {
   bool has_ends_;
   int window_;
   bool return_lse_;
+  bool has_kvarn_;
+  int kvarn_k_bits_;
+  int kvarn_v_bits_;
+  int kvarn_tail_rows_;
+  bool kvarn_full_vis_;
 };
 
 // In-place slot scatter write: copies row m of x [M, ...] into row slots[m]

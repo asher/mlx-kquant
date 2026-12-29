@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -278,11 +279,12 @@ void run_tape(
 //   - shapes and dtypes of the inputs: fused_call refuses others.
 //   - strides, flags, data size, 64-byte alignment and buffer sharing of
 //     the inputs (inputs that shared a buffer at recording share it at the
-//     same distance; an input the record writes in place shares none with
-//     an input that had a buffer of its own at recording, nor with an array
-//     the record holds; no input is on the buffer of an array the record
-//     holds and writes): checked on every call; a call that differs runs
-//     the per-primitive loop.
+//     same distance, or at independent non-overlapping spans when every
+//     recorded bind and output on that buffer belongs to one input span; an
+//     input the record writes in place shares none with an input that had a
+//     buffer of its own at recording, nor with an array the record holds; no
+//     input is on the buffer of an array the record holds and writes):
+//     checked on every call; a call that differs runs the per-primitive loop.
 //   - the stream: fixed by the tape.
 //   - KQ_* levers: a program is made and used only while the lever cache is
 //     on (kq_env_cache), when a lever is read once; any kq_env_cache call
@@ -409,6 +411,9 @@ struct DirectInput {
   size_t data_size;
   int64_t off;
   int group; // first input on the same buffer
+  int64_t span_lo_rel{0}; // byte span lo relative to off
+  int64_t span_hi_rel{0}; // byte span hi relative to off
+  bool indep_off{false}; // true when rebased per input instead of per group
 };
 
 struct DirectTrace {
@@ -442,6 +447,7 @@ struct DirectProgram {
   std::vector<std::pair<int, int>> in_refs; // (ref, input index)
   // Inputs a dispatch of the record writes (an in-place append).
   std::vector<int> in_written;
+  bool has_indep_off{false};
   std::vector<std::pair<int, size_t>> fresh; // (ref, bytes)
   // Arrival counters (kq_direct_counter), each a zeroed buffer of the
   // pool the program holds for good (direct_assign).
@@ -921,7 +927,10 @@ Class direct_proxy_class() {
 //     page tables, params, starts and ends staying on GPU), KQuantAddRMSNorm
 //     and KQuantAddRMSNormNorm (route by shape, dtype and op flags), and
 //     KQuantQkNormRope (route by shape, dtype, strides/alignment and mode,
-//     with offsets staying on GPU).
+//     with offsets staying on GPU). Every listed op must bind each input
+//     buffer at a byte offset inside that input's byte span (never at base
+//     offset 0 with the view offset carried in setBytes), so shared-buffer
+//     independent offset rebasing attributes every bind unambiguously.
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -1136,11 +1145,50 @@ void direct_sync(DirectState& s, const std::vector<int>& cfg) {
   }
 }
 
+// Exact byte interval [lo, hi) that a view touches on its backing buffer.
+// Returns false for empty (0-element) views or on int64 overflow.
+bool direct_array_byte_span(const mx::array& a, int64_t& lo, int64_t& hi) {
+  if (a.size() == 0) {
+    lo = hi = a.offset();
+    return false;
+  }
+  const __int128 isz = static_cast<__int128>(a.itemsize());
+  __int128 l = static_cast<__int128>(a.offset());
+  __int128 h = l;
+  for (size_t d = 0; d < a.ndim(); ++d) {
+    const int64_t n = int64_t(a.shape(d));
+    if (n <= 1) {
+      continue;
+    }
+    const __int128 span = static_cast<__int128>(n - 1) *
+        static_cast<__int128>(a.strides(d)) * isz;
+    if (span >= 0) {
+      h += span;
+    } else {
+      l += span;
+    }
+  }
+  h += isz;
+  const __int128 i64_min =
+      static_cast<__int128>(std::numeric_limits<int64_t>::min());
+  const __int128 i64_max =
+      static_cast<__int128>(std::numeric_limits<int64_t>::max());
+  if (l < i64_min || l > i64_max || h < i64_min || h > i64_max || h <= l) {
+    lo = hi = a.offset();
+    return false;
+  }
+  lo = static_cast<int64_t>(l);
+  hi = static_cast<int64_t>(h);
+  return true;
+}
+
 bool direct_same_layout(const DirectInput& a, const DirectInput& b) {
   return a.strides == b.strides && a.contiguous == b.contiguous &&
       a.row_contiguous == b.row_contiguous &&
       a.col_contiguous == b.col_contiguous && a.data_size == b.data_size &&
-      a.group == b.group && ((a.off ^ b.off) & 63) == 0;
+      a.group == b.group && a.indep_off == b.indep_off &&
+      a.span_lo_rel == b.span_lo_rel && a.span_hi_rel == b.span_hi_rel &&
+      ((a.off ^ b.off) & 63) == 0;
 }
 
 // mlx binds the parameter structs of its GEMM and convolution kernels from
@@ -1289,10 +1337,14 @@ std::unique_ptr<DirectTrace> direct_record(
   }
 
   std::unordered_map<const void*, int> input_of;
+  std::unordered_map<const void*, std::vector<int>> group_members;
   std::unordered_map<const void*, int> const_of;
   for (size_t i = 0; i < t.constants.size(); ++i) {
     const_of.emplace(t.constants[i].buffer().ptr(), int(i));
   }
+  std::vector<int64_t> in_lo(t.n_inputs, 0);
+  std::vector<int64_t> in_hi(t.n_inputs, 0);
+  std::vector<uint8_t> in_nonempty(t.n_inputs, 0);
   for (int i = 0; i < t.n_inputs; ++i) {
     auto& a = inputs[i];
     const void* p = a.buffer().ptr();
@@ -1301,6 +1353,12 @@ std::unique_ptr<DirectTrace> direct_record(
       return tr;
     }
     int g = input_of.emplace(p, i).first->second;
+    group_members[p].push_back(i);
+    int64_t lo = 0;
+    int64_t hi = 0;
+    in_nonempty[i] = direct_array_byte_span(a, lo, hi) ? 1 : 0;
+    in_lo[i] = lo;
+    in_hi[i] = hi;
     auto& f = a.flags();
     tr->ins.push_back(
         {a.strides(),
@@ -1309,10 +1367,106 @@ std::unique_ptr<DirectTrace> direct_record(
          f.col_contiguous,
          a.data_size(),
          a.offset(),
-         g});
+         g,
+         lo - a.offset(),
+         hi - a.offset(),
+         false});
+  }
+  // Buffers shared by >1 inputs with pairwise disjoint byte spans can rebase
+  // each input independently so moving multi-stream slab views (kv8, kvarn)
+  // replays without requiring a fixed inter-stream offset gap.
+  std::unordered_set<const void*> indep_bufs;
+  auto find_span_owner = [&](const void* p, int64_t off) -> int {
+    auto git = group_members.find(p);
+    if (git == group_members.end()) {
+      return -1;
+    }
+    int found = -1;
+    for (int idx : git->second) {
+      if (in_nonempty[idx] && in_lo[idx] <= off && off < in_hi[idx]) {
+        if (found >= 0) {
+          return -1;
+        }
+        found = idx;
+      }
+    }
+    return found;
+  };
+  for (auto& [p, members] : group_members) {
+    if (members.size() <= 1) {
+      continue;
+    }
+    bool ok = true;
+    std::vector<std::pair<int64_t, int64_t>> spans;
+    spans.reserve(members.size());
+    for (int idx : members) {
+      if (!in_nonempty[idx]) {
+        ok = false;
+        break;
+      }
+      spans.emplace_back(in_lo[idx], in_hi[idx]);
+    }
+    if (ok) {
+      std::sort(spans.begin(), spans.end());
+      for (size_t k = 1; k < spans.size(); ++k) {
+        if (spans[k - 1].second > spans[k].first) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      for (auto& o : outputs) {
+        if (o.buffer().ptr() != p) {
+          continue;
+        }
+        int owner = find_span_owner(p, o.offset());
+        if (owner < 0 ||
+            (o.offset() - inputs[owner].offset()) % int64_t(o.itemsize()) !=
+                0) {
+          ok = false;
+          break;
+        }
+        int64_t o_lo = 0;
+        int64_t o_hi = 0;
+        if (!direct_array_byte_span(o, o_lo, o_hi) || o_lo < in_lo[owner] ||
+            o_hi > in_hi[owner]) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      for (auto& r : rec.raw) {
+        if (r.kind != D_BUF || r.ptr != p) {
+          continue;
+        }
+        if (find_span_owner(p, int64_t(r.a)) < 0) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      indep_bufs.insert(p);
+      for (int idx : members) {
+        tr->ins[idx].indep_off = true;
+      }
+    }
   }
   std::unordered_map<const void*, int> ref_of;
-  auto ref = [&](const void* p, int node) -> int {
+  std::vector<int> input_ref_of(t.n_inputs, -1);
+  auto ref = [&](const void* p, int64_t bind_off, int node) -> int {
+    if (indep_bufs.count(p)) {
+      int owner = find_span_owner(p, bind_off);
+      if (input_ref_of[owner] >= 0) {
+        return input_ref_of[owner];
+      }
+      int r = int(tr->refs.size());
+      input_ref_of[owner] = r;
+      tr->refs.push_back({R_INPUT, owner, 0, node, written.count(p) != 0});
+      return r;
+    }
     if (auto it = ref_of.find(p); it != ref_of.end()) {
       return it->second;
     }
@@ -1349,15 +1503,17 @@ std::unique_ptr<DirectTrace> direct_record(
         o.data_size()};
     const int64_t isz = int64_t(o.itemsize());
     if (auto it = input_of.find(p); it != input_of.end()) {
+      int owner =
+          indep_bufs.count(p) ? find_span_owner(p, o.offset()) : it->second;
       d.kind = 2;
-      d.other = it->second;
-      d.off = (o.offset() - inputs[it->second].offset()) / isz;
+      d.other = owner;
+      d.off = (o.offset() - inputs[owner].offset()) / isz;
     } else if (auto ic = const_of.find(p); ic != const_of.end()) {
       d.kind = 3;
       d.other = ic->second;
       d.off = (o.offset() - t.constants[ic->second].offset()) / isz;
     } else {
-      int r = ref(p, -1);
+      int r = ref(p, o.offset(), -1);
       d.ref = r;
       if (auto fu = first_user.find(r); fu != first_user.end()) {
         d.kind = 1;
@@ -1449,7 +1605,7 @@ std::unique_ptr<DirectTrace> direct_record(
           tr->refuse_node = r.node;
           return tr;
         }
-        d.ref = ref(r.ptr, r.node);
+        d.ref = ref(r.ptr, int64_t(r.a), r.node);
         d.idx = uint8_t(r.b);
         d.off = int64_t(r.a);
         auto& rf = tr->refs[d.ref];
@@ -1625,11 +1781,19 @@ std::shared_ptr<const DirectProgram> direct_compile(
   p->n_calls_recorded = int(tr.ops.size());
   p->n_barrier_recorded = tr.n_barrier;
   p->sizes = tr.sizes;
+  p->has_indep_off = false;
+  for (auto& in : tr.ins) {
+    if (in.indep_off) {
+      p->has_indep_off = true;
+      break;
+    }
+  }
+  std::unordered_set<int> written_groups;
   for (size_t r = 0; r < tr.refs.size(); ++r) {
     auto& rf = tr.refs[r];
     if (rf.cls == R_INPUT) {
       p->in_refs.emplace_back(int(r), rf.index);
-      if (rf.written) {
+      if (rf.written && written_groups.insert(tr.ins[rf.index].group).second) {
         p->in_written.push_back(rf.index);
       }
     } else if (rf.cls == R_OUTPUT) {
@@ -1832,9 +1996,37 @@ bool direct_inputs_match(
     }
     if (r.group != int(i)) {
       auto& g = inputs[r.group];
-      if (g.buffer().ptr() != a.buffer().ptr() ||
+      if (g.buffer().ptr() != a.buffer().ptr()) {
+        return false;
+      }
+      if (!r.indep_off &&
           a.offset() - g.offset() != r.off - p.ins[r.group].off) {
         return false;
+      }
+    }
+  }
+  // Independently rebased inputs sharing a buffer were pairwise disjoint at
+  // recording; reject replay if moved offsets cause any pair to overlap.
+  if (p.has_indep_off) {
+    for (size_t i = 0; i < p.ins.size(); ++i) {
+      if (!p.ins[i].indep_off) {
+        continue;
+      }
+      const __int128 lo_i = static_cast<__int128>(inputs[i].offset()) +
+          static_cast<__int128>(p.ins[i].span_lo_rel);
+      const __int128 hi_i = static_cast<__int128>(inputs[i].offset()) +
+          static_cast<__int128>(p.ins[i].span_hi_rel);
+      for (size_t j = i + 1; j < p.ins.size(); ++j) {
+        if (!p.ins[j].indep_off || p.ins[j].group != p.ins[i].group) {
+          continue;
+        }
+        const __int128 lo_j = static_cast<__int128>(inputs[j].offset()) +
+            static_cast<__int128>(p.ins[j].span_lo_rel);
+        const __int128 hi_j = static_cast<__int128>(inputs[j].offset()) +
+            static_cast<__int128>(p.ins[j].span_hi_rel);
+        if (!(hi_i <= lo_j || hi_j <= lo_i)) {
+          return false;
+        }
       }
     }
   }

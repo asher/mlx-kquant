@@ -1917,8 +1917,8 @@ run the tile kernels at every width. Levers, read per call unless noted:
 Scaled-dot-product variants for shapes stock MLX's fused allowlist excludes, plus the sparse
 mechanism below. The ops read K and V in place through their strides, batch-major views included.
 The q8 scales and biases are addressed per batch row and head as the caches lay them out, and a
-batch-major view of them raises at evaluation. The KVarN ops copy their codes, axes and stage rows
-into a packed layout first.
+batch-major view of them raises at evaluation. The KVarN ops read conforming strided views in place
+and copy non-conforming layouts at evaluation.
 
 - **`sdpa_vector`** - vector SDPA for large head dims (256, 512) - e.g. DeepSeek MLA - which MLX's
   fused vector path does not cover.
@@ -2331,14 +2331,49 @@ Tuning levers (defaults are right for normal use):
   the 40-core launches. A call that runs the loop form (no dedupe, a slot-parallel grid too large)
   and a forced `KQ_MOE_MIX_FORM` or `KQ_MOE_NX` keep the pick.
 
+## Paged KV pools
+
+Multi-extent paged KV storage and attention over up to 16 slabs per pool. A `KVStream` describes
+one stream layout (`heads`, `width`, `tokens_per_row`, `dtype`) and a `KVPoolRef` bundles slab
+arrays, per-extent page counts, flat region byte offsets, the int32 page table `[T_rows, C_cols]`,
+the page height `pool_page_rows`, the stream specs, and the int32 `params` buffer holding per-row
+table indices and lengths.
+
+- `kv_append_strided` - in-place append into a strided single-run pool view with shape
+  `[1, H, cap, width]` and strides `[H * head_stride, head_stride, width, 1]`. Takes an optional
+  evaluated `params` array and `offset_slot` for direct replay.
+- `kv_pool_view` - zero-copy strided 4-D view of a contiguous page run for one stream in one slab.
+- `kv_pool_gather` and `kv_pool_scatter` - multi-stream gather from and scatter into paged slabs
+  for one row across `[start, start + count)`. Gather returns `0xFF` bytes for unmapped pages.
+- `kv_pool_append` - multi-stream batched in-place append into paged slabs using `params` row
+  indices and lengths.
+- `kv_pool_copy_rows` and `kv_pool_fill` - copy pages across extents (`moves` `[M, 3]`) or fill
+  token ranges with `0xFF` (`ranges` `[R, 3]`, used for audit poison). `kv_pool_fill` requires
+  evaluated ranges to align to each stream's `tokens_per_row` and rounds lazy unaligned ranges
+  inward to whole records.
+- `sdpa_decode_gqa_pool` - decode GQA attention over dense 2-stream (`K`, `V`, float16/bfloat16)
+  or affine 6-stream kv8 (`K_w`, `K_s`, `K_b`, `V_w`, `V_s`, `V_b`, bits 8, group 64) paged pools.
+  Supports `sinks`, `starts`, `ends`, sparse `pages` (`tile_c`), `return_lse`, and CPU fallback.
+  Requires `max_kv_len` when lengths are unevaluated. An eager length past `max_kv_len` raises
+  `ValueError` and a lazy length past `max_kv_len` or an unmapped page returns `NaN` for that row.
+  Rebuild any direct-replayed graph before a row grows past its `max_kv_len`.
+- `sdpa_fa_verify_pool` - matrix-unit speculative-verify attention over dense 2-stream paged pools,
+  with `starts`, `ends`, `window`, `return_lse`, `max_kv_len`, and CPU fallback.
+- `sdpa_decode_gqa_kvarn_pool` and `sdpa_fa_verify_kvarn_pool` - decode and verify attention over
+  4-stream KVarN paged pools (`[codes_k, axes_k, codes_v, axes_v]`, `tokens_per_row=128`,
+  `pool_page_rows` a multiple of 128) paired with per-row float16 `stage_k` and `stage_v`. Supports
+  `sinks` (decode), `starts`, `ends`, `window` (verify), `tail_rows`, `full_visibility`,
+  `return_lse`, `max_kv_len`, and CPU fallback.
+
 ## Recorded graphs
 
 `fuse_graph` records a lazy graph once and `fused_call` runs it on new inputs of the same shapes
 with the same bits. With `direct=True` and `env_cache(True)` a record whose primitives are all on
 the direct list replays its Metal calls from the second eval on; `fused_direct_info` reports its
-state. A record runs its kernels in barrier groups (`level=2`, the default), and a replay takes a
-memory barrier ahead of its kernels only where mlx would put one ahead of a kernel that reads or
-writes the same buffers. `quantized_matmul_rms_norm` and `quantized_matmul_rms_norm_pair` count
+state. Multiple inputs sharing one slab buffer with pairwise disjoint byte spans rebase their
+offsets independently across replays, declining replay if moved spans overlap. A record runs its
+kernels in barrier groups (`level=2`, the default), and a replay takes a memory barrier ahead of its
+kernels only where mlx would put one ahead of a kernel that reads or writes the same buffers. `quantized_matmul_rms_norm` and `quantized_matmul_rms_norm_pair` count
 their threadgroups in a counter that the last one returns to zero, so a replay keeps its counter
 from call to call and `fused_bind` takes a record that holds them. A command buffer that fails
 partway can leave a partial count, which every later call on that counter would carry as wrong

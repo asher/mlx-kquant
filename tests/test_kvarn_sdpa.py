@@ -567,8 +567,19 @@ def test_rejects_malformed():
     with pytest.raises(ValueError):
         kq.sdpa_decode_gqa_kvarn(q, *args, 300, SCALE, 7, 6)
     with pytest.raises(ValueError):
-        # n beyond sink + record + live capacity
+        # n beyond sink + record + live capacity (exact boundary 128 + 2*128 = 384)
+        kq.sdpa_decode_gqa_kvarn(q, *args, 384, SCALE, 6, 6)
+    with pytest.raises(ValueError):
         kq.sdpa_decode_gqa_kvarn(q, *args, 500, SCALE, 6, 6)
+    qv = mx.array(make_q(1, 8, 4)).reshape(1, 2, 16, D)
+    with pytest.raises(ValueError):
+        kq.sdpa_fa_verify_kvarn(qv, *args, 384, SCALE, 6, 6, 4)
+    # Exact maximum capacity sink_cap + (g_cap + 1) * 128 - 1 = 383 succeeds.
+    y_max = kq.sdpa_decode_gqa_kvarn(q, *args, 383, SCALE, 6, 6)
+    yv_max = kq.sdpa_fa_verify_kvarn(qv, *args, 383, SCALE, 6, 6, 4)
+    mx.eval(y_max, yv_max)
+    assert np.all(np.isfinite(np.array(y_max.astype(mx.float32))))
+    assert np.all(np.isfinite(np.array(yv_max.astype(mx.float32))))
     with pytest.raises(ValueError):
         # codes width inconsistent with bits
         kq.sdpa_decode_gqa_kvarn(q, *args, 300, SCALE, 8, 6)

@@ -5268,15 +5268,23 @@ NB_MODULE(_ext, m) {
       "return_lse"_a = false,
       "stream"_a = nb::none(),
       R"(
-        Decode/verify GQA attention over a dense 2-stream (K, V) paged KV pool.
+        Decode/verify GQA attention over a dense 2-stream (K, V) or 6-stream
+        affine 8-bit group-64 (kw, ks, kb, vw, vs, vb) paged KV pool.
 
         Takes a KVPoolRef in place of contiguous k and v tensors, with
         extent-class specialization (1, 4, or 16 bound slabs) and
         bounds-checked page table reads (p < ceil(row_end / pool_page_rows)).
         Supports B >= 1, head_dim in {64, 128, 256, 512}, qL in [1, 4],
         optional sinks, starts, ends (overriding params[len_slot + b]),
-        per-tile pages, and return_lse. When max_kv_len is 0, the capacity
-        bound is computed from the evaluated length array (ends or params).
+        per-tile pages, and return_lse.
+
+        max_kv_len is a hard upper bound on every row's length (not a hint):
+        pass max_kv_len > 0 whenever ends/params lengths are unevaluated (0
+        with unevaluated lengths raises ValueError), and rebuild any replayed
+        graph before a row grows past max_kv_len. Known lengths outside
+        [0, min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
+        Runtime or replayed lengths outside that range (or unmapped pages in
+        the active range) return NaN in output and lse for that row.
       )");
 
   m.def(
@@ -5338,8 +5346,197 @@ NB_MODULE(_ext, m) {
         single-dispatch q_chunks, optional per-row starts/ends and sliding
         window, return_lse) with extent-class specialization (1, 4, or 16 bound
         slabs) and bounds-checked page table reads (p < ceil(row_end /
-        pool_page_rows)). When max_kv_len is 0, the capacity bound is computed
-        from the evaluated length array (ends or params).
+        pool_page_rows)).
+
+        max_kv_len is a hard upper bound on every row's length (not a hint):
+        pass max_kv_len > 0 whenever ends/params lengths are unevaluated (0
+        with unevaluated lengths raises ValueError), and rebuild any replayed
+        graph before a row grows past max_kv_len. Known lengths outside
+        [0, min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
+        Runtime or replayed lengths outside that range (or unmapped pages in
+        the active range) return NaN in output and lse for that row.
+      )");
+
+  m.def(
+      "sdpa_decode_gqa_kvarn_pool",
+      [](mx::array q,
+         const mlx_kquant::KVPoolRef& pool,
+         mx::array stage_k,
+         mx::array stage_v,
+         float scale,
+         int k_bits,
+         int v_bits,
+         const std::optional<mx::array>& sinks,
+         int splits,
+         int tile_c,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
+         int tail_rows,
+         bool full_visibility,
+         int max_kv_len,
+         bool return_lse,
+         mx::StreamOrDevice s) -> nb::object {
+        if (return_lse) {
+          auto outs = mlx_kquant::sdpa_decode_gqa_kvarn_pool_lse(
+              std::move(q),
+              pool,
+              std::move(stage_k),
+              std::move(stage_v),
+              scale,
+              k_bits,
+              v_bits,
+              sinks,
+              splits,
+              tile_c,
+              starts,
+              ends,
+              tail_rows,
+              full_visibility,
+              max_kv_len,
+              s);
+          return nb::make_tuple(outs[0], outs[1]);
+        }
+        return nb::cast(mlx_kquant::sdpa_decode_gqa_kvarn_pool(
+            std::move(q),
+            pool,
+            std::move(stage_k),
+            std::move(stage_v),
+            scale,
+            k_bits,
+            v_bits,
+            sinks,
+            splits,
+            tile_c,
+            starts,
+            ends,
+            tail_rows,
+            full_visibility,
+            max_kv_len,
+            s));
+      },
+      "q"_a,
+      "pool"_a,
+      "stage_k"_a,
+      "stage_v"_a,
+      "scale"_a,
+      "k_bits"_a,
+      "v_bits"_a,
+      "sinks"_a = nb::none(),
+      "splits"_a = 0,
+      "tile_c"_a = 0,
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
+      nb::kw_only(),
+      "tail_rows"_a = 0,
+      "full_visibility"_a = false,
+      "max_kv_len"_a = 0,
+      "return_lse"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Decode/verify GQA attention over a 4-stream KVarN sealed-record paged
+        KV pool ([codes_k, axes_k, codes_v, axes_v], tokens_per_row = 128,
+        pool_page_rows % 128 == 0) plus per-row float16 stage_k/stage_v
+        [B, n_kv_heads, sink_cap + 128, D].
+
+        Supports B >= 1, head_dim in {128, 256, 512}, qL in [1, 4],
+        k_bits/v_bits in {2, 3, 4, 5, 6, 8}, optional sinks, starts, ends,
+        tail_rows, full_visibility, and return_lse.
+
+        max_kv_len is a hard upper bound on every row's length (not a hint):
+        pass max_kv_len > 0 whenever ends/params lengths are unevaluated, and
+        rebuild any replayed graph before a row grows past max_kv_len. Known
+        lengths outside [0, min(max_kv_len, sink_cap + table_cols *
+        pool_page_rows + 127)] raise ValueError. Runtime or replayed lengths
+        outside that range (or unmapped record pages in the active range)
+        return NaN in output and lse for that row.
+      )");
+
+  m.def(
+      "sdpa_fa_verify_kvarn_pool",
+      [](mx::array q,
+         const mlx_kquant::KVPoolRef& pool,
+         mx::array stage_k,
+         mx::array stage_v,
+         float scale,
+         int q_len,
+         int k_bits,
+         int v_bits,
+         int splits,
+         const std::optional<mx::array>& starts,
+         const std::optional<mx::array>& ends,
+         int window,
+         int tail_rows,
+         bool full_visibility,
+         int max_kv_len,
+         bool return_lse,
+         mx::StreamOrDevice s) -> nb::object {
+        if (return_lse) {
+          auto outs = mlx_kquant::sdpa_fa_verify_kvarn_pool_lse(
+              std::move(q),
+              pool,
+              std::move(stage_k),
+              std::move(stage_v),
+              scale,
+              q_len,
+              k_bits,
+              v_bits,
+              splits,
+              starts,
+              ends,
+              window,
+              tail_rows,
+              full_visibility,
+              max_kv_len,
+              s);
+          return nb::make_tuple(outs[0], outs[1]);
+        }
+        return nb::cast(mlx_kquant::sdpa_fa_verify_kvarn_pool(
+            std::move(q),
+            pool,
+            std::move(stage_k),
+            std::move(stage_v),
+            scale,
+            q_len,
+            k_bits,
+            v_bits,
+            splits,
+            starts,
+            ends,
+            window,
+            tail_rows,
+            full_visibility,
+            max_kv_len,
+            s));
+      },
+      "q"_a,
+      "pool"_a,
+      "stage_k"_a,
+      "stage_v"_a,
+      "scale"_a,
+      "q_len"_a,
+      "k_bits"_a,
+      "v_bits"_a,
+      "splits"_a = 0,
+      nb::kw_only(),
+      "starts"_a = nb::none(),
+      "ends"_a = nb::none(),
+      "window"_a = 0,
+      "tail_rows"_a = 0,
+      "full_visibility"_a = false,
+      "max_kv_len"_a = 0,
+      "return_lse"_a = false,
+      "stream"_a = nb::none(),
+      R"(
+        Batched speculative-verify attention over a 4-stream KVarN
+        sealed-record paged KV pool plus per-row float16 stage_k/stage_v.
+
+        Supports B >= 1, head_dim in {128, 256, 512}, q_len up to 64 (32 at
+        head_dim 512), k_bits/v_bits in {2, 3, 4, 5, 6, 8}, optional starts,
+        ends, window, tail_rows, full_visibility, and return_lse.
+
+        max_kv_len is a hard upper bound on every row's length (same
+        ValueError, runtime NaN, and direct-replay rebuild contract as
+        sdpa_decode_gqa_kvarn_pool).
       )");
 
   m.def(
@@ -5378,9 +5575,11 @@ NB_MODULE(_ext, m) {
         Fill paged KV pool rows with 0xFF across all streams (NaN in float
         dtypes, all bits set in integer streams). ranges is an int32 [n, 3]
         array of (page, first_row, rows). Writes in place and returns every
-        slab sharing its buffer; the caller must ensure no other holder reads
-        or writes the filled rows. Validates page and row bounds on the host
-        when ranges is evaluated.
+        slab sharing its buffer. The caller must ensure no other holder reads
+        or writes the filled rows. Validates page, row bounds, and
+        tokens_per_row alignment (first_row and rows divisible by each
+        stream's tokens_per_row) on the host when ranges is evaluated. Lazy
+        unaligned ranges round inward to fully covered records.
       )");
 
   m.def(
