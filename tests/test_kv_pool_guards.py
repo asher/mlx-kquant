@@ -703,6 +703,101 @@ def test_kv_pool_copy_rows_and_fill_guards():
         kq.kv_pool_fill([slab], eps, roffs, streams, strided_bad_ranges, 16)
 
 
+def test_kv_pool_fill_tokens_per_row_alignment_guard():
+    """kv_pool_fill rejects evaluated unaligned ranges when tokens_per_row > 1,
+    and rounds lazy unaligned ranges inward so partial records stay untouched."""
+    P = 256
+    ep = 2
+    H = 2
+    D_rec = 16
+    tpr = 128  # 2 records per page: [0, 128) and [128, 256)
+    streams = [kq.KVStream(H, D_rec, tpr, mx.uint32)]
+    rec_per_page = P // tpr
+    rbytes = H * ep * rec_per_page * D_rec * 4
+    init_slab = mx.zeros((rbytes,), dtype=mx.uint8)
+    mx.eval(init_slab)
+    roffs = [0]
+
+    # Evaluated unaligned ranges must raise ValueError.
+    for bad in [
+        [[_pid(0, 0), 64, 128]],  # unaligned first_row
+        [[_pid(0, 0), 0, 64]],  # unaligned rows
+        [[_pid(0, 0), 16, 112]],  # both unaligned
+    ]:
+        r = mx.array(bad, dtype=mx.int32)
+        mx.eval(r)
+        with pytest.raises(ValueError, match="tokens_per_row"):
+            kq.kv_pool_fill([init_slab], [ep], roffs, streams, r, P)
+
+    # Evaluated aligned fill of record 1 ([128, 256)) leaves record 0 untouched.
+    for dev_kw in ({}, {"stream": mx.cpu}):
+        slab = mx.zeros((rbytes,), dtype=mx.uint8)
+        r_ok = mx.array([[_pid(0, 0), 128, 128]], dtype=mx.int32)
+        mx.eval(slab, r_ok)
+        out = kq.kv_pool_fill([slab], [ep], roffs, streams, r_ok, P, **dev_kw)[0]
+        v0 = kq.kv_pool_view(out, ep, P, streams[0], 0, 0, 1, **dev_kw)
+        v1 = kq.kv_pool_view(out, ep, P, streams[0], 0, 1, 1, **dev_kw)
+        mx.eval(v0, v1)
+        assert np.all(_bits(v0) == 0)
+        assert np.all(_bits(v1) == 0xFFFFFFFF)
+
+        # Lazy unaligned range [64, 192) -> rounds inward to empty [1, 1):
+        # neither record 0 nor record 1 is corrupted.
+        slab2 = mx.zeros((rbytes,), dtype=mx.uint8)
+        mx.eval(slab2)
+        r_lazy_empty = mx.array([[_pid(0, 0), 64, 128]], dtype=mx.int32) + mx.array(
+            0, dtype=mx.int32
+        )
+        out2 = kq.kv_pool_fill(
+            [slab2], [ep], roffs, streams, r_lazy_empty, P, **dev_kw
+        )[0]
+        u0 = kq.kv_pool_view(out2, ep, P, streams[0], 0, 0, 1, **dev_kw)
+        u1 = kq.kv_pool_view(out2, ep, P, streams[0], 0, 1, 1, **dev_kw)
+        mx.eval(u0, u1)
+        assert np.all(_bits(u0) == 0)
+        assert np.all(_bits(u1) == 0)
+
+        # Lazy unaligned range [64, 256) -> record 0 [0, 128) is only half
+        # covered so stays 0, while record 1 [128, 256) is fully covered -> 0xFF.
+        slab3 = mx.zeros((rbytes,), dtype=mx.uint8)
+        mx.eval(slab3)
+        r_lazy_hi = mx.array([[_pid(0, 0), 64, 192]], dtype=mx.int32) + mx.array(
+            0, dtype=mx.int32
+        )
+        out3 = kq.kv_pool_fill([slab3], [ep], roffs, streams, r_lazy_hi, P, **dev_kw)[0]
+        w0 = kq.kv_pool_view(out3, ep, P, streams[0], 0, 0, 1, **dev_kw)
+        w1 = kq.kv_pool_view(out3, ep, P, streams[0], 0, 1, 1, **dev_kw)
+        mx.eval(w0, w1)
+        assert np.all(_bits(w0) == 0)
+        assert np.all(_bits(w1) == 0xFFFFFFFF)
+
+        # Lazy out-of-range / clamped bounds:
+        # (first_tok, tok_rows) -> expected fill state on (p0_rec0, p0_rec1, p1_rec0)
+        clamp_cases = [
+            (-64, 256, False, False, False),  # first_tok < 0 skipped safely
+            (-128, 64, False, False, False),  # first_tok < 0 skipped safely
+            (0, 0, False, False, False),  # tok_rows == 0
+            (0, -128, False, False, False),  # tok_rows < 0
+            (256, 128, False, False, False),  # first_tok == P
+            (300, 128, False, False, False),  # first_tok > P
+            (128, 256, False, True, False),  # first_tok + tok_rows > P -> rec 1 only
+        ]
+        for first_t, tok_r, exp0, exp1, exp2 in clamp_cases:
+            sl_c = mx.zeros((rbytes,), dtype=mx.uint8)
+            mx.eval(sl_c)
+            r_c = mx.array([[_pid(0, 0), first_t, tok_r]], dtype=mx.int32) + mx.array(
+                0, dtype=mx.int32
+            )
+            out_c = kq.kv_pool_fill([sl_c], [ep], roffs, streams, r_c, P, **dev_kw)[0]
+            c0 = kq.kv_pool_view(out_c, ep, P, streams[0], 0, 0, 1, **dev_kw)
+            c1 = kq.kv_pool_view(out_c, ep, P, streams[0], 0, 1, 1, **dev_kw)
+            c2 = kq.kv_pool_view(out_c, ep, P, streams[0], 0, 2, 1, **dev_kw)
+            mx.eval(c0, c1, c2)
+            assert np.all(_bits(c0) == (0xFFFFFFFF if exp0 else 0)), (first_t, tok_r)
+            assert np.all(_bits(c1) == (0xFFFFFFFF if exp1 else 0)), (first_t, tok_r)
+            assert np.all(_bits(c2) == (0xFFFFFFFF if exp2 else 0)), (first_t, tok_r)
+
+
 # ---------------------------------------------------------------------------
 # Repeated calls with mx.set_cache_limit(0), eager and compiled
 # ---------------------------------------------------------------------------

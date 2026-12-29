@@ -705,3 +705,137 @@ def test_64bit_offsets_past_4gb():
     got2 = kq.kv_pool_gather(pool3, P + 5, 2)
     mx.eval(*got2)
     assert bool(mx.all(mx.isnan(got2[0])).item())
+
+
+def test_kv_pool_6stream_kv8_and_4stream_kvarn_transfers():
+    """Verify scatter, append, gather, copy_rows, fill, and view on 6-stream
+    kv8 (including D=64 scale width=1) and 4-stream asymmetric kvarn
+    (P=256, tokens_per_row=128) across two extents."""
+    # 1) 6-stream kv8 at D=64 (scale width=1, row_bytes=2)
+    P_q8 = 32
+    H_q8 = 4
+    D_q8 = 64
+    eps_q8 = [2, 2]
+    streams_q8 = [
+        kq.KVStream(H_q8, D_q8 // 4, 1, mx.uint32),
+        kq.KVStream(H_q8, D_q8 // 64, 1, mx.float16),
+        kq.KVStream(H_q8, D_q8 // 64, 1, mx.float16),
+        kq.KVStream(H_q8, D_q8 // 4, 1, mx.uint32),
+        kq.KVStream(H_q8, D_q8 // 64, 1, mx.float16),
+        kq.KVStream(H_q8, D_q8 // 64, 1, mx.float16),
+    ]
+    slabs_q8 = []
+    roffs_q8 = []
+    for ep in eps_q8:
+        cur = 0
+        for st in streams_q8:
+            cur = ((cur + 15) // 16) * 16
+            roffs_q8.append(cur)
+            cur += H_q8 * ep * P_q8 * st.width * st.dtype.size
+        slabs_q8.append(mx.zeros((cur,), dtype=mx.uint8))
+    table_q8 = mx.array(
+        [[_pid(0, 0), _pid(1, 1)], [_pid(1, 0), _pid(0, 1)]], dtype=mx.int32
+    )
+    params_q8 = mx.array([0, 1, 48, 0], dtype=mx.int32)
+    mx.eval(*slabs_q8, table_q8, params_q8)
+
+    xs_q8 = [
+        _rand((1, H_q8, 48, st.width), st.dtype, seed=10 + i)
+        for i, st in enumerate(streams_q8)
+    ]
+    app_q8 = [
+        _rand((1, H_q8, 4, st.width), st.dtype, seed=20 + i)
+        for i, st in enumerate(streams_q8)
+    ]
+    mx.eval(*xs_q8, *app_q8)
+
+    pool0 = kq.KVPoolRef(
+        slabs_q8, eps_q8, roffs_q8, table_q8, P_q8, streams_q8, params_q8, 0, -1
+    )
+    slabs_q8 = kq.kv_pool_scatter(pool0, xs_q8, 0)
+    pool_app = kq.KVPoolRef(
+        slabs_q8, eps_q8, roffs_q8, table_q8, P_q8, streams_q8, params_q8, 0, 2
+    )
+    slabs_q8 = kq.kv_pool_append(pool_app, app_q8)
+    moves_q8 = mx.array(
+        [[_pid(0, 0), _pid(1, 0), P_q8], [_pid(1, 1), _pid(0, 1), 20]], dtype=mx.int32
+    )
+    slabs_q8 = kq.kv_pool_copy_rows(
+        slabs_q8, eps_q8, roffs_q8, streams_q8, moves_q8, P_q8
+    )
+    pool1 = kq.KVPoolRef(
+        slabs_q8, eps_q8, roffs_q8, table_q8, P_q8, streams_q8, params_q8, 1, -1
+    )
+    got_q8 = kq.kv_pool_gather(pool1, 0, 52)
+    mx.eval(*got_q8)
+    for i in range(6):
+        exp = mx.concatenate([xs_q8[i], app_q8[i]], axis=2)
+        np.testing.assert_array_equal(_bits(got_q8[i]), _bits(exp))
+
+    # 2) 4-stream asymmetric kvarn (P=256, tpr=128, k_bits=6, v_bits=4, D=256)
+    P_kv = 256
+    H_kv = 2
+    sl_kv = 2
+    eps_kv = [2, 2]
+    streams_kv = [
+        kq.KVStream(H_kv, sl_kv * 512 * 6, 128, mx.uint32),
+        kq.KVStream(H_kv, sl_kv * 384, 128, mx.float16),
+        kq.KVStream(H_kv, sl_kv * 512 * 4, 128, mx.uint32),
+        kq.KVStream(H_kv, sl_kv * 384, 128, mx.float16),
+    ]
+    slabs_kv = []
+    roffs_kv = []
+    for ep in eps_kv:
+        cur = 0
+        for st in streams_kv:
+            cur = ((cur + 15) // 16) * 16
+            roffs_kv.append(cur)
+            cur += H_kv * ep * (P_kv // 128) * st.width * st.dtype.size
+        slabs_kv.append(mx.zeros((cur,), dtype=mx.uint8))
+    table_kv = mx.array(
+        [[_pid(0, 1), _pid(1, 0)], [_pid(1, 1), _pid(0, 0)]], dtype=mx.int32
+    )
+    params_kv = mx.array([0, 1, 256, 0], dtype=mx.int32)
+    mx.eval(*slabs_kv, table_kv, params_kv)
+
+    # Scatter 2 records (256 tokens), append 1 record (128 tokens) at token 256.
+    xs_kv = [
+        _rand((1, H_kv, 2, st.width), st.dtype, seed=40 + i)
+        for i, st in enumerate(streams_kv)
+    ]
+    app_kv = [
+        _rand((1, H_kv, 1, st.width), st.dtype, seed=50 + i)
+        for i, st in enumerate(streams_kv)
+    ]
+    mx.eval(*xs_kv, *app_kv)
+    pool_kv0 = kq.KVPoolRef(
+        slabs_kv, eps_kv, roffs_kv, table_kv, P_kv, streams_kv, params_kv, 0, -1
+    )
+    slabs_kv = kq.kv_pool_scatter(pool_kv0, xs_kv, 0)
+    pool_kv_app = kq.KVPoolRef(
+        slabs_kv, eps_kv, roffs_kv, table_kv, P_kv, streams_kv, params_kv, 0, 2
+    )
+    slabs_kv = kq.kv_pool_append(pool_kv_app, app_kv)
+    moves_kv = mx.array(
+        [[_pid(0, 1), _pid(1, 1), P_kv], [_pid(1, 0), _pid(0, 0), 128]], dtype=mx.int32
+    )
+    slabs_kv = kq.kv_pool_copy_rows(
+        slabs_kv, eps_kv, roffs_kv, streams_kv, moves_kv, P_kv
+    )
+    # Fill record 1 of page (0, 0) (tokens [128, 256), unused by row 1's 3 records).
+    ranges_kv = mx.array([[_pid(0, 0), 128, 128]], dtype=mx.int32)
+    slabs_kv = kq.kv_pool_fill(slabs_kv, eps_kv, roffs_kv, streams_kv, ranges_kv, P_kv)
+    pool_kv1 = kq.KVPoolRef(
+        slabs_kv, eps_kv, roffs_kv, table_kv, P_kv, streams_kv, params_kv, 1, -1
+    )
+    got_kv = kq.kv_pool_gather(pool_kv1, 0, 384)
+    mx.eval(*got_kv)
+    for i in range(4):
+        exp = mx.concatenate([xs_kv[i], app_kv[i]], axis=2)
+        np.testing.assert_array_equal(_bits(got_kv[i]), _bits(exp))
+    # Verify kv_pool_view of filled record 1 of page (0, 0) sees 0xFF.
+    filled_ck = kq.kv_pool_view(
+        slabs_kv[0], eps_kv[0], P_kv, streams_kv[0], roffs_kv[0], 1, 1
+    )
+    mx.eval(filled_ck)
+    assert np.all(_bits(filled_ck) == 0xFFFFFFFF)

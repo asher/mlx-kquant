@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 
+import kvarn_ref as kref
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -1738,12 +1739,19 @@ def test_sdpa_pool_host_guards():
     pool_ok = kq.KVPoolRef(slabs, [2], roffs, table, P, streams, params, 0, 2)
     scale = 1.0 / math.sqrt(D)
 
-    # 1. Wrong stream count (not 2)
-    with pytest.raises(ValueError, match="exactly 2 streams"):
+    # 1. Wrong stream count (not 2 or 6 for decode, not 2 for verify)
+    with pytest.raises(ValueError, match="2 streams.*6 streams"):
         kq.sdpa_decode_gqa_pool(
             q_gqa,
             kq.KVPoolRef(slabs, [2], [roffs[0]], table, P, [streams[0]], params, 0, 2),
             scale,
+        )
+    with pytest.raises(ValueError, match="exactly 2 streams"):
+        kq.sdpa_fa_verify_pool(
+            q_ver,
+            kq.KVPoolRef(slabs, [2], [roffs[0]], table, P, [streams[0]], params, 0, 2),
+            scale,
+            2,
         )
 
     # 2. pool_page_rows not multiple of 32
@@ -2330,3 +2338,2978 @@ def test_sdpa_decode_gqa_pool_d512_nax_batched_gpu():
     assert np.all(np.isnan(np.array(lse_oob[1])))
     assert mx.array_equal(out_oob[2], out_ok[2])
     assert mx.array_equal(lse_oob[2], lse_ok[2])
+
+
+# ---------------------------------------------------------------------------
+# M5: 6-stream kv8 (bits=8, group_size=64) sdpa_decode_gqa_pool tests
+# ---------------------------------------------------------------------------
+
+
+def _align_up_bytes(n: int, align: int) -> int:
+    return ((n + align - 1) // align) * align
+
+
+def _make_kv8_pool(
+    *,
+    extent_pages: list[int],
+    pool_page_rows: int,
+    n_kv_heads: int,
+    head_dim: int,
+    dtype: mx.Dtype,
+    table_rows: int,
+    table_cols: int,
+    region_pad: int = 0,
+):
+    """Allocate a multi-extent 6-stream (Kw, Ks, Kb, Vw, Vs, Vb) kv8 pool."""
+    w_words = head_dim // 4
+    w_scales = head_dim // 64
+    streams = [
+        kq.KVStream(n_kv_heads, w_words, 1, mx.uint32),
+        kq.KVStream(n_kv_heads, w_scales, 1, dtype),
+        kq.KVStream(n_kv_heads, w_scales, 1, dtype),
+        kq.KVStream(n_kv_heads, w_words, 1, mx.uint32),
+        kq.KVStream(n_kv_heads, w_scales, 1, dtype),
+        kq.KVStream(n_kv_heads, w_scales, 1, dtype),
+    ]
+    slabs: list[mx.array] = []
+    region_offsets: list[int] = []
+    for ep in extent_pages:
+        rows = ep * pool_page_rows
+        cur = _align_up_bytes(region_pad, 16)
+        for st in streams:
+            align = 16 if st.dtype == mx.uint32 else st.dtype.size
+            cur = _align_up_bytes(cur, align)
+            region_offsets.append(cur)
+            cur += n_kv_heads * rows * st.width * st.dtype.size + region_pad
+        slabs.append(mx.zeros((cur,), dtype=mx.uint8))
+    table = mx.full((table_rows, table_cols), -1, dtype=mx.int32)
+    mx.eval(*slabs, table)
+    return slabs, region_offsets, streams, table
+
+
+def _dequant_q8_np(w_u32: np.ndarray, sc: np.ndarray, bi: np.ndarray, dtype):
+    """Dequantize bits=8 group_size=64 affine KV [B, H, L, D/4] -> float32."""
+    B, H, L, w_words = w_u32.shape
+    D = w_words * 4
+    b0 = (w_u32 & 0xFF).astype(np.float32)
+    b1 = ((w_u32 >> 8) & 0xFF).astype(np.float32)
+    b2 = ((w_u32 >> 16) & 0xFF).astype(np.float32)
+    b3 = ((w_u32 >> 24) & 0xFF).astype(np.float32)
+    q_bytes = np.stack([b0, b1, b2, b3], axis=-1).reshape(B, H, L, D)
+    sc_exp = np.repeat(sc.astype(np.float32), 64, axis=-1)
+    bi_exp = np.repeat(bi.astype(np.float32), 64, axis=-1)
+    val = q_bytes * sc_exp + bi_exp
+    # Match kernel staging truncation to T (float16 / bfloat16).
+    arr = mx.array(val, dtype=dtype).astype(mx.float32)
+    mx.eval(arr)
+    return np.array(arr)
+
+
+def _scatter_kv8_rows(
+    slabs,
+    extent_pages,
+    roffs,
+    streams,
+    table,
+    pool_page_rows,
+    rows_6tuple,
+    trows,
+):
+    cur_slabs = slabs
+    for six, trow in zip(rows_6tuple, trows, strict=True):
+        if six[0].shape[2] == 0:
+            continue
+        p = mx.array([trow], dtype=mx.int32)
+        mx.eval(p)
+        ref = kq.KVPoolRef(
+            cur_slabs,
+            extent_pages,
+            roffs,
+            table,
+            pool_page_rows,
+            streams,
+            p,
+            0,
+            -1,
+        )
+        cur_slabs = kq.kv_pool_scatter(ref, list(six), 0)
+    mx.eval(*cur_slabs)
+    return cur_slabs
+
+
+@pytest.mark.parametrize(
+    "head_dim,dtype,qL,extent_pages",
+    [
+        (64, mx.float16, 1, [8]),
+        (64, mx.bfloat16, 4, [2, 2, 2, 2]),
+        (128, mx.float16, 1, [2, 2, 2, 2]),
+        (128, mx.bfloat16, 4, [1] * 12),
+        (256, mx.float16, 1, [3, 3, 3]),
+        (512, mx.bfloat16, 1, [8]),
+    ],
+)
+def test_sdpa_decode_gqa_pool_kv8_parity(head_dim, dtype, qL, extent_pages):
+    """6-stream kv8 sdpa_decode_gqa_pool parity across D=64/128/256/512,
+    f16/bf16, qL=1/4, extent classes 1/4/16, sinks, starts, ends, and LSE."""
+    rng = np.random.default_rng(10000 + head_dim + qL * 17 + len(extent_pages))
+    P = 32
+    B = 3
+    n_kv_heads = 2
+    gqa = 2
+    scale = 1.0 / math.sqrt(head_dim)
+    row_lens = [19, 67, 45]
+    starts_list = [5, 0, 17]
+    pages_needed = [(r + P - 1) // P for r in row_lens]
+    table_cols = max(pages_needed) + 1  # extra sentinel column = -1
+
+    slabs, roffs, streams, _ = _make_kv8_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        table_rows=B,
+        table_cols=table_cols,
+        region_pad=16,
+    )
+    table = _assign_scattered_pages(
+        rng, extent_pages, B, table_cols, pages_needed, sentinel_after_end=-1
+    )
+
+    max_l = max(row_lens)
+    rows_6 = []
+    k_deq_list = []
+    v_deq_list = []
+    for r in row_lens:
+        kf = mx.array(rng.standard_normal((1, n_kv_heads, r, head_dim)) * 0.2, dtype)
+        vf = mx.array(rng.standard_normal((1, n_kv_heads, r, head_dim)) * 0.2, dtype)
+        kw, ks, kb = mx.quantize(kf, group_size=64, bits=8)
+        vw, vs, vb = mx.quantize(vf, group_size=64, bits=8)
+        mx.eval(kw, ks, kb, vw, vs, vb)
+        rows_6.append((kw, ks, kb, vw, vs, vb))
+        kd = _dequant_q8_np(
+            np.array(kw),
+            np.array(ks.astype(mx.float32)),
+            np.array(kb.astype(mx.float32)),
+            dtype,
+        )
+        vd = _dequant_q8_np(
+            np.array(vw),
+            np.array(vs.astype(mx.float32)),
+            np.array(vb.astype(mx.float32)),
+            dtype,
+        )
+        # Pad along seq axis to max_l for batched numpy reference.
+        pad = max_l - r
+        if pad > 0:
+            kd = np.pad(kd, ((0, 0), (0, 0), (0, pad), (0, 0)))
+            vd = np.pad(vd, ((0, 0), (0, 0), (0, pad), (0, 0)))
+        k_deq_list.append(kd[0])
+        v_deq_list.append(vd[0])
+
+    slabs = _scatter_kv8_rows(
+        slabs, extent_pages, roffs, streams, table, P, rows_6, [0, 1, 2]
+    )
+    k_np = np.stack(k_deq_list, axis=0)
+    v_np = np.stack(v_deq_list, axis=0)
+
+    q = mx.array(
+        rng.standard_normal((B, n_kv_heads * gqa, qL, head_dim)) * 0.2, dtype=dtype
+    )
+    sinks = mx.array(rng.standard_normal((n_kv_heads * gqa,)) * 0.3, dtype=mx.float32)
+    starts = mx.array(starts_list, dtype=mx.int32)
+    params = mx.array([0, 1, 2] + row_lens, dtype=mx.int32)
+    ends = mx.array(row_lens, dtype=mx.int32)
+    mx.eval(q, sinks, starts, params, ends)
+
+    pool_p = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, B)
+    out_p, lse_p = kq.sdpa_decode_gqa_pool(
+        q,
+        pool_p,
+        scale,
+        sinks=sinks,
+        splits=4,
+        starts=starts,
+        return_lse=True,
+    )
+    pool_e = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, -1)
+    out_e, lse_e = kq.sdpa_decode_gqa_pool(
+        q,
+        pool_e,
+        scale,
+        sinks=sinks,
+        splits=4,
+        starts=starts,
+        ends=ends,
+        return_lse=True,
+    )
+    mx.eval(out_p, lse_p, out_e, lse_e)
+
+    ref_o, ref_l = _ref_sdpa_np(
+        np.array(q.astype(mx.float32)),
+        k_np,
+        v_np,
+        scale,
+        sinks_np=np.array(sinks),
+        starts=starts_list,
+        ends=row_lens,
+    )
+    tol = 1.5e-2 if dtype == mx.bfloat16 else 3e-3
+    assert np.allclose(np.array(out_p.astype(mx.float32)), ref_o, atol=tol, rtol=tol)
+    assert np.allclose(np.array(lse_p), ref_l, atol=tol, rtol=tol)
+    assert mx.array_equal(out_p, out_e)
+    assert mx.array_equal(lse_p, lse_e)
+
+
+@pytest.mark.parametrize("head_dim,tile_c", [(128, 32), (256, 16), (256, 4)])
+def test_sdpa_decode_gqa_pool_kv8_sparse_pages(head_dim, tile_c):
+    """Sparse pages selection on 6-stream kv8 sdpa_decode_gqa_pool."""
+    rng = np.random.default_rng(10200 + head_dim + tile_c)
+    P = 64
+    B = 2
+    n_kv_heads = 2
+    gqa = 2
+    scale = 1.0 / math.sqrt(head_dim)
+    row_lens = [110, 128]
+    extent_pages = [3, 3]
+    table_cols = 2
+    slabs, roffs, streams, _ = _make_kv8_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        dtype=mx.float16,
+        table_rows=B,
+        table_cols=table_cols,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, B, table_cols, [2, 2])
+    rows_6 = []
+    k_list, v_list = [], []
+    for r in row_lens:
+        kf = mx.array(
+            rng.standard_normal((1, n_kv_heads, r, head_dim)) * 0.2, mx.float16
+        )
+        vf = mx.array(
+            rng.standard_normal((1, n_kv_heads, r, head_dim)) * 0.2, mx.float16
+        )
+        kw, ks, kb = mx.quantize(kf, group_size=64, bits=8)
+        vw, vs, vb = mx.quantize(vf, group_size=64, bits=8)
+        mx.eval(kw, ks, kb, vw, vs, vb)
+        rows_6.append((kw, ks, kb, vw, vs, vb))
+        kd = _dequant_q8_np(np.array(kw), np.array(ks), np.array(kb), mx.float16)[0]
+        vd = _dequant_q8_np(np.array(vw), np.array(vs), np.array(vb), mx.float16)[0]
+        if r < 128:
+            kd = np.pad(kd, ((0, 0), (0, 128 - r), (0, 0)))
+            vd = np.pad(vd, ((0, 0), (0, 128 - r), (0, 0)))
+        k_list.append(kd)
+        v_list.append(vd)
+    slabs = _scatter_kv8_rows(
+        slabs, extent_pages, roffs, streams, table, P, rows_6, [0, 1]
+    )
+    q = mx.array(
+        rng.standard_normal((B, n_kv_heads * gqa, 1, head_dim)) * 0.2, mx.float16
+    )
+    if tile_c == 4:
+        # Indices span across physical pool pages 0 (0..15) and 1 (16..31).
+        pages_np = np.array(
+            [[[0, 17, 26], [1, 20, -1]], [[0, 16, 31], [15, 31, 0]]], np.int32
+        )
+    else:
+        pages_np = np.array([[[0, 2, 3], [1, 3, -1]], [[0, 1, 2], [2, 3, 0]]], np.int32)
+    pages = mx.array(pages_np)
+    params = mx.array([0, 1, 110, 128], dtype=mx.int32)
+    mx.eval(q, pages, params)
+    pool = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, B)
+    out, lse = kq.sdpa_decode_gqa_pool(
+        q, pool, scale, splits=2, tile_c=tile_c, pages=pages, return_lse=True
+    )
+    mx.eval(out, lse)
+    ref_o, ref_l = _ref_sdpa_np(
+        np.array(q.astype(mx.float32)),
+        np.stack(k_list, axis=0),
+        np.stack(v_list, axis=0),
+        scale,
+        ends=row_lens,
+        pages_np=pages_np,
+        tile_c=tile_c,
+    )
+    assert np.allclose(np.array(out.astype(mx.float32)), ref_o, atol=3e-3, rtol=3e-3)
+    assert np.allclose(np.array(lse), ref_l, atol=3e-3, rtol=3e-3)
+
+
+def test_sdpa_decode_gqa_pool_kv8_max_kv_len_and_unmapped_nan():
+    """6-stream kv8 max_kv_len hard bound (ValueError eager, NaN lazy) and
+    lazy unmapped page NaN isolation."""
+    rng = np.random.default_rng(10300)
+    P = 32
+    D = 128
+    B = 2
+    n_kv_heads = 2
+    gqa = 2
+    scale = 1.0 / math.sqrt(D)
+    slabs, roffs, streams, _ = _make_kv8_pool(
+        extent_pages=[4],
+        pool_page_rows=P,
+        n_kv_heads=n_kv_heads,
+        head_dim=D,
+        dtype=mx.float16,
+        table_rows=B,
+        table_cols=3,
+    )
+    table = mx.array([[0, 1, 2], [2, 3, -1]], dtype=mx.int32)
+    mx.eval(table)
+    rows_6 = []
+    for _ in range(B):
+        kf = mx.array(rng.standard_normal((1, n_kv_heads, 64, D)) * 0.2, mx.float16)
+        vf = mx.array(rng.standard_normal((1, n_kv_heads, 64, D)) * 0.2, mx.float16)
+        kw, ks, kb = mx.quantize(kf, group_size=64, bits=8)
+        vw, vs, vb = mx.quantize(vf, group_size=64, bits=8)
+        mx.eval(kw, ks, kb, vw, vs, vb)
+        rows_6.append((kw, ks, kb, vw, vs, vb))
+    slabs = _scatter_kv8_rows(slabs, [4], roffs, streams, table, P, rows_6, [0, 1])
+
+    q = mx.array(rng.standard_normal((B, n_kv_heads * gqa, 1, D)) * 0.2, mx.float16)
+    sinks = mx.array([0.2, -0.2, 0.1, 0.3], dtype=mx.float32)
+    params_oob = mx.array([0, 1, 48, 65], dtype=mx.int32)
+    mx.eval(q, sinks, params_oob)
+
+    # Eager length > max_kv_len raises
+    with pytest.raises(ValueError, match="exceeds max_kv_len"):
+        kq.sdpa_decode_gqa_pool(
+            q,
+            kq.KVPoolRef(slabs, [4], roffs, table, P, streams, params_oob, 0, B),
+            scale,
+            max_kv_len=64,
+        )
+
+    # Lazy length > max_kv_len -> row 0 finite, row 1 NaN
+    lazy_p = params_oob + mx.array(0, dtype=mx.int32)
+    out_oob, lse_oob = kq.sdpa_decode_gqa_pool(
+        q,
+        kq.KVPoolRef(slabs, [4], roffs, table, P, streams, lazy_p, 0, B),
+        scale,
+        sinks=sinks,
+        splits=2,
+        return_lse=True,
+        max_kv_len=64,
+    )
+    mx.eval(out_oob, lse_oob)
+    assert np.all(np.isfinite(np.array(out_oob[0].astype(mx.float32))))
+    assert np.all(np.isfinite(np.array(lse_oob[0])))
+    assert np.all(np.isnan(np.array(out_oob[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(lse_oob[1])))
+
+    # Lazy unmapped page on row 1 (len=80 touches col 2 == -1) -> row 0 ok, row 1 NaN
+    params_80 = mx.array([0, 1, 48, 80], dtype=mx.int32)
+    mx.eval(params_80)
+    lazy_tab = table + mx.array(0, dtype=mx.int32)
+    out_um, lse_um = kq.sdpa_decode_gqa_pool(
+        q,
+        kq.KVPoolRef(slabs, [4], roffs, lazy_tab, P, streams, params_80, 0, B),
+        scale,
+        sinks=sinks,
+        splits=2,
+        return_lse=True,
+        max_kv_len=96,
+    )
+    mx.eval(out_um, lse_um)
+    assert mx.array_equal(out_um[0], out_oob[0])
+    assert mx.array_equal(lse_um[0], lse_oob[0])
+    assert np.all(np.isnan(np.array(out_um[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(lse_um[1])))
+
+
+@_REQUIRES_METAL
+def test_sdpa_decode_gqa_pool_kv8_gpu_cpu_and_direct_replay():
+    """6-stream kv8 GPU vs CPU parity and direct graph replay across
+    kv_pool_append + sdpa_decode_gqa_pool (KQ_FUSED_DIRECT_CHECK=1 runs in
+    test_sdpa_pool_m5_direct_check_subprocess)."""
+    rng = np.random.default_rng(10400)
+    P = 32
+    D = 128
+    B = 2
+    H = 2
+    gqa = 2
+    scale = 1.0 / math.sqrt(D)
+    extent_pages = [4, 4]
+    slabs, roffs, streams, _ = _make_kv8_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=D,
+        dtype=mx.float16,
+        table_rows=B,
+        table_cols=4,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, B, 4, [3, 3])
+    rows_6 = []
+    for _ in range(B):
+        kf = mx.array(rng.standard_normal((1, H, 40, D)) * 0.2, mx.float16)
+        vf = mx.array(rng.standard_normal((1, H, 40, D)) * 0.2, mx.float16)
+        kw, ks, kb = mx.quantize(kf, group_size=64, bits=8)
+        vw, vs, vb = mx.quantize(vf, group_size=64, bits=8)
+        mx.eval(kw, ks, kb, vw, vs, vb)
+        rows_6.append((kw, ks, kb, vw, vs, vb))
+    slabs = _scatter_kv8_rows(
+        slabs, extent_pages, roffs, streams, table, P, rows_6, [0, 1]
+    )
+
+    q = mx.array(rng.standard_normal((B, H * gqa, 1, D)) * 0.2, mx.float16)
+    params = mx.array([0, 1, 40, 40, 41, 41], dtype=mx.int32)
+    mx.eval(q, params)
+    pool = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, 2)
+    og, lg = kq.sdpa_decode_gqa_pool(q, pool, scale, splits=4, return_lse=True)
+    oc, lc = kq.sdpa_decode_gqa_pool(
+        q, pool, scale, splits=4, return_lse=True, stream=mx.cpu
+    )
+    mx.eval(og, lg, oc, lc)
+    assert np.allclose(
+        np.array(og.astype(mx.float32)), np.array(oc.astype(mx.float32)), atol=3e-3
+    )
+    assert np.allclose(np.array(lg), np.array(lc), atol=3e-3)
+
+    # Direct replay: kv_pool_append (6-stream) + sdpa_decode_gqa_pool
+    def new_tok(seed):
+        r = np.random.default_rng(seed)
+        kf = mx.array(r.standard_normal((B, H, 1, D)) * 0.2, mx.float16)
+        vf = mx.array(r.standard_normal((B, H, 1, D)) * 0.2, mx.float16)
+        kw, ks, kb = mx.quantize(kf, group_size=64, bits=8)
+        vw, vs, vb = mx.quantize(vf, group_size=64, bits=8)
+        mx.eval(kw, ks, kb, vw, vs, vb)
+        return [kw, ks, kb, vw, vs, vb]
+
+    def graph(q_in, s0, s1, tab, p_in, x0, x1, x2, x3, x4, x5):
+        ref_app = kq.KVPoolRef(
+            [s0, s1], extent_pages, roffs, tab, P, streams, p_in, 0, 2
+        )
+        s_out = kq.kv_pool_append(ref_app, [x0, x1, x2, x3, x4, x5])
+        ref_sdpa = kq.KVPoolRef(s_out, extent_pages, roffs, tab, P, streams, p_in, 0, 4)
+        y = kq.sdpa_decode_gqa_pool(q_in, ref_sdpa, scale, splits=4, max_kv_len=96)
+        return [y, s_out[0], s_out[1]]
+
+    was = kq.env_cache(True)
+    handle = None
+    try:
+        xs0 = new_tok(1)
+        ins0 = [q, slabs[0], slabs[1], table, params, *xs0]
+        handle = kq.fuse_graph(ins0, graph(*ins0), direct=True)
+        for step in range(5):
+            cur_len = 40 + step
+            p_step = mx.array(
+                [0, 1, cur_len, cur_len, cur_len + 1, cur_len + 1], dtype=mx.int32
+            )
+            xs = new_tok(10 + step)
+            mx.eval(p_step)
+            out = kq.fused_call(handle, [q, slabs[0], slabs[1], table, p_step, *xs])
+            mx.eval(*out)
+            # Compare against plain call on the updated slabs.
+            ref_y = kq.sdpa_decode_gqa_pool(
+                q,
+                kq.KVPoolRef(
+                    [out[1], out[2]],
+                    extent_pages,
+                    roffs,
+                    table,
+                    P,
+                    streams,
+                    p_step,
+                    0,
+                    4,
+                ),
+                scale,
+                splits=4,
+                max_kv_len=96,
+            )
+            mx.eval(ref_y)
+            assert mx.array_equal(out[0], ref_y)
+        info = kq.fused_direct_info(handle)
+        assert info["state"] == "replay", info
+        assert info["plain_runs"] == 0, info
+        assert info["replays"] >= 3, info
+    finally:
+        if handle is not None:
+            kq.fuse_release(handle)
+        kq.env_cache(was)
+
+
+def test_sdpa_decode_gqa_pool_kv8_guards():
+    """Host and eval guards for 6-stream kv8 sdpa_decode_gqa_pool."""
+    P = 32
+    D = 128
+    slabs, roffs, streams, _ = _make_kv8_pool(
+        extent_pages=[2],
+        pool_page_rows=P,
+        n_kv_heads=2,
+        head_dim=D,
+        dtype=mx.float16,
+        table_rows=1,
+        table_cols=2,
+    )
+    table = mx.array([[0, 1]], dtype=mx.int32)
+    params = mx.array([0, 32], dtype=mx.int32)
+    q = mx.zeros((1, 4, 1, D), dtype=mx.float16)
+    mx.eval(table, params, q)
+    scale = 1.0 / math.sqrt(D)
+
+    # Wrong stream count (4 streams rejected by sdpa_decode_gqa_pool)
+    with pytest.raises(ValueError, match="2 streams.*6 streams"):
+        kq.sdpa_decode_gqa_pool(
+            q,
+            kq.KVPoolRef(slabs, [2], roffs[:4], table, P, streams[:4], params, 0, 1),
+            scale,
+        )
+
+    # Wrong wire dtype / width / scale dtype / scale width / tokens_per_row
+    bad_cases = [
+        [kq.KVStream(2, D // 4, 1, mx.float16), *streams[1:]],
+        [kq.KVStream(2, D // 4 + 1, 1, mx.uint32), *streams[1:]],
+        [streams[0], kq.KVStream(2, D // 64, 1, mx.bfloat16), *streams[2:]],
+        [streams[0], kq.KVStream(2, D // 64 + 1, 1, mx.float16), *streams[2:]],
+        [kq.KVStream(2, D // 4, 2, mx.uint32), *streams[1:]],
+    ]
+    for bs in bad_cases:
+        with pytest.raises(ValueError, match="kv8 streams"):
+            kq.sdpa_decode_gqa_pool(
+                q, kq.KVPoolRef(slabs, [2], roffs, table, P, bs, params, 0, 1), scale
+            )
+
+    # Wire region_offset misaligned (not 16-byte aligned) and scale misaligned (odd)
+    bad_roffs_wire = [8, *roffs[1:]]
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.sdpa_decode_gqa_pool(
+            q,
+            kq.KVPoolRef(slabs, [2], bad_roffs_wire, table, P, streams, params, 0, 1),
+            scale,
+        )
+    bad_roffs_sc = [roffs[0], roffs[1] + 1, *roffs[2:]]
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.sdpa_decode_gqa_pool(
+            q,
+            kq.KVPoolRef(slabs, [2], bad_roffs_sc, table, P, streams, params, 0, 1),
+            scale,
+        )
+
+    # Slab offset misaligned (<16 bytes, e.g. 8 bytes) rejected eager and lazy
+    big_slab = mx.zeros((slabs[0].nbytes + 16,), dtype=mx.uint8)
+    mx.eval(big_slab)
+    mis_slab = big_slab[8 : 8 + slabs[0].nbytes]
+    mx.eval(mis_slab)
+    with pytest.raises(ValueError, match="16 bytes"):
+        kq.sdpa_decode_gqa_pool(
+            q,
+            kq.KVPoolRef([mis_slab], [2], roffs, table, P, streams, params, 0, 1),
+            scale,
+        )
+    lazy_mis = (big_slab + mx.array(0, dtype=mx.uint8))[8 : 8 + slabs[0].nbytes]
+    out_mis = kq.sdpa_decode_gqa_pool(
+        q,
+        kq.KVPoolRef([lazy_mis], [2], roffs, table, P, streams, params, 0, 1),
+        scale,
+    )
+    with pytest.raises(ValueError, match="16 bytes"):
+        mx.eval(out_mis)
+
+
+# ---------------------------------------------------------------------------
+# M5: 4-stream KVarN pool SDPA (sdpa_decode_gqa_kvarn_pool,
+# sdpa_fa_verify_kvarn_pool) tests
+# ---------------------------------------------------------------------------
+
+
+def _make_kvarn_pool(
+    *,
+    extent_pages: list[int],
+    pool_page_rows: int,
+    n_kv_heads: int,
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    table_rows: int,
+    table_cols: int,
+    region_pad: int = 0,
+):
+    """Allocate a multi-extent 4-stream KVarN pool."""
+    assert pool_page_rows % 128 == 0
+    sl = head_dim // 128
+    rec_per_page = pool_page_rows // 128
+    streams = [
+        kq.KVStream(n_kv_heads, sl * 512 * k_bits, 128, mx.uint32),
+        kq.KVStream(n_kv_heads, sl * 384, 128, mx.float16),
+        kq.KVStream(n_kv_heads, sl * 512 * v_bits, 128, mx.uint32),
+        kq.KVStream(n_kv_heads, sl * 384, 128, mx.float16),
+    ]
+    slabs: list[mx.array] = []
+    region_offsets: list[int] = []
+    for ep in extent_pages:
+        recs = ep * rec_per_page
+        cur = _align_up_bytes(region_pad, 16)
+        for st in streams:
+            align = 16 if st.dtype == mx.uint32 else 2
+            cur = _align_up_bytes(cur, align)
+            region_offsets.append(cur)
+            cur += n_kv_heads * recs * st.width * st.dtype.size + region_pad
+        slabs.append(mx.zeros((cur,), dtype=mx.uint8))
+    table = mx.full((table_rows, table_cols), -1, dtype=mx.int32)
+    mx.eval(*slabs, table)
+    return slabs, region_offsets, streams, table
+
+
+def _synth_kvarn_row(
+    rng: np.random.Generator,
+    n_kv_heads: int,
+    row_len: int,
+    head_dim: int,
+    k_bits: int,
+    v_bits: int,
+    sink_cap: int,
+    target_dtype: mx.Dtype,
+):
+    """Synthesize one KVarN row (4 record arrays, fp16 stage_k/stage_v, and
+    exact materialized float32 K/V [1, H, row_len, D]) in pure numpy so tests
+    run identically on CPU and GPU."""
+    sl = head_dim // 128
+    sink_rows = min(row_len, sink_cap)
+    n_recs = max(0, (row_len - sink_cap) // 128)
+    rec_end = sink_rows + n_recs * 128
+    live_len = row_len - rec_end
+
+    stage_k = np.zeros((1, n_kv_heads, sink_cap + 128, head_dim), dtype=np.float16)
+    stage_v = np.zeros((1, n_kv_heads, sink_cap + 128, head_dim), dtype=np.float16)
+    if sink_rows > 0:
+        stage_k[0, :, :sink_rows] = (
+            rng.standard_normal((n_kv_heads, sink_rows, head_dim)) * 0.2
+        ).astype(np.float16)
+        stage_v[0, :, :sink_rows] = (
+            rng.standard_normal((n_kv_heads, sink_rows, head_dim)) * 0.2
+        ).astype(np.float16)
+    if live_len > 0:
+        stage_k[0, :, sink_cap : sink_cap + live_len] = (
+            rng.standard_normal((n_kv_heads, live_len, head_dim)) * 0.2
+        ).astype(np.float16)
+        stage_v[0, :, sink_cap : sink_cap + live_len] = (
+            rng.standard_normal((n_kv_heads, live_len, head_dim)) * 0.2
+        ).astype(np.float16)
+
+    ck = np.zeros((1, n_kv_heads, n_recs, sl * 512 * k_bits), dtype=np.uint32)
+    ak = np.zeros((1, n_kv_heads, n_recs, sl * 384), dtype=np.float16)
+    cv = np.zeros((1, n_kv_heads, n_recs, sl * 512 * v_bits), dtype=np.uint32)
+    av = np.zeros((1, n_kv_heads, n_recs, sl * 384), dtype=np.float16)
+    mat_k = np.zeros((1, n_kv_heads, row_len, head_dim), dtype=np.float32)
+    mat_v = np.zeros((1, n_kv_heads, row_len, head_dim), dtype=np.float32)
+
+    if sink_rows > 0:
+        mat_k[0, :, :sink_rows] = stage_k[0, :, :sink_rows].astype(np.float32)
+        mat_v[0, :, :sink_rows] = stage_v[0, :, :sink_rows].astype(np.float32)
+
+    k_qmax = (1 << k_bits) - 1
+    v_qmax = (1 << v_bits) - 1
+    for h in range(n_kv_heads):
+        for r in range(n_recs):
+            for s in range(sl):
+                kc = rng.integers(0, k_qmax + 1, size=(128, 128), dtype=np.uint8)
+                ksc = rng.uniform(0.01, 0.05, size=(128,)).astype(np.float16)
+                kzp = rng.uniform(-0.3, 0.1, size=(128,)).astype(np.float16)
+                kot = rng.uniform(0.5, 1.5, size=(128,)).astype(np.float16)
+                kw_s = kref.codes_words(kref.pack_codes(kc, k_bits))
+                ck[0, h, r, s * 512 * k_bits : (s + 1) * 512 * k_bits] = kw_s
+                ak[0, h, r, s * 384 : (s + 1) * 384] = np.concatenate([ksc, kzp, kot])
+                k_deq = kref.dequant_tile(
+                    {"codes": kc, "scale_axis": ksc, "zp_axis": kzp, "other_axis": kot},
+                    "k",
+                )
+                mat_k[
+                    0,
+                    h,
+                    sink_rows + r * 128 : sink_rows + (r + 1) * 128,
+                    s * 128 : (s + 1) * 128,
+                ] = k_deq
+
+                vc = rng.integers(0, v_qmax + 1, size=(128, 128), dtype=np.uint8)
+                vsc = rng.uniform(0.01, 0.05, size=(128,)).astype(np.float16)
+                vzp = rng.uniform(-0.3, 0.1, size=(128,)).astype(np.float16)
+                vot = rng.uniform(0.5, 1.5, size=(128,)).astype(np.float16)
+                vw_s = kref.codes_words(kref.pack_codes(vc, v_bits))
+                cv[0, h, r, s * 512 * v_bits : (s + 1) * 512 * v_bits] = vw_s
+                av[0, h, r, s * 384 : (s + 1) * 384] = np.concatenate([vsc, vzp, vot])
+                v_deq = kref.dequant_tile(
+                    {"codes": vc, "scale_axis": vsc, "zp_axis": vzp, "other_axis": vot},
+                    "v",
+                )
+                mat_v[
+                    0,
+                    h,
+                    sink_rows + r * 128 : sink_rows + (r + 1) * 128,
+                    s * 128 : (s + 1) * 128,
+                ] = v_deq
+
+    if live_len > 0:
+        mat_k[0, :, rec_end:row_len] = stage_k[
+            0, :, sink_cap : sink_cap + live_len
+        ].astype(np.float32)
+        mat_v[0, :, rec_end:row_len] = stage_v[
+            0, :, sink_cap : sink_cap + live_len
+        ].astype(np.float32)
+
+    # Round materialized reference through target_dtype to match kernel staging.
+    mk = mx.array(mat_k, dtype=target_dtype).astype(mx.float32)
+    mv = mx.array(mat_v, dtype=target_dtype).astype(mx.float32)
+    mx.eval(mk, mv)
+    return (
+        (mx.array(ck), mx.array(ak), mx.array(cv), mx.array(av)),
+        mx.array(stage_k),
+        mx.array(stage_v),
+        np.array(mk),
+        np.array(mv),
+    )
+
+
+def _scatter_kvarn_rows(
+    slabs, extent_pages, roffs, streams, table, pool_page_rows, rows_4tuple, trows
+):
+    cur_slabs = slabs
+    for four, trow in zip(rows_4tuple, trows, strict=True):
+        if four[0].shape[2] == 0:
+            continue
+        p = mx.array([trow], dtype=mx.int32)
+        mx.eval(p)
+        ref = kq.KVPoolRef(
+            cur_slabs,
+            extent_pages,
+            roffs,
+            table,
+            pool_page_rows,
+            streams,
+            p,
+            0,
+            -1,
+        )
+        cur_slabs = kq.kv_pool_scatter(ref, list(four), 0)
+    mx.eval(*cur_slabs)
+    return cur_slabs
+
+
+def _ref_kvarn_decode_np(
+    q_np,
+    k_np,
+    v_np,
+    scale,
+    *,
+    sinks_np=None,
+    starts=None,
+    ends=None,
+    tail_rows=0,
+    full_visibility=False,
+):
+    B, n_q_heads, qL, D = q_np.shape
+    n_kv_heads = k_np.shape[1]
+    gqa = n_q_heads // n_kv_heads
+    out = np.zeros((B, n_q_heads, qL, D), dtype=np.float32)
+    lse = np.full((B, n_q_heads, qL), -np.inf, dtype=np.float32)
+    for b in range(B):
+        end = ends[b] if ends is not None else k_np.shape[2]
+        body_end = max(0, end - tail_rows)
+        start = max(0, starts[b]) if starts is not None else 0
+        for qh in range(n_q_heads):
+            kvh = qh // gqa
+            for qi in range(qL):
+                lim = (end - 1) if full_visibility else (end - qL + qi)
+                hi = min(lim, body_end - 1)
+                ks = list(range(start, hi + 1)) if hi >= start else []
+                qv = q_np[b, qh, qi].astype(np.float32)
+                scores = [
+                    float(np.dot(qv, k_np[b, kvh, kg].astype(np.float32))) * scale
+                    for kg in ks
+                ]
+                vals = [v_np[b, kvh, kg].astype(np.float32) for kg in ks]
+                m = max(scores) if scores else -np.inf
+                if sinks_np is not None:
+                    m = max(m, float(sinks_np[qh]))
+                if not np.isfinite(m):
+                    continue
+                ws = [math.exp(s - m) for s in scores]
+                denom = sum(ws)
+                if sinks_np is not None:
+                    denom += math.exp(float(sinks_np[qh]) - m)
+                acc = np.zeros((D,), dtype=np.float32)
+                for w, vv in zip(ws, vals, strict=True):
+                    acc += w * vv
+                out[b, qh, qi] = acc / denom if denom > 0 else 0.0
+                lse[b, qh, qi] = math.log(denom) + m if denom > 0 else -np.inf
+    return out, lse
+
+
+def _ref_kvarn_verify_np(
+    q_np,
+    k_np,
+    v_np,
+    scale,
+    q_len,
+    *,
+    starts=None,
+    ends=None,
+    window=0,
+    tail_rows=0,
+    full_visibility=False,
+):
+    B, n_q_groups, n_rows, D = q_np.shape
+    n_kv_heads = k_np.shape[1]
+    q_chunks = n_q_groups // n_kv_heads
+    out = np.zeros((B, n_q_groups, n_rows, D), dtype=np.float32)
+    lse = np.full((B, n_q_groups, n_rows), -np.inf, dtype=np.float32)
+    for b in range(B):
+        Ne = ends[b] if ends is not None else k_np.shape[2]
+        body_end = max(0, Ne - tail_rows)
+        k_lo_base = max(0, starts[b]) if starts is not None else 0
+        for qg in range(n_q_groups):
+            kvh = qg // q_chunks
+            for r in range(n_rows):
+                q_pos = Ne - q_len + (r % q_len)
+                lim = (Ne - 1) if full_visibility else q_pos
+                lim_lo = max(k_lo_base, q_pos - window + 1) if window > 0 else k_lo_base
+                hi = min(lim, body_end - 1)
+                if hi < lim_lo:
+                    continue
+                qv = q_np[b, qg, r].astype(np.float32)
+                scores = [
+                    float(np.dot(qv, k_np[b, kvh, kg].astype(np.float32))) * scale
+                    for kg in range(lim_lo, hi + 1)
+                ]
+                m = max(scores)
+                ws = [math.exp(s - m) for s in scores]
+                denom = sum(ws)
+                acc = np.zeros((D,), dtype=np.float32)
+                for w, kg in zip(ws, range(lim_lo, hi + 1), strict=True):
+                    acc += w * v_np[b, kvh, kg].astype(np.float32)
+                out[b, qg, r] = acc / denom
+                lse[b, qg, r] = math.log(denom) + m
+    return out, lse
+
+
+@pytest.mark.parametrize(
+    "head_dim,dtype,k_bits,v_bits,P,extent_pages,qL,tail_rows,full_vis,window",
+    [
+        # D=128, P=128, ext_class=1, asymmetric (2, 3), decode qL=1 + verify
+        (128, mx.float16, 2, 3, 128, [6], 1, 0, False, 0),
+        # D=128, P=256 (2 records/page), ext_class=4, (4, 5), qL=4, tail+full_vis
+        (128, mx.bfloat16, 4, 5, 256, [2, 2, 2, 2], 4, 19, True, 0),
+        # D=256, P=128, ext_class=16, asymmetric (6, 8), window + unaligned starts
+        (256, mx.float16, 6, 8, 128, [1] * 10, 1, 0, False, 190),
+        # D=512 (dsplit verify), P=128, ext_class=4, (8, 2), tail+full_vis
+        (512, mx.float16, 8, 2, 128, [3, 3, 3], 1, 11, True, 160),
+    ],
+)
+def test_sdpa_kvarn_pool_decode_and_verify_parity(
+    head_dim, dtype, k_bits, v_bits, P, extent_pages, qL, tail_rows, full_vis, window
+):
+    """4-stream KVarN pool decode & verify parity across D=128/256/512,
+    f16/bf16, all 6 bit widths, P=128/256, ragged sink-only / sink+live /
+    sink+records+live batches, ext classes 1/4/16, starts (unaligned to BK),
+    ends, sinks, window, tail_rows, full_visibility, and strided stage views."""
+    rng = np.random.default_rng(
+        11000 + head_dim + k_bits * 31 + v_bits * 7 + P + len(extent_pages)
+    )
+    B = 3
+    n_kv_heads = 2
+    gqa = 2
+    sink_cap = 128
+    # Row 0: sink-only (85 < 128, 0 pages)
+    # Row 1: sink + live only (173, 0 sealed pages)
+    # Row 2: sink + 3 sealed records + live (128 + 384 + 37 = 549)
+    row_lens = [85, 173, 549]
+    starts_list = [19, 13, 147]  # 147 is unaligned to BK=16/32 inside sealed record 0!
+    pages_needed = [
+        (max(0, (r - sink_cap) // 128) * 128 + P - 1) // P for r in row_lens
+    ]
+    table_cols = max(pages_needed) + 1
+    scale = 1.0 / math.sqrt(head_dim)
+
+    slabs, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=B,
+        table_cols=table_cols,
+        region_pad=16,
+    )
+    table = _assign_scattered_pages(
+        rng, extent_pages, B, table_cols, pages_needed, sentinel_after_end=-1
+    )
+
+    rows_4 = []
+    sk_list, sv_list = [], []
+    mk_list, mv_list = [], []
+    max_l = max(row_lens)
+    for r in row_lens:
+        four, sk, sv, mk, mv = _synth_kvarn_row(
+            rng, n_kv_heads, r, head_dim, k_bits, v_bits, sink_cap, dtype
+        )
+        rows_4.append(four)
+        sk_list.append(sk)
+        sv_list.append(sv)
+        pad = max_l - r
+        if pad > 0:
+            mk = np.pad(mk, ((0, 0), (0, 0), (0, pad), (0, 0)))
+            mv = np.pad(mv, ((0, 0), (0, 0), (0, pad), (0, 0)))
+        mk_list.append(mk[0])
+        mv_list.append(mv[0])
+
+    slabs = _scatter_kvarn_rows(
+        slabs, extent_pages, roffs, streams, table, P, rows_4, [0, 1, 2]
+    )
+    stage_k = mx.concatenate(sk_list, axis=0)
+    stage_v = mx.concatenate(sv_list, axis=0)
+    # Also create a strided stage view (sliced from a wider row buffer) to test
+    # zero-copy strided stage reads on GPU and strided indexing on CPU.
+    stage_k_wide = mx.concatenate([stage_k, mx.zeros_like(stage_k)], axis=2)
+    stage_v_wide = mx.concatenate([stage_v, mx.zeros_like(stage_v)], axis=2)
+    stage_k_view = stage_k_wide[:, :, : sink_cap + 128, :]
+    stage_v_view = stage_v_wide[:, :, : sink_cap + 128, :]
+
+    k_np = np.stack(mk_list, axis=0)
+    v_np = np.stack(mv_list, axis=0)
+
+    q_dec = mx.array(
+        rng.standard_normal((B, n_kv_heads * gqa, qL, head_dim)) * 0.2, dtype=dtype
+    )
+    q_len_ver = 4
+    q_chunks = 2
+    q_ver = mx.array(
+        rng.standard_normal((B, n_kv_heads * q_chunks, gqa * q_len_ver, head_dim))
+        * 0.2,
+        dtype=dtype,
+    )
+    sinks = mx.array(rng.standard_normal((n_kv_heads * gqa,)) * 0.3, dtype=mx.float32)
+    starts = mx.array(starts_list, dtype=mx.int32)
+    ends = mx.array(row_lens, dtype=mx.int32)
+    params = mx.array([0, 1, 2] + row_lens, dtype=mx.int32)
+    mx.eval(
+        stage_k,
+        stage_v,
+        stage_k_view,
+        stage_v_view,
+        q_dec,
+        q_ver,
+        sinks,
+        starts,
+        ends,
+        params,
+    )
+
+    pool_p = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, B)
+    pool_e = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, -1)
+
+    # Decode (params lengths + strided stage view, and ends + contiguous stage)
+    od_p, ld_p = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        pool_p,
+        stage_k_view,
+        stage_v_view,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=4,
+        starts=starts,
+        tail_rows=tail_rows,
+        full_visibility=full_vis,
+        return_lse=True,
+    )
+    od_e, ld_e = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        pool_e,
+        stage_k,
+        stage_v,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=4,
+        starts=starts,
+        ends=ends,
+        tail_rows=tail_rows,
+        full_visibility=full_vis,
+        return_lse=True,
+    )
+    # Verify (params lengths + strided stage view, and ends + contiguous stage)
+    ov_p, lv_p = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool_p,
+        stage_k_view,
+        stage_v_view,
+        scale,
+        q_len_ver,
+        k_bits,
+        v_bits,
+        splits=4,
+        starts=starts,
+        window=window,
+        tail_rows=tail_rows,
+        full_visibility=full_vis,
+        return_lse=True,
+    )
+    ov_e, lv_e = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool_e,
+        stage_k,
+        stage_v,
+        scale,
+        q_len_ver,
+        k_bits,
+        v_bits,
+        splits=4,
+        starts=starts,
+        ends=ends,
+        window=window,
+        tail_rows=tail_rows,
+        full_visibility=full_vis,
+        return_lse=True,
+    )
+    mx.eval(od_p, ld_p, od_e, ld_e, ov_p, lv_p, ov_e, lv_e)
+
+    ref_do, ref_dl = _ref_kvarn_decode_np(
+        np.array(q_dec.astype(mx.float32)),
+        k_np,
+        v_np,
+        scale,
+        sinks_np=np.array(sinks),
+        starts=starts_list,
+        ends=row_lens,
+        tail_rows=tail_rows,
+        full_visibility=full_vis,
+    )
+    ref_vo, ref_vl = _ref_kvarn_verify_np(
+        np.array(q_ver.astype(mx.float32)),
+        k_np,
+        v_np,
+        scale,
+        q_len_ver,
+        starts=starts_list,
+        ends=row_lens,
+        window=window,
+        tail_rows=tail_rows,
+        full_visibility=full_vis,
+    )
+    tol = 2e-2 if dtype == mx.bfloat16 else 4e-3
+    assert np.allclose(np.array(od_p.astype(mx.float32)), ref_do, atol=tol, rtol=tol)
+    assert np.allclose(np.array(ld_p), ref_dl, atol=tol, rtol=tol)
+    assert mx.array_equal(od_p, od_e)
+    assert mx.array_equal(ld_p, ld_e)
+    assert np.allclose(np.array(ov_p.astype(mx.float32)), ref_vo, atol=tol, rtol=tol)
+    assert np.allclose(np.array(lv_p), ref_vl, atol=tol, rtol=tol)
+    assert mx.array_equal(ov_p, ov_e)
+    assert mx.array_equal(lv_p, lv_e)
+
+
+@_REQUIRES_METAL
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+def test_sdpa_kvarn_pool_bit_exact_vs_non_pool_and_cpu_parity(head_dim):
+    """On GPU, sdpa_decode_gqa_kvarn_pool and sdpa_fa_verify_kvarn_pool match
+    non-pool sdpa_decode_gqa_kvarn / sdpa_fa_verify_kvarn bit-for-bit at the
+    same splits/tile_c, and match stream=mx.cpu within float16 rounding."""
+    rng = np.random.default_rng(11500 + head_dim)
+    H = 2
+    gqa = 2
+    sl = head_dim // 128
+    k_bits, v_bits = 6, 4
+    sink_cap = 128
+    N = sink_cap + 2 * 128 + 43  # 427 tokens (2 sealed records)
+    P = 128
+    extent_pages = [3, 3]
+    scale = 1.0 / math.sqrt(head_dim)
+
+    slabs, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=1,
+        table_cols=3,
+    )
+    table = mx.array([[_page_id(1, 2), _page_id(0, 1), -1]], dtype=mx.int32)
+    params = mx.array([0, N], dtype=mx.int32)
+    four, sk, sv, _, _ = _synth_kvarn_row(
+        rng, H, N, head_dim, k_bits, v_bits, sink_cap, mx.float16
+    )
+    mx.eval(table, params, *four, sk, sv)
+    slabs = _scatter_kvarn_rows(
+        slabs, extent_pages, roffs, streams, table, P, [four], [0]
+    )
+
+    q_dec = mx.array(rng.standard_normal((1, H * gqa, 1, head_dim)) * 0.2, mx.float16)
+    q_ver = mx.array(rng.standard_normal((1, H, gqa * 4, head_dim)) * 0.2, mx.float16)
+    sinks = mx.array(rng.standard_normal((H * gqa,)) * 0.3, mx.float32)
+    mx.eval(q_dec, q_ver, sinks)
+
+    ck, ak_flat, cv, av_flat = four
+    ak = ak_flat.reshape(1, H, 2, 3 * sl, 128)
+    av = av_flat.reshape(1, H, 2, 3 * sl, 128)
+    mx.eval(ak, av)
+
+    pool = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, 1)
+    od_pool, ld_pool = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        pool,
+        sk,
+        sv,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=4,
+        return_lse=True,
+    )
+    od_ref, ld_ref = kq.sdpa_decode_gqa_kvarn(
+        q_dec,
+        ck,
+        ak,
+        cv,
+        av,
+        sk,
+        sv,
+        N,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=4,
+        return_lse=True,
+    )
+    od_cpu, ld_cpu = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        pool,
+        sk,
+        sv,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=4,
+        return_lse=True,
+        stream=mx.cpu,
+    )
+
+    ov_pool, lv_pool = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver, pool, sk, sv, scale, 4, k_bits, v_bits, splits=4, return_lse=True
+    )
+    ov_ref, lv_ref = kq.sdpa_fa_verify_kvarn(
+        q_ver,
+        ck,
+        ak,
+        cv,
+        av,
+        sk,
+        sv,
+        N,
+        scale,
+        k_bits,
+        v_bits,
+        4,
+        splits=4,
+        return_lse=True,
+    )
+    ov_cpu, lv_cpu = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool,
+        sk,
+        sv,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=4,
+        return_lse=True,
+        stream=mx.cpu,
+    )
+    mx.eval(
+        od_pool,
+        ld_pool,
+        od_ref,
+        ld_ref,
+        od_cpu,
+        ld_cpu,
+        ov_pool,
+        lv_pool,
+        ov_ref,
+        lv_ref,
+        ov_cpu,
+        lv_cpu,
+    )
+    # Bit-exact parity with non-pool KVarN kernels
+    assert mx.array_equal(od_pool, od_ref)
+    assert mx.array_equal(ld_pool, ld_ref)
+    assert mx.array_equal(ov_pool, ov_ref)
+    assert mx.array_equal(lv_pool, lv_ref)
+    # GPU vs CPU parity
+    assert np.allclose(
+        np.array(od_pool.astype(mx.float32)),
+        np.array(od_cpu.astype(mx.float32)),
+        atol=3e-3,
+        rtol=3e-3,
+    )
+    assert np.allclose(np.array(ld_pool), np.array(ld_cpu), atol=3e-3, rtol=3e-3)
+    assert np.allclose(
+        np.array(ov_pool.astype(mx.float32)),
+        np.array(ov_cpu.astype(mx.float32)),
+        atol=3e-3,
+        rtol=3e-3,
+    )
+    assert np.allclose(np.array(lv_pool), np.array(lv_cpu), atol=3e-3, rtol=3e-3)
+
+
+def test_sdpa_kvarn_pool_cap_boundary_max_kv_len_and_unmapped_nan():
+    """Verify KVarN pool exact capacity boundary (sink_cap + C*P + 127 valid vs
+    + 128 rejected/NaN), max_kv_len hard bound, unmapped record page NaN, and
+    evicted prefix page skipped safely by starts/window."""
+    rng = np.random.default_rng(11700)
+    P = 128
+    D = 128
+    H = 2
+    gqa = 2
+    k_bits, v_bits = 4, 4
+    sink_cap = 128
+    # table_cols = 2 -> max sealed tokens = 256 -> cap_tok = 128 + 256 + 127 = 511
+    C = 2
+    cap_tok = sink_cap + C * P + 127
+    scale = 1.0 / math.sqrt(D)
+
+    slabs, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=[4],
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=D,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=2,
+        table_cols=C,
+    )
+    table = mx.array([[0, 1], [2, -1]], dtype=mx.int32)
+    four0, sk0, sv0, mk0, mv0 = _synth_kvarn_row(
+        rng, H, cap_tok, D, k_bits, v_bits, sink_cap, mx.float16
+    )
+    four1, sk1, sv1, mk1, mv1 = _synth_kvarn_row(
+        rng, H, 260, D, k_bits, v_bits, sink_cap, mx.float16
+    )
+    mx.eval(table, *four0, *four1, sk0, sv0, sk1, sv1)
+    slabs = _scatter_kvarn_rows(
+        slabs, [4], roffs, streams, table, P, [four0, four1], [0, 1]
+    )
+    stage_k = mx.concatenate([sk0, sk1], axis=0)
+    stage_v = mx.concatenate([sv0, sv1], axis=0)
+    q_dec = mx.array(rng.standard_normal((2, H * gqa, 1, D)) * 0.2, mx.float16)
+    q_ver = mx.array(rng.standard_normal((2, H, gqa * 4, D)) * 0.2, mx.float16)
+    sinks = mx.array([0.2, -0.3, 0.1, 0.4], dtype=mx.float32)
+    mx.eval(stage_k, stage_v, q_dec, q_ver, sinks)
+
+    # 1) Exact cap_tok = 511 succeeds; cap_tok + 1 = 512 raises ValueError eagerly
+    p_cap = mx.array([0, 1, cap_tok, 260], dtype=mx.int32)
+    p_over_cap = mx.array([0, 1, cap_tok + 1, 260], dtype=mx.int32)
+    mx.eval(p_cap, p_over_cap)
+    od_cap, ld_cap = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        kq.KVPoolRef(slabs, [4], roffs, table, P, streams, p_cap, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=2,
+        return_lse=True,
+    )
+    ov_cap, lv_cap = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        kq.KVPoolRef(slabs, [4], roffs, table, P, streams, p_cap, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=2,
+        return_lse=True,
+    )
+    mx.eval(od_cap, ld_cap, ov_cap, lv_cap)
+    assert np.all(np.isfinite(np.array(od_cap.astype(mx.float32))))
+    assert np.all(np.isfinite(np.array(ov_cap.astype(mx.float32))))
+
+    with pytest.raises(ValueError, match="capacity"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [4], roffs, table, P, streams, p_over_cap, 0, 2),
+            stage_k,
+            stage_v,
+            scale,
+            k_bits,
+            v_bits,
+        )
+    with pytest.raises(ValueError, match="max_kv_len"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            q_ver,
+            kq.KVPoolRef(slabs, [4], roffs, table, P, streams, p_cap, 0, 2),
+            stage_k,
+            stage_v,
+            scale,
+            4,
+            k_bits,
+            v_bits,
+            max_kv_len=cap_tok + 1,
+        )
+
+    # 2) Eager length > max_kv_len raises; lazy > max_kv_len -> NaN on that row only
+    with pytest.raises(ValueError, match="exceeds max_kv_len"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [4], roffs, table, P, streams, p_cap, 0, 2),
+            stage_k,
+            stage_v,
+            scale,
+            k_bits,
+            v_bits,
+            max_kv_len=400,
+        )
+    lazy_oob = mx.array([0, 1, 401, 260], dtype=mx.int32) + mx.array(0, dtype=mx.int32)
+    od_oob, ld_oob = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        kq.KVPoolRef(slabs, [4], roffs, table, P, streams, lazy_oob, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=2,
+        return_lse=True,
+        max_kv_len=400,
+    )
+    ov_oob, lv_oob = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        kq.KVPoolRef(slabs, [4], roffs, table, P, streams, lazy_oob, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=2,
+        return_lse=True,
+        max_kv_len=400,
+    )
+    mx.eval(od_oob, ld_oob, ov_oob, lv_oob)
+    assert np.all(np.isnan(np.array(od_oob[0].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(ld_oob[0])))
+    assert np.all(np.isfinite(np.array(od_oob[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(ov_oob[0].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(lv_oob[0])))
+    assert np.all(np.isfinite(np.array(ov_oob[1].astype(mx.float32))))
+
+    # 3) Unmapped record page on row 1 (len=390 -> 2 sealed records, col 1 == -1)
+    #    Eager raises; lazy returns NaN on row 1 while row 0 stays exact.
+    p_um = mx.array([0, 1, cap_tok, 390], dtype=mx.int32)
+    mx.eval(p_um)
+    with pytest.raises(ValueError, match="must be mapped"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [4], roffs, table, P, streams, p_um, 0, 2),
+            stage_k,
+            stage_v,
+            scale,
+            k_bits,
+            v_bits,
+        )
+    lazy_tab = table + mx.array(0, dtype=mx.int32)
+    od_um, ld_um = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        kq.KVPoolRef(slabs, [4], roffs, lazy_tab, P, streams, p_um, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=2,
+        return_lse=True,
+        max_kv_len=cap_tok,
+    )
+    ov_um, lv_um = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        kq.KVPoolRef(slabs, [4], roffs, lazy_tab, P, streams, p_um, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=2,
+        return_lse=True,
+        max_kv_len=cap_tok,
+    )
+    mx.eval(od_um, ld_um, ov_um, lv_um)
+    assert mx.array_equal(od_um[0], od_cap[0])
+    assert mx.array_equal(ld_um[0], ld_cap[0])
+    assert np.all(np.isnan(np.array(od_um[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(ld_um[1])))
+    assert mx.array_equal(ov_um[0], ov_cap[0])
+    assert mx.array_equal(lv_um[0], lv_cap[0])
+    assert np.all(np.isnan(np.array(ov_um[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(lv_um[1])))
+
+    # 4) Evicted record page 0 skipped by starts=256 passes eager validation and
+    #    matches reference without NaN.
+    evict_tab = mx.array([[-1, 1], [2, -1]], dtype=mx.int32)
+    starts_ev = mx.array([256, 0], dtype=mx.int32)
+    mx.eval(evict_tab, starts_ev)
+    od_ev, ld_ev = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        kq.KVPoolRef(slabs, [4], roffs, evict_tab, P, streams, p_cap, 0, 2),
+        stage_k,
+        stage_v,
+        scale,
+        k_bits,
+        v_bits,
+        sinks=sinks,
+        splits=2,
+        starts=starts_ev,
+        return_lse=True,
+    )
+    mx.eval(od_ev, ld_ev)
+    assert np.all(np.isfinite(np.array(od_ev.astype(mx.float32))))
+    ref_ev_o, ref_ev_l = _ref_kvarn_decode_np(
+        np.array(q_dec[:1].astype(mx.float32)),
+        mk0,
+        mv0,
+        scale,
+        sinks_np=np.array(sinks),
+        starts=[256],
+        ends=[cap_tok],
+    )
+    assert np.allclose(
+        np.array(od_ev[:1].astype(mx.float32)), ref_ev_o, atol=4e-3, rtol=4e-3
+    )
+    assert np.allclose(np.array(ld_ev[:1]), ref_ev_l, atol=4e-3, rtol=4e-3)
+
+
+@_REQUIRES_METAL
+def test_sdpa_kvarn_pool_direct_replay():
+    """Direct replay of sdpa_decode_gqa_kvarn_pool and sdpa_fa_verify_kvarn_pool
+    across changing params lengths and table updates."""
+    rng = np.random.default_rng(11800)
+    P = 128
+    D = 128
+    H = 2
+    gqa = 2
+    k_bits, v_bits = 6, 4
+    sink_cap = 128
+    B = 2
+    scale = 1.0 / math.sqrt(D)
+    extent_pages = [4, 4]
+    slabs, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=D,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=B,
+        table_cols=3,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, B, 3, [3, 3])
+    rows_4, sk_l, sv_l = [], [], []
+    for _ in range(B):
+        four, sk, sv, _, _ = _synth_kvarn_row(
+            rng, H, 512, D, k_bits, v_bits, sink_cap, mx.float16
+        )
+        rows_4.append(four)
+        sk_l.append(sk)
+        sv_l.append(sv)
+    slabs = _scatter_kvarn_rows(
+        slabs, extent_pages, roffs, streams, table, P, rows_4, [0, 1]
+    )
+    sk = mx.concatenate(sk_l, axis=0)
+    sv = mx.concatenate(sv_l, axis=0)
+    q_dec = mx.array(rng.standard_normal((B, H * gqa, 1, D)) * 0.2, mx.float16)
+    q_ver = mx.array(rng.standard_normal((B, H, gqa * 4, D)) * 0.2, mx.float16)
+    params0 = mx.array([0, 1, 260, 390], dtype=mx.int32)
+    mx.eval(sk, sv, q_dec, q_ver, params0)
+
+    def g_dec(q_i, s0, s1, tab, p_i, stk, stv):
+        pool = kq.KVPoolRef([s0, s1], extent_pages, roffs, tab, P, streams, p_i, 0, B)
+        return [
+            kq.sdpa_decode_gqa_kvarn_pool(
+                q_i, pool, stk, stv, scale, k_bits, v_bits, splits=4, max_kv_len=520
+            )
+        ]
+
+    def g_ver(q_i, s0, s1, tab, p_i, stk, stv):
+        pool = kq.KVPoolRef([s0, s1], extent_pages, roffs, tab, P, streams, p_i, 0, B)
+        return [
+            kq.sdpa_fa_verify_kvarn_pool(
+                q_i, pool, stk, stv, scale, 4, k_bits, v_bits, splits=4, max_kv_len=520
+            )
+        ]
+
+    was = kq.env_cache(True)
+    h_dec = h_ver = None
+    try:
+        ins_d = [q_dec, slabs[0], slabs[1], table, params0, sk, sv]
+        ins_v = [q_ver, slabs[0], slabs[1], table, params0, sk, sv]
+        h_dec = kq.fuse_graph(ins_d, g_dec(*ins_d), direct=True)
+        h_ver = kq.fuse_graph(ins_v, g_ver(*ins_v), direct=True)
+
+        lens_seq = [(260, 390), (275, 405), (384, 510), (140, 420), (500, 310)]
+        for l0, l1 in lens_seq:
+            p_step = mx.array([0, 1, l0, l1], dtype=mx.int32)
+            mx.eval(p_step)
+            yd = kq.fused_call(
+                h_dec, [q_dec, slabs[0], slabs[1], table, p_step, sk, sv]
+            )[0]
+            yv = kq.fused_call(
+                h_ver, [q_ver, slabs[0], slabs[1], table, p_step, sk, sv]
+            )[0]
+            rd = g_dec(q_dec, slabs[0], slabs[1], table, p_step, sk, sv)[0]
+            rv = g_ver(q_ver, slabs[0], slabs[1], table, p_step, sk, sv)[0]
+            mx.eval(yd, yv, rd, rv)
+            assert mx.array_equal(yd, rd)
+            assert mx.array_equal(yv, rv)
+
+        info_d = kq.fused_direct_info(h_dec)
+        info_v = kq.fused_direct_info(h_ver)
+        assert info_d["state"] == "replay" and info_d["plain_runs"] == 0, info_d
+        assert info_d["replays"] >= 3, info_d
+        assert info_v["state"] == "replay" and info_v["plain_runs"] == 0, info_v
+        assert info_v["replays"] >= 3, info_v
+    finally:
+        if h_dec is not None:
+            kq.fuse_release(h_dec)
+        if h_ver is not None:
+            kq.fuse_release(h_ver)
+        kq.env_cache(was)
+
+
+def test_sdpa_kv8_and_kvarn_pool_cache_limit_zero():
+    """Repeated kv8 and kvarn pool SDPA calls under mx.set_cache_limit(0)."""
+    rng = np.random.default_rng(11900)
+    old_limit = mx.set_cache_limit(0)
+    try:
+        # kv8
+        P8, D, H = 32, 128, 2
+        s8, r8, st8, _ = _make_kv8_pool(
+            extent_pages=[2],
+            pool_page_rows=P8,
+            n_kv_heads=H,
+            head_dim=D,
+            dtype=mx.float16,
+            table_rows=1,
+            table_cols=2,
+        )
+        t8 = mx.array([[0, 1]], dtype=mx.int32)
+        p8 = mx.array([0, 48], dtype=mx.int32)
+        kf = mx.array(rng.standard_normal((1, H, 48, D)) * 0.2, mx.float16)
+        vf = mx.array(rng.standard_normal((1, H, 48, D)) * 0.2, mx.float16)
+        six = (
+            *mx.quantize(kf, group_size=64, bits=8),
+            *mx.quantize(vf, group_size=64, bits=8),
+        )
+        mx.eval(t8, p8, *six)
+        s8 = _scatter_kv8_rows(s8, [2], r8, st8, t8, P8, [six], [0])
+        q8 = mx.array(rng.standard_normal((1, H * 2, 1, D)) * 0.2, mx.float16)
+        mx.eval(q8)
+        pool8 = kq.KVPoolRef(s8, [2], r8, t8, P8, st8, p8, 0, 1)
+        ref8 = kq.sdpa_decode_gqa_pool(q8, pool8, D**-0.5, splits=2)
+        mx.eval(ref8)
+        for _ in range(4):
+            y8 = kq.sdpa_decode_gqa_pool(q8, pool8, D**-0.5, splits=2)
+            mx.eval(y8)
+            assert mx.array_equal(y8, ref8)
+
+        # kvarn
+        Pkv = 128
+        skv, rkv, stkv, _ = _make_kvarn_pool(
+            extent_pages=[2],
+            pool_page_rows=Pkv,
+            n_kv_heads=H,
+            head_dim=D,
+            k_bits=6,
+            v_bits=4,
+            table_rows=1,
+            table_cols=2,
+        )
+        tkv = mx.array([[0, 1]], dtype=mx.int32)
+        pkv = mx.array([0, 300], dtype=mx.int32)
+        four, sk, sv, _, _ = _synth_kvarn_row(rng, H, 300, D, 6, 4, 128, mx.float16)
+        mx.eval(tkv, pkv, *four, sk, sv)
+        skv = _scatter_kvarn_rows(skv, [2], rkv, stkv, tkv, Pkv, [four], [0])
+        qver = mx.array(rng.standard_normal((1, H, 8, D)) * 0.2, mx.float16)
+        mx.eval(qver)
+        poolkv = kq.KVPoolRef(skv, [2], rkv, tkv, Pkv, stkv, pkv, 0, 1)
+        refd = kq.sdpa_decode_gqa_kvarn_pool(
+            q8, poolkv, sk, sv, D**-0.5, 6, 4, splits=2
+        )
+        refv = kq.sdpa_fa_verify_kvarn_pool(
+            qver, poolkv, sk, sv, D**-0.5, 4, 6, 4, splits=2
+        )
+        mx.eval(refd, refv)
+        for _ in range(4):
+            yd = kq.sdpa_decode_gqa_kvarn_pool(
+                q8, poolkv, sk, sv, D**-0.5, 6, 4, splits=2
+            )
+            yv = kq.sdpa_fa_verify_kvarn_pool(
+                qver, poolkv, sk, sv, D**-0.5, 4, 6, 4, splits=2
+            )
+            mx.eval(yd, yv)
+            assert mx.array_equal(yd, refd)
+            assert mx.array_equal(yv, refv)
+    finally:
+        mx.set_cache_limit(old_limit)
+
+
+def test_sdpa_kvarn_pool_host_guards():
+    """Every host guard on sdpa_decode_gqa_kvarn_pool and sdpa_fa_verify_kvarn_pool."""
+    P = 128
+    D = 128
+    H = 2
+    scale = 1.0 / math.sqrt(D)
+    slabs, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=[2],
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=D,
+        k_bits=6,
+        v_bits=4,
+        table_rows=1,
+        table_cols=2,
+    )
+    table = mx.array([[0, 1]], dtype=mx.int32)
+    params = mx.array([0, 260], dtype=mx.int32)
+    sk = mx.zeros((1, H, 256, D), dtype=mx.float16)
+    sv = mx.zeros((1, H, 256, D), dtype=mx.float16)
+    q_dec = mx.zeros((1, 4, 1, D), dtype=mx.float16)
+    q_ver = mx.zeros((1, H, 4, D), dtype=mx.float16)
+    mx.eval(table, params, sk, sv, q_dec, q_ver)
+    pool_ok = kq.KVPoolRef(slabs, [2], roffs, table, P, streams, params, 0, 1)
+
+    # 1. Invalid k_bits / v_bits
+    for kb, vb in [(1, 4), (7, 4), (6, 9)]:
+        with pytest.raises(ValueError, match="k_bits/v_bits"):
+            kq.sdpa_decode_gqa_kvarn_pool(q_dec, pool_ok, sk, sv, scale, kb, vb)
+        with pytest.raises(ValueError, match="k_bits/v_bits"):
+            kq.sdpa_fa_verify_kvarn_pool(q_ver, pool_ok, sk, sv, scale, 2, kb, vb)
+
+    # 2. Unsupported head_dim=64 / bad q dtype / bad qL / bad n_rows
+    with pytest.raises(ValueError, match="128, 256 or 512"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            mx.zeros((1, 4, 1, 64), mx.float16), pool_ok, sk, sv, scale, 6, 4
+        )
+    with pytest.raises(ValueError, match="128, 256 or 512"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            mx.zeros((1, H, 4, 64), mx.float16), pool_ok, sk, sv, scale, 2, 6, 4
+        )
+    with pytest.raises(ValueError, match="float16 or bfloat16"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            mx.zeros((1, 4, 1, D), mx.float32), pool_ok, sk, sv, scale, 6, 4
+        )
+    with pytest.raises(ValueError, match="query length"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            mx.zeros((1, 4, 5, D), mx.float16), pool_ok, sk, sv, scale, 6, 4
+        )
+    with pytest.raises(ValueError, match="folded rows"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            mx.zeros((1, H, 5, D), mx.float16), pool_ok, sk, sv, scale, 2, 6, 4
+        )
+
+    # 3. Bad stage dtype / shape / rows (<256, not %128, K/V mismatch, wrong kv heads)
+    with pytest.raises(ValueError, match="stage"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec, pool_ok, sk.astype(mx.bfloat16), sv, scale, 6, 4
+        )
+    with pytest.raises(ValueError, match="stage rows"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            pool_ok,
+            mx.zeros((1, H, 128, D), mx.float16),
+            mx.zeros((1, H, 128, D), mx.float16),
+            scale,
+            6,
+            4,
+        )
+    with pytest.raises(ValueError, match="stage rows"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            q_ver,
+            pool_ok,
+            mx.zeros((1, H, 300, D), mx.float16),
+            mx.zeros((1, H, 300, D), mx.float16),
+            scale,
+            2,
+            6,
+            4,
+        )
+    with pytest.raises(ValueError, match="stage rows"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec, pool_ok, sk, mx.zeros((1, H, 384, D), mx.float16), scale, 6, 4
+        )
+    with pytest.raises(ValueError, match="stage kv heads"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            pool_ok,
+            mx.zeros((1, H + 1, 256, D), mx.float16),
+            mx.zeros((1, H + 1, 256, D), mx.float16),
+            scale,
+            6,
+            4,
+        )
+
+    # 4. pool_page_rows not % 128 / wrong stream count / wrong stream width / tpr
+    with pytest.raises(ValueError, match="multiple of 128"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [2], roffs, table, 64, streams, params, 0, 1),
+            sk,
+            sv,
+            scale,
+            6,
+            4,
+        )
+    with pytest.raises(ValueError, match="exactly 4 streams"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [2], roffs[:2], table, P, streams[:2], params, 0, 1),
+            sk,
+            sv,
+            scale,
+            6,
+            4,
+        )
+    bad_streams = [kq.KVStream(H, 512 * 4, 128, mx.uint32), *streams[1:]]
+    with pytest.raises(ValueError, match="kvarn streams"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [2], roffs, table, P, bad_streams, params, 0, 1),
+            sk,
+            sv,
+            scale,
+            6,
+            4,
+        )
+
+    # 5. tail_rows < 0 and full_visibility with tail_rows < q_len - 1
+    with pytest.raises(ValueError, match="tail_rows"):
+        kq.sdpa_decode_gqa_kvarn_pool(q_dec, pool_ok, sk, sv, scale, 6, 4, tail_rows=-1)
+    with pytest.raises(ValueError, match="full_visibility"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            mx.zeros((1, 4, 4, D), mx.float16),
+            pool_ok,
+            sk,
+            sv,
+            scale,
+            6,
+            4,
+            tail_rows=2,
+            full_visibility=True,
+        )
+    with pytest.raises(ValueError, match="full_visibility"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            q_ver, pool_ok, sk, sv, scale, 4, 6, 4, tail_rows=2, full_visibility=True
+        )
+
+    # 6. tile_c == 4 rejected at D=256 for kvarn (unlike dense/kv8)
+    s256, r256, st256, _ = _make_kvarn_pool(
+        extent_pages=[2],
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=256,
+        k_bits=6,
+        v_bits=4,
+        table_rows=1,
+        table_cols=2,
+    )
+    with pytest.raises(ValueError, match="tile_c"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            mx.zeros((1, 4, 1, 256), mx.float16),
+            kq.KVPoolRef(s256, [2], r256, table, P, st256, params, 0, 1),
+            mx.zeros((1, H, 256, 256), mx.float16),
+            mx.zeros((1, H, 256, 256), mx.float16),
+            256**-0.5,
+            6,
+            4,
+            tile_c=4,
+        )
+
+    # 7. Lazy lengths require max_kv_len > 0
+    lazy_p = params + mx.array(0, dtype=mx.int32)
+    with pytest.raises(ValueError, match="max_kv_len"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef(slabs, [2], roffs, table, P, streams, lazy_p, 0, 1),
+            sk,
+            sv,
+            scale,
+            6,
+            4,
+        )
+
+    # 8. Misaligned slab (8 bytes, needs 16), eager and lazy, plus misaligned
+    #    code/axes region offsets.
+    big = mx.zeros((slabs[0].nbytes + 16,), dtype=mx.uint8)
+    mx.eval(big)
+    mis = big[8 : 8 + slabs[0].nbytes]
+    mx.eval(mis)
+    with pytest.raises(ValueError, match="16 bytes"):
+        kq.sdpa_decode_gqa_kvarn_pool(
+            q_dec,
+            kq.KVPoolRef([mis], [2], roffs, table, P, streams, params, 0, 1),
+            sk,
+            sv,
+            scale,
+            6,
+            4,
+        )
+    lazy_mis = (big + mx.array(0, dtype=mx.uint8))[8 : 8 + slabs[0].nbytes]
+    out_mis_d = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        kq.KVPoolRef([lazy_mis], [2], roffs, table, P, streams, params, 0, 1),
+        sk,
+        sv,
+        scale,
+        6,
+        4,
+    )
+    with pytest.raises(ValueError, match="16 bytes"):
+        mx.eval(out_mis_d)
+    lazy_mis_v = (big + mx.array(0, dtype=mx.uint8))[8 : 8 + slabs[0].nbytes]
+    out_mis_v = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        kq.KVPoolRef([lazy_mis_v], [2], roffs, table, P, streams, params, 0, 1),
+        sk,
+        sv,
+        scale,
+        2,
+        6,
+        4,
+    )
+    with pytest.raises(ValueError, match="16 bytes"):
+        mx.eval(out_mis_v)
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            q_ver,
+            kq.KVPoolRef(slabs, [2], [8, *roffs[1:]], table, P, streams, params, 0, 1),
+            sk,
+            sv,
+            scale,
+            2,
+            6,
+            4,
+        )
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            q_ver,
+            kq.KVPoolRef(
+                slabs,
+                [2],
+                [roffs[0], roffs[1] + 1, *roffs[2:]],
+                table,
+                P,
+                streams,
+                params,
+                0,
+                1,
+            ),
+            sk,
+            sv,
+            scale,
+            2,
+            6,
+            4,
+        )
+
+    # 9. Empty page table [[-1, -1]] is ALLOWED when row_len < sink_cap + 128
+    #    (no sealed records exist yet).
+    empty_tab = mx.array([[-1, -1]], dtype=mx.int32)
+    p_short = mx.array([0, 200], dtype=mx.int32)  # 128 sink + 72 live, 0 records
+    mx.eval(empty_tab, p_short)
+    out_s = kq.sdpa_decode_gqa_kvarn_pool(
+        q_dec,
+        kq.KVPoolRef(slabs, [2], roffs, empty_tab, P, streams, p_short, 0, 1),
+        sk,
+        sv,
+        scale,
+        6,
+        4,
+    )
+    mx.eval(out_s)
+    assert np.all(np.isfinite(np.array(out_s.astype(mx.float32))))
+
+
+@pytest.mark.parametrize(
+    "head_dim,q_len,n_rows",
+    [
+        (128, 8, 48),  # BQ = 48 (6 simdgroups / 192 threads)
+        (128, 8, 64),  # BQ = 64 (8 simdgroups / 256 threads)
+        (256, 16, 48),  # BQ = 48 at D = 256
+        (256, 16, 64),  # BQ = 64 at D = 256
+        (512, 32, 32),  # max q_len = 32 at D = 512 (dsplit)
+    ],
+)
+def test_sdpa_fa_verify_kvarn_pool_bq48_bq64_and_large_qlen(head_dim, q_len, n_rows):
+    """Exercise BQ=48, BQ=64, and D=512 max q_len=32 instantiations of
+    sdpa_fa_verify_kvarn_pool, plus non-batch-contiguous stage views."""
+    rng = np.random.default_rng(12100 + head_dim + q_len * 3 + n_rows)
+    P = 128
+    H = 2
+    B = 2
+    k_bits, v_bits = 4, 5
+    sink_cap = 128
+    row_lens = [310, 420]
+    scale = 1.0 / math.sqrt(head_dim)
+    extent_pages = [3, 3]
+    slabs, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=B,
+        table_cols=3,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, B, 3, [2, 3])
+    rows_4, sk_l, sv_l, mk_l, mv_l = [], [], [], [], []
+    max_l = max(row_lens)
+    for r in row_lens:
+        four, sk, sv, mk, mv = _synth_kvarn_row(
+            rng, H, r, head_dim, k_bits, v_bits, sink_cap, mx.float16
+        )
+        rows_4.append(four)
+        sk_l.append(sk)
+        sv_l.append(sv)
+        if r < max_l:
+            mk = np.pad(mk, ((0, 0), (0, 0), (0, max_l - r), (0, 0)))
+            mv = np.pad(mv, ((0, 0), (0, 0), (0, max_l - r), (0, 0)))
+        mk_l.append(mk[0])
+        mv_l.append(mv[0])
+    slabs = _scatter_kvarn_rows(
+        slabs, extent_pages, roffs, streams, table, P, rows_4, [0, 1]
+    )
+    sk_c = mx.concatenate(sk_l, axis=0)
+    sv_c = mx.concatenate(sv_l, axis=0)
+    # Non-batch-contiguous stage (extra padded head along axis 1)
+    sk_nb = mx.concatenate([sk_c, sk_c[:, :1]], axis=1)[:, :H]
+    sv_nb = mx.concatenate([sv_c, sv_c[:, :1]], axis=1)[:, :H]
+    q_ver = mx.array(
+        rng.standard_normal((B, H, n_rows, head_dim)) * 0.2, dtype=mx.float16
+    )
+    params = mx.array([0, 1] + row_lens, dtype=mx.int32)
+    mx.eval(sk_c, sv_c, sk_nb, sv_nb, q_ver, params)
+
+    pool = kq.KVPoolRef(slabs, extent_pages, roffs, table, P, streams, params, 0, B)
+    ov, lv = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool,
+        sk_nb,
+        sv_nb,
+        scale,
+        q_len,
+        k_bits,
+        v_bits,
+        splits=4,
+        return_lse=True,
+    )
+    mx.eval(ov, lv)
+    ref_vo, ref_vl = _ref_kvarn_verify_np(
+        np.array(q_ver.astype(mx.float32)),
+        np.stack(mk_l, axis=0),
+        np.stack(mv_l, axis=0),
+        scale,
+        q_len,
+        ends=row_lens,
+    )
+    assert np.allclose(np.array(ov.astype(mx.float32)), ref_vo, atol=4e-3, rtol=4e-3)
+    assert np.allclose(np.array(lv), ref_vl, atol=4e-3, rtol=4e-3)
+
+
+def test_sdpa_kv8_and_kvarn_pool_zero_and_window_evict_boundaries():
+    """Boundary cases for kv8 and kvarn pool SDPA: row_end == 0 / max_kv_len == 0
+    (with and without sinks), starts >= body_end, row_end <= tail_rows, and
+    evicted record page skipped by window in sdpa_fa_verify_kvarn_pool."""
+    rng = np.random.default_rng(12200)
+    D, H, gqa = 128, 2, 2
+    scale = 1.0 / math.sqrt(D)
+    sinks = mx.array([0.4, -0.5, 0.2, -0.1], dtype=mx.float32)
+
+    # 1) kv8 row_end == 0 (max_kv_len == 0), with and without sinks
+    P8 = 32
+    s8, r8, st8, _ = _make_kv8_pool(
+        extent_pages=[1],
+        pool_page_rows=P8,
+        n_kv_heads=H,
+        head_dim=D,
+        dtype=mx.float16,
+        table_rows=1,
+        table_cols=1,
+    )
+    t8 = mx.array([[-1]], dtype=mx.int32)
+    p8 = mx.array([0, 0], dtype=mx.int32)
+    q1 = mx.array(rng.standard_normal((1, H * gqa, 1, D)) * 0.2, mx.float16)
+    mx.eval(t8, p8, q1, sinks)
+    pool8_z = kq.KVPoolRef(s8, [1], r8, t8, P8, st8, p8, 0, 1)
+    o8_ns, l8_ns = kq.sdpa_decode_gqa_pool(q1, pool8_z, scale, return_lse=True)
+    o8_ws, l8_ws = kq.sdpa_decode_gqa_pool(
+        q1, pool8_z, scale, sinks=sinks, return_lse=True
+    )
+    mx.eval(o8_ns, l8_ns, o8_ws, l8_ws)
+    assert np.all(np.array(o8_ns.astype(mx.float32)) == 0.0)
+    assert np.all(np.isneginf(np.array(l8_ns)))
+    assert np.all(np.array(o8_ws.astype(mx.float32)) == 0.0)
+    assert np.allclose(np.array(l8_ws).reshape(-1), np.array(sinks), atol=1e-4)
+
+    # 2) kvarn row_end == 0, starts >= body_end, row_end <= tail_rows,
+    #    and evicted record page skipped by window in sdpa_fa_verify_kvarn_pool.
+    Pk = 128
+    sink_cap = 128
+    skv, rkv, stkv, _ = _make_kvarn_pool(
+        extent_pages=[2],
+        pool_page_rows=Pk,
+        n_kv_heads=H,
+        head_dim=D,
+        k_bits=4,
+        v_bits=4,
+        table_rows=2,
+        table_cols=2,
+    )
+    # Row 0: len=400 (sink 128 + rec0 evicted=-1 + rec1 mapped=0 + live 16)
+    # Row 1: len=0
+    t_seed = mx.array([[1, 0], [-1, -1]], dtype=mx.int32)
+    four0, sk0, sv0, mk0, mv0 = _synth_kvarn_row(
+        rng, H, 400, D, 4, 4, sink_cap, mx.float16
+    )
+    sk1 = mx.zeros_like(sk0)
+    sv1 = mx.zeros_like(sv0)
+    mx.eval(t_seed, *four0, sk0, sv0, sk1, sv1)
+    skv = _scatter_kvarn_rows(skv, [2], rkv, stkv, t_seed, Pk, [four0], [0])
+    stage_k = mx.concatenate([sk0, sk1], axis=0)
+    stage_v = mx.concatenate([sv0, sv1], axis=0)
+
+    # 2a) max_kv_len == 0 (all rows empty) with and without sinks
+    t_empty = mx.array([[-1, -1], [-1, -1]], dtype=mx.int32)
+    p_zero = mx.array([0, 1, 0, 0], dtype=mx.int32)
+    q2_d = mx.array(rng.standard_normal((2, H * gqa, 1, D)) * 0.2, mx.float16)
+    q2_v = mx.array(rng.standard_normal((2, H, gqa * 4, D)) * 0.2, mx.float16)
+    mx.eval(t_empty, p_zero, stage_k, stage_v, q2_d, q2_v)
+    pool_z = kq.KVPoolRef(skv, [2], rkv, t_empty, Pk, stkv, p_zero, 0, 2)
+    od_z, ld_z = kq.sdpa_decode_gqa_kvarn_pool(
+        q2_d, pool_z, stage_k, stage_v, scale, 4, 4, sinks=sinks, return_lse=True
+    )
+    ov_z, lv_z = kq.sdpa_fa_verify_kvarn_pool(
+        q2_v, pool_z, stage_k, stage_v, scale, 4, 4, 4, return_lse=True
+    )
+    mx.eval(od_z, ld_z, ov_z, lv_z)
+    assert np.all(np.array(od_z.astype(mx.float32)) == 0.0)
+    assert np.allclose(np.array(ld_z)[0].reshape(-1), np.array(sinks), atol=1e-4)
+    assert np.all(np.array(ov_z.astype(mx.float32)) == 0.0)
+    assert np.all(np.isneginf(np.array(lv_z)))
+
+    # 2b) Evicted rec 0 (-1) skipped by window=120 at len=400, q_len=4
+    #     (k_win_min = 400 - 4 - 120 + 1 = 277 >= 256 -> only rec 1 mapped=0 active!)
+    t_ev = mx.array([[-1, 0], [-1, -1]], dtype=mx.int32)
+    p_ev = mx.array([0, 1, 400, 0], dtype=mx.int32)
+    mx.eval(t_ev, p_ev)
+    pool_ev = kq.KVPoolRef(skv, [2], rkv, t_ev, Pk, stkv, p_ev, 0, 2)
+    ov_w, lv_w = kq.sdpa_fa_verify_kvarn_pool(
+        q2_v,
+        pool_ev,
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        4,
+        4,
+        splits=2,
+        window=120,
+        return_lse=True,
+    )
+    mx.eval(ov_w, lv_w)
+    ref_w_o, ref_w_l = _ref_kvarn_verify_np(
+        np.array(q2_v[:1].astype(mx.float32)),
+        mk0,
+        mv0,
+        scale,
+        4,
+        ends=[400],
+        window=120,
+    )
+    assert np.allclose(np.array(ov_w[:1].astype(mx.float32)), ref_w_o, atol=4e-3)
+    assert np.allclose(np.array(lv_w[:1]), ref_w_l, atol=4e-3)
+    assert np.all(np.array(ov_w[1].astype(mx.float32)) == 0.0)
+    assert np.all(np.isneginf(np.array(lv_w[1])))
+
+    # 2c) starts >= body_end (starts=[400, 0]) and row_end <= tail_rows (tail_rows=400)
+    st_past = mx.array([400, 0], dtype=mx.int32)
+    mx.eval(st_past)
+    od_sp, ld_sp = kq.sdpa_decode_gqa_kvarn_pool(
+        q2_d,
+        pool_ev,
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        4,
+        splits=2,
+        starts=st_past,
+        return_lse=True,
+    )
+    od_tl, ld_tl = kq.sdpa_decode_gqa_kvarn_pool(
+        q2_d,
+        pool_ev,
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        4,
+        splits=2,
+        tail_rows=400,
+        return_lse=True,
+    )
+    ov_sp, lv_sp = kq.sdpa_fa_verify_kvarn_pool(
+        q2_v,
+        pool_ev,
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        4,
+        4,
+        splits=2,
+        starts=st_past,
+        return_lse=True,
+    )
+    ov_tl, lv_tl = kq.sdpa_fa_verify_kvarn_pool(
+        q2_v,
+        pool_ev,
+        stage_k,
+        stage_v,
+        scale,
+        4,
+        4,
+        4,
+        splits=2,
+        tail_rows=400,
+        return_lse=True,
+    )
+    mx.eval(od_sp, ld_sp, od_tl, ld_tl, ov_sp, lv_sp, ov_tl, lv_tl)
+    for o_arr, l_arr in [
+        (od_sp, ld_sp),
+        (od_tl, ld_tl),
+        (ov_sp, lv_sp),
+        (ov_tl, lv_tl),
+    ]:
+        assert np.all(np.array(o_arr.astype(mx.float32)) == 0.0)
+        assert np.all(np.isneginf(np.array(l_arr)))
+
+
+@_REQUIRES_METAL
+def test_sdpa_pool_m5_direct_check_subprocess():
+    """Run KQ_FUSED_DIRECT_CHECK=1 over 6-stream kv8 single-run moved-base
+    replay, 6-stream kv8 pool replay, and 4-stream kvarn pool decode + verify
+    replay in a child process (kq reads KQ_FUSED_DIRECT_CHECK once per process)."""
+    script = """
+import math, numpy as np, mlx.core as mx, mlx_kquant as kq
+kq.env_cache(True)
+# 1) 6-stream kv8 moved-base direct replay
+H, GQA, D, P, L, cap, ep = 4, 2, 128, 32, 64, 128, 8
+specs = [
+    kq.KVStream(H, D // 4, 1, mx.uint32),
+    kq.KVStream(H, D // 64, 1, mx.float16),
+    kq.KVStream(H, D // 64, 1, mx.float16),
+    kq.KVStream(H, D // 4, 1, mx.uint32),
+    kq.KVStream(H, D // 64, 1, mx.float16),
+    kq.KVStream(H, D // 64, 1, mx.float16),
+]
+roffs, cur = [], 0
+for st in specs:
+    cur = ((cur + 15) // 16) * 16
+    roffs.append(cur)
+    cur += H * ep * P * st.width * st.dtype.size
+s0 = mx.zeros((cur,), dtype=mx.uint8)
+s1 = mx.zeros((cur,), dtype=mx.uint8)
+q = mx.ones((1, H * GQA, 1, D), dtype=mx.float16) * 0.1
+p = mx.array([L], dtype=mx.int32)
+xs = [mx.zeros((1, H, 1, st.width), st.dtype) for st in specs]
+mx.eval(s0, s1, q, p, *xs)
+def mk_views(s, bp):
+    vs = [
+        kq.kv_pool_view(s, ep, P, st, ro, bp * P, cap)
+        for st, ro in zip(specs, roffs)
+    ]
+    mx.eval(*vs)
+    return vs
+def g6(v0, v1, v2, v3, v4, v5, x0, x1, x2, x3, x4, x5, p_i):
+    o0 = kq.kv_append_strided(v0, x0, L, params=p_i, offset_slot=0)
+    o1 = kq.kv_append_strided(v1, x1, L, params=p_i, offset_slot=0)
+    o2 = kq.kv_append_strided(v2, x2, L, params=p_i, offset_slot=0)
+    o3 = kq.kv_append_strided(v3, x3, L, params=p_i, offset_slot=0)
+    o4 = kq.kv_append_strided(v4, x4, L, params=p_i, offset_slot=0)
+    o5 = kq.kv_append_strided(v5, x5, L, params=p_i, offset_slot=0)
+    y = kq.sdpa_decode_gqa(
+        q,
+        o0[:, :, :L+1, :],
+        o3[:, :, :L+1, :],
+        D**-0.5,
+        k_scales=o1[:, :, :L+1, :],
+        k_biases=o2[:, :, :L+1, :],
+        v_scales=o4[:, :, :L+1, :],
+        v_biases=o5[:, :, :L+1, :],
+    )
+    return [y, o0, o1, o2, o3, o4, o5]
+vs0 = mk_views(s0, 0)
+h6 = kq.fuse_graph(
+    [*vs0, *xs, p],
+    g6(*vs0, *xs, p),
+    direct=True,
+    params=12,
+    param_ranges=[(0, 0, cap - 1)],
+)
+for _ in range(3):
+    mx.eval(*kq.fused_call(h6, [*vs0, *xs, p]))
+for s_i, bp in [(s0, 4), (s1, 0), (s1, 4)]:
+    vs = mk_views(s_i, bp)
+    mx.eval(*kq.fused_call(h6, [*vs, *xs, p]))
+info6 = kq.fused_direct_info(h6)
+assert info6["state"] == "replay" and info6["plain_runs"] == 0, info6
+kq.fuse_release(h6)
+
+# 2) 6-stream kv8 pool kv_pool_append + sdpa_decode_gqa_pool direct replay
+tab8 = mx.array([[0, 1, 2, 3]], dtype=mx.int32)
+p8_0 = mx.array([0, 40, 41], dtype=mx.int32)
+mx.eval(tab8, p8_0)
+def gp8(qi, sl, tb, pi, x0, x1, x2, x3, x4, x5):
+    ra = kq.KVPoolRef([sl], [ep], roffs, tb, P, specs, pi, 0, 1)
+    so = kq.kv_pool_append(ra, [x0, x1, x2, x3, x4, x5])
+    rs = kq.KVPoolRef(so, [ep], roffs, tb, P, specs, pi, 0, 2)
+    y = kq.sdpa_decode_gqa_pool(qi, rs, D**-0.5, splits=2, max_kv_len=128)
+    return [y, so[0]]
+hp8 = kq.fuse_graph(
+    [q, s0, tab8, p8_0, *xs],
+    gp8(q, s0, tab8, p8_0, *xs),
+    direct=True,
+)
+for ln in (40, 41, 42, 43, 44):
+    pi = mx.array([0, ln, ln + 1], dtype=mx.int32)
+    mx.eval(pi)
+    mx.eval(*kq.fused_call(hp8, [q, s0, tab8, pi, *xs]))
+infop8 = kq.fused_direct_info(hp8)
+assert infop8["state"] == "replay" and infop8["plain_runs"] == 0, infop8
+kq.fuse_release(hp8)
+
+# 3) 4-stream kvarn pool decode + verify direct replay
+Pk = 128
+st_k = [
+    kq.KVStream(H, 512 * 6, 128, mx.uint32),
+    kq.KVStream(H, 384, 128, mx.float16),
+    kq.KVStream(H, 512 * 4, 128, mx.uint32),
+    kq.KVStream(H, 384, 128, mx.float16),
+]
+rk, ck = [], 0
+for st in st_k:
+    ck = ((ck + 15) // 16) * 16
+    rk.append(ck)
+    ck += H * 2 * st.width * st.dtype.size
+sk0 = mx.zeros((ck,), dtype=mx.uint8)
+tab = mx.array([[0, 1]], dtype=mx.int32)
+pk = mx.array([0, 300], dtype=mx.int32)
+stgk = mx.zeros((1, H, 256, D), dtype=mx.float16)
+stgv = mx.zeros((1, H, 256, D), dtype=mx.float16)
+qv = mx.ones((1, H, GQA * 4, D), dtype=mx.float16) * 0.1
+mx.eval(sk0, tab, pk, stgk, stgv, qv)
+def gk(qi, s, t, p_i, a, b):
+    ref = kq.KVPoolRef([s], [2], rk, t, Pk, st_k, p_i, 0, 1)
+    return [
+        kq.sdpa_decode_gqa_kvarn_pool(
+            qi, ref, a, b, D**-0.5, 6, 4, splits=2, max_kv_len=400
+        )
+    ]
+def gkv(qi, s, t, p_i, a, b):
+    ref = kq.KVPoolRef([s], [2], rk, t, Pk, st_k, p_i, 0, 1)
+    return [
+        kq.sdpa_fa_verify_kvarn_pool(
+            qi, ref, a, b, D**-0.5, 4, 6, 4, splits=2, max_kv_len=400
+        )
+    ]
+hk = kq.fuse_graph(
+    [q, sk0, tab, pk, stgk, stgv],
+    gk(q, sk0, tab, pk, stgk, stgv),
+    direct=True,
+)
+hkv = kq.fuse_graph(
+    [qv, sk0, tab, pk, stgk, stgv],
+    gkv(qv, sk0, tab, pk, stgk, stgv),
+    direct=True,
+)
+for l in (300, 300, 300, 350, 390):
+    pl = mx.array([0, l], dtype=mx.int32)
+    mx.eval(pl)
+    mx.eval(*kq.fused_call(hk, [q, sk0, tab, pl, stgk, stgv]))
+    mx.eval(*kq.fused_call(hkv, [qv, sk0, tab, pl, stgk, stgv]))
+infok = kq.fused_direct_info(hk)
+infokv = kq.fused_direct_info(hkv)
+assert infok["state"] == "replay" and infok["plain_runs"] == 0, infok
+assert infokv["state"] == "replay" and infokv["plain_runs"] == 0, infokv
+kq.fuse_release(hk)
+kq.fuse_release(hkv)
+"""
+    env = dict(os.environ, KQ_FUSED_DIRECT_CHECK="1")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+@pytest.mark.parametrize("head_dim", [128, 512])
+def test_sdpa_kvarn_pool_nan_poisoned_prefix_and_window(head_dim):
+    """NaN (0xFFFF) in masked prefix/window slots of KVarN stage or sealed
+    records must not poison attended output via 0.0f * NaN in decode, verify
+    (standard and D=512 dsplit), or non-pool sdpa_decode_gqa_kvarn."""
+    rng = np.random.default_rng(12300 + head_dim)
+    P = 128
+    H = 2
+    gqa = 2
+    sl = head_dim // 128
+    k_bits, v_bits = 6, 4
+    sink_cap = 128
+    scale = 1.0 / math.sqrt(head_dim)
+    extent_pages = [4, 4]
+    # Row 0: sink-only (85), start=19 inside sink tile [0..32)
+    # Row 1: sink+live (173), start=147 inside live tile [128..160)
+    # Row 2: sink+3 recs+live (549), start=147 inside record 0 [128..256)
+    row_lens = [85, 173, 549]
+    starts_list = [19, 147, 147]
+    pages_needed = [0, 0, 3]
+    table_cols = 4
+
+    slabs_clean, roffs, streams, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=3,
+        table_cols=table_cols,
+    )
+    slabs_pois, _, _, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=3,
+        table_cols=table_cols,
+    )
+    table = _assign_scattered_pages(rng, extent_pages, 3, table_cols, pages_needed)
+
+    nan_h = np.uint16(0xFFFF).view(np.float16)
+    rows_clean, rows_pois = [], []
+    sk_clean_l, sv_clean_l, sk_pois_l, sv_pois_l = [], [], [], []
+    for b, (rlen, st) in enumerate(zip(row_lens, starts_list, strict=True)):
+        four, sk, sv, _, _ = _synth_kvarn_row(
+            rng, H, rlen, head_dim, k_bits, v_bits, sink_cap, mx.float16
+        )
+        rows_clean.append(four)
+        sk_clean_l.append(sk)
+        sv_clean_l.append(sv)
+
+        sk_np = np.array(sk).copy()
+        sv_np = np.array(sv).copy()
+        # Poison all stage tokens strictly below start[b].
+        sink_poison = min(st, sink_cap)
+        if sink_poison > 0:
+            sk_np[0, :, :sink_poison, :] = nan_h
+            sv_np[0, :, :sink_poison, :] = nan_h
+        if b == 1:
+            # Row 1 has no sealed records; tokens [128, st) sit at stage [128, st).
+            live_poison = st - sink_cap
+            sk_np[0, :, sink_cap : sink_cap + live_poison, :] = nan_h
+            sv_np[0, :, sink_cap : sink_cap + live_poison, :] = nan_h
+        sk_pois_l.append(mx.array(sk_np))
+        sv_pois_l.append(mx.array(sv_np))
+
+        if b == 2:
+            # Poison record 0's per-token axes for tokens [128, 147) (indices 0..18).
+            ck, ak, cv, av = four
+            ak_np = np.array(ak).copy()
+            av_np = np.array(av).copy()
+            n_tok_p = st - sink_cap  # 19
+            for s_i in range(sl):
+                base = s_i * 384
+                # K other_axis (+256) and V scale/zp (0, +128) are per-token.
+                ak_np[0, :, 0, base + 256 : base + 256 + n_tok_p] = nan_h
+                av_np[0, :, 0, base : base + n_tok_p] = nan_h
+                av_np[0, :, 0, base + 128 : base + 128 + n_tok_p] = nan_h
+            rows_pois.append((ck, mx.array(ak_np), cv, mx.array(av_np)))
+        else:
+            rows_pois.append(four)
+
+    slabs_clean = _scatter_kvarn_rows(
+        slabs_clean, extent_pages, roffs, streams, table, P, rows_clean, [0, 1, 2]
+    )
+    slabs_pois = _scatter_kvarn_rows(
+        slabs_pois, extent_pages, roffs, streams, table, P, rows_pois, [0, 1, 2]
+    )
+    sk_clean = mx.concatenate(sk_clean_l, axis=0)
+    sv_clean = mx.concatenate(sv_clean_l, axis=0)
+    sk_pois = mx.concatenate(sk_pois_l, axis=0)
+    sv_pois = mx.concatenate(sv_pois_l, axis=0)
+
+    q_dec1 = mx.array(rng.standard_normal((3, H * gqa, 1, head_dim)) * 0.2, mx.float16)
+    q_dec4 = mx.array(rng.standard_normal((3, H * gqa, 4, head_dim)) * 0.2, mx.float16)
+    q_ver = mx.array(rng.standard_normal((3, H, gqa * 4, head_dim)) * 0.2, mx.float16)
+    sinks = mx.array(rng.standard_normal((H * gqa,)) * 0.3, mx.float32)
+    starts = mx.array(starts_list, dtype=mx.int32)
+    params = mx.array([0, 1, 2] + row_lens, dtype=mx.int32)
+    mx.eval(
+        sk_clean,
+        sv_clean,
+        sk_pois,
+        sv_pois,
+        q_dec1,
+        q_dec4,
+        q_ver,
+        sinks,
+        starts,
+        params,
+    )
+
+    pool_c = kq.KVPoolRef(
+        slabs_clean, extent_pages, roffs, table, P, streams, params, 0, 3
+    )
+    pool_p = kq.KVPoolRef(
+        slabs_pois, extent_pages, roffs, table, P, streams, params, 0, 3
+    )
+
+    # 1) Decode qL=1 and qL=4 with NaN-poisoned prefix before starts
+    for q_d in (q_dec1, q_dec4):
+        oc, lc = kq.sdpa_decode_gqa_kvarn_pool(
+            q_d,
+            pool_c,
+            sk_clean,
+            sv_clean,
+            scale,
+            k_bits,
+            v_bits,
+            sinks=sinks,
+            splits=4,
+            starts=starts,
+            return_lse=True,
+        )
+        op, lp = kq.sdpa_decode_gqa_kvarn_pool(
+            q_d,
+            pool_p,
+            sk_pois,
+            sv_pois,
+            scale,
+            k_bits,
+            v_bits,
+            sinks=sinks,
+            splits=4,
+            starts=starts,
+            return_lse=True,
+        )
+        mx.eval(oc, lc, op, lp)
+        assert np.all(np.isfinite(np.array(op.astype(mx.float32))))
+        assert np.all(np.isfinite(np.array(lp)))
+        assert mx.array_equal(op, oc)
+        assert mx.array_equal(lp, lc)
+
+    # 2) Verify (standard D=128 and dsplit D=512) with NaN-poisoned prefix before starts
+    vc, vlc = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool_c,
+        sk_clean,
+        sv_clean,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=4,
+        starts=starts,
+        return_lse=True,
+    )
+    vp, vlp = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool_p,
+        sk_pois,
+        sv_pois,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=4,
+        starts=starts,
+        return_lse=True,
+    )
+    mx.eval(vc, vlc, vp, vlp)
+    assert np.all(np.isfinite(np.array(vp.astype(mx.float32))))
+    assert np.all(np.isfinite(np.array(vlp)))
+    assert mx.array_equal(vp, vc)
+    assert mx.array_equal(vlp, vlc)
+
+    # 3) Verify with sliding window=190 on row 2 (len=549, q_len=4 ->
+    #    k_win_min = 549 - 4 - 190 + 1 = 356, unaligned inside record 1 [256..384)):
+    #    poison all of record 0 AND tokens [256..355] (0..99) of record 1 with NaN.
+    ck2, ak2, cv2, av2 = rows_clean[2]
+    ak2_w = np.array(ak2).copy()
+    av2_w = np.array(av2).copy()
+    ak2_w[0, :, 0, :] = nan_h
+    av2_w[0, :, 0, :] = nan_h
+    for s_i in range(sl):
+        base = s_i * 384
+        ak2_w[0, :, 1, base + 256 : base + 256 + 100] = nan_h
+        av2_w[0, :, 1, base : base + 100] = nan_h
+        av2_w[0, :, 1, base + 128 : base + 128 + 100] = nan_h
+    slabs_win, _, _, _ = _make_kvarn_pool(
+        extent_pages=extent_pages,
+        pool_page_rows=P,
+        n_kv_heads=H,
+        head_dim=head_dim,
+        k_bits=k_bits,
+        v_bits=v_bits,
+        table_rows=3,
+        table_cols=table_cols,
+    )
+    slabs_win = _scatter_kvarn_rows(
+        slabs_win,
+        extent_pages,
+        roffs,
+        streams,
+        table,
+        P,
+        [rows_clean[0], rows_clean[1], (ck2, mx.array(ak2_w), cv2, mx.array(av2_w))],
+        [0, 1, 2],
+    )
+    pool_w = kq.KVPoolRef(
+        slabs_win, extent_pages, roffs, table, P, streams, params, 0, 3
+    )
+    vw_c, vwl_c = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool_c,
+        sk_clean,
+        sv_clean,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=4,
+        window=190,
+        return_lse=True,
+    )
+    vw_p, vwl_p = kq.sdpa_fa_verify_kvarn_pool(
+        q_ver,
+        pool_w,
+        sk_pois,
+        sv_pois,
+        scale,
+        4,
+        k_bits,
+        v_bits,
+        splits=4,
+        window=190,
+        return_lse=True,
+    )
+    mx.eval(vw_c, vwl_c, vw_p, vwl_p)
+    assert np.all(np.isfinite(np.array(vw_p[2].astype(mx.float32))))
+    assert np.all(np.isfinite(np.array(vwl_p[2])))
+    assert mx.array_equal(vw_p[2], vw_c[2])
+    assert mx.array_equal(vwl_p[2], vwl_c[2])
+
+    # 4) Non-pool sdpa_decode_gqa_kvarn (Metal-only) with NaN-poisoned prefix
+    if _HAS_METAL:
+        ck2_c, ak2_c, cv2_c, av2_c = rows_clean[2]
+        ck2_p, ak2_p, cv2_p, av2_p = rows_pois[2]
+        st_np = mx.array([147], dtype=mx.int32)
+        mx.eval(st_np)
+        yn_c, ln_c = kq.sdpa_decode_gqa_kvarn(
+            q_dec1[2:3],
+            ck2_c,
+            ak2_c.reshape(1, H, 3, 3 * sl, 128),
+            cv2_c,
+            av2_c.reshape(1, H, 3, 3 * sl, 128),
+            sk_clean[2:3],
+            sv_clean[2:3],
+            549,
+            scale,
+            k_bits,
+            v_bits,
+            sinks=sinks,
+            splits=4,
+            starts=st_np,
+            return_lse=True,
+        )
+        yn_p, ln_p = kq.sdpa_decode_gqa_kvarn(
+            q_dec1[2:3],
+            ck2_p,
+            ak2_p.reshape(1, H, 3, 3 * sl, 128),
+            cv2_p,
+            av2_p.reshape(1, H, 3, 3 * sl, 128),
+            sk_pois[2:3],
+            sv_pois[2:3],
+            549,
+            scale,
+            k_bits,
+            v_bits,
+            sinks=sinks,
+            splits=4,
+            starts=st_np,
+            return_lse=True,
+        )
+        mx.eval(yn_c, ln_c, yn_p, ln_p)
+        assert np.all(np.isfinite(np.array(yn_p.astype(mx.float32))))
+        assert mx.array_equal(yn_p, yn_c)
+        assert mx.array_equal(ln_p, ln_c)
+
+
+def test_sdpa_m5_edge_cases_and_extra_guards():
+    """Additional M5 edge cases and host guards:
+    - kv8 row_end == 0 at qL=4, starts >= row_end, lazy raw_end < 0
+    - kvarn lazy raw_end < 0, D=512 dsplit row_len_oob, qL=4 at D=256 and D=512
+    - full_visibility=True exact boundary tail_rows == q_len - 1
+    - remaining sdpa_fa_verify_kvarn_pool host guards
+    """
+    rng = np.random.default_rng(12400)
+    H, gqa = 2, 2
+
+    # 1) kv8: row_end == 0 at qL=4, starts >= row_end, lazy raw_end < 0
+    P8, D8 = 32, 128
+    scale8 = D8**-0.5
+    s8, r8, st8, _ = _make_kv8_pool(
+        extent_pages=[2],
+        pool_page_rows=P8,
+        n_kv_heads=H,
+        head_dim=D8,
+        dtype=mx.float16,
+        table_rows=2,
+        table_cols=2,
+    )
+    t8 = mx.array([[0, 1], [-1, -1]], dtype=mx.int32)
+    kf8 = mx.array(rng.standard_normal((1, H, 48, D8)) * 0.2, mx.float16)
+    vf8 = mx.array(rng.standard_normal((1, H, 48, D8)) * 0.2, mx.float16)
+    six8 = (
+        *mx.quantize(kf8, group_size=64, bits=8),
+        *mx.quantize(vf8, group_size=64, bits=8),
+    )
+    mx.eval(t8, *six8)
+    s8 = _scatter_kv8_rows(s8, [2], r8, st8, t8, P8, [six8], [0])
+    q8_4 = mx.array(rng.standard_normal((2, H * gqa, 4, D8)) * 0.2, mx.float16)
+    sinks8 = mx.array([0.3, -0.2, 0.1, -0.4], dtype=mx.float32)
+    p8_0 = mx.array([0, 1, 0, 0], dtype=mx.int32)
+    p8_ok = mx.array([0, 1, 48, 0], dtype=mx.int32)
+    st_ge = mx.array([48, 60], dtype=mx.int32)
+    mx.eval(q8_4, sinks8, p8_0, p8_ok, st_ge)
+
+    # kv8 row_end == 0 at qL=4 (without and with sinks)
+    pool8_0 = kq.KVPoolRef(s8, [2], r8, t8, P8, st8, p8_0, 0, 2)
+    o_ns, l_ns = kq.sdpa_decode_gqa_pool(q8_4, pool8_0, scale8, return_lse=True)
+    o_ws, l_ws = kq.sdpa_decode_gqa_pool(
+        q8_4, pool8_0, scale8, sinks=sinks8, return_lse=True
+    )
+    mx.eval(o_ns, l_ns, o_ws, l_ws)
+    assert np.all(np.array(o_ns.astype(mx.float32)) == 0.0)
+    assert np.all(np.isneginf(np.array(l_ns)))
+    assert np.all(np.array(o_ws.astype(mx.float32)) == 0.0)
+    assert np.allclose(
+        np.array(l_ws),
+        np.broadcast_to(np.array(sinks8)[None, :, None], (2, H * gqa, 4)),
+        atol=1e-4,
+    )
+
+    # kv8 starts >= row_end (equal and strictly greater)
+    pool8_ok = kq.KVPoolRef(s8, [2], r8, t8, P8, st8, p8_ok, 0, 2)
+    o_ge, l_ge = kq.sdpa_decode_gqa_pool(
+        q8_4, pool8_ok, scale8, splits=2, starts=st_ge, return_lse=True
+    )
+    mx.eval(o_ge, l_ge)
+    assert np.all(np.array(o_ge.astype(mx.float32)) == 0.0)
+    assert np.all(np.isneginf(np.array(l_ge)))
+
+    # kv8 lazy negative raw_end < 0 -> NaN on row 1, finite on row 0
+    lazy_neg8 = mx.array([0, 1, 48, -5], dtype=mx.int32) + mx.array(0, dtype=mx.int32)
+    o_neg8, l_neg8 = kq.sdpa_decode_gqa_pool(
+        q8_4[:, :, :1, :],
+        kq.KVPoolRef(s8, [2], r8, t8, P8, st8, lazy_neg8, 0, 2),
+        scale8,
+        sinks=sinks8,
+        splits=2,
+        return_lse=True,
+        max_kv_len=64,
+    )
+    mx.eval(o_neg8, l_neg8)
+    assert np.all(np.isfinite(np.array(o_neg8[0].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(o_neg8[1].astype(mx.float32))))
+    assert np.all(np.isnan(np.array(l_neg8[1])))
+
+    # 2) kvarn qL=4 at D=256 and D=512 + exact full_visibility boundary
+    #    (tail_rows == q_len - 1) + D=512 dsplit lazy row_len_oob & raw_end < 0
+    Pk = 128
+    sink_cap = 128
+    for D in (256, 512):
+        sc = D**-0.5
+        skv, rkv, stkv, _ = _make_kvarn_pool(
+            extent_pages=[3],
+            pool_page_rows=Pk,
+            n_kv_heads=H,
+            head_dim=D,
+            k_bits=4,
+            v_bits=4,
+            table_rows=2,
+            table_cols=2,
+        )
+        tkv = mx.array([[0, 1], [2, -1]], dtype=mx.int32)
+        four0, sk0, sv0, mk0, mv0 = _synth_kvarn_row(
+            rng, H, 300, D, 4, 4, sink_cap, mx.float16
+        )
+        four1, sk1, sv1, mk1, mv1 = _synth_kvarn_row(
+            rng, H, 260, D, 4, 4, sink_cap, mx.float16
+        )
+        mx.eval(tkv, *four0, *four1, sk0, sv0, sk1, sv1)
+        skv = _scatter_kvarn_rows(skv, [3], rkv, stkv, tkv, Pk, [four0, four1], [0, 1])
+        stk = mx.concatenate([sk0, sk1], axis=0)
+        stv = mx.concatenate([sv0, sv1], axis=0)
+        qd4 = mx.array(rng.standard_normal((2, H * gqa, 4, D)) * 0.2, mx.float16)
+        qv4 = mx.array(rng.standard_normal((2, H, gqa * 4, D)) * 0.2, mx.float16)
+        pkv = mx.array([0, 1, 300, 260], dtype=mx.int32)
+        mx.eval(stk, stv, qd4, qv4, pkv)
+        poolkv = kq.KVPoolRef(skv, [3], rkv, tkv, Pk, stkv, pkv, 0, 2)
+
+        # Decode qL=4 with exact full_visibility boundary tail_rows == qL - 1 == 3
+        od4, ld4 = kq.sdpa_decode_gqa_kvarn_pool(
+            qd4,
+            poolkv,
+            stk,
+            stv,
+            sc,
+            4,
+            4,
+            splits=2,
+            tail_rows=3,
+            full_visibility=True,
+            return_lse=True,
+        )
+        # Verify q_len=4 with exact full_visibility boundary tail_rows == 3
+        ov4, lv4 = kq.sdpa_fa_verify_kvarn_pool(
+            qv4,
+            poolkv,
+            stk,
+            stv,
+            sc,
+            4,
+            4,
+            4,
+            splits=2,
+            tail_rows=3,
+            full_visibility=True,
+            return_lse=True,
+        )
+        mx.eval(od4, ld4, ov4, lv4)
+        mk1_p = np.pad(mk1, ((0, 0), (0, 0), (0, 40), (0, 0)))
+        mv1_p = np.pad(mv1, ((0, 0), (0, 0), (0, 40), (0, 0)))
+        k_np = np.concatenate([mk0, mk1_p], axis=0)
+        v_np = np.concatenate([mv0, mv1_p], axis=0)
+        rdo, rdl = _ref_kvarn_decode_np(
+            np.array(qd4.astype(mx.float32)),
+            k_np,
+            v_np,
+            sc,
+            ends=[300, 260],
+            tail_rows=3,
+            full_visibility=True,
+        )
+        rvo, rvl = _ref_kvarn_verify_np(
+            np.array(qv4.astype(mx.float32)),
+            k_np,
+            v_np,
+            sc,
+            4,
+            ends=[300, 260],
+            tail_rows=3,
+            full_visibility=True,
+        )
+        assert np.allclose(np.array(od4.astype(mx.float32)), rdo, atol=4e-3, rtol=4e-3)
+        assert np.allclose(np.array(ld4), rdl, atol=4e-3, rtol=4e-3)
+        assert np.allclose(np.array(ov4.astype(mx.float32)), rvo, atol=4e-3, rtol=4e-3)
+        assert np.allclose(np.array(lv4), rvl, atol=4e-3, rtol=4e-3)
+
+        if D == 512:
+            # D=512 dsplit lazy row_len_oob (raw_end > max_kv_len) and raw_end < 0
+            for bad_row1 in (301, -7):
+                lazy_p = mx.array([0, 1, 300, bad_row1], dtype=mx.int32) + mx.array(
+                    0, dtype=mx.int32
+                )
+                pool_bad = kq.KVPoolRef(skv, [3], rkv, tkv, Pk, stkv, lazy_p, 0, 2)
+                od_b, ld_b = kq.sdpa_decode_gqa_kvarn_pool(
+                    qd4[:, :, :1, :],
+                    pool_bad,
+                    stk,
+                    stv,
+                    sc,
+                    4,
+                    4,
+                    splits=2,
+                    return_lse=True,
+                    max_kv_len=300,
+                )
+                ov_b, lv_b = kq.sdpa_fa_verify_kvarn_pool(
+                    qv4,
+                    pool_bad,
+                    stk,
+                    stv,
+                    sc,
+                    4,
+                    4,
+                    4,
+                    splits=2,
+                    return_lse=True,
+                    max_kv_len=300,
+                )
+                mx.eval(od_b, ld_b, ov_b, lv_b)
+                assert np.all(np.isfinite(np.array(od_b[0].astype(mx.float32))))
+                assert np.all(np.isnan(np.array(od_b[1].astype(mx.float32))))
+                assert np.all(np.isnan(np.array(ld_b[1])))
+                assert np.all(np.isfinite(np.array(ov_b[0].astype(mx.float32))))
+                assert np.all(np.isnan(np.array(ov_b[1].astype(mx.float32))))
+                assert np.all(np.isnan(np.array(lv_b[1])))
+
+            # q_len > 32 rejected at D=512
+            with pytest.raises(ValueError, match="q_len"):
+                kq.sdpa_fa_verify_kvarn_pool(
+                    mx.zeros((2, H, 33, 512), mx.float16),
+                    poolkv,
+                    stk,
+                    stv,
+                    sc,
+                    33,
+                    4,
+                    4,
+                )
+
+    # 3) Remaining sdpa_fa_verify_kvarn_pool host guards (D=128)
+    s128, r128, st128, _ = _make_kvarn_pool(
+        extent_pages=[2],
+        pool_page_rows=Pk,
+        n_kv_heads=H,
+        head_dim=128,
+        k_bits=6,
+        v_bits=4,
+        table_rows=1,
+        table_cols=2,
+    )
+    t128 = mx.array([[0, 1]], dtype=mx.int32)
+    p128 = mx.array([0, 260], dtype=mx.int32)
+    sk128 = mx.zeros((1, H, 256, 128), mx.float16)
+    sv128 = mx.zeros((1, H, 256, 128), mx.float16)
+    qv128 = mx.zeros((1, H, 4, 128), mx.float16)
+    mx.eval(t128, p128, sk128, sv128, qv128)
+    pool128 = kq.KVPoolRef(s128, [2], r128, t128, Pk, st128, p128, 0, 1)
+
+    with pytest.raises(ValueError, match="window"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            qv128, pool128, sk128, sv128, 128**-0.5, 2, 6, 4, window=-1
+        )
+    with pytest.raises(ValueError, match="q_len"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            mx.zeros((1, H, 65, 128), mx.float16),
+            pool128,
+            sk128,
+            sv128,
+            128**-0.5,
+            65,
+            6,
+            4,
+        )
+    for bad_bound in [
+        mx.zeros((1,), mx.float32),
+        mx.zeros((1, 1), mx.int32),
+        mx.zeros((2,), mx.int32),
+    ]:
+        with pytest.raises(ValueError, match="starts and ends"):
+            kq.sdpa_fa_verify_kvarn_pool(
+                qv128, pool128, sk128, sv128, 128**-0.5, 2, 6, 4, starts=bad_bound
+            )
+        with pytest.raises(ValueError, match="starts and ends"):
+            kq.sdpa_fa_verify_kvarn_pool(
+                qv128, pool128, sk128, sv128, 128**-0.5, 2, 6, 4, ends=bad_bound
+            )
+    with pytest.raises(ValueError, match="stage"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            qv128,
+            pool128,
+            mx.zeros((2, H, 256, 128), mx.float16),
+            mx.zeros((2, H, 256, 128), mx.float16),
+            128**-0.5,
+            2,
+            6,
+            4,
+        )
+    bad_tpr_streams = [
+        kq.KVStream(H, 512 * 6, 64, mx.uint32),
+        *st128[1:],
+    ]
+    with pytest.raises(ValueError, match="kvarn streams"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            qv128,
+            kq.KVPoolRef(s128, [2], r128, t128, Pk, bad_tpr_streams, p128, 0, 1),
+            sk128,
+            sv128,
+            128**-0.5,
+            2,
+            6,
+            4,
+        )
+    # Misaligned codes_v (stream 2, needs 16B) and axes_v (stream 3, needs 2B)
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            qv128,
+            kq.KVPoolRef(
+                s128,
+                [2],
+                [r128[0], r128[1], r128[2] + 8, r128[3]],
+                t128,
+                Pk,
+                st128,
+                p128,
+                0,
+                1,
+            ),
+            sk128,
+            sv128,
+            128**-0.5,
+            2,
+            6,
+            4,
+        )
+    with pytest.raises(ValueError, match="region_offset"):
+        kq.sdpa_fa_verify_kvarn_pool(
+            qv128,
+            kq.KVPoolRef(
+                s128,
+                [2],
+                [r128[0], r128[1], r128[2], r128[3] + 1],
+                t128,
+                Pk,
+                st128,
+                p128,
+                0,
+                1,
+            ),
+            sk128,
+            sv128,
+            128**-0.5,
+            2,
+            6,
+            4,
+        )

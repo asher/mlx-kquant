@@ -425,6 +425,7 @@ void validate_moves_host(
 void validate_ranges_host(
     const mx::array& ranges,
     const std::vector<int64_t>& extent_pages,
+    const std::vector<KVStream>& streams,
     int pool_page_rows,
     const std::string& op) {
   if (!ranges.is_available() || ranges.shape(0) == 0) {
@@ -448,6 +449,14 @@ void validate_ranges_host(
           op +
           " ranges [first_row, first_row + rows) must lie within "
           "[0, pool_page_rows].");
+    }
+    for (const auto& st : streams) {
+      if (first_row % st.tokens_per_row != 0 || rows % st.tokens_per_row != 0) {
+        throw std::invalid_argument(
+            op +
+            " ranges first_row and rows must be divisible by "
+            "stream.tokens_per_row.");
+      }
     }
   }
 }
@@ -2084,11 +2093,9 @@ void eval_pool_copy_or_fill_cpu(
           const auto& st = streams[si];
           const int64_t tpr = st.tokens_per_row;
           const int64_t spr = pool_page_rows / tpr;
-          const int64_t r0 = static_cast<int64_t>(a1) / tpr;
+          const int64_t r0 = (static_cast<int64_t>(a1) + tpr - 1) / tpr;
           const int64_t r1 = std::min<int64_t>(
-              (static_cast<int64_t>(a1) + static_cast<int64_t>(a2) + tpr - 1) /
-                  tpr,
-              spr);
+              (static_cast<int64_t>(a1) + static_cast<int64_t>(a2)) / tpr, spr);
           if (r0 >= r1) {
             continue;
           }
@@ -2242,7 +2249,7 @@ std::vector<mx::array> kv_pool_fill(
       ranges.dtype() != mx::int32) {
     throw std::invalid_argument(op + " ranges must be an int32 array [n, 3].");
   }
-  validate_ranges_host(ranges, extent_pages, pool_page_rows, op);
+  validate_ranges_host(ranges, extent_pages, streams, pool_page_rows, op);
   std::vector<mx::Shape> out_shapes;
   std::vector<mx::Dtype> out_dtypes;
   out_shapes.reserve(slabs.size());

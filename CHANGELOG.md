@@ -7,8 +7,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- Paged KV pool primitives (`KVStream`, `KVPoolRef`, `kv_append_strided`, `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_append`, `kv_pool_copy_rows`, and `kv_pool_fill`) with 64-bit offsets, CPU eval paths, and host input guards (`kv_append_strided` and `kv_pool_append` support direct graph replay; `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_copy_rows`, and `kv_pool_fill` are excluded from direct replay).
-- Paged KV pool attention kernels (`sdpa_decode_gqa_pool` and batched `sdpa_fa_verify_pool`) with extent-class specialization (1, 4, 16), bounds-checked page table reads, CPU eval paths, and direct graph replay support.
+- Paged KV pool primitives (`KVStream`, `KVPoolRef`, `kv_append_strided`, `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_append`, `kv_pool_copy_rows`, and `kv_pool_fill`) with 64-bit offsets, CPU eval paths, and host input guards (`kv_append_strided` and `kv_pool_append` support direct graph replay, while `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_copy_rows`, and `kv_pool_fill` are excluded from direct replay).
+- Paged KV pool attention kernels (`sdpa_decode_gqa_pool` for dense 2-stream and affine 8-bit 6-stream pools, `sdpa_fa_verify_pool`, `sdpa_decode_gqa_kvarn_pool`, and `sdpa_fa_verify_kvarn_pool`) with extent-class specialization (1, 4, 16), bounds-checked page table reads, CPU eval paths, and direct graph replay support.
+- Per-input offset rebase in direct graph replay for non-overlapping views of a shared buffer (such as multi-stream KV slab views at moved bases), and zero-copy strided view reads in `sdpa_decode_gqa_kvarn` and `sdpa_fa_verify_kvarn`.
 - CPU and non-Metal fallback in `arena_alloc` when no-copy Metal buffer wrapping is unavailable.
 
 ## [0.7.2]
