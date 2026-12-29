@@ -1,3 +1,6 @@
+#include <array>
+#include <cstring>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -44,6 +47,37 @@ bool kvarn_kind_is_v(const std::string& kind, const char* op) {
   throw std::invalid_argument(
       std::string("[mlx_kquant.") + op +
       "] kind must be \"k\" or \"v\", got \"" + kind + "\".");
+}
+
+struct PyBufferGuard {
+  Py_buffer view{};
+  bool acquired{false};
+
+  explicit PyBufferGuard(PyObject* obj) {
+    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) != 0) {
+      throw nb::python_error();
+    }
+    acquired = true;
+  }
+  ~PyBufferGuard() {
+    if (acquired) {
+      PyBuffer_Release(&view);
+    }
+  }
+  PyBufferGuard(const PyBufferGuard&) = delete;
+  PyBufferGuard& operator=(const PyBufferGuard&) = delete;
+};
+
+std::array<uint8_t, 16>
+bytes_to_hash16(const nb::bytes& b, const char* op, const char* field) {
+  if (b.size() != 16) {
+    throw std::invalid_argument(
+        std::string("[mlx_kquant.") + op + "] " + field +
+        " must be 16 bytes, got " + std::to_string(b.size()) + ".");
+  }
+  std::array<uint8_t, 16> out{};
+  std::memcpy(out.data(), b.data(), 16);
+  return out;
 }
 
 } // namespace
@@ -5580,6 +5614,299 @@ NB_MODULE(_ext, m) {
         tokens_per_row alignment (first_row and rows divisible by each
         stream's tokens_per_row) on the host when ranges is evaluated. Lazy
         unaligned ranges round inward to fully covered records.
+      )");
+
+  nb::class_<mlx_kquant::KVPageIOItem>(m, "KVPageIOItem")
+      .def(nb::init<>())
+      .def(
+          nb::init<int, int64_t, int, int64_t, uint32_t>(),
+          "fd"_a,
+          "page_id"_a,
+          "valid_rows"_a,
+          "file_offset"_a,
+          "expected_crc"_a = 0u)
+      .def_rw("fd", &mlx_kquant::KVPageIOItem::fd)
+      .def_rw("page_id", &mlx_kquant::KVPageIOItem::page_id)
+      .def_rw("valid_rows", &mlx_kquant::KVPageIOItem::valid_rows)
+      .def_rw("file_offset", &mlx_kquant::KVPageIOItem::file_offset)
+      .def_rw("expected_crc", &mlx_kquant::KVPageIOItem::expected_crc);
+
+  nb::class_<mlx_kquant::KVPageIOResult>(m, "KVPageIOResult")
+      .def(nb::init<>())
+      .def_rw(
+          "bytes_transferred", &mlx_kquant::KVPageIOResult::bytes_transferred)
+      .def_rw("crc32c", &mlx_kquant::KVPageIOResult::crc32c)
+      .def_rw("failed_idx", &mlx_kquant::KVPageIOResult::failed_idx)
+      .def_rw("failed_errno", &mlx_kquant::KVPageIOResult::failed_errno);
+
+  nb::class_<mlx_kquant::KVSidecarTensorDesc>(m, "KVSidecarTensorDesc")
+      .def(nb::init<>())
+      .def(
+          nb::init<uint32_t, int32_t, uint16_t, int, std::vector<int64_t>>(),
+          "tensor_tag"_a,
+          "layer_idx"_a,
+          "dtype_code"_a,
+          "ndim"_a,
+          "shape"_a)
+      .def_rw("tensor_tag", &mlx_kquant::KVSidecarTensorDesc::tensor_tag)
+      .def_rw("layer_idx", &mlx_kquant::KVSidecarTensorDesc::layer_idx)
+      .def_rw("dtype_code", &mlx_kquant::KVSidecarTensorDesc::dtype_code)
+      .def_rw("ndim", &mlx_kquant::KVSidecarTensorDesc::ndim)
+      .def_rw("shape", &mlx_kquant::KVSidecarTensorDesc::shape);
+
+  m.def(
+      "crc32c",
+      [](nb::handle data, uint32_t init) {
+        const bool sw_crc =
+            (mlx_kquant::kq_env_flag("KQ_KV_DISK_SW_CRC32", 0) == 1);
+        PyBufferGuard guard(data.ptr());
+        const auto* ptr = static_cast<const uint8_t*>(guard.view.buf);
+        const size_t len = static_cast<size_t>(guard.view.len);
+        if (len >= 4096) {
+          nb::gil_scoped_release nogil;
+          return mlx_kquant::crc32c_impl(ptr, len, init, sw_crc);
+        }
+        return mlx_kquant::crc32c_impl(ptr, len, init, sw_crc);
+      },
+      "data"_a,
+      "init"_a = 0u,
+      R"(
+        Compute Castagnoli CRC32C (RFC 3720) over any C-contiguous Python
+        buffer (bytes, bytearray, memoryview, or ndarray).
+
+        Pass the previous return value as init to hash incrementally across
+        chunks. Releases the GIL for buffers of 4096 bytes or more while
+        holding the buffer pin. Uses ARM CRC32 hardware instructions when
+        available, or the slice-by-8 software path when KQ_KV_DISK_SW_CRC32=1
+        is set.
+      )");
+
+  m.def(
+      "kv_pool_pwrite_pages",
+      [](const std::vector<std::vector<std::optional<mx::array>>>& layer_slabs,
+         const std::vector<int64_t>& extent_pages,
+         const std::vector<std::vector<int64_t>>& layer_region_offsets,
+         const std::vector<std::vector<mlx_kquant::KVStream>>& layer_streams,
+         int pool_page_rows,
+         const std::vector<mlx_kquant::KVPageIOItem>& items,
+         const std::vector<nb::bytes>& page_hashes,
+         const nb::bytes& layout_sig_hash,
+         int64_t align_bytes,
+         int num_threads) {
+        const bool sw_crc =
+            (mlx_kquant::kq_env_flag("KQ_KV_DISK_SW_CRC32", 0) == 1);
+        std::vector<std::array<uint8_t, 16>> hashes;
+        hashes.reserve(page_hashes.size());
+        for (const auto& h : page_hashes) {
+          hashes.push_back(
+              bytes_to_hash16(h, "kv_pool_pwrite_pages", "page_hashes[i]"));
+        }
+        const auto layout_hash = bytes_to_hash16(
+            layout_sig_hash, "kv_pool_pwrite_pages", "layout_sig_hash");
+        // Verify and promote slabs while holding the GIL so no unscheduled or
+        // in-flight array reaches off-GIL C++ code.
+        for (const auto& slabs : layer_slabs) {
+          for (const auto& sl : slabs) {
+            if (sl.has_value() && !sl->is_available()) {
+              throw std::invalid_argument(
+                  "[mlx_kquant.kv_pool_pwrite_pages] slab must be evaluated "
+                  "and available (call mx.eval first).");
+            }
+          }
+        }
+        nb::gil_scoped_release nogil;
+        return mlx_kquant::kv_pool_pwrite_pages_impl(
+            layer_slabs,
+            extent_pages,
+            layer_region_offsets,
+            layer_streams,
+            pool_page_rows,
+            items,
+            hashes,
+            layout_hash,
+            align_bytes,
+            num_threads,
+            sw_crc);
+      },
+      "layer_slabs"_a,
+      "extent_pages"_a,
+      "layer_region_offsets"_a,
+      "layer_streams"_a,
+      "pool_page_rows"_a,
+      "items"_a,
+      nb::kw_only(),
+      "page_hashes"_a,
+      "layout_sig_hash"_a,
+      "align_bytes"_a = 16384,
+      "num_threads"_a = 1,
+      R"(
+        Pack and write paged KV slab pages directly to POSIX file descriptors
+        through 16 KiB-aligned 4 MiB strip buffers with PG09 footers and
+        Castagnoli CRC32C checksums. Releases the GIL.
+
+        All non-None slabs must be evaluated and row-contiguous. Dropped
+        extents are represented by None slabs paired with extent_pages[e] == 0.
+        Each item writes payload bytes in (layer, stream, head) order followed
+        by a 64-byte PG09 footer, zero-padded to align_bytes (a power of 2 in
+        [4096, 67108864], default 16384). Returns KVPageIOResult with per-item
+        CRC32C digests and any I/O failure indices and errnos. Set
+        KQ_KV_DISK_SW_CRC32=1 to force the software CRC32C path.
+      )");
+
+  m.def(
+      "kv_pool_pread_pages",
+      [](const std::vector<std::vector<std::optional<mx::array>>>& layer_slabs,
+         const std::vector<int64_t>& extent_pages,
+         const std::vector<std::vector<int64_t>>& layer_region_offsets,
+         const std::vector<std::vector<mlx_kquant::KVStream>>& layer_streams,
+         int pool_page_rows,
+         const std::vector<mlx_kquant::KVPageIOItem>& items,
+         const std::vector<nb::bytes>& expected_page_hashes,
+         const nb::bytes& layout_sig_hash,
+         bool verify_crc,
+         int num_threads,
+         int64_t align_bytes) {
+        const bool sw_crc =
+            (mlx_kquant::kq_env_flag("KQ_KV_DISK_SW_CRC32", 0) == 1);
+        std::vector<std::array<uint8_t, 16>> hashes;
+        hashes.reserve(expected_page_hashes.size());
+        for (const auto& h : expected_page_hashes) {
+          hashes.push_back(bytes_to_hash16(
+              h, "kv_pool_pread_pages", "expected_page_hashes[i]"));
+        }
+        const auto layout_hash = bytes_to_hash16(
+            layout_sig_hash, "kv_pool_pread_pages", "layout_sig_hash");
+        for (const auto& slabs : layer_slabs) {
+          for (const auto& sl : slabs) {
+            if (sl.has_value() && !sl->is_available()) {
+              throw std::invalid_argument(
+                  "[mlx_kquant.kv_pool_pread_pages] slab must be evaluated "
+                  "and available (call mx.eval first).");
+            }
+          }
+        }
+        nb::gil_scoped_release nogil;
+        return mlx_kquant::kv_pool_pread_pages_impl(
+            layer_slabs,
+            extent_pages,
+            layer_region_offsets,
+            layer_streams,
+            pool_page_rows,
+            items,
+            hashes,
+            layout_hash,
+            verify_crc,
+            num_threads,
+            align_bytes,
+            sw_crc);
+      },
+      "layer_slabs"_a,
+      "extent_pages"_a,
+      "layer_region_offsets"_a,
+      "layer_streams"_a,
+      "pool_page_rows"_a,
+      "items"_a,
+      nb::kw_only(),
+      "expected_page_hashes"_a,
+      "layout_sig_hash"_a,
+      "verify_crc"_a = true,
+      "num_threads"_a = 4,
+      "align_bytes"_a = 16384,
+      R"(
+        Read and unpack PG09 page records directly into evaluated paged KV
+        slabs through 16 KiB-aligned 4 MiB strip buffers. Releases the GIL.
+
+        Destination page_id entries must be unique across items. align_bytes
+        must be a power of 2 in [4096, 67108864] (default 16384). When
+        verify_crc is true, checks footer CRC32C, payload CRC32C, and
+        item.expected_crc. When verify_crc is false, still verifies PG09 magic,
+        zero flags and reserved fields, valid_rows, payload_bytes,
+        expected_page_hashes, and layout_sig_hash. Failed items report POSIX
+        errno, -1 for CRC mismatch, or -2 for short read or corrupt frame in
+        failed_errno. A failed read may leave partial or corrupt bytes in rows
+        [0, valid_rows) of that destination slot, so callers must discard
+        failed pages. Rows past valid_rows are always left untouched. Set
+        KQ_KV_DISK_SW_CRC32=1 to force the software CRC32C path.
+      )");
+
+  m.def(
+      "kv_sidecar_pwrite",
+      [](int fd,
+         const nb::bytes& header_meta_bytes,
+         const std::vector<mx::array>& arrays,
+         const std::vector<mlx_kquant::KVSidecarTensorDesc>& tensor_descs,
+         const nb::bytes& cache_hash,
+         int64_t align_bytes) {
+        const bool sw_crc =
+            (mlx_kquant::kq_env_flag("KQ_KV_DISK_SW_CRC32", 0) == 1);
+        std::vector<uint8_t> hdr(header_meta_bytes.size());
+        if (!hdr.empty()) {
+          std::memcpy(hdr.data(), header_meta_bytes.data(), hdr.size());
+        }
+        const auto hash =
+            bytes_to_hash16(cache_hash, "kv_sidecar_pwrite", "cache_hash");
+        for (size_t t = 0; t < arrays.size(); ++t) {
+          if (!arrays[t].is_available()) {
+            throw std::invalid_argument(
+                "[mlx_kquant.kv_sidecar_pwrite] arrays[" + std::to_string(t) +
+                "] must be evaluated and available (call mx.eval first).");
+          }
+        }
+        nb::gil_scoped_release nogil;
+        return mlx_kquant::kv_sidecar_pwrite_impl(
+            fd, hdr, arrays, tensor_descs, hash, align_bytes, sw_crc);
+      },
+      "fd"_a,
+      "header_meta_bytes"_a,
+      "arrays"_a,
+      "tensor_descs"_a,
+      "cache_hash"_a,
+      nb::kw_only(),
+      "align_bytes"_a = 16384,
+      R"(
+        Stream an SD09 sidecar file in a single aligned forward pass through a
+        16 KiB-aligned 4 MiB strip buffer and release the GIL.
+
+        All input arrays must be evaluated, and non-empty arrays must be
+        row-contiguous (zero-size arrays of any stride are accepted). Validates
+        the SD09 header, desc_table_offset, and tensor shapes (0 to 8 dims),
+        writes 64-byte-aligned tensor payloads, appends the 96-byte descriptor
+        table with per-tensor CRC32C checksums and the 64-byte ST09 trailer,
+        and zero-pads to align_bytes (a power of 2 in [4096, 67108864], default
+        16384). Raises RuntimeError on pwrite failure. Returns
+        (disk_bytes, payload_crc32c). Set KQ_KV_DISK_SW_CRC32=1 to force the
+        software CRC32C path.
+      )");
+
+  m.def(
+      "array_pread_new",
+      [](const std::vector<int64_t>& shape,
+         mx::Dtype dtype,
+         int fd,
+         int64_t file_offset,
+         uint32_t expected_crc,
+         bool verify_crc) {
+        const bool sw_crc =
+            (mlx_kquant::kq_env_flag("KQ_KV_DISK_SW_CRC32", 0) == 1);
+        nb::gil_scoped_release nogil;
+        return mlx_kquant::array_pread_new_impl(
+            shape, dtype, fd, file_offset, expected_crc, verify_crc, sw_crc);
+      },
+      "shape"_a,
+      "dtype"_a,
+      "fd"_a,
+      "file_offset"_a,
+      "expected_crc"_a = 0u,
+      "verify_crc"_a = true,
+      R"(
+        Allocate an exclusive MLX array and read its raw bytes from fd at
+        file_offset through a 16 KiB-aligned 4 MiB bounce buffer. Releases the
+        GIL.
+
+        Handles zero-size shapes without reading fd. Raises ValueError on
+        invalid arguments, size overflow, short read, or CRC32C mismatch when
+        verify_crc is true, and RuntimeError on pread failure. Set
+        KQ_KV_DISK_SW_CRC32=1 to force the software CRC32C path.
       )");
 
   m.def(

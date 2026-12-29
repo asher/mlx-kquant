@@ -3,6 +3,7 @@
 // and quantize).
 #pragma once
 
+#include <array>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -5255,6 +5256,88 @@ std::vector<mx::array> kv_pool_fill(
     mx::array ranges,
     int pool_page_rows,
     mx::StreamOrDevice s = {});
+
+// Descriptor for one page-level POSIX pwrite/pread against a paged KV pool.
+struct KVPageIOItem {
+  int fd{-1};
+  int64_t page_id{0};
+  int valid_rows{0};
+  int64_t file_offset{0};
+  uint32_t expected_crc{0};
+};
+
+// Aggregate result of kv_pool_pwrite_pages or kv_pool_pread_pages.
+// failed_errno entries are positive POSIX errno values, -1 for CRC mismatch,
+// or -2 for short read or corrupt frame.
+struct KVPageIOResult {
+  int64_t bytes_transferred{0};
+  std::vector<uint32_t> crc32c;
+  std::vector<int> failed_idx;
+  std::vector<int> failed_errno;
+};
+
+// Tensor metadata entry serialized into a sidecar descriptor table.
+struct KVSidecarTensorDesc {
+  uint32_t tensor_tag{0};
+  int32_t layer_idx{0};
+  uint16_t dtype_code{0};
+  int ndim{0};
+  std::vector<int64_t> shape;
+};
+
+// Compute Castagnoli CRC32C (polynomial 0x82F63B78) over data[0..len),
+// optionally chained from a previous digest init (0 for a fresh checksum).
+uint32_t crc32c(const uint8_t* data, size_t len, uint32_t init = 0);
+
+// Pack and pwrite page records from evaluated base slabs through 16 KiB-aligned
+// 4 MiB strip buffers with PG09 footers and Castagnoli CRC32C checksums.
+KVPageIOResult kv_pool_pwrite_pages(
+    const std::vector<std::vector<std::optional<mx::array>>>& layer_slabs,
+    const std::vector<int64_t>& extent_pages,
+    const std::vector<std::vector<int64_t>>& layer_region_offsets,
+    const std::vector<std::vector<KVStream>>& layer_streams,
+    int pool_page_rows,
+    const std::vector<KVPageIOItem>& items,
+    const std::vector<std::array<uint8_t, 16>>& page_hashes,
+    const std::array<uint8_t, 16>& layout_sig_hash,
+    int64_t align_bytes = 16384,
+    int num_threads = 1);
+
+// Pread and verify PG09 page records directly into evaluated base slabs
+// through 16 KiB-aligned 4 MiB strip buffers.
+KVPageIOResult kv_pool_pread_pages(
+    const std::vector<std::vector<std::optional<mx::array>>>& layer_slabs,
+    const std::vector<int64_t>& extent_pages,
+    const std::vector<std::vector<int64_t>>& layer_region_offsets,
+    const std::vector<std::vector<KVStream>>& layer_streams,
+    int pool_page_rows,
+    const std::vector<KVPageIOItem>& items,
+    const std::vector<std::array<uint8_t, 16>>& expected_page_hashes,
+    const std::array<uint8_t, 16>& layout_sig_hash,
+    bool verify_crc = true,
+    int num_threads = 4,
+    int64_t align_bytes = 16384);
+
+// Stream an SD09 sidecar file (header, metadata, 64-byte-aligned tensor
+// payloads, 96-byte descriptor table, and ST09 trailer) in one aligned pass.
+// Returns (disk_bytes, payload_crc32c).
+std::pair<int64_t, uint32_t> kv_sidecar_pwrite(
+    int fd,
+    const std::vector<uint8_t>& header_meta_bytes,
+    const std::vector<mx::array>& arrays,
+    const std::vector<KVSidecarTensorDesc>& tensor_descs,
+    const std::array<uint8_t, 16>& cache_hash,
+    int64_t align_bytes = 16384);
+
+// Allocate an exclusive MLX array and pread its bytes from fd through a
+// 16 KiB-aligned bounce buffer with optional CRC32C verification.
+mx::array array_pread_new(
+    const std::vector<int64_t>& shape,
+    mx::Dtype dtype,
+    int fd,
+    int64_t file_offset,
+    uint32_t expected_crc = 0,
+    bool verify_crc = true);
 
 // Decode/verify GQA attention over a dense 2-stream (K, V) or 6-stream
 // affine 8-bit group-64 (kw, ks, kb, vw, vs, vb) paged KV pool.

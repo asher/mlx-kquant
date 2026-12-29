@@ -2,9 +2,12 @@
 // the Python bindings.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "mlx/array.h"
@@ -400,5 +403,61 @@ const T* kq_row_major_cpu(const mx::array& a, std::vector<T>& store) {
   }
   return store.data();
 }
+
+// Internal GIL-free entrypoints for kv_disk ops: callers read
+// KQ_KV_DISK_SW_CRC32 under the GIL and pass sw_crc here so off-GIL threads
+// never call std::getenv concurrently with os.environ mutations.
+struct KVStream;
+struct KVPageIOItem;
+struct KVPageIOResult;
+struct KVSidecarTensorDesc;
+
+uint32_t
+crc32c_impl(const uint8_t* data, size_t len, uint32_t init, bool sw_crc);
+
+KVPageIOResult kv_pool_pwrite_pages_impl(
+    const std::vector<std::vector<std::optional<mx::array>>>& layer_slabs,
+    const std::vector<int64_t>& extent_pages,
+    const std::vector<std::vector<int64_t>>& layer_region_offsets,
+    const std::vector<std::vector<KVStream>>& layer_streams,
+    int pool_page_rows,
+    const std::vector<KVPageIOItem>& items,
+    const std::vector<std::array<uint8_t, 16>>& page_hashes,
+    const std::array<uint8_t, 16>& layout_sig_hash,
+    int64_t align_bytes,
+    int num_threads,
+    bool sw_crc);
+
+KVPageIOResult kv_pool_pread_pages_impl(
+    const std::vector<std::vector<std::optional<mx::array>>>& layer_slabs,
+    const std::vector<int64_t>& extent_pages,
+    const std::vector<std::vector<int64_t>>& layer_region_offsets,
+    const std::vector<std::vector<KVStream>>& layer_streams,
+    int pool_page_rows,
+    const std::vector<KVPageIOItem>& items,
+    const std::vector<std::array<uint8_t, 16>>& expected_page_hashes,
+    const std::array<uint8_t, 16>& layout_sig_hash,
+    bool verify_crc,
+    int num_threads,
+    int64_t align_bytes,
+    bool sw_crc);
+
+std::pair<int64_t, uint32_t> kv_sidecar_pwrite_impl(
+    int fd,
+    const std::vector<uint8_t>& header_meta_bytes,
+    const std::vector<mx::array>& arrays,
+    const std::vector<KVSidecarTensorDesc>& tensor_descs,
+    const std::array<uint8_t, 16>& cache_hash,
+    int64_t align_bytes,
+    bool sw_crc);
+
+mx::array array_pread_new_impl(
+    const std::vector<int64_t>& shape,
+    mx::Dtype dtype,
+    int fd,
+    int64_t file_offset,
+    uint32_t expected_crc,
+    bool verify_crc,
+    bool sw_crc);
 
 } // namespace mlx_kquant

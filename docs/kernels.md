@@ -2364,6 +2364,25 @@ table indices and lengths.
   `pool_page_rows` a multiple of 128) paired with per-row float16 `stage_k` and `stage_v`. Supports
   `sinks` (decode), `starts`, `ends`, `window` (verify), `tail_rows`, `full_visibility`,
   `return_lse`, `max_kv_len`, and CPU fallback.
+- `kv_pool_pwrite_pages` and `kv_pool_pread_pages` - pure host POSIX page I/O directly from and
+  into evaluated paged KV slabs through 16 KiB-aligned 4 MiB strip buffers with `PG09` footers,
+  Castagnoli CRC32C verification, GIL release, and multi-threaded workers (GCD on macOS, `std::thread`
+  on Linux). Accepts `KVPageIOItem` lists (`align_bytes` power of 2 in 4096 to 64 MiB, default
+  16384), returns `KVPageIOResult`, supports `None` extent holes, and leaves rows past `valid_rows`
+  untouched. When `verify_crc` is false on read, CRC32C checks are skipped while `PG09` frame
+  metadata and hashes are still checked. A failed page read may leave partial or corrupted data in
+  the destination page's `[0, valid_rows)` rows and callers must discard failed pages.
+- `kv_sidecar_pwrite` and `array_pread_new` - single-pass aligned writer for `SD09`/`ST09` sidecar
+  files (`KVSidecarTensorDesc`, 0 to 8 dims, evaluated arrays with non-empty arrays row-contiguous,
+  zero-size tensors allowed, `align_bytes` power of 2 in 4096 to 64 MiB, default 16384) and aligned
+  exclusive-buffer reader (`<= 4 MiB` 16 KiB-aligned bounce buffer) with optional CRC32C
+  verification. Both raise `ValueError` on invalid arguments or checksum/framing errors and
+  `RuntimeError` on POSIX `pwrite`/`pread` failures.
+- `crc32c` - Castagnoli CRC32C (polynomial `0x82F63B78`) over any C-contiguous Python buffer object
+  with optional `init` chaining, releasing the GIL for buffers of 4096 bytes or more. Setting
+  `KQ_KV_DISK_SW_CRC32=1` selects the portable slice-by-8 CRC32C path on ARM64 across all CRC32C
+  disk ops (`crc32c`, `kv_pool_pwrite_pages`, `kv_pool_pread_pages`, `kv_sidecar_pwrite`, and
+  `array_pread_new`). All five ops run on CPU and Linux without Metal.
 
 ## Recorded graphs
 
