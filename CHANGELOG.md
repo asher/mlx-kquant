@@ -7,11 +7,15 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- Paged KV pool primitives (`KVStream`, `KVPoolRef`, `kv_append_strided`, `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_append`, `kv_pool_copy_rows`, and `kv_pool_fill`) with 64-bit offsets, CPU eval paths, and host input guards (`kv_append_strided` and `kv_pool_append` support direct graph replay, while `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_copy_rows`, and `kv_pool_fill` are excluded from direct replay).
+- Paged KV pool primitives (`KVStream`, `KVPoolRef`, `kv_append_strided`, `kv_pool_view`, `kv_pool_gather`, `kv_pool_gather_rows`, `kv_pool_scatter`, `kv_pool_append`, `kv_pool_copy_rows`, and `kv_pool_fill`) with 64-bit offsets, CPU eval paths, and host input guards (`kv_append_strided`, `kv_pool_append`, and `kv_pool_gather_rows` support direct graph replay, while `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_copy_rows`, and `kv_pool_fill` are excluded from direct replay). `kv_pool_append` treats batch rows with negative table row indices or negative start offsets as no-op rows.
 - Direct host-to-slab POSIX disk I/O ops for paged KV pools and sidecars (`KVPageIOItem`, `KVPageIOResult`, `KVSidecarTensorDesc`, `kv_pool_pwrite_pages`, `kv_pool_pread_pages`, `kv_sidecar_pwrite`, `array_pread_new`, and `crc32c`) with 16 KiB-aligned 4 MiB strip and bounce buffers, Castagnoli CRC32C checks, GIL release, and full CPU and Linux support.
-- Paged KV pool attention kernels (`sdpa_decode_gqa_pool` for dense 2-stream and affine 8-bit 6-stream pools, `sdpa_fa_verify_pool`, `sdpa_decode_gqa_kvarn_pool`, and `sdpa_fa_verify_kvarn_pool`) with extent-class specialization (1, 4, 16), bounds-checked page table reads, CPU eval paths, and direct graph replay support.
+- Paged KV pool attention kernels (`sdpa_decode_gqa_pool` for dense and affine 8-bit 6-stream pools, `sdpa_fa_verify_pool`, `sdpa_decode_gqa_kvarn_pool`, `sdpa_fa_verify_kvarn_pool`, `sdpa_paged_rows_pool`, `sdpa_fa_indexed_pool`, `qsa_batch_dense_attend_pool`, `qsa_batch_sparse_attend_pool`, `sdpa_sparse_decode_pool`, and `sdpa_sparse_prefill_pool`) with extent-class specialization (1, 4, 16), bounds-checked page table reads, CPU eval paths, and direct graph replay support. `sdpa_decode_gqa_pool` and `sdpa_fa_verify_pool` accept optional `k_stream_idx` and `v_stream_idx` (defaults 0 and 1) for dense pools, covering 1-stream `K == V` MLA and N-stream pools.
+- Paged KV pool decode indexer scoring (`dsa_indexer_score_decode_pool`) and batched sparse selection (`qsa_batch_sparse_select_pool`) with GPU and CPU paths, bounds-checked page table reads, and direct graph replay support.
 - Per-input offset rebase in direct graph replay for non-overlapping views of a shared buffer (such as multi-stream KV slab views at moved bases), and zero-copy strided view reads in `sdpa_decode_gqa_kvarn` and `sdpa_fa_verify_kvarn`.
 - CPU and non-Metal fallback in `arena_alloc` when no-copy Metal buffer wrapping is unavailable.
+
+### Changed
+- `dsa_indexer_scores`, `dsa_indexer_topk`, and `dsa_sparse_attention` accept single-run `kv_pool_view` inputs without copying via `kq_row_major`.
 
 ## [0.7.2]
 

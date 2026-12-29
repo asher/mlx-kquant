@@ -19,7 +19,7 @@ struct KQPagedRowsMeta {
   float scale;
   int win; // shared-tile form: queries a window (0 in the per-query form)
   int gqa; // query heads per kv head
-  int pad0;
+  int has_ends; // pool_mode: 1 reads ends[b, l], 0 reads params[len_slot + b]
   ulong k_batch;
   ulong k_head;
   ulong k_seq;

@@ -38,22 +38,37 @@ template <typename T, typename IdxT, int TAIL, bool PK = false>
 kq_sdpa_sparse_decode_nax(
     const device T* Q [[buffer(0)]],
     const device T* Win [[buffer(1)]],
-    const device T* Pool [[buffer(2)]],
-    const device IdxT* Idx [[buffer(3)]],
-    const device bool* WinMask [[buffer(4)]],
-    const device bool* SelMask [[buffer(5)]],
-    device float* Oacc [[buffer(6)]],
-    device float* Ms [[buffer(7)]],
-    device float* Ls [[buffer(8)]],
-    const constant KQSdpaSparseDecodeParams* p [[buffer(9)]],
-    const device T* Sinks [[buffer(10)]],
-    device T* O [[buffer(11)]],
-    const device uchar* PoolScales [[buffer(12)]],
-    const device int* LeftPad [[buffer(13)]],
+    const device IdxT* Idx [[buffer(2)]],
+    const device uint8_t* WinMaskOrLeftPad [[buffer(3)]],
+    const device bool* SelMask [[buffer(4)]],
+    device float* Oacc [[buffer(5)]],
+    device float* Ms [[buffer(6)]],
+    device float* Ls [[buffer(7)]],
+    const constant KQSdpaSparseDecodeParams* p [[buffer(8)]],
+    const device T* Sinks [[buffer(9)]],
+    device T* O [[buffer(10)]],
     const device float* RopeFreqs
-    [[buffer(14), function_constant(kq_sdpa_has_rg)]],
+    [[buffer(11), function_constant(kq_sdpa_has_rg)]],
     const device int* RopeOffsets
-    [[buffer(15), function_constant(kq_sdpa_has_rg)]],
+    [[buffer(12), function_constant(kq_sdpa_has_rg)]],
+    const device int32_t* table [[buffer(13), function_constant(pool_mode)]],
+    const device int32_t* params [[buffer(14), function_constant(pool_mode)]],
+    const device uint8_t* s0 [[buffer(15)]],
+    const device uint8_t* s1 [[buffer(16)]],
+    const device uint8_t* s2 [[buffer(17), function_constant(pool_mode)]],
+    const device uint8_t* s3 [[buffer(18), function_constant(pool_mode)]],
+    const device uint8_t* s4 [[buffer(19), function_constant(pool_mode)]],
+    const device uint8_t* s5 [[buffer(20), function_constant(pool_mode)]],
+    const device uint8_t* s6 [[buffer(21), function_constant(pool_mode)]],
+    const device uint8_t* s7 [[buffer(22), function_constant(pool_mode)]],
+    const device uint8_t* s8 [[buffer(23), function_constant(pool_mode)]],
+    const device uint8_t* s9 [[buffer(24), function_constant(pool_mode)]],
+    const device uint8_t* s10 [[buffer(25), function_constant(pool_mode)]],
+    const device uint8_t* s11 [[buffer(26), function_constant(pool_mode)]],
+    const device uint8_t* s12 [[buffer(27), function_constant(pool_mode)]],
+    const device uint8_t* s13 [[buffer(28), function_constant(pool_mode)]],
+    const device uint8_t* s14 [[buffer(29), function_constant(pool_mode)]],
+    const device uint8_t* s15 [[buffer(30), function_constant(pool_mode)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
@@ -99,6 +114,8 @@ kq_sdpa_sparse_decode_nax(
   int w0 = 0;
   if (p->band > 0) {
     const int pos = p->koff + l;
+    const device int* LeftPad =
+        reinterpret_cast<const device int*>(WinMaskOrLeftPad);
     const int lp = p->has_left_pad ? metal::max(0, LeftPad[b]) : 0;
     w0 = metal::max(lp, pos - p->band + 1);
     W = metal::max(0, pos + 1 - w0);
@@ -106,23 +123,56 @@ kq_sdpa_sparse_decode_nax(
   const int total = W + p->N;
   const int k0 = s * p->keys_per_split;
   const int k1 = metal::min(total, k0 + p->keys_per_split);
+
+  int32_t trow = 0;
+  int32_t row_P = p->P;
+  int32_t max_pages = 0;
+  bool row_len_oob = false;
+  if (pool_mode) {
+    trow = params[p->pm.row_slot + b];
+    const int32_t raw_tok = params[p->pm.len_slot + b];
+    const int64_t cap_tok =
+        int64_t(p->pm.table_cols) * int64_t(p->pm.pool_page_rows);
+    if (trow < 0 || trow >= p->pm.table_rows || raw_tok < 0 ||
+        int64_t(raw_tok) > cap_tok || p->pm.tokens_per_row <= 0) {
+      row_len_oob = true;
+      row_P = 0;
+    } else {
+      row_P = raw_tok / p->pm.tokens_per_row;
+      if (row_P > p->P) {
+        row_len_oob = true;
+        row_P = 0;
+      }
+    }
+    max_pages = row_P > 0 ? ((row_P - 1) / p->pm.stream_page_rows + 1) : 0;
+  }
+  bool bad_page = pool_mode && row_len_oob;
+
   const device T* win_b = Win + size_t(b) * p->win_strides[0];
-  const device T* pool_b = Pool + size_t(b) * p->pool_strides[0];
-  const device uchar* pool_c = reinterpret_cast<const device uchar*>(Pool) +
-      size_t(b) * (p->pool_strides[0] / 2);
-  const device uchar* pool_s =
-      PoolScales + size_t(b) * (p->pool_strides[0] / 16);
+  const device T* Pool = reinterpret_cast<const device T*>(s0);
+  const device uchar* PoolScales = s1;
+  const device T* pool_b =
+      pool_mode ? nullptr : (Pool + size_t(b) * p->pool_strides[0]);
+  const device uchar* pool_c = pool_mode
+      ? nullptr
+      : (reinterpret_cast<const device uchar*>(Pool) +
+         size_t(b) * (p->pool_strides[0] / 2));
+  const device uchar* pool_s = pool_mode
+      ? nullptr
+      : (PoolScales + size_t(b) * (p->pool_strides[0] / 16));
   const device IdxT* idx_bl =
       Idx + size_t(b) * p->idx_strides[0] + size_t(l) * p->idx_strides[1];
-  const device bool* wm = p->has_win_mask
-      ? WinMask + size_t(b) * p->win_mask_strides[0] +
+  const device bool* wm = (p->band == 0 && p->has_win_mask)
+      ? reinterpret_cast<const device bool*>(WinMaskOrLeftPad) +
+          size_t(b) * p->win_mask_strides[0] +
           size_t(l) * p->win_mask_strides[1]
       : nullptr;
   const device bool* sm_ = p->has_sel_mask
       ? SelMask + size_t(b) * p->sel_mask_strides[0] +
           size_t(l) * p->sel_mask_strides[1]
       : nullptr;
-  const device T* safe_row = (p->band > 0 || W > 0) ? win_b : pool_b;
+  const device T* safe_row =
+      pool_mode ? nullptr : ((p->band > 0 || W > 0) ? win_b : pool_b);
 
   const short2 sc = BaseNAXFrag::get_coord();
   const short sm = sc.y;
@@ -223,8 +273,51 @@ kq_sdpa_sparse_decode_nax(
       } else {
         const int n = j - W;
         const int64_t r = int64_t(idx_bl[n]);
-        ok = ((sm_ == nullptr) || sm_[n]) && r >= 0 && r < int64_t(p->P);
-        if (PK) {
+        ok = ((sm_ == nullptr) || sm_[n]) && r >= 0 && r < int64_t(row_P);
+        if (pool_mode) {
+          if (ok) {
+            const device T* prow_ptr = nullptr;
+            const device uchar* pc_ptr = nullptr;
+            const device uchar* ps_ptr = nullptr;
+            if (kq_pool_sparse_row_ptrs<T, D, PK>(
+                    table,
+                    p->pm,
+                    trow,
+                    r,
+                    max_pages,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    s5,
+                    s6,
+                    s7,
+                    s8,
+                    s9,
+                    s10,
+                    s11,
+                    s12,
+                    s13,
+                    s14,
+                    s15,
+                    prow_ptr,
+                    pc_ptr,
+                    ps_ptr)) {
+              if (PK) {
+                is_pk = true;
+                crow = pc_ptr + col0 / 2;
+                srow = ps_ptr + part * TDE;
+              } else {
+                row = prow_ptr;
+              }
+            } else {
+              bad_page = true;
+              ok = false;
+              row = nullptr;
+            }
+          }
+        } else if (PK) {
           is_pk = true;
           if (ok) {
             crow = pool_c + size_t(r) * (p->pool_strides[1] / 2) + col0 / 2;
@@ -247,7 +340,7 @@ kq_sdpa_sparse_decode_nax(
     }
     const int n = j - W;
     const int64_t r = int64_t(idx_bl[n]);
-    return ((sm_ == nullptr) || sm_[n]) && r >= 0 && r < int64_t(p->P);
+    return ((sm_ == nullptr) || sm_[n]) && r >= 0 && r < int64_t(row_P);
   };
 
   // A tile in registers: this lane's two fragment rows (keys sm and sm + 8
@@ -266,8 +359,7 @@ kq_sdpa_sparse_decode_nax(
     bool rpk[2];
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < 2; i++) {
-      rows[i] =
-          slot_row(kt + sm + i * 8, rok[i], rpk[i], crows[i], srows[i]) + col0;
+      rows[i] = slot_row(kt + sm + i * 8, rok[i], rpk[i], crows[i], srows[i]);
     }
     STEEL_PRAGMA_UNROLL
     for (short jj = 0; jj < 4; jj++) {
@@ -288,7 +380,7 @@ kq_sdpa_sparse_decode_nax(
               v[k] = T(kq_fp4_e2m1_val[(c16 >> (4 * k)) & 15u] * sc);
             }
           } else {
-            v = *((const device T4*)(rows[i] + dd * kU));
+            v = *((const device T4*)(rows[i] + col0 + dd * kU));
           }
         }
         STEEL_PRAGMA_UNROLL
@@ -302,7 +394,7 @@ kq_sdpa_sparse_decode_nax(
       for (short i = 0; i < 2; i++) {
         T4 v = T4(0);
         if (sn < TW && rok[i]) {
-          v = *((const device T4*)(rows[i] + tail_off));
+          v = *((const device T4*)(rows[i] + col0 + tail_off));
         }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++) {
@@ -420,10 +512,15 @@ kq_sdpa_sparse_decode_nax(
   // One tile in registers at a time. A second tile loaded ahead of the
   // matmuls costs more in registers than its early loads save: a block of
   // queries that fills the GPU ran 1.9x slower with it under a tail.
-  Tile tile;
-  for (int kt = k0; kt < k1; kt += BK) {
-    load_tile(kt, tile);
-    step(tile);
+  if (!(pool_mode && row_len_oob)) {
+    Tile tile;
+    for (int kt = k0; kt < k1; kt += BK) {
+      load_tile(kt, tile);
+      step(tile);
+    }
+  }
+  if (pool_mode) {
+    bad_page = metal::simd_any(bad_page);
   }
 
   // Unnormalized partials [B, L, splits, Hp, D] and the row stats
@@ -434,21 +531,35 @@ kq_sdpa_sparse_decode_nax(
   if (p->direct) {
     // The only split: normalize here, the sink as one more logit, and
     // write the output rows.
-    metal::vec<float, 4> wgt;
-    STEEL_PRAGMA_UNROLL
-    for (short r = 0; r < 4; r++) {
-      const int h = h0 + (r >> 1) * kU + (r & 1) * 8 + sm;
-      float m_all = max_score[r];
-      float l_all = sum_score[r];
-      if (p->has_sinks) {
-        const float sink_m = M_LOG2E_F * float(Sinks[metal::min(h, p->H - 1)]);
-        m_all = metal::max(max_score[r], sink_m);
-        l_all = sum_score[r] * fast::exp2(max_score[r] - m_all) +
-            fast::exp2(sink_m - m_all);
+    if (pool_mode && bad_page) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        STEEL_PRAGMA_UNROLL
+        for (short dd = 0; dd < TDE; dd++) {
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 8; j++) {
+            Otile.frag_at(r, dd)[j] = NAN;
+          }
+        }
       }
-      wgt[r] = l_all > 0.0f ? fast::exp2(max_score[r] - m_all) / l_all : 0.0f;
+    } else {
+      metal::vec<float, 4> wgt;
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 4; r++) {
+        const int h = h0 + (r >> 1) * kU + (r & 1) * 8 + sm;
+        float m_all = max_score[r];
+        float l_all = sum_score[r];
+        if (p->has_sinks) {
+          const float sink_m =
+              M_LOG2E_F * float(Sinks[metal::min(h, p->H - 1)]);
+          m_all = metal::max(max_score[r], sink_m);
+          l_all = sum_score[r] * fast::exp2(max_score[r] - m_all) +
+              fast::exp2(sink_m - m_all);
+        }
+        wgt[r] = l_all > 0.0f ? fast::exp2(max_score[r] - m_all) / l_all : 0.0f;
+      }
+      Otile.template row_bin_op<MulOp>(wgt);
     }
-    Otile.template row_bin_op<MulOp>(wgt);
     if (!kq_sdpa_has_rg ||
         (!(TAIL == 0 && p->has_o_inv_rope) && p->o_groups == 0)) {
       device T* out = O + size_t(b) * p->o_strides[0] +
@@ -456,7 +567,8 @@ kq_sdpa_sparse_decode_nax(
           part * DE;
       Otile.store_rows(out, int(p->o_strides[1]), short(rows_valid));
     } else {
-      const bool do_inv_rope = (TAIL == 0 && p->has_o_inv_rope);
+      const bool do_inv_rope =
+          (TAIL == 0 && p->has_o_inv_rope) && !(pool_mode && bad_page);
       const float pos = do_inv_rope ? float(RopeOffsets[b] + l) : 0.0f;
       const int hpg = p->o_groups > 0 ? p->H / p->o_groups : 1;
       STEEL_PRAGMA_UNROLL
@@ -521,9 +633,14 @@ kq_sdpa_sparse_decode_nax(
       const int row = (r >> 1) * kU + (r & 1) * 8 + sm;
       if (row < rows_valid) {
         const size_t po = bls * p->Hp + h0 + row;
-        Ls[po] = sum_score[r];
-        Ms[po] =
-            max_score[r] == Limits<float>::finite_min ? kEmpty : max_score[r];
+        if (pool_mode && bad_page) {
+          Ls[po] = NAN;
+          Ms[po] = NAN;
+        } else {
+          Ls[po] = sum_score[r];
+          Ms[po] =
+              max_score[r] == Limits<float>::finite_min ? kEmpty : max_score[r];
+        }
       }
     }
   }

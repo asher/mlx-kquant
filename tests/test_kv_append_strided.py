@@ -15,6 +15,8 @@ Verifies:
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 
 import mlx.core as mx
 import numpy as np
@@ -1365,3 +1367,230 @@ def test_direct_shared_buffer_indep_off_overlap_guard():
         if h_neg is not None:
             kq.fuse_release(h_neg)
         kq.env_cache(was5)
+
+
+@metal
+def test_kv_append_strided_4stream_qsa_whole_indep_off_direct_check():
+    """4-stream same-slab in-place kv_append_strided (qsa_whole pattern: K, V,
+    raw indexer keys, and tpr=4 pooled block keys) replays under indep_off +
+    KQ_FUSED_DIRECT_CHECK=1 across moved slab bases with different per-stream
+    byte shifts, matching eager outputs and slab bytes bit-for-bit."""
+    script = """
+import math
+import numpy as np
+import mlx.core as mx
+import mlx_kquant as kq
+
+
+def _bits(a):
+    mx.eval(a)
+    return np.array(a.view(mx.uint16) if a.dtype == mx.bfloat16 else a)
+
+
+kq.env_cache(True)
+
+H_kv, H_q, D = 2, 16, 256
+H_idx, D_idx = 4, 128
+ratio, topk, L = 4, 512, 2
+P, ep, cap = 256, 12, 2048
+cap_blk = cap // ratio
+dtype = mx.float16
+scale = 1.0 / math.sqrt(D)
+
+specs = [
+    kq.KVStream(H_kv, D, 1, dtype),
+    kq.KVStream(H_kv, D, 1, dtype),
+    kq.KVStream(1, D_idx, 1, dtype),
+    kq.KVStream(1, D_idx, ratio, dtype),
+]
+roffs, cur = [], 0
+for st in specs:
+    cur = ((cur + 63) // 64) * 64
+    roffs.append(cur)
+    cur += st.heads * ep * (P // st.tokens_per_row) * st.width * st.dtype.size
+
+
+def _make_slab(seed):
+    rng = np.random.default_rng(seed)
+    buf = np.zeros((cur,), dtype=np.uint8)
+    for st, ro in zip(specs, roffs, strict=True):
+        rows = ep * (P // st.tokens_per_row)
+        vals = (rng.standard_normal((st.heads, rows, st.width)) * 0.2).astype(
+            np.float16
+        )
+        raw = vals.view(np.uint8).reshape(-1)
+        buf[ro : ro + raw.size] = raw
+    arr = mx.array(buf)
+    mx.eval(arr)
+    return arr
+
+
+def _mk_views(slab, bp):
+    vs = [
+        kq.kv_pool_view(
+            slab,
+            ep,
+            P,
+            st,
+            ro,
+            bp * (P // st.tokens_per_row),
+            cap // st.tokens_per_row,
+        )
+        for st, ro in zip(specs, roffs, strict=True)
+    ]
+    mx.eval(*vs)
+    return vs
+
+
+def _make_step_inputs(seed):
+    rng = np.random.default_rng(seed)
+    xk = mx.array(
+        (rng.standard_normal((1, H_kv, L, D)) * 0.2).astype(np.float16)
+    )
+    xv = mx.array(
+        (rng.standard_normal((1, H_kv, L, D)) * 0.2).astype(np.float16)
+    )
+    xik = mx.array(
+        (rng.standard_normal((1, 1, L, D_idx)) * 0.2).astype(np.float16)
+    )
+    xblk = mx.array(
+        (rng.standard_normal((1, 1, 1, D_idx)) * 0.2).astype(np.float16)
+    )
+    q = mx.array(
+        (rng.standard_normal((1, H_q, L, D)) * 0.2).astype(np.float16)
+    )
+    qi = mx.array(
+        (rng.standard_normal((1, H_idx, L, D_idx)) * 0.2).astype(np.float16)
+    )
+    wi = mx.array(
+        (rng.uniform(0.1, 1.0, (1, L, H_idx))).astype(np.float32)
+    )
+    mx.eval(xk, xv, xik, xblk, q, qi, wi)
+    return [xk, xv, xik, xblk, q, qi, wi]
+
+
+steps = mx.arange(1, L + 1, dtype=mx.int32)
+mx.eval(steps)
+
+
+def graph(vk, vv, vik, vblk, xk, xv, xik, xblk, q, qi, wi, p, off0, blk0):
+    ok = kq.kv_append_strided(vk, xk, off0, params=p, offset_slot=0)
+    ov = kq.kv_append_strided(vv, xv, off0, params=p, offset_slot=0)
+    oik = kq.kv_append_strided(vik, xik, off0, params=p, offset_slot=0)
+    oblk = kq.kv_append_strided(vblk, xblk, blk0, params=p, offset_slot=1)
+    scores = kq.dsa_indexer_score_decode(
+        qi,
+        oblk.reshape(1, cap_blk, D_idx),
+        wi,
+        off0,
+        ratio,
+        params=p,
+        q_offset_slot=0,
+    )
+    sel = kq.dsa_topk_indices(scores, topk, True)[:, 0].view(mx.int32)
+    ends = mx.broadcast_to((p[0:1] + steps)[None], (1, L))
+    y = kq.sdpa_paged_rows(
+        q, ok, ov, scale, sel, ends, page_rows=ratio, tail_page=True
+    )
+    return [y, ok, ov, oik, oblk]
+
+
+s0 = _make_slab(101)
+s1 = _make_slab(202)
+off_init = 2036
+blk_init = off_init // ratio
+p0 = mx.array([off_init, blk_init], dtype=mx.int32)
+mx.eval(p0)
+
+vs0 = _mk_views(s0, 0)
+ins_step0 = _make_step_inputs(300)
+h = kq.fuse_graph(
+    [*vs0, *ins_step0, p0],
+    graph(*vs0, *ins_step0, p0, off_init, blk_init),
+    direct=True,
+    params=11,
+    param_ranges=[(0, 0, cap - L), (1, 0, cap_blk - 1)],
+)
+try:
+    for step in range(3):
+        s_ref = mx.array(_bits(s0))
+        mx.eval(s_ref)
+        step_ins = _make_step_inputs(310 + step)
+        p_cur = mx.array([off_init, blk_init], dtype=mx.int32)
+        mx.eval(p_cur)
+        outs = kq.fused_call(h, [*vs0, *step_ins, p_cur])
+        mx.eval(*outs)
+        for o in outs[1:]:
+            assert kq.buffer_id(o) == kq.buffer_id(s0)
+        ref_outs = graph(
+            *_mk_views(s_ref, 0), *step_ins, p_cur, off_init, blk_init
+        )
+        mx.eval(*ref_outs)
+        np.testing.assert_array_equal(_bits(outs[0]), _bits(ref_outs[0]))
+        np.testing.assert_array_equal(_bits(s0), _bits(s_ref))
+
+    info0 = kq.fused_direct_info(h)
+    assert info0["state"] == "replay" and info0["plain_runs"] == 0, info0
+    replays_before = info0["replays"]
+
+    # Moved bases on both slabs change all pairwise relative stream offsets.
+    moved = [
+        (s0, 2, 2038, 509, 401),
+        (s0, 4, 2040, 510, 402),
+        (s1, 0, 2042, 510, 403),
+        (s1, 4, 2044, 511, 404),
+    ]
+    for idx, (slab, bp, off_i, blk_i, seed) in enumerate(moved, start=1):
+        s_ref = mx.array(_bits(slab))
+        mx.eval(s_ref)
+        vs = _mk_views(slab, bp)
+        step_ins = _make_step_inputs(seed)
+        p_i = mx.array([off_i, blk_i], dtype=mx.int32)
+        mx.eval(p_i)
+        outs = kq.fused_call(h, [*vs, *step_ins, p_i])
+        mx.eval(*outs)
+        info_now = kq.fused_direct_info(h)
+        assert info_now["state"] == "replay", info_now
+        assert info_now["plain_runs"] == 0, info_now
+        assert info_now["replays"] == replays_before + idx, info_now
+        for o in outs[1:]:
+            assert kq.buffer_id(o) == kq.buffer_id(slab)
+        ref_outs = graph(
+            *_mk_views(s_ref, bp), *step_ins, p_i, off_i, blk_i
+        )
+        mx.eval(*ref_outs)
+        np.testing.assert_array_equal(_bits(outs[0]), _bits(ref_outs[0]))
+        np.testing.assert_array_equal(_bits(slab), _bits(s_ref))
+
+    # Bound session replay on a moved base in s1.
+    s_bnd_ref = mx.array(_bits(s1))
+    mx.eval(s_bnd_ref)
+    ses = kq.bound_session()
+    try:
+        vs_b = _mk_views(s1, 2)
+        step_b = _make_step_inputs(505)
+        p_b = mx.array([2044, 511], dtype=mx.int32)
+        mx.eval(p_b)
+        outs_b = kq.bound_call(ses, h, [*vs_b, *step_b, p_b])
+        assert isinstance(outs_b, list), f"bound_call refused: {outs_b}"
+        copied = kq.bound_copy(ses, [outs_b[0]])
+        kq.bound_commit(ses)
+        kq.bound_wait(ses)
+    finally:
+        kq.bound_session_close(ses)
+    ref_b = graph(*_mk_views(s_bnd_ref, 2), *step_b, p_b, 2044, 511)
+    mx.eval(copied[0], *ref_b)
+    np.testing.assert_array_equal(_bits(copied[0]), _bits(ref_b[0]))
+    np.testing.assert_array_equal(_bits(s1), _bits(s_bnd_ref))
+finally:
+    kq.fuse_release(h)
+"""
+    env = dict(os.environ, KQ_FUSED_DIRECT_CHECK="1")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

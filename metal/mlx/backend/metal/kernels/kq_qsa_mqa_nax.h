@@ -12,6 +12,7 @@
 #include <metal_stdlib>
 #include <metal_tensor>
 
+#include "mlx/backend/metal/kernels/kq_sdpa_pool_meta.h"
 #include "mlx/backend/metal/kernels/utils.h"
 
 using namespace metal;
@@ -34,6 +35,7 @@ struct KqQsaMqaArgs {
   int len[4];
   int kb_cap[4];
   int kt_cap[4];
+  int max_kv_len;
 };
 
 template <typename T>
@@ -58,6 +60,10 @@ template <typename T>
     const device T* vt2 [[buffer(17)]],
     const device T* vt3 [[buffer(18)]],
     const device int32_t* pages [[buffer(19)]],
+    const device int32_t* table [[buffer(20), function_constant(pool_mode)]],
+    const device int32_t* params [[buffer(21), function_constant(pool_mode)]],
+    const constant KQPoolSDPAMeta& pm
+    [[buffer(22), function_constant(pool_mode)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -75,18 +81,43 @@ template <typename T>
   const uint lane = simd_lid;
   const uint tid = sg * 32u + lane;
 
-  const int bl = a.bl[bi];
-  const int len = a.len[bi];
-  const int key_end = a.causal ? (len - a.L + l + 1) : len;
+  int32_t trow = 0;
+  int32_t max_pages = 0;
+  bool row_len_oob = false;
+  int bl = 0;
+  int len = 0;
+  if (pool_mode) {
+    trow = params[pm.row_slot + b];
+    const int raw_len = params[pm.len_slot + b];
+    const int64_t cap = int64_t(pm.table_cols) * int64_t(pm.pool_page_rows);
+    if (trow < 0 || trow >= pm.table_rows || raw_len < 0 ||
+        int64_t(raw_len) > cap || raw_len > a.max_kv_len) {
+      row_len_oob = true;
+      len = 0;
+    } else {
+      len = raw_len;
+    }
+    max_pages = len > 0 ? ((len - 1) / pm.pool_page_rows + 1) : 0;
+  } else {
+    bl = a.bl[bi];
+    len = a.len[bi];
+  }
+  const int key_end = row_len_oob ? 0 : (a.causal ? (len - a.L + l + 1) : len);
 
-  const device T* kbs[4] = {kb0, kb1, kb2, kb3};
-  const device T* kts[4] = {kt0, kt1, kt2, kt3};
-  const device T* vbs[4] = {vb0, vb1, vb2, vb3};
-  const device T* vts[4] = {vt0, vt1, vt2, vt3};
-  const device T* kb = kbs[bi] + int64_t(kvh) * a.kb_cap[bi] * D;
-  const device T* kt = kts[bi] + int64_t(kvh) * a.kt_cap[bi] * D;
-  const device T* vb = vbs[bi] + int64_t(kvh) * a.kb_cap[bi] * D;
-  const device T* vt = vts[bi] + int64_t(kvh) * a.kt_cap[bi] * D;
+  const device T* kb = nullptr;
+  const device T* kt = nullptr;
+  const device T* vb = nullptr;
+  const device T* vt = nullptr;
+  if (!pool_mode) {
+    const device T* kbs[4] = {kb0, kb1, kb2, kb3};
+    const device T* kts[4] = {kt0, kt1, kt2, kt3};
+    const device T* vbs[4] = {vb0, vb1, vb2, vb3};
+    const device T* vts[4] = {vt0, vt1, vt2, vt3};
+    kb = kbs[bi] + int64_t(kvh) * a.kb_cap[bi] * D;
+    kt = kts[bi] + int64_t(kvh) * a.kt_cap[bi] * D;
+    vb = vbs[bi] + int64_t(kvh) * a.kb_cap[bi] * D;
+    vt = vts[bi] + int64_t(kvh) * a.kt_cap[bi] * D;
+  }
 
   const int n_pages = a.n_pages;
   const int pr = a.page_rows;
@@ -94,7 +125,10 @@ template <typename T>
       (a.tail_page != 0) && (key_end > 0) && (key_end % pr != 0);
   const int tail_pg = key_end / pr;
   const int total_pages = n_pages + (has_tail ? 1 : 0);
-  const int total_slots = key_end > 0 ? total_pages * pr : 0;
+  const int eff_pr = (key_end > 0) ? metal::min(pr, key_end) : 0;
+  const int64_t total_slots = (key_end > 0 && !row_len_oob)
+      ? int64_t(total_pages) * int64_t(eff_pr)
+      : 0;
 
   // Stage Q [16 heads, 256] (8 KB) into sm_q so matmul2d reads contiguous rows.
   // Total TGSM: 16 KB (sm_kv) + 8 KB (sm_q) + 2 KB (sm_s) + 1 KB (sm_p) + 64 B.
@@ -109,9 +143,18 @@ template <typename T>
   const size_t q_base = ((size_t(b) * a.H + h0) * a.L + l) * D;
   const uint d0_ld = lane << 3; // 8 elems = 16 bytes
   if (total_slots <= 0) {
-    for (uint h = sg; h < G; h += 8u) {
-      device T* op = out + q_base + size_t(h) * q_ld + d0_ld;
-      *reinterpret_cast<device uint4*>(op) = uint4(0u);
+    if (pool_mode && row_len_oob) {
+      for (uint h = sg; h < G; h += 8u) {
+        device T* op = out + q_base + size_t(h) * q_ld + d0_ld;
+        for (uint j = 0u; j < 8u; ++j) {
+          op[j] = T(NAN);
+        }
+      }
+    } else {
+      for (uint h = sg; h < G; h += 8u) {
+        device T* op = out + q_base + size_t(h) * q_ld + d0_ld;
+        *reinterpret_cast<device uint4*>(op) = uint4(0u);
+      }
     }
     return;
   }
@@ -126,14 +169,14 @@ template <typename T>
   }
 
   const device int32_t* prow = pages + (size_t(b) * a.L + l) * n_pages;
-  auto resolve_row = [&](int slot) -> int64_t {
+  auto resolve_row = [&](int64_t slot) -> int64_t {
     if (slot >= total_slots) {
       return -1;
     }
-    const int p_idx = (pr == 1) ? slot : (slot / pr);
-    const int r_in_p = (pr == 1) ? 0 : (slot % pr);
+    const int64_t p_idx = (eff_pr == 1) ? slot : (slot / eff_pr);
+    const int64_t r_in_p = (eff_pr == 1) ? 0 : (slot % eff_pr);
     int64_t pg;
-    if (p_idx < n_pages) {
+    if (p_idx < int64_t(n_pages)) {
       if (a.pages_u32) {
         pg = int64_t(reinterpret_cast<const device uint32_t*>(prow)[p_idx]);
       } else {
@@ -146,28 +189,73 @@ template <typename T>
     } else {
       pg = int64_t(tail_pg);
     }
-    const int64_t row = pg * pr + r_in_p;
+    const int64_t row = pg * int64_t(pr) + r_in_p;
     return (row >= 0 && row < key_end) ? row : -1;
   };
 
-  auto load_kv = [&](int blk, bool is_v) {
+  auto load_kv = [&](int64_t blk, bool is_v) {
     const uint k_base = tid >> 5;
 #pragma clang loop unroll(full)
     for (uint iter = 0u; iter < 4u; ++iter) {
       const uint ki = k_base + iter * 8u;
-      const int64_t r = is_v ? sm_row[ki] : resolve_row(blk + int(ki));
-      if (!is_v && lane == 0u) {
-        sm_row[ki] = r;
-      }
+      int64_t r = is_v ? sm_row[ki] : resolve_row(blk + int64_t(ki));
       threadgroup T* dst = sm_kv + ki * D + d0_ld;
-      if (r >= 0) {
-        const device T* src = is_v
-            ? (r < bl ? (vb + r * D + d0_ld) : (vt + (r - bl) * D + d0_ld))
-            : (r < bl ? (kb + r * D + d0_ld) : (kt + (r - bl) * D + d0_ld));
-        *reinterpret_cast<threadgroup uint4*>(dst) =
-            *reinterpret_cast<const device uint4*>(src);
+      if (pool_mode) {
+        if (r >= 0) {
+          const device T* kp = nullptr;
+          const device T* vp = nullptr;
+          if (kq_pool_row_ptrs_dyn<T>(
+                  table,
+                  pm,
+                  trow,
+                  r,
+                  max_pages,
+                  kvh,
+                  int(D),
+                  reinterpret_cast<const device uint8_t*>(kb0),
+                  reinterpret_cast<const device uint8_t*>(kb1),
+                  reinterpret_cast<const device uint8_t*>(kb2),
+                  reinterpret_cast<const device uint8_t*>(kb3),
+                  reinterpret_cast<const device uint8_t*>(kt0),
+                  reinterpret_cast<const device uint8_t*>(kt1),
+                  reinterpret_cast<const device uint8_t*>(kt2),
+                  reinterpret_cast<const device uint8_t*>(kt3),
+                  reinterpret_cast<const device uint8_t*>(vb0),
+                  reinterpret_cast<const device uint8_t*>(vb1),
+                  reinterpret_cast<const device uint8_t*>(vb2),
+                  reinterpret_cast<const device uint8_t*>(vb3),
+                  reinterpret_cast<const device uint8_t*>(vt0),
+                  reinterpret_cast<const device uint8_t*>(vt1),
+                  reinterpret_cast<const device uint8_t*>(vt2),
+                  reinterpret_cast<const device uint8_t*>(vt3),
+                  kp,
+                  vp)) {
+            const device T* src = (is_v ? vp : kp) + d0_ld;
+            *reinterpret_cast<threadgroup uint4*>(dst) =
+                *reinterpret_cast<const device uint4*>(src);
+          } else {
+            r = -2;
+            *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+          }
+        } else {
+          *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+        }
+        if (!is_v && lane == 0u) {
+          sm_row[ki] = r;
+        }
       } else {
-        *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+        if (!is_v && lane == 0u) {
+          sm_row[ki] = r;
+        }
+        if (r >= 0) {
+          const device T* src = is_v
+              ? (r < bl ? (vb + r * D + d0_ld) : (vt + (r - bl) * D + d0_ld))
+              : (r < bl ? (kb + r * D + d0_ld) : (kt + (r - bl) * D + d0_ld));
+          *reinterpret_cast<threadgroup uint4*>(dst) =
+              *reinterpret_cast<const device uint4*>(src);
+        } else {
+          *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+        }
       }
     }
   };
@@ -217,10 +305,16 @@ template <typename T>
   float rm[2] = {-1e30f, -1e30f};
   float rl[2] = {0.0f, 0.0f};
   const float scale2 = a.scale * M_LOG2E_F;
+  bool bad_page = false;
 
-  for (int blk = 0; blk < total_slots; blk += int(BK)) {
+  for (int64_t blk = 0; blk < total_slots; blk += int64_t(BK)) {
     load_kv(blk, false);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (pool_mode && simd_any(sm_row[lane] == -2)) {
+      bad_page = true;
+      break;
+    }
 
     op_qk.run(qs, kvs, ts);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -253,9 +347,19 @@ template <typename T>
       }
     }
     op_pv.run(ps, kvs, o_acc);
-    if (blk + int(BK) < total_slots) {
+    if (blk + int64_t(BK) < total_slots) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+  }
+
+  if (pool_mode && bad_page) {
+    for (uint h = sg; h < G; h += 8u) {
+      device T* op = out + q_base + size_t(h) * q_ld + d0_ld;
+      for (uint j = 0u; j < 8u; ++j) {
+        op[j] = T(NAN);
+      }
+    }
+    return;
   }
 
 #pragma clang loop unroll(full)

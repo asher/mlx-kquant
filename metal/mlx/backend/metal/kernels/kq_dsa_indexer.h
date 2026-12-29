@@ -39,11 +39,33 @@ using namespace mlx::steel;
 constant bool kq_dsa_do_causal [[function_constant(300)]];
 constant bool kq_dsa_weights_lh [[function_constant(301)]];
 constant bool kq_dsa_bucketed_topk [[function_constant(302)]];
+constant int kq_dsa_pool_ext_class_fc [[function_constant(303)]];
+constant int kq_dsa_pool_ext_class =
+    is_function_constant_defined(kq_dsa_pool_ext_class_fc)
+    ? kq_dsa_pool_ext_class_fc
+    : 1;
+constant bool kq_dsa_pool_cand_fc [[function_constant(304)]];
+constant bool kq_dsa_pool_cand =
+    is_function_constant_defined(kq_dsa_pool_cand_fc) ? kq_dsa_pool_cand_fc
+                                                      : false;
+constant bool kq_dsa_pool_wf32_fc [[function_constant(305)]];
+constant bool kq_dsa_pool_wf32 =
+    is_function_constant_defined(kq_dsa_pool_wf32_fc) ? kq_dsa_pool_wf32_fc
+                                                      : false;
 
 template <typename T>
 METAL_FUNC uint kq_dsa_ordered_key_16(T x) {
   const ushort bits = as_type<ushort>(x);
   return (bits & 0x8000) ? uint((~bits) & 0xffff) : uint(bits | 0x8000);
+}
+
+// Raw-bit NaN checks (immune to Metal fast-math).
+METAL_FUNC bool kq_dsa_is_nan_16(half x) {
+  return (as_type<ushort>(x) & 0x7FFFu) > 0x7C00u;
+}
+
+METAL_FUNC bool kq_dsa_is_nan_16(bfloat16_t x) {
+  return (as_type<ushort>(x) & 0x7FFFu) > 0x7F80u;
 }
 
 // The index range one thread scans. A row is cut into `chunks`
@@ -172,6 +194,7 @@ kq_dsa_topk_indices_16bit(
   }
 
   threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint has_nan;
   threadgroup uint2 sg_run[8];
   threadgroup uint2 sg_cnt[THREADS / 32];
   threadgroup uint state[4];
@@ -181,6 +204,9 @@ kq_dsa_topk_indices_16bit(
   if (otid < 256) {
     atomic_store_explicit(&hist[otid], 0, memory_order_relaxed);
   }
+  if (otid == 0) {
+    atomic_store_explicit(&has_nan, 0u, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const device T* row_scores = scores + size_t(row) * params->K;
@@ -188,17 +214,53 @@ kq_dsa_topk_indices_16bit(
 
   const KQDsaTopKRange r = kq_dsa_topk_range(params, row, 0, otid, 1, THREADS);
   if (r.prefix) {
+    if (params->nan_poison) {
+      bool saw_nan = false;
+      for (int i = r.lo; i < r.hi; ++i) {
+        saw_nan |= kq_dsa_is_nan_16(row_scores[i]);
+      }
+      if (simd_any(saw_nan) && simd_lane == 0) {
+        atomic_store_explicit(&has_nan, 1u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (atomic_load_explicit(&has_nan, memory_order_relaxed) != 0u) {
+        for (int i = int(tid); i < TOPK; i += THREADS) {
+          row_out[i] = O(0xFFFFFFFFu);
+        }
+        return;
+      }
+    }
     for (int i = int(tid); i < TOPK; i += THREADS) {
       row_out[i] = O(i < r.valid ? i : 0);
     }
     return;
   }
 
-  for (int i = r.lo; i < r.hi; ++i) {
-    const uint key = kq_dsa_ordered_key_16(row_scores[i]);
-    atomic_fetch_add_explicit(&hist[key >> 8], 1, memory_order_relaxed);
+  if (params->nan_poison) {
+    bool saw_nan = false;
+    for (int i = r.lo; i < r.hi; ++i) {
+      const T sv = row_scores[i];
+      saw_nan |= kq_dsa_is_nan_16(sv);
+      const uint key = kq_dsa_ordered_key_16(sv);
+      atomic_fetch_add_explicit(&hist[key >> 8], 1, memory_order_relaxed);
+    }
+    if (simd_any(saw_nan) && simd_lane == 0) {
+      atomic_store_explicit(&has_nan, 1u, memory_order_relaxed);
+    }
+  } else {
+    for (int i = r.lo; i < r.hi; ++i) {
+      const uint key = kq_dsa_ordered_key_16(row_scores[i]);
+      atomic_fetch_add_explicit(&hist[key >> 8], 1, memory_order_relaxed);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (params->nan_poison &&
+      atomic_load_explicit(&has_nan, memory_order_relaxed) != 0u) {
+    for (int i = int(tid); i < TOPK; i += THREADS) {
+      row_out[i] = O(0xFFFFFFFFu);
+    }
+    return;
+  }
 
   uint2 v = uint2(0);
   if (otid < 256) {
@@ -314,6 +376,7 @@ template <typename T, int CHUNKS, int THREADS>
   }
 
   threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint has_nan;
   threadgroup uint2 sg_run[8];
   threadgroup uint state[3];
 
@@ -321,11 +384,30 @@ template <typename T, int CHUNKS, int THREADS>
   const int bin = 255 - int(otid);
   const KQDsaTopKRange r =
       kq_dsa_topk_range(params, row, chunk, otid, CHUNKS, THREADS);
+  const size_t row_base = size_t(row) * CHUNKS;
   if (r.prefix) {
+    if (params->nan_poison) {
+      if (otid == 0) {
+        atomic_store_explicit(&has_nan, 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const device T* row_scores = scores + size_t(row) * params->K;
+      bool saw_nan = false;
+      for (int i = r.lo; i < r.hi; ++i) {
+        saw_nan |= kq_dsa_is_nan_16(row_scores[i]);
+      }
+      if (simd_any(saw_nan) && simd_lane == 0) {
+        atomic_store_explicit(&has_nan, 1u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (otid == 0) {
+        hist_lo[(row_base + chunk) * KQ_DSA_TOPK_LO_STRIDE + 259] =
+            atomic_load_explicit(&has_nan, memory_order_relaxed);
+      }
+    }
     return;
   }
   const uint topk = uint(params->topk);
-  const size_t row_base = size_t(row) * CHUNKS;
 
   // x: the bin over the whole row. y: the bin over the chunks before this.
   uint2 v = uint2(0);
@@ -337,6 +419,9 @@ template <typename T, int CHUNKS, int THREADS>
     }
     atomic_store_explicit(&hist[otid], 0, memory_order_relaxed);
   }
+  if (otid == 0) {
+    atomic_store_explicit(&has_nan, 0u, memory_order_relaxed);
+  }
   const uint2 run = kq_dsa_topk_scan(v, sg_run, otid, simd_lane, simd_group);
   if (otid < 256 && run.x >= topk && run.x - v.x < topk) {
     state[0] = uint(bin);
@@ -347,10 +432,25 @@ template <typename T, int CHUNKS, int THREADS>
 
   const uint threshold_hi = state[0];
   const device T* row_scores = scores + size_t(row) * params->K;
-  for (int i = r.lo; i < r.hi; ++i) {
-    const uint key = kq_dsa_ordered_key_16(row_scores[i]);
-    if ((key >> 8) == threshold_hi) {
-      atomic_fetch_add_explicit(&hist[key & 0xff], 1, memory_order_relaxed);
+  if (params->nan_poison) {
+    bool saw_nan = false;
+    for (int i = r.lo; i < r.hi; ++i) {
+      const T sv = row_scores[i];
+      saw_nan |= kq_dsa_is_nan_16(sv);
+      const uint key = kq_dsa_ordered_key_16(sv);
+      if ((key >> 8) == threshold_hi) {
+        atomic_fetch_add_explicit(&hist[key & 0xff], 1, memory_order_relaxed);
+      }
+    }
+    if (simd_any(saw_nan) && simd_lane == 0) {
+      atomic_store_explicit(&has_nan, 1u, memory_order_relaxed);
+    }
+  } else {
+    for (int i = r.lo; i < r.hi; ++i) {
+      const uint key = kq_dsa_ordered_key_16(row_scores[i]);
+      if ((key >> 8) == threshold_hi) {
+        atomic_fetch_add_explicit(&hist[key & 0xff], 1, memory_order_relaxed);
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -361,6 +461,11 @@ template <typename T, int CHUNKS, int THREADS>
   }
   if (otid < 3) {
     o[256 + otid] = state[otid];
+  }
+  if (otid == 0) {
+    o[259] = params->nan_poison
+        ? atomic_load_explicit(&has_nan, memory_order_relaxed)
+        : 0u;
   }
 }
 
@@ -393,6 +498,21 @@ template <typename T, typename O, int CHUNKS, int THREADS>
   device O* row_out = out + size_t(row) * params->topk;
   const KQDsaTopKRange r =
       kq_dsa_topk_range(params, row, chunk, otid, CHUNKS, THREADS);
+  const size_t row_base = size_t(row) * CHUNKS;
+  if (params->nan_poison) {
+    uint row_nan = 0u;
+    for (int c = 0; c < CHUNKS; ++c) {
+      row_nan |= hist_lo[(row_base + c) * KQ_DSA_TOPK_LO_STRIDE + 259];
+    }
+    if (row_nan != 0u) {
+      if (chunk == 0) {
+        for (int i = int(tid); i < params->topk; i += THREADS) {
+          row_out[i] = O(0xFFFFFFFFu);
+        }
+      }
+      return;
+    }
+  }
   if (r.prefix) {
     if (chunk == 0) {
       for (int i = int(tid); i < params->topk; i += THREADS) {
@@ -401,7 +521,6 @@ template <typename T, typename O, int CHUNKS, int THREADS>
     }
     return;
   }
-  const size_t row_base = size_t(row) * CHUNKS;
   const device uint* mine =
       hist_lo + (row_base + chunk) * KQ_DSA_TOPK_LO_STRIDE;
 
@@ -969,6 +1088,422 @@ kq_dsa_indexer_score_decode(
           simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
       }
+    }
+  }
+}
+
+struct KqDsaPoolDecodeMeta {
+  int64_t region_offsets[16];
+  int64_t extent_pages[16];
+  int32_t pool_page_rows;
+  int32_t stream_page_rows;
+  int32_t tokens_per_row;
+  int32_t n_extents;
+  int32_t table_rows;
+  int32_t table_cols;
+  int32_t row_slot;
+  int32_t len_slot;
+  int32_t q_offset_slot;
+  int32_t q_offset;
+  int32_t ratio;
+  int32_t ql;
+  int32_t max_kv_len;
+  int32_t ncol;
+  int32_t keys_per_tg;
+  int32_t _pad0;
+};
+
+METAL_FUNC const device uint8_t* kq_dsa_pool_select_slab(
+    int32_t ext,
+    const device uint8_t* s0,
+    const device uint8_t* s1,
+    const device uint8_t* s2,
+    const device uint8_t* s3,
+    const device uint8_t* s4,
+    const device uint8_t* s5,
+    const device uint8_t* s6,
+    const device uint8_t* s7,
+    const device uint8_t* s8,
+    const device uint8_t* s9,
+    const device uint8_t* s10,
+    const device uint8_t* s11,
+    const device uint8_t* s12,
+    const device uint8_t* s13,
+    const device uint8_t* s14,
+    const device uint8_t* s15) {
+  if (kq_dsa_pool_ext_class == 1) {
+    return s0;
+  }
+  if (kq_dsa_pool_ext_class == 4) {
+    switch (ext) {
+      case 0:
+        return s0;
+      case 1:
+        return s1;
+      case 2:
+        return s2;
+      default:
+        return s3;
+    }
+  }
+  switch (ext) {
+    case 0:
+      return s0;
+    case 1:
+      return s1;
+    case 2:
+      return s2;
+    case 3:
+      return s3;
+    case 4:
+      return s4;
+    case 5:
+      return s5;
+    case 6:
+      return s6;
+    case 7:
+      return s7;
+    case 8:
+      return s8;
+    case 9:
+      return s9;
+    case 10:
+      return s10;
+    case 11:
+      return s11;
+    case 12:
+      return s12;
+    case 13:
+      return s13;
+    case 14:
+      return s14;
+    default:
+      return s15;
+  }
+}
+
+// Raw-bit NaN-preserving ReLU immune to Metal fast-math fmax NaN suppression.
+METAL_FUNC float kq_dsa_relu_nan_preserving(float x) {
+  return ((as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u) ? x
+                                                          : metal::max(x, 0.0f);
+}
+
+// Paged-pool decode scorer with runtime query length (1 <= meta.ql <= 8) and
+// 23 buffer slots. Function constants specialize extent class (303: 1/4/16),
+// candidate list indexing (304), and float32 head weights (305). Table loads
+// are bounds-checked against live_pages = ceil(row_end_rows /
+// stream_page_rows). Runtime out-of-range lengths, invalid table rows, negative
+// q_offset, or unmapped active pages write NaN. Masked or out-of-range
+// candidate columns write Limits<T>::finite_min.
+template <typename T, int H, int D = 128, int SGS = 8>
+[[kernel, max_total_threads_per_threadgroup(SGS * 32)]] void
+kq_dsa_indexer_score_decode_pool(
+    const device T* Q [[buffer(0)]],
+    const device uint8_t* W [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const device int* C [[buffer(3)]],
+    const device int32_t* table [[buffer(4)]],
+    const device int32_t* params [[buffer(5)]],
+    const constant KqDsaPoolDecodeMeta& meta [[buffer(6)]],
+    const device uint8_t* s0 [[buffer(7)]],
+    const device uint8_t* s1 [[buffer(8)]],
+    const device uint8_t* s2 [[buffer(9)]],
+    const device uint8_t* s3 [[buffer(10)]],
+    const device uint8_t* s4 [[buffer(11)]],
+    const device uint8_t* s5 [[buffer(12)]],
+    const device uint8_t* s6 [[buffer(13)]],
+    const device uint8_t* s7 [[buffer(14)]],
+    const device uint8_t* s8 [[buffer(15)]],
+    const device uint8_t* s9 [[buffer(16)]],
+    const device uint8_t* s10 [[buffer(17)]],
+    const device uint8_t* s11 [[buffer(18)]],
+    const device uint8_t* s12 [[buffer(19)]],
+    const device uint8_t* s13 [[buffer(20)]],
+    const device uint8_t* s14 [[buffer(21)]],
+    const device uint8_t* s15 [[buffer(22)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tgp_size [[threads_per_threadgroup]],
+    ushort simd_gid [[simdgroup_index_in_threadgroup]],
+    ushort simd_lid [[thread_index_in_simdgroup]]) {
+  using MatT = metal::simdgroup_matrix<T, 8, 8>;
+  using MatF = metal::simdgroup_matrix<float, 8, 8>;
+  constexpr int NHT = (H + 7) / 8;
+  constexpr int HP = NHT * 8;
+  constexpr int NDT = D / 8;
+  constexpr int CH = D / 8;
+  constexpr int LD = D + 8;
+  constexpr int KB = 8;
+
+  threadgroup T Qs[HP * LD];
+  threadgroup float Wsm[NHT * 64];
+  threadgroup T Ktail[SGS * KB * LD];
+  threadgroup float Os[SGS * 64];
+  threadgroup int64_t Krow_off[SGS * KB];
+  threadgroup int8_t Krow_ext[SGS * KB];
+  threadgroup uint8_t Krow_state[SGS * KB];
+
+  const int ncol = meta.ncol;
+  const int tg0 = int(tid.x) * meta.keys_per_tg;
+  if (tg0 >= ncol) {
+    return;
+  }
+  const int b = int(tid.z);
+  const int tg1 =
+      int(metal::min(int64_t(ncol), int64_t(tg0) + int64_t(meta.keys_per_tg)));
+  const int active_sgs = int(tgp_size.y);
+  const int nth = active_sgs * 32;
+  const int tidx = int(simd_gid) * 32 + int(simd_lid);
+  const int ql = meta.ql;
+  device T* ob = out + size_t(b) * size_t(ql) * size_t(ncol);
+
+  const int32_t trow = params[meta.row_slot + b];
+  const int32_t raw_end_tok = params[meta.len_slot + b];
+  const int32_t q_off =
+      meta.q_offset_slot >= 0 ? params[meta.q_offset_slot + b] : meta.q_offset;
+  const int64_t cap_tok =
+      int64_t(meta.table_cols) * int64_t(meta.pool_page_rows);
+  const int64_t max_tok = metal::min(int64_t(meta.max_kv_len), cap_tok);
+  const bool row_oob = (trow < 0) || (trow >= meta.table_rows) ||
+      (raw_end_tok < 0) || (int64_t(raw_end_tok) > max_tok) || (q_off < 0);
+  if (row_oob) {
+    const T nan_v = static_cast<T>(NAN);
+    for (int pass = 0; pass < ql; ++pass) {
+      for (int col = tg0 + tidx; col < tg1; col += nth) {
+        ob[size_t(pass) * size_t(ncol) + size_t(col)] = nan_v;
+      }
+    }
+    return;
+  }
+
+  const int row_end_rows = raw_end_tok / meta.tokens_per_row;
+  const int live_pages =
+      row_end_rows > 0 ? ((row_end_rows - 1) / meta.stream_page_rows + 1) : 0;
+  const int nblk = tg1 > tg0 ? ((tg1 - tg0 - 1) / KB + 1) : 0;
+
+  if (HP > H) {
+    for (int i = tidx; i < (HP - H) * LD; i += nth) {
+      Qs[H * LD + i] = T(0);
+    }
+  }
+
+  const short st_row = BaseMMAFrag<float, 8, 8>::get_coord(simd_lid).y;
+
+  const device T* qb = Q + size_t(b) * size_t(H) * size_t(ql) * D;
+  const device T* w_t =
+      reinterpret_cast<const device T*>(W) + size_t(b) * size_t(ql) * H;
+  const device float* w_f =
+      reinterpret_cast<const device float*>(W) + size_t(b) * size_t(ql) * H;
+
+  threadgroup T* kt = Ktail + int(simd_gid) * KB * LD;
+  threadgroup float* os = Os + int(simd_gid) * 64;
+  threadgroup int64_t* koff = Krow_off + int(simd_gid) * KB;
+  threadgroup int8_t* kext = Krow_ext + int(simd_gid) * KB;
+  threadgroup uint8_t* kstate = Krow_state + int(simd_gid) * KB;
+
+  for (int pass = 0; pass < ql; ++pass) {
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (int c = tidx; c < H * CH; c += nth) {
+      const int h = c / CH;
+      const int d = (c % CH) * 8;
+      *reinterpret_cast<threadgroup vec<T, 8>*>(Qs + h * LD + d) =
+          *reinterpret_cast<const device vec<T, 8>*>(
+              qb + (size_t(h) * size_t(ql) + size_t(pass)) * D + d);
+    }
+    for (int i = tidx; i < NHT * 64; i += nth) {
+      const int r = (i % 64) / 8;
+      const int h = (i / 64) * 8 + (i % 8);
+      float wv = 0.0f;
+      if (r == 0 && h < H) {
+        const size_t wi = size_t(pass) * H + size_t(h);
+        wv = kq_dsa_pool_wf32 ? w_f[wi] : float(w_t[wi]);
+      }
+      Wsm[i] = wv;
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    MatF Wf[NHT];
+    STEEL_PRAGMA_UNROLL
+    for (int ht = 0; ht < NHT; ++ht) {
+      simdgroup_load(Wf[ht], Wsm + ht * 64, 8);
+    }
+
+    const int64_t vlim64 = ql == 1
+        ? int64_t(row_end_rows)
+        : metal::min(
+              int64_t(row_end_rows),
+              (int64_t(q_off) + int64_t(pass) + 1) / int64_t(meta.ratio));
+    const int vlim = int(vlim64);
+    const device int* cj = C +
+        (size_t(b) * size_t(ql) + size_t(pass)) *
+            size_t(kq_dsa_pool_cand ? ncol : 0);
+
+    for (int blk = int(simd_gid); blk < nblk; blk += active_sgs) {
+      const int key0 = tg0 + blk * KB;
+      MatT Kt[NDT];
+      bool used_fast = false;
+
+      if (!kq_dsa_pool_cand && (int64_t(key0) + KB <= int64_t(vlim))) {
+        const int p0 = key0 / meta.stream_page_rows;
+        const int r0 = key0 - p0 * meta.stream_page_rows;
+        if (p0 >= 0 && p0 < live_pages && r0 + KB <= meta.stream_page_rows) {
+          const int32_t pid = table[int64_t(trow) * meta.table_cols + p0];
+          const int32_t ext = pid >> 20;
+          const int32_t slot = pid & 0xFFFFF;
+          if (pid >= 0 && ext >= 0 && ext < meta.n_extents && slot >= 0 &&
+              int64_t(slot) < meta.extent_pages[ext]) {
+            const device uint8_t* slab = kq_dsa_pool_select_slab(
+                ext,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                s8,
+                s9,
+                s10,
+                s11,
+                s12,
+                s13,
+                s14,
+                s15);
+            const int64_t phys_row0 =
+                int64_t(slot) * int64_t(meta.stream_page_rows) + int64_t(r0);
+            const int64_t byte_off = meta.region_offsets[ext] +
+                phys_row0 * int64_t(D) * int64_t(sizeof(T));
+            const device T* kr_ptr =
+                reinterpret_cast<const device T*>(slab + byte_off);
+            STEEL_PRAGMA_UNROLL
+            for (int dt = 0; dt < NDT; ++dt) {
+              simdgroup_load(Kt[dt], kr_ptr + dt * 8, D, ulong2(0, 0), true);
+            }
+            used_fast = true;
+          }
+        }
+      }
+
+      if (!used_fast) {
+        if (simd_lid < KB) {
+          const int r = int(simd_lid);
+          const int col = key0 + r;
+          int kr = col;
+          if (kq_dsa_pool_cand) {
+            kr = col < ncol ? cj[col] : -1;
+          }
+          uint8_t st = 0;
+          int8_t e_idx = 0;
+          int64_t b_off = 0;
+          if (col < ncol && kr >= 0 && kr < vlim) {
+            const int p = kr / meta.stream_page_rows;
+            const int r_in_page = kr - p * meta.stream_page_rows;
+            if (p >= 0 && p < live_pages) {
+              const int32_t pid = table[int64_t(trow) * meta.table_cols + p];
+              const int32_t ext = pid >> 20;
+              const int32_t slot = pid & 0xFFFFF;
+              if (pid >= 0 && ext >= 0 && ext < meta.n_extents && slot >= 0 &&
+                  int64_t(slot) < meta.extent_pages[ext]) {
+                const int64_t phys_row =
+                    int64_t(slot) * int64_t(meta.stream_page_rows) +
+                    int64_t(r_in_page);
+                b_off = meta.region_offsets[ext] +
+                    phys_row * int64_t(D) * int64_t(sizeof(T));
+                e_idx = static_cast<int8_t>(ext);
+                st = 1;
+              } else {
+                st = 2;
+              }
+            } else {
+              st = 2;
+            }
+          }
+          koff[r] = b_off;
+          kext[r] = e_idx;
+          kstate[r] = st;
+        }
+        simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        for (int ch = int(simd_lid); ch < KB * CH; ch += 32) {
+          const int r = ch / CH;
+          const int d = (ch % CH) * 8;
+          if (kstate[r] == 1) {
+            const device uint8_t* slab = kq_dsa_pool_select_slab(
+                int32_t(kext[r]),
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                s8,
+                s9,
+                s10,
+                s11,
+                s12,
+                s13,
+                s14,
+                s15);
+            const device T* src =
+                reinterpret_cast<const device T*>(slab + koff[r]);
+            *reinterpret_cast<threadgroup vec<T, 8>*>(kt + r * LD + d) =
+                *reinterpret_cast<const device vec<T, 8>*>(src + d);
+          } else {
+            *reinterpret_cast<threadgroup vec<T, 8>*>(kt + r * LD + d) =
+                vec<T, 8>(0);
+          }
+        }
+        simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        STEEL_PRAGMA_UNROLL
+        for (int dt = 0; dt < NDT; ++dt) {
+          simdgroup_load(Kt[dt], kt + dt * 8, LD, ulong2(0, 0), true);
+        }
+      }
+
+      MatF acc = MatF(0.0f);
+      STEEL_PRAGMA_UNROLL
+      for (int ht = 0; ht < NHT; ++ht) {
+        MatF St = MatF(0.0f);
+        STEEL_PRAGMA_UNROLL
+        for (int dt = 0; dt < NDT; ++dt) {
+          MatT Qt;
+          simdgroup_load(Qt, Qs + (ht * 8) * LD + dt * 8, LD);
+          simdgroup_multiply_accumulate(St, Qt, Kt[dt], St);
+        }
+        if (HP > H && ht * 8 + int(st_row) >= H) {
+          St.thread_elements()[0] = 0.0f;
+          St.thread_elements()[1] = 0.0f;
+        } else {
+          St.thread_elements()[0] =
+              kq_dsa_relu_nan_preserving(St.thread_elements()[0]);
+          St.thread_elements()[1] =
+              kq_dsa_relu_nan_preserving(St.thread_elements()[1]);
+        }
+        simdgroup_multiply_accumulate(acc, Wf[ht], St, acc);
+      }
+
+      simdgroup_store(acc, os, 8);
+      simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+      if (simd_lid < KB) {
+        const int r = int(simd_lid);
+        const int col = key0 + r;
+        if (col < ncol) {
+          T val;
+          if (used_fast) {
+            val = static_cast<T>(os[r]);
+          } else {
+            const uint8_t st = kstate[r];
+            val = (st == 1) ? static_cast<T>(os[r])
+                : (st == 2) ? static_cast<T>(NAN)
+                            : Limits<T>::finite_min;
+          }
+          ob[size_t(pass) * size_t(ncol) + size_t(col)] = val;
+        }
+      }
+      simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
   }
 }

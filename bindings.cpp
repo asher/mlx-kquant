@@ -5177,7 +5177,7 @@ NB_MODULE(_ext, m) {
         width, at any itemsize-aligned byte offset. Writes x [B, H, n, width]
         into rows [offset, offset + n) in place and returns an array sharing
         buf's buffer, offset, and strides. Every array sharing the underlying
-        buffer sees the write; the caller must ensure no other holder reads or
+        buffer sees the write. The caller must ensure no other holder reads or
         writes the rows being appended. With params (evaluated int32 vector)
         the offset is read from params[offset_slot] at encode time.
       )");
@@ -5215,6 +5215,23 @@ NB_MODULE(_ext, m) {
       )");
 
   m.def(
+      "kv_pool_gather_rows",
+      &mlx_kquant::kv_pool_gather_rows,
+      "pool"_a,
+      "indices"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      R"(
+        Gather arbitrary logical stream rows named by 1-D [N] or 2-D [B, N]
+        int32/uint32 indices across all streams of a paged KV pool, returning
+        contiguous [B, heads, N, width] arrays per stream (B=1 for 1-D).
+        Negative int32 indices write zeros. When pool.len_slot >= 0, rows at
+        or past params[len_slot + b] // tokens_per_row (and unmapped or
+        out-of-bounds pages) write 0xFF bytes without reading table entries
+        past ceil(row_end / stream_page_rows).
+      )");
+
+  m.def(
       "kv_pool_scatter",
       &mlx_kquant::kv_pool_scatter,
       "pool"_a,
@@ -5225,7 +5242,7 @@ NB_MODULE(_ext, m) {
       R"(
         Scatter per-stream [1, heads, rows, width] arrays into a paged KV pool
         row starting at logical token offset start. Writes in place and returns
-        every slab sharing its buffer; the caller must ensure no other holder
+        every slab sharing its buffer. The caller must ensure no other holder
         reads or writes the destination rows. Validates target pages on the
         host when table and params are evaluated.
       )");
@@ -5240,10 +5257,12 @@ NB_MODULE(_ext, m) {
       R"(
         Append per-stream [B, heads, rows, width] arrays into a paged KV pool
         at each batch row's live length (params[len_slot + b] into table row
-        params[row_slot + b]). Writes in place and returns every slab sharing
-        its buffer; the caller must ensure no other holder reads or writes the
-        destination rows. Validates target pages and batch-row disjointness on
-        the host when table and params are evaluated.
+        params[row_slot + b]). Rows with negative params[row_slot + b] or
+        negative params[len_slot + b] are treated as no-op rows. Writes in
+        place and returns every slab sharing its buffer. The caller must ensure
+        no other holder reads or writes the destination rows. Validates target
+        pages and batch-row disjointness on the host when table and params are
+        evaluated.
       )");
 
   m.def(
@@ -5259,6 +5278,8 @@ NB_MODULE(_ext, m) {
          const std::optional<mx::array>& pages,
          int max_kv_len,
          bool return_lse,
+         int k_stream_idx,
+         int v_stream_idx,
          mx::StreamOrDevice s) -> nb::object {
         if (return_lse) {
           auto outs = mlx_kquant::sdpa_decode_gqa_pool_lse(
@@ -5272,6 +5293,8 @@ NB_MODULE(_ext, m) {
               ends,
               pages,
               max_kv_len,
+              k_stream_idx,
+              v_stream_idx,
               s);
           return nb::make_tuple(outs[0], outs[1]);
         }
@@ -5286,6 +5309,8 @@ NB_MODULE(_ext, m) {
             ends,
             pages,
             max_kv_len,
+            k_stream_idx,
+            v_stream_idx,
             s));
       },
       "q"_a,
@@ -5300,10 +5325,14 @@ NB_MODULE(_ext, m) {
       nb::kw_only(),
       "max_kv_len"_a = 0,
       "return_lse"_a = false,
+      "k_stream_idx"_a = 0,
+      "v_stream_idx"_a = 1,
       "stream"_a = nb::none(),
       R"(
-        Decode/verify GQA attention over a dense 2-stream (K, V) or 6-stream
-        affine 8-bit group-64 (kw, ks, kb, vw, vs, vb) paged KV pool.
+        Decode/verify GQA attention over a dense (K, V) or 6-stream affine
+        8-bit group-64 (kw, ks, kb, vw, vs, vb) paged KV pool. Optional
+        k_stream_idx and v_stream_idx select the K and V streams in dense
+        pools (supporting 1-stream K == V MLA and N-stream pools).
 
         Takes a KVPoolRef in place of contiguous k and v tensors, with
         extent-class specialization (1, 4, or 16 bound slabs) and
@@ -5333,6 +5362,8 @@ NB_MODULE(_ext, m) {
          int window,
          int max_kv_len,
          bool return_lse,
+         int k_stream_idx,
+         int v_stream_idx,
          mx::StreamOrDevice s) -> nb::object {
         if (return_lse) {
           auto outs = mlx_kquant::sdpa_fa_verify_pool_lse(
@@ -5345,6 +5376,8 @@ NB_MODULE(_ext, m) {
               ends,
               window,
               max_kv_len,
+              k_stream_idx,
+              v_stream_idx,
               s);
           return nb::make_tuple(outs[0], outs[1]);
         }
@@ -5358,6 +5391,8 @@ NB_MODULE(_ext, m) {
             ends,
             window,
             max_kv_len,
+            k_stream_idx,
+            v_stream_idx,
             s));
       },
       "q"_a,
@@ -5371,10 +5406,13 @@ NB_MODULE(_ext, m) {
       "window"_a = 0,
       "max_kv_len"_a = 0,
       "return_lse"_a = false,
+      "k_stream_idx"_a = 0,
+      "v_stream_idx"_a = 1,
       "stream"_a = nb::none(),
       R"(
-        Batched speculative-verify attention over a dense 2-stream (K, V) paged
-        KV pool.
+        Batched speculative-verify attention over a dense (K, V) paged KV
+        pool. Optional k_stream_idx and v_stream_idx select the K and V
+        streams (supporting 1-stream K == V MLA and N-stream pools).
 
         Mirrors sdpa_fa_verify (B >= 1, q_len up to 64 or 32 at head_dim 512,
         single-dispatch q_chunks, optional per-row starts/ends and sliding
@@ -5389,6 +5427,252 @@ NB_MODULE(_ext, m) {
         [0, min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
         Runtime or replayed lengths outside that range (or unmapped pages in
         the active range) return NaN in output and lse for that row.
+      )");
+
+  m.def(
+      "sdpa_paged_rows_pool",
+      &mlx_kquant::sdpa_paged_rows_pool,
+      "q"_a,
+      "pool"_a,
+      "scale"_a,
+      "pages"_a,
+      "ends"_a = nb::none(),
+      "splits"_a = 0,
+      "page_rows"_a = 0,
+      "tail_page"_a = false,
+      "window"_a = -1,
+      nb::kw_only(),
+      "k_stream_idx"_a = 0,
+      "v_stream_idx"_a = 1,
+      "max_kv_len"_a = 0,
+      "stream"_a = nb::none(),
+      R"(
+        Paged block-sparse attention over a dense KVPoolRef. Mirrors
+        sdpa_paged_rows (head_dim in {64, 128, 256, 512}, per-query or
+        per-head pages, optional ends overriding params[len_slot + b],
+        tail_page, window) with extent-class specialization (1, 4, 16)
+        and CPU fallback.
+
+        max_kv_len is a hard token upper bound: pass max_kv_len > 0 whenever
+        ends or params lengths are unevaluated and rebuild any direct-replayed
+        graph before a row grows past max_kv_len. Evaluated lengths outside
+        [0, min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
+        Runtime or replayed overflow, invalid table rows, or unmapped active
+        pages return NaN for that query row.
+      )");
+
+  m.def(
+      "sdpa_fa_indexed_pool",
+      &mlx_kquant::sdpa_fa_indexed_pool,
+      "q"_a,
+      "pool"_a,
+      "idx"_a,
+      "scale"_a,
+      "splits"_a = 0,
+      nb::kw_only(),
+      "ends"_a = nb::none(),
+      "kv_stream_idx"_a = 0,
+      "max_kv_len"_a = 0,
+      "stream"_a = nb::none(),
+      R"(
+        Index-gathered attention over a 1-head 512-wide latent stream in a
+        KVPoolRef (K == V). Mirrors sdpa_fa_indexed with NAX and simdgroup
+        paths, extent-class specialization (1, 4, 16), optional ends, and
+        CPU fallback.
+
+        max_kv_len is a hard token upper bound: pass max_kv_len > 0 whenever
+        ends or params lengths are unevaluated and rebuild any direct-replayed
+        graph before the row grows past max_kv_len. Evaluated lengths outside
+        [0, min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
+        Runtime or replayed overflow, invalid table rows, or unmapped active
+        pages return NaN.
+      )");
+
+  m.def(
+      "qsa_batch_dense_attend_pool",
+      &mlx_kquant::qsa_batch_dense_attend_pool,
+      "q"_a,
+      "pool"_a,
+      "scale"_a,
+      nb::kw_only(),
+      "causal"_a = false,
+      "k_stream_idx"_a = 0,
+      "v_stream_idx"_a = 1,
+      "max_kv_len"_a = 0,
+      "stream"_a = nb::none(),
+      R"(
+        Batched dense attention over a KVPoolRef for q [B, H, L, D] in
+        float32 or cache dtype (float16/bfloat16), supporting causal or
+        non-causal masking, extent classes 1/4/16, and CPU fallback.
+
+        max_kv_len is a hard token upper bound: pass max_kv_len > 0 when
+        params is unevaluated and rebuild any direct-replayed graph before a
+        row grows past max_kv_len. Evaluated lengths outside [0,
+        min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
+        Runtime or replayed overflow, invalid table rows, or unmapped active
+        pages return NaN for that batch row.
+      )");
+
+  m.def(
+      "qsa_batch_sparse_attend_pool",
+      &mlx_kquant::qsa_batch_sparse_attend_pool,
+      "q"_a,
+      "pool"_a,
+      "pages"_a,
+      "scale"_a,
+      nb::kw_only(),
+      "page_rows"_a = 4,
+      "tail_page"_a = true,
+      "causal"_a = false,
+      "k_stream_idx"_a = 0,
+      "v_stream_idx"_a = 1,
+      "max_kv_len"_a = 0,
+      "stream"_a = nb::none(),
+      R"(
+        Batched sparse attention over a KVPoolRef using per-(batch, query)
+        selected page lists [B, L, n_pages] in int32 or uint32. Preserves
+        fp32 Q and NAX MQA (G multiple of 16, D == 256) dispatch with
+        extent classes 1/4/16 and CPU fallback.
+
+        max_kv_len is a hard token upper bound: pass max_kv_len > 0 when
+        params is unevaluated and rebuild any direct-replayed graph before a
+        row grows past max_kv_len. Evaluated lengths outside [0,
+        min(max_kv_len, table_cols * pool_page_rows)] raise ValueError.
+        Runtime or replayed overflow, invalid table rows, or unmapped active
+        pages return NaN for that row.
+      )");
+
+  m.def(
+      "dsa_indexer_score_decode_pool",
+      &mlx_kquant::dsa_indexer_score_decode_pool,
+      "queries"_a,
+      "pool"_a,
+      "weights"_a,
+      "q_offset"_a,
+      "ratio"_a,
+      nb::kw_only(),
+      "stream_idx"_a = 0,
+      "cand"_a = nb::none(),
+      "max_kv_len"_a = 0,
+      "q_offset_slot"_a = -1,
+      "stream"_a = nb::none(),
+      R"(
+        Decode-width lightning-indexer scores over a paged KV pool key stream
+        (stream_idx, heads=1, width=128, tokens_per_row >= 1) for H in
+        {4, 8, 16, 32, 64} and runtime qL in [1, 8], with GPU and CPU paths.
+        Supports optional cand [B, qL, NC], float32 head weights, and GPU
+        per-row q_offset via q_offset_slot in pool.params. max_kv_len is a hard
+        token upper bound (pass max_kv_len > 0 when params is unevaluated or
+        for direct replay, and rebuild any replayed graph before a row grows
+        past max_kv_len). Evaluated lengths outside [0, min(max_kv_len,
+        table_cols * pool_page_rows)] raise ValueError. Runtime out-of-range
+        lengths, invalid table rows, negative q_offset, or unmapped active
+        pages return NaN, while masked or out-of-range candidate columns
+        return finite_min.
+      )");
+
+  m.def(
+      "qsa_batch_sparse_select_pool",
+      &mlx_kquant::qsa_batch_sparse_select_pool,
+      "queries"_a,
+      "pool"_a,
+      "weights"_a,
+      "q_offsets"_a,
+      "ratio"_a,
+      "topk"_a,
+      nb::kw_only(),
+      "stream_idx"_a = 0,
+      "max_kv_len"_a = 0,
+      "q_offset_slot"_a = -1,
+      "stream"_a = nb::none(),
+      R"(
+        Batched sparse indexer scoring and radix top-k over a paged KV pool
+        key stream (stream_idx, heads=1, width=128, tokens_per_row >= 1),
+        returning int32 [B, L, topk] for H in {4, 8, 16, 32, 64}, L in [1, 8],
+        and topk in {511, 512, 2048}, with GPU and CPU paths. Pass q_offsets=[]
+        when q_offset_slot >= 0. Pass max_kv_len=0 with evaluated params for
+        tight per-row scratch and top-k (excluded from direct graph replay), or
+        max_kv_len > 0 for lazy params and direct graph replay.
+
+        max_kv_len is a hard token upper bound: evaluated lengths outside
+        [0, min(max_kv_len, table_cols * pool_page_rows)] raise ValueError,
+        and callers must rebuild any direct-replayed graph before a row grows
+        past max_kv_len. At runtime or under replay, any (b, j) row that
+        encounters a NaN score (length out of bounds, invalid table row,
+        negative q_offset_slot, or unmapped active page) poisons the entire
+        (b, j) output row with -1 (0xFFFFFFFFu), which
+        qsa_batch_sparse_attend_pool skips.
+      )");
+
+  m.def(
+      "sdpa_sparse_decode_pool",
+      &mlx_kquant::sdpa_sparse_decode_pool,
+      "q"_a,
+      "window"_a,
+      "pool"_a,
+      "idx"_a,
+      "scale"_a,
+      "sinks"_a = nb::none(),
+      "win_mask"_a = nb::none(),
+      "sel_mask"_a = nb::none(),
+      "splits"_a = 0,
+      nb::kw_only(),
+      "score_tail"_a = 0,
+      "rope_freqs"_a = nb::none(),
+      "rope_offsets"_a = nb::none(),
+      "rope_o_inv"_a = false,
+      "o_groups"_a = 0,
+      "o_group_first"_a = false,
+      "pool_stream_idx"_a = 0,
+      "scales_stream_idx"_a = -1,
+      "max_pool_rows"_a = 0,
+      "stream"_a = nb::none(),
+      R"(
+        Sparse MLA decode attention over a contiguous local window plus a
+        paged KVPoolRef latent stream (D=512 unpacked or FP4 packed with
+        scales_stream_idx >= 0, or D=576 with score_tail=64 unpacked).
+        Supports NAX and ALU split/merge paths, extent classes 1/4/16,
+        sinks, masks, tail-RoPE, o_groups, and CPU fallback.
+
+        max_pool_rows is a hard upper bound in stream rows (tokens //
+        tokens_per_row): pass max_pool_rows > 0 when params is unevaluated and
+        rebuild any direct-replayed graph before a row grows past
+        max_pool_rows. Evaluated row lengths past max_pool_rows or table
+        capacity raise ValueError. Runtime or replayed overflow, invalid table
+        rows, or unmapped selected pages return NaN for that query row.
+      )");
+
+  m.def(
+      "sdpa_sparse_prefill_pool",
+      &mlx_kquant::sdpa_sparse_prefill_pool,
+      "q"_a,
+      "window"_a,
+      "pool"_a,
+      "idx"_a,
+      "scale"_a,
+      "band"_a,
+      "sinks"_a = nb::none(),
+      "sel_mask"_a = nb::none(),
+      nb::kw_only(),
+      "score_tail"_a = 0,
+      "left_padding"_a = nb::none(),
+      "pool_stream_idx"_a = 0,
+      "scales_stream_idx"_a = -1,
+      "max_pool_rows"_a = 0,
+      "stream"_a = nb::none(),
+      R"(
+        Sparse MLA prefill attention over a banded local window plus a
+        paged KVPoolRef latent stream (D=512 unpacked or FP4 packed with
+        scales_stream_idx >= 0, or D=576 with score_tail=64 unpacked).
+        Supports NAX and ALU prefill paths, extent classes 1/4/16, sinks,
+        sel_mask, left_padding, and CPU fallback.
+
+        max_pool_rows is a hard upper bound in stream rows (tokens //
+        tokens_per_row): pass max_pool_rows > 0 when params is unevaluated and
+        rebuild any direct-replayed graph before a row grows past
+        max_pool_rows. Evaluated row lengths past max_pool_rows or table
+        capacity raise ValueError. Runtime or replayed overflow, invalid table
+        rows, or unmapped selected pages return NaN for that query row.
       )");
 
   m.def(
@@ -5588,8 +5872,8 @@ NB_MODULE(_ext, m) {
         Copy rows across paged KV pool slabs in parallel for all streams.
         moves is an int32 [n, 3] array of (src_page, dst_page, rows). All
         dst_page entries in one call must be distinct and disjoint from all
-        src_page entries; split overlapping moves into separate waves. Writes
-        in place and returns every slab sharing its buffer; the caller must
+        src_page entries. Split overlapping moves into separate waves. Writes
+        in place and returns every slab sharing its buffer. The caller must
         ensure no other holder reads or writes the destination rows. Validates
         page bounds and move disjointness on the host when moves is evaluated.
       )");

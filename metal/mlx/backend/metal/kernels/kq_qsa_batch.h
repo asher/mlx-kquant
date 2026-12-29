@@ -7,6 +7,8 @@
 
 #include <metal_simdgroup>
 
+#include "mlx/backend/metal/kernels/kq_sdpa_pool_meta.h"
+
 constant bool kq_qsa_gqa_dense_fc [[function_constant(450)]];
 constant bool kq_qsa_gqa_dense =
     is_function_constant_defined(kq_qsa_gqa_dense_fc) ? kq_qsa_gqa_dense_fc
@@ -25,6 +27,7 @@ struct KqQsaBatchArgs {
   int len[4];
   int kb_cap[4];
   int kt_cap[4];
+  int max_kv_len;
 };
 
 template <typename QT, typename KVT>
@@ -48,6 +51,10 @@ template <typename QT, typename KVT>
     const device KVT* vt1 [[buffer(16)]],
     const device KVT* vt2 [[buffer(17)]],
     const device KVT* vt3 [[buffer(18)]],
+    const device int32_t* table [[buffer(19), function_constant(pool_mode)]],
+    const device int32_t* params [[buffer(20), function_constant(pool_mode)]],
+    const constant KQPoolSDPAMeta& pm
+    [[buffer(21), function_constant(pool_mode)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
@@ -60,21 +67,46 @@ template <typename QT, typename KVT>
   const int D = a.D;
   const int qk = D / 32;
   const int kvh = h / (a.H / a.Hkv);
-  const int len = a.len[bi];
-  const int bl = a.bl[bi];
-  const int key_end = a.causal ? (len - a.L + l + 1) : len;
 
-  const device KVT* kbs[4] = {kb0, kb1, kb2, kb3};
-  const device KVT* kts[4] = {kt0, kt1, kt2, kt3};
-  const device KVT* vbs[4] = {vb0, vb1, vb2, vb3};
-  const device KVT* vts[4] = {vt0, vt1, vt2, vt3};
+  int32_t trow = 0;
+  int32_t max_pages = 0;
+  bool bad_page = false;
+  int len = 0;
+  int bl = 0;
+  if (pool_mode) {
+    trow = params[pm.row_slot + b];
+    const int raw_len = params[pm.len_slot + b];
+    const int64_t cap = int64_t(pm.table_cols) * int64_t(pm.pool_page_rows);
+    if (trow < 0 || trow >= pm.table_rows || raw_len < 0 ||
+        int64_t(raw_len) > cap || raw_len > a.max_kv_len) {
+      bad_page = true;
+      len = 0;
+    } else {
+      len = raw_len;
+    }
+    max_pages = len > 0 ? ((len - 1) / pm.pool_page_rows + 1) : 0;
+  } else {
+    len = a.len[bi];
+    bl = a.bl[bi];
+  }
+  const int key_end = bad_page ? 0 : (a.causal ? (len - a.L + l + 1) : len);
 
-  const int64_t kb_off = int64_t(kvh) * a.kb_cap[bi] * D + int(simd_lid) * qk;
-  const int64_t kt_off = int64_t(kvh) * a.kt_cap[bi] * D + int(simd_lid) * qk;
-  const device KVT* kb = kbs[bi] + kb_off;
-  const device KVT* kt = kts[bi] + kt_off;
-  const device KVT* vb = vbs[bi] + kb_off;
-  const device KVT* vt = vts[bi] + kt_off;
+  const device KVT* kb = nullptr;
+  const device KVT* kt = nullptr;
+  const device KVT* vb = nullptr;
+  const device KVT* vt = nullptr;
+  if (!pool_mode) {
+    const device KVT* kbs[4] = {kb0, kb1, kb2, kb3};
+    const device KVT* kts[4] = {kt0, kt1, kt2, kt3};
+    const device KVT* vbs[4] = {vb0, vb1, vb2, vb3};
+    const device KVT* vts[4] = {vt0, vt1, vt2, vt3};
+    const int64_t kb_off = int64_t(kvh) * a.kb_cap[bi] * D + int(simd_lid) * qk;
+    const int64_t kt_off = int64_t(kvh) * a.kt_cap[bi] * D + int(simd_lid) * qk;
+    kb = kbs[bi] + kb_off;
+    kt = kts[bi] + kt_off;
+    vb = vbs[bi] + kb_off;
+    vt = vts[bi] + kt_off;
+  }
 
   const int64_t q_off =
       ((int64_t(b) * a.H + h) * a.L + l) * D + int(simd_lid) * qk;
@@ -93,7 +125,39 @@ template <typename QT, typename KVT>
   for (int row = int(simd_gid); row < key_end; row += int(nsg)) {
     const device KVT* kp;
     const device KVT* vp;
-    if (row < bl) {
+    if (pool_mode) {
+      if (!kq_pool_row_ptrs_dyn<KVT>(
+              table,
+              pm,
+              trow,
+              int64_t(row),
+              max_pages,
+              kvh,
+              D,
+              reinterpret_cast<const device uint8_t*>(kb0),
+              reinterpret_cast<const device uint8_t*>(kb1),
+              reinterpret_cast<const device uint8_t*>(kb2),
+              reinterpret_cast<const device uint8_t*>(kb3),
+              reinterpret_cast<const device uint8_t*>(kt0),
+              reinterpret_cast<const device uint8_t*>(kt1),
+              reinterpret_cast<const device uint8_t*>(kt2),
+              reinterpret_cast<const device uint8_t*>(kt3),
+              reinterpret_cast<const device uint8_t*>(vb0),
+              reinterpret_cast<const device uint8_t*>(vb1),
+              reinterpret_cast<const device uint8_t*>(vb2),
+              reinterpret_cast<const device uint8_t*>(vb3),
+              reinterpret_cast<const device uint8_t*>(vt0),
+              reinterpret_cast<const device uint8_t*>(vt1),
+              reinterpret_cast<const device uint8_t*>(vt2),
+              reinterpret_cast<const device uint8_t*>(vt3),
+              kp,
+              vp)) {
+        bad_page = true;
+        break;
+      }
+      kp += int(simd_lid) * qk;
+      vp += int(simd_lid) * qk;
+    } else if (row < bl) {
       kp = kb + int64_t(row) * D;
       vp = vb + int64_t(row) * D;
     } else {
@@ -158,8 +222,8 @@ template <typename QT, typename KVT>
   threadgroup float tg_sum[MAX_NSG];
   threadgroup float tg_o[MAX_NSG][256];
   if (simd_lid == 0) {
-    tg_max[simd_gid] = max_s;
-    tg_sum[simd_gid] = sum_e;
+    tg_max[simd_gid] = (pool_mode && bad_page) ? NAN : max_s;
+    tg_sum[simd_gid] = (pool_mode && bad_page) ? NAN : sum_e;
   }
   const int base_d = int(simd_lid) * qk;
   for (int j = 0; j < qk; j++) {
@@ -169,6 +233,21 @@ template <typename QT, typename KVT>
 
   if (simd_gid != 0) {
     return;
+  }
+  device QT* op = out + q_off;
+  if (pool_mode) {
+    bool any_nan = false;
+    for (int s = 0; s < int(nsg); s++) {
+      if (metal::isnan(tg_sum[s]) || metal::isnan(tg_max[s])) {
+        any_nan = true;
+      }
+    }
+    if (any_nan) {
+      for (int j = 0; j < qk; j++) {
+        op[j] = QT(NAN);
+      }
+      return;
+    }
   }
   float gmax = -FLT_MAX;
   for (int s = 0; s < int(nsg); s++) {
@@ -187,7 +266,6 @@ template <typename QT, typename KVT>
     }
   }
   const float inv = gsum > 0.0f ? (1.0f / gsum) : 0.0f;
-  device QT* op = out + q_off;
   for (int j = 0; j < qk; j++) {
     float acc = 0.0f;
     for (int s = 0; s < int(nsg); s++) {
@@ -213,6 +291,7 @@ struct KqQsaBatchSparseArgs {
   int len[4];
   int kb_cap[4];
   int kt_cap[4];
+  int max_kv_len;
 };
 
 // Batched sparse segmented attention over independent per-row (kb, kt, vb, vt)
@@ -240,6 +319,10 @@ template <typename QT, typename KVT>
     const device KVT* vt2 [[buffer(17)]],
     const device KVT* vt3 [[buffer(18)]],
     const device int* pages [[buffer(19)]],
+    const device int32_t* table [[buffer(20), function_constant(pool_mode)]],
+    const device int32_t* params [[buffer(21), function_constant(pool_mode)]],
+    const constant KQPoolSDPAMeta& pm
+    [[buffer(22), function_constant(pool_mode)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
@@ -252,21 +335,46 @@ template <typename QT, typename KVT>
   const int D = a.D;
   const int qk = D / 32;
   const int kvh = h / (a.H / a.Hkv);
-  const int len = a.len[bi];
-  const int bl = a.bl[bi];
-  const int key_end = a.causal ? (len - a.L + l + 1) : len;
 
-  const device KVT* kbs[4] = {kb0, kb1, kb2, kb3};
-  const device KVT* kts[4] = {kt0, kt1, kt2, kt3};
-  const device KVT* vbs[4] = {vb0, vb1, vb2, vb3};
-  const device KVT* vts[4] = {vt0, vt1, vt2, vt3};
+  int32_t trow = 0;
+  int32_t max_pages = 0;
+  bool bad_page = false;
+  int len = 0;
+  int bl = 0;
+  if (pool_mode) {
+    trow = params[pm.row_slot + b];
+    const int raw_len = params[pm.len_slot + b];
+    const int64_t cap = int64_t(pm.table_cols) * int64_t(pm.pool_page_rows);
+    if (trow < 0 || trow >= pm.table_rows || raw_len < 0 ||
+        int64_t(raw_len) > cap || raw_len > a.max_kv_len) {
+      bad_page = true;
+      len = 0;
+    } else {
+      len = raw_len;
+    }
+    max_pages = len > 0 ? ((len - 1) / pm.pool_page_rows + 1) : 0;
+  } else {
+    len = a.len[bi];
+    bl = a.bl[bi];
+  }
+  const int key_end = bad_page ? 0 : (a.causal ? (len - a.L + l + 1) : len);
 
-  const int64_t kb_off = int64_t(kvh) * a.kb_cap[bi] * D + int(simd_lid) * qk;
-  const int64_t kt_off = int64_t(kvh) * a.kt_cap[bi] * D + int(simd_lid) * qk;
-  const device KVT* kb = kbs[bi] + kb_off;
-  const device KVT* kt = kts[bi] + kt_off;
-  const device KVT* vb = vbs[bi] + kb_off;
-  const device KVT* vt = vts[bi] + kt_off;
+  const device KVT* kb = nullptr;
+  const device KVT* kt = nullptr;
+  const device KVT* vb = nullptr;
+  const device KVT* vt = nullptr;
+  if (!pool_mode) {
+    const device KVT* kbs[4] = {kb0, kb1, kb2, kb3};
+    const device KVT* kts[4] = {kt0, kt1, kt2, kt3};
+    const device KVT* vbs[4] = {vb0, vb1, vb2, vb3};
+    const device KVT* vts[4] = {vt0, vt1, vt2, vt3};
+    const int64_t kb_off = int64_t(kvh) * a.kb_cap[bi] * D + int(simd_lid) * qk;
+    const int64_t kt_off = int64_t(kvh) * a.kt_cap[bi] * D + int(simd_lid) * qk;
+    kb = kbs[bi] + kb_off;
+    kt = kts[bi] + kt_off;
+    vb = vbs[bi] + kb_off;
+    vt = vts[bi] + kt_off;
+  }
 
   const int64_t q_off =
       ((int64_t(b) * a.H + h) * a.L + l) * D + int(simd_lid) * qk;
@@ -287,7 +395,7 @@ template <typename QT, typename KVT>
   const bool has_tail =
       (a.tail_page != 0) && (key_end > 0) && (key_end % pr != 0);
   const int tail_pg = key_end / pr;
-  const int total_pages = n_pages + (has_tail ? 1 : 0);
+  const int total_pages = bad_page ? 0 : (n_pages + (has_tail ? 1 : 0));
   const device int* prow = pages + (int64_t(b) * a.L + l) * n_pages;
 
   for (int pi = int(simd_gid); pi < total_pages; pi += int(nsg)) {
@@ -303,7 +411,39 @@ template <typename QT, typename KVT>
       }
       const device KVT* kp;
       const device KVT* vp;
-      if (row < bl) {
+      if (pool_mode) {
+        if (!kq_pool_row_ptrs_dyn<KVT>(
+                table,
+                pm,
+                trow,
+                row,
+                max_pages,
+                kvh,
+                D,
+                reinterpret_cast<const device uint8_t*>(kb0),
+                reinterpret_cast<const device uint8_t*>(kb1),
+                reinterpret_cast<const device uint8_t*>(kb2),
+                reinterpret_cast<const device uint8_t*>(kb3),
+                reinterpret_cast<const device uint8_t*>(kt0),
+                reinterpret_cast<const device uint8_t*>(kt1),
+                reinterpret_cast<const device uint8_t*>(kt2),
+                reinterpret_cast<const device uint8_t*>(kt3),
+                reinterpret_cast<const device uint8_t*>(vb0),
+                reinterpret_cast<const device uint8_t*>(vb1),
+                reinterpret_cast<const device uint8_t*>(vb2),
+                reinterpret_cast<const device uint8_t*>(vb3),
+                reinterpret_cast<const device uint8_t*>(vt0),
+                reinterpret_cast<const device uint8_t*>(vt1),
+                reinterpret_cast<const device uint8_t*>(vt2),
+                reinterpret_cast<const device uint8_t*>(vt3),
+                kp,
+                vp)) {
+          bad_page = true;
+          break;
+        }
+        kp += int(simd_lid) * qk;
+        vp += int(simd_lid) * qk;
+      } else if (row < bl) {
         kp = kb + row * D;
         vp = vb + row * D;
       } else {
@@ -364,14 +504,17 @@ template <typename QT, typename KVT>
         }
       }
     }
+    if (pool_mode && bad_page) {
+      break;
+    }
   }
 
   threadgroup float tg_max[MAX_NSG];
   threadgroup float tg_sum[MAX_NSG];
   threadgroup float tg_o[MAX_NSG][256];
   if (simd_lid == 0) {
-    tg_max[simd_gid] = max_s;
-    tg_sum[simd_gid] = sum_e;
+    tg_max[simd_gid] = (pool_mode && bad_page) ? NAN : max_s;
+    tg_sum[simd_gid] = (pool_mode && bad_page) ? NAN : sum_e;
   }
   const int base_d = int(simd_lid) * qk;
   for (int j = 0; j < qk; j++) {
@@ -381,6 +524,21 @@ template <typename QT, typename KVT>
 
   if (simd_gid != 0) {
     return;
+  }
+  device QT* op = out + q_off;
+  if (pool_mode) {
+    bool any_nan = false;
+    for (int s = 0; s < int(nsg); s++) {
+      if (metal::isnan(tg_sum[s]) || metal::isnan(tg_max[s])) {
+        any_nan = true;
+      }
+    }
+    if (any_nan) {
+      for (int j = 0; j < qk; j++) {
+        op[j] = QT(NAN);
+      }
+      return;
+    }
   }
   float gmax = -FLT_MAX;
   for (int s = 0; s < int(nsg); s++) {
@@ -399,7 +557,6 @@ template <typename QT, typename KVT>
     }
   }
   const float inv = gsum > 0.0f ? (1.0f / gsum) : 0.0f;
-  device QT* op = out + q_off;
   for (int j = 0; j < qk; j++) {
     float acc = 0.0f;
     for (int s = 0; s < int(nsg); s++) {
@@ -429,6 +586,7 @@ struct KqQsaBatchSparseGqaArgs {
   int len[4];
   int kb_cap[4];
   int kt_cap[4];
+  int max_kv_len;
 };
 
 // GQA-shared batched sparse segmented attention: one threadgroup serves
@@ -461,6 +619,10 @@ template <typename QT, typename KVT>
     device float* part_o [[buffer(20)]],
     device float* part_max [[buffer(21)]],
     device float* part_sum [[buffer(22)]],
+    const device int32_t* table [[buffer(23), function_constant(pool_mode)]],
+    const device int32_t* params [[buffer(24), function_constant(pool_mode)]],
+    const constant KQPoolSDPAMeta& pm
+    [[buffer(25), function_constant(pool_mode)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
@@ -475,24 +637,63 @@ template <typename QT, typename KVT>
   const int h = kvh * a.G + gb * a.g_tile + int(simd_gid);
   const int D = a.D;
   const int qk = D / 32;
-  const int len = a.len[bi];
-  const int bl = a.bl[bi];
+  const int lane_d = int(simd_lid) * qk;
+  const int64_t q_off = ((int64_t(b) * a.H + h) * a.L + l) * D + lane_d;
+
+  int32_t trow = 0;
+  int32_t max_pages = 0;
+  bool bad_page = false;
+  int len = 0;
+  int bl = 0;
+  if (pool_mode) {
+    trow = params[pm.row_slot + b];
+    const int raw_len = params[pm.len_slot + b];
+    const int64_t cap = int64_t(pm.table_cols) * int64_t(pm.pool_page_rows);
+    if (trow < 0 || trow >= pm.table_rows || raw_len < 0 ||
+        int64_t(raw_len) > cap || raw_len > a.max_kv_len) {
+      bad_page = true;
+      len = 0;
+    } else {
+      len = raw_len;
+    }
+    max_pages = len > 0 ? ((len - 1) / pm.pool_page_rows + 1) : 0;
+    if (bad_page) {
+      if (a.splits == 1) {
+        device QT* op = out + q_off;
+        for (int j = 0; j < qk; j++) {
+          op[j] = QT(NAN);
+        }
+      } else if (simd_lid == 0) {
+        const int64_t p_idx_base =
+            ((int64_t(b) * a.H + h) * a.L + l) * a.splits + sp;
+        part_max[p_idx_base] = NAN;
+        part_sum[p_idx_base] = NAN;
+      }
+      return;
+    }
+  } else {
+    len = a.len[bi];
+    bl = a.bl[bi];
+  }
   const int key_end = a.causal ? (len - a.L + l + 1) : len;
 
-  const device KVT* kbs[4] = {kb0, kb1, kb2, kb3};
-  const device KVT* kts[4] = {kt0, kt1, kt2, kt3};
-  const device KVT* vbs[4] = {vb0, vb1, vb2, vb3};
-  const device KVT* vts[4] = {vt0, vt1, vt2, vt3};
+  const device KVT* kb = nullptr;
+  const device KVT* kt = nullptr;
+  const device KVT* vb = nullptr;
+  const device KVT* vt = nullptr;
+  if (!pool_mode) {
+    const device KVT* kbs[4] = {kb0, kb1, kb2, kb3};
+    const device KVT* kts[4] = {kt0, kt1, kt2, kt3};
+    const device KVT* vbs[4] = {vb0, vb1, vb2, vb3};
+    const device KVT* vts[4] = {vt0, vt1, vt2, vt3};
+    const int64_t kb_off = int64_t(kvh) * a.kb_cap[bi] * D + lane_d;
+    const int64_t kt_off = int64_t(kvh) * a.kt_cap[bi] * D + lane_d;
+    kb = kbs[bi] + kb_off;
+    kt = kts[bi] + kt_off;
+    vb = vbs[bi] + kb_off;
+    vt = vts[bi] + kt_off;
+  }
 
-  const int64_t kb_off = int64_t(kvh) * a.kb_cap[bi] * D + int(simd_lid) * qk;
-  const int64_t kt_off = int64_t(kvh) * a.kt_cap[bi] * D + int(simd_lid) * qk;
-  const device KVT* kb = kbs[bi] + kb_off;
-  const device KVT* kt = kts[bi] + kt_off;
-  const device KVT* vb = vbs[bi] + kb_off;
-  const device KVT* vt = vts[bi] + kt_off;
-
-  const int64_t q_off =
-      ((int64_t(b) * a.H + h) * a.L + l) * D + int(simd_lid) * qk;
   const device QT* qp = q + q_off;
 
   float qs[8];
@@ -511,22 +712,24 @@ template <typename QT, typename KVT>
       (key_end > 0) && (key_end % pr != 0);
   const int tail_pg = kq_qsa_gqa_dense ? 0 : (key_end / pr);
   const int total_pages = kq_qsa_gqa_dense ? 0 : (n_pages + (has_tail ? 1 : 0));
-  const int p0 = kq_qsa_gqa_dense ? 0 : ((total_pages * sp) / a.splits);
-  const int p1 = kq_qsa_gqa_dense ? 0 : ((total_pages * (sp + 1)) / a.splits);
+  const int p0 =
+      kq_qsa_gqa_dense ? 0 : int((int64_t(total_pages) * sp) / a.splits);
+  const int p1 =
+      kq_qsa_gqa_dense ? 0 : int((int64_t(total_pages) * (sp + 1)) / a.splits);
   const int64_t d_r0 =
       kq_qsa_gqa_dense ? ((int64_t(key_end) * sp) / a.splits) : 0;
   const int64_t d_r1 =
       kq_qsa_gqa_dense ? ((int64_t(key_end) * (sp + 1)) / a.splits) : 0;
   const device int* prow =
       kq_qsa_gqa_dense ? nullptr : (pages + (int64_t(b) * a.L + l) * n_pages);
+  const int eff_pr = (key_end > 0) ? metal::min(pr, key_end) : 0;
   const int64_t total_slots =
-      kq_qsa_gqa_dense ? (d_r1 - d_r0) : (int64_t(p1 - p0) * pr);
+      kq_qsa_gqa_dense ? (d_r1 - d_r0) : (int64_t(p1 - p0) * int64_t(eff_pr));
 
   alignas(16) threadgroup KVT K_smem[BLK * 256];
   alignas(16) threadgroup KVT V_smem[BLK * 256];
   threadgroup uchar valid_slot[BLK];
 
-  const int lane_d = int(simd_lid) * qk;
   for (int64_t slot0 = 0; slot0 < total_slots; slot0 += BLK) {
     for (int r_slot = int(simd_gid); r_slot < BLK; r_slot += int(nsg)) {
       const int64_t sl = slot0 + r_slot;
@@ -537,8 +740,8 @@ template <typename QT, typename KVT>
           row = d_r0 + sl;
           ok = row < key_end;
         } else {
-          const int p_idx = p0 + int(sl / pr);
-          const int r_in_p = int(sl % pr);
+          const int p_idx = p0 + int(sl / eff_pr);
+          const int r_in_p = int(sl % eff_pr);
           const int pg = p_idx < n_pages ? prow[p_idx] : tail_pg;
           if (pg >= 0) {
             row = int64_t(pg) * pr + r_in_p;
@@ -546,34 +749,86 @@ template <typename QT, typename KVT>
           }
         }
       }
+      uchar st = 0;
       if (ok) {
-        const device KVT* kp =
-            row < bl ? (kb + row * D) : (kt + (row - bl) * D);
-        const device KVT* vp =
-            row < bl ? (vb + row * D) : (vt + (row - bl) * D);
-        threadgroup KVT* ks = K_smem + r_slot * D + lane_d;
-        threadgroup KVT* vs = V_smem + r_slot * D + lane_d;
-        if (qk == 8) {
-          *(threadgroup uint4*)ks = *(const device uint4*)kp;
-          *(threadgroup uint4*)vs = *(const device uint4*)vp;
-        } else if (qk == 4) {
-          *(threadgroup uint2*)ks = *(const device uint2*)kp;
-          *(threadgroup uint2*)vs = *(const device uint2*)vp;
+        const device KVT* kp = nullptr;
+        const device KVT* vp = nullptr;
+        if (pool_mode) {
+          if (kq_pool_row_ptrs_dyn<KVT>(
+                  table,
+                  pm,
+                  trow,
+                  row,
+                  max_pages,
+                  kvh,
+                  D,
+                  reinterpret_cast<const device uint8_t*>(kb0),
+                  reinterpret_cast<const device uint8_t*>(kb1),
+                  reinterpret_cast<const device uint8_t*>(kb2),
+                  reinterpret_cast<const device uint8_t*>(kb3),
+                  reinterpret_cast<const device uint8_t*>(kt0),
+                  reinterpret_cast<const device uint8_t*>(kt1),
+                  reinterpret_cast<const device uint8_t*>(kt2),
+                  reinterpret_cast<const device uint8_t*>(kt3),
+                  reinterpret_cast<const device uint8_t*>(vb0),
+                  reinterpret_cast<const device uint8_t*>(vb1),
+                  reinterpret_cast<const device uint8_t*>(vb2),
+                  reinterpret_cast<const device uint8_t*>(vb3),
+                  reinterpret_cast<const device uint8_t*>(vt0),
+                  reinterpret_cast<const device uint8_t*>(vt1),
+                  reinterpret_cast<const device uint8_t*>(vt2),
+                  reinterpret_cast<const device uint8_t*>(vt3),
+                  kp,
+                  vp)) {
+            kp += lane_d;
+            vp += lane_d;
+            st = 1;
+          } else {
+            st = 2;
+          }
         } else {
-          for (int j = 0; j < qk; j++) {
-            ks[j] = kp[j];
-            vs[j] = vp[j];
+          kp = row < bl ? (kb + row * D) : (kt + (row - bl) * D);
+          vp = row < bl ? (vb + row * D) : (vt + (row - bl) * D);
+          st = 1;
+        }
+        if (st == 1) {
+          threadgroup KVT* ks = K_smem + r_slot * D + lane_d;
+          threadgroup KVT* vs = V_smem + r_slot * D + lane_d;
+          if (qk == 8) {
+            *(threadgroup uint4*)ks = *(const device uint4*)kp;
+            *(threadgroup uint4*)vs = *(const device uint4*)vp;
+          } else if (qk == 4) {
+            *(threadgroup uint2*)ks = *(const device uint2*)kp;
+            *(threadgroup uint2*)vs = *(const device uint2*)vp;
+          } else {
+            for (int j = 0; j < qk; j++) {
+              ks[j] = kp[j];
+              vs[j] = vp[j];
+            }
           }
         }
       }
       if (simd_lid == 0) {
-        valid_slot[r_slot] = ok ? 1 : 0;
+        valid_slot[r_slot] = st;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (pool_mode) {
+      bool blk_bad = false;
+      for (int r = 0; r < BLK; r++) {
+        if (valid_slot[r] == 2) {
+          blk_bad = true;
+        }
+      }
+      if (blk_bad) {
+        bad_page = true;
+        break;
+      }
+    }
+
     for (int r = 0; r < BLK; r++) {
-      if (!valid_slot[r]) {
+      if (valid_slot[r] != 1) {
         continue;
       }
       const threadgroup KVT* ks = K_smem + r * D + lane_d;
@@ -638,8 +893,14 @@ template <typename QT, typename KVT>
   }
 
   if (a.splits == 1) {
-    const float inv = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
     device QT* op = out + q_off;
+    if (pool_mode && bad_page) {
+      for (int j = 0; j < qk; j++) {
+        op[j] = QT(NAN);
+      }
+      return;
+    }
+    const float inv = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
     for (int j = 0; j < qk; j++) {
       op[j] = QT(o[j] * inv);
     }
@@ -652,8 +913,8 @@ template <typename QT, typename KVT>
     po[j] = o[j];
   }
   if (simd_lid == 0) {
-    part_max[p_idx_base] = max_s;
-    part_sum[p_idx_base] = sum_e;
+    part_max[p_idx_base] = (pool_mode && bad_page) ? NAN : max_s;
+    part_sum[p_idx_base] = (pool_mode && bad_page) ? NAN : sum_e;
   }
 }
 
@@ -678,10 +939,22 @@ template <typename QT>
   const int64_t s_base = row_idx * splits;
 
   float gmax = -FLT_MAX;
+  bool any_nan = false;
   for (int sp = 0; sp < splits; sp++) {
-    if (part_sum[s_base + sp] > 0.0f) {
-      gmax = metal::max(gmax, part_max[s_base + sp]);
+    const float pmx = part_max[s_base + sp];
+    const float psm = part_sum[s_base + sp];
+    if (metal::isnan(pmx) || metal::isnan(psm)) {
+      any_nan = true;
+    } else if (psm > 0.0f) {
+      gmax = metal::max(gmax, pmx);
     }
+  }
+  device QT* op = out + row_idx * D + lane_d;
+  if (any_nan) {
+    for (int j = 0; j < qk; j++) {
+      op[j] = QT(NAN);
+    }
+    return;
   }
   float gsum = 0.0f;
   float ws[16];
@@ -709,7 +982,6 @@ template <typename QT>
       acc[j] = metal::fma(w, po[j], acc[j]);
     }
   }
-  device QT* op = out + row_idx * D + lane_d;
   for (int j = 0; j < qk; j++) {
     op[j] = QT(acc[j] * inv);
   }

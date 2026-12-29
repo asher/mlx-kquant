@@ -893,3 +893,108 @@ def test_gather_default_route_follows_the_shape(kk, n, rank, m, dtype, monkeypat
 
     got, split, one = _route_outputs(run, monkeypatch)
     _assert_default_route(got, split, one, rank, m, kk, n)
+
+
+def test_lora_view_empty_misaligned_and_cpu_negative_stride():
+    """Cover empty strided lora_rows (o->size() == 0), byte-misaligned .view(T)
+    LoRA operands (routed through kq_lora_densify_1 on GPU), and negative-stride
+    lazy LoRA operands on both default device and explicit CPU."""
+    rng = np.random.default_rng(79)
+    wire, ref = _lin_wire_ref("q8_0", GT.Q8_0, False)
+    rows_n, kk = ref.shape
+    w = mx.array(wire)
+    scales = mx.zeros((1,), dtype=mx.float16)
+    dtype = mx.float16
+    a, b, _, _ = _lora(rng, (kk, RANK), (RANK, rows_n), dtype)
+    mx.eval(w, scales, a, b)
+
+    streams = [mx.default_device()]
+    if not CPU:
+        streams.append(mx.cpu)
+
+    # 1. Empty strided lazy lora_rows with 0-row x (o->size() == 0 guard).
+    x0 = mx.zeros((0, kk), dtype=dtype)
+    mx.eval(x0)
+    for strm in streams:
+        empty_fac = (mx.zeros((4,), dtype=mx.float32) + mx.array(0.0, mx.float32))[:0:2]
+        out0 = kq.quantized_matmul(
+            x0, w, scales, "q8_0", lora_a=a, lora_b=b, lora_rows=empty_fac, stream=strm
+        )
+        mx.eval(out0)
+        assert out0.shape == (0, rows_n)
+
+    # 2. Negative-stride lazy lora_rows, lora_a, and lora_b on GPU and CPU.
+    m = 3
+    x = mx.array((rng.standard_normal((m, kk)) * 0.1).astype(np.float32)).astype(dtype)
+    fac_src = mx.array([0.25, 0.5, 0.75], dtype=mx.float32)
+    a_rev_src = mx.array(np.array(a)[::-1, ::-1].copy())
+    b_rev_src = mx.array(np.array(b)[::-1, ::-1].copy())
+    mx.eval(x, fac_src, a_rev_src, b_rev_src)
+    for strm in streams:
+        ref_y = kq.quantized_matmul(
+            x,
+            w,
+            scales,
+            "q8_0",
+            lora_a=a,
+            lora_b=b,
+            lora_rows=mx.array([0.75, 0.5, 0.25], dtype=mx.float32),
+            stream=strm,
+        )
+        fac_neg = (fac_src + mx.array(0.0, mx.float32))[::-1]
+        a_neg = (a_rev_src + mx.array(0, dtype))[::-1, ::-1]
+        b_neg = (b_rev_src + mx.array(0, dtype))[::-1, ::-1]
+        got_y = kq.quantized_matmul(
+            x,
+            w,
+            scales,
+            "q8_0",
+            lora_a=a_neg,
+            lora_b=b_neg,
+            lora_rows=fac_neg,
+            stream=strm,
+        )
+        mx.eval(ref_y, got_y)
+        assert mx.array_equal(got_y, ref_y).item()
+
+    # 3. Byte-misaligned .view(T, stream=mx.cpu) LoRA operands (row-contiguous
+    #    and strided) on GPU and CPU.
+    def _misalign(arr, pad_b, strided=False):
+        src = (
+            mx.stack([arr, mx.zeros_like(arr)], axis=-1).reshape(
+                *arr.shape[:-1], arr.shape[-1] * 2
+            )
+            if strided
+            else arr
+        )
+        mx.eval(src)
+        raw = mx.concatenate(
+            [mx.zeros((pad_b,), dtype=mx.uint8), src.view(mx.uint8).reshape(-1)]
+        )
+        mx.eval(raw)
+        v = raw[pad_b:].view(arr.dtype, stream=mx.cpu).reshape(src.shape)
+        if strided:
+            v = v[..., ::2]
+        mx.eval(v)
+        assert kq.buffer_id(v) == kq.buffer_id(raw)
+        return v
+
+    a_mc = _misalign(a, 1, strided=False)
+    b_ms = _misalign(b, 1, strided=True)
+    fac_mc = _misalign(fac_src, 2, strided=False)
+    for strm in streams:
+        ref_m = kq.quantized_matmul(
+            x, w, scales, "q8_0", lora_a=a, lora_b=b, lora_rows=fac_src, stream=strm
+        )
+        got_m = kq.quantized_matmul(
+            x,
+            w,
+            scales,
+            "q8_0",
+            lora_a=a_mc,
+            lora_b=b_ms,
+            lora_rows=fac_mc,
+            stream=strm,
+        )
+        mx.eval(ref_m, got_m)
+        assert mx.array_equal(got_m, ref_m).item()

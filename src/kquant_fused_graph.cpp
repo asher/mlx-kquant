@@ -922,15 +922,21 @@ Class direct_proxy_class() {
 //     kq_direct_counter), KQDsaKvQat and KQDsaIndexerQat (route by shape, dtype
 //     and op flags), KQSdpaSparseDecode (route by shape, dtype, NAX/pack
 //     flags and split count, binding safe placeholders for empty optionals),
-//     KQuantSDPAFAVerify, KQuantSDPAGQAPool and KQuantSDPAFAVerifyPool (route
-//     by shape, dtype, layout, extent class, split count and levers, with
-//     page tables, params, starts and ends staying on GPU), KQuantAddRMSNorm
-//     and KQuantAddRMSNormNorm (route by shape, dtype and op flags), and
-//     KQuantQkNormRope (route by shape, dtype, strides/alignment and mode,
-//     with offsets staying on GPU). Every listed op must bind each input
-//     buffer at a byte offset inside that input's byte span (never at base
-//     offset 0 with the view offset carried in setBytes), so shared-buffer
-//     independent offset rebasing attributes every bind unambiguously.
+//     KQuantSDPAFAVerify, KQuantSDPAGQAPool, KQuantSDPAFAVerifyPool,
+//     KQuantKVPoolGatherRows, KQDsaIndexerScoreDecodePool,
+//     KQQsaBatchSparseSelectPool (uniform max_kv_len > 0 mode only, with tight
+//     max_kv_len == 0 per-row mode excluded at tape construction),
+//     KQuantSDPAPagedRowsPool, KQuantSDPAFAIndexedPool,
+//     KQuantQSABatchDenseAttendPool, KQuantQSABatchSparseAttendPool, and
+//     KQSdpaSparseDecodePool (route by shape, dtype, layout, extent class,
+//     split count and levers, with page tables, params, starts, ends, and
+//     indices staying on GPU), KQuantAddRMSNorm and KQuantAddRMSNormNorm
+//     (route by shape, dtype and op flags), and KQuantQkNormRope (route by
+//     shape, dtype, strides/alignment and mode, with offsets staying on GPU).
+//     Every listed op must bind each input buffer at a byte offset inside that
+//     input's byte span (never at base offset 0 with the view offset carried
+//     in setBytes), so shared-buffer independent offset rebasing attributes
+//     every bind unambiguously.
 bool direct_listed(const std::string& name, bool bound) {
   static const std::unordered_set<std::string> bound_only = {
       "Sign", "Abs", "Sqrt", "Maximum", "Sum", "Convolution"};
@@ -990,12 +996,20 @@ bool direct_listed(const std::string& name, bool bound) {
       "KQDsaIndexerQat",
       "KQDsaKvQat",
       "KQDsaIndexerScoreDecode",
+      "KQDsaIndexerScoreDecodePool",
       "KQDsaTopKIndices",
+      "KQQsaBatchSparseSelectPool",
       "KQSdpaSparseDecode",
+      "KQSdpaSparseDecodePool",
       "KQuantSDPAPagedRows",
+      "KQuantSDPAPagedRowsPool",
+      "KQuantSDPAFAIndexedPool",
+      "KQuantQSABatchDenseAttendPool",
+      "KQuantQSABatchSparseAttendPool",
       "KQuantKVAppend",
       "KQuantKVAppendStrided",
       "KQuantKVPoolAppend",
+      "KQuantKVPoolGatherRows",
       "KQuantSlotWrite",
       "KQuantGdnDecodeSlotted",
       "KQuantSDPAGQA",
@@ -2006,7 +2020,7 @@ bool direct_inputs_match(
     }
   }
   // Independently rebased inputs sharing a buffer were pairwise disjoint at
-  // recording; reject replay if moved offsets cause any pair to overlap.
+  // recording. Reject replay if moved offsets cause any pair to overlap.
   if (p.has_indep_off) {
     for (size_t i = 0; i < p.ins.size(); ++i) {
       if (!p.ins[i].indep_off) {
@@ -2712,13 +2726,22 @@ std::shared_ptr<const FusedTape> fuse_graph(
     for (auto& n : t->nodes) {
       std::string name = n.prim->name();
       auto& u = t->dstate->unlisted;
-      if (!direct_listed(name, bound) &&
-          std::find(u.begin(), u.end(), name) == u.end()) {
+      bool ok = direct_listed(name, bound);
+      if (ok && name == "KQQsaBatchSparseSelectPool") {
+        const auto* sp =
+            dynamic_cast<const KQQsaBatchSparseSelectPool*>(n.prim.get());
+        if (sp != nullptr && sp->is_tight_per_row()) {
+          ok = false;
+        }
+      }
+      if (!ok && std::find(u.begin(), u.end(), name) == u.end()) {
         u.push_back(name);
       }
     }
     direct_reset(*t->dstate);
   }
+#else
+  (void)bound;
 #endif
   return t;
 }
@@ -2854,6 +2877,8 @@ FusedDirectInfo fused_direct_info(const std::shared_ptr<const FusedTape>& t) {
     }
     info.scratch_buffers = scratch;
   }
+#else
+  (void)t;
 #endif
   return info;
 }
@@ -2985,6 +3010,8 @@ std::vector<std::string> fused_direct_calls(
         std::to_string(o.other) + " +" + std::to_string(o.off) + " size " +
         std::to_string(o.data_size));
   }
+#else
+  (void)t;
 #endif
   return out;
 }
@@ -3421,6 +3448,8 @@ FusedBindingInfo fused_binding_info(const FusedBinding& b) {
     std::lock_guard<std::mutex> lk(b.pool->mtx);
     info.pool_bytes = b.pool->bytes;
   }
+#else
+  (void)b;
 #endif
   return info;
 }

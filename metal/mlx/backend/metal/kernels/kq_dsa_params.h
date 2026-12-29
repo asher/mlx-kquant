@@ -28,15 +28,19 @@ struct KQDsaSparseAttentionParams {
 
 // Parameters for the kq DSA radix top-k select (kq_dsa_topk_indices_16bit
 // and the split kq_dsa_topk_hist_hi / hist_lo / emit).
-// Layout matches omlx's OMLXDSATopKParams field-for-field.
+// First five fields match omlx's OMLXDSATopKParams. The trailing padding
+// splits into nan_poison and _pad[2] (total size remains 20 bytes).
 struct KQDsaTopKParams {
   int rows; ///< B * L score rows
   int L; ///< Query length (per-row causal position = row % L)
   int K; ///< Scores per row
   int topk; ///< Selection count (also baked into the one-dispatch template)
   bool causal_valid_prefix; ///< Clamp the scan to the causal prefix
+  uint8_t nan_poison; ///< Non-zero: poison whole row with 0xFFFFFFFF on any NaN
+  uint8_t _pad[2]; ///< Explicit zeroed padding (sizeof == 20)
 };
 
-// Row stride of the split select's low-byte histogram: 256 counts and
-// three words of threshold state, padded.
+// Row stride of the split select's low-byte histogram: 256 counts, three
+// words of threshold state, and word 259 for per-chunk has_nan when
+// nan_poison is non-zero.
 #define KQ_DSA_TOPK_LO_STRIDE 260

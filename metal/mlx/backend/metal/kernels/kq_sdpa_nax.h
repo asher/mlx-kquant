@@ -84,17 +84,31 @@ template <typename T>
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 kq_sdpa_fa_indexed_nax_2pass_1(
     const device T* queries [[buffer(0)]],
-    const device T* kv [[buffer(1)]],
-    const device int32_t* idx [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    device float* sums [[buffer(4)]],
-    device float* maxs [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant int& kv_len [[buffer(7)]],
-    const constant size_t& kv_seq_stride [[buffer(8)]],
-    const constant float& scale [[buffer(9)]],
-    const constant int& n_heads [[buffer(10)]],
-    const constant int& n_queries [[buffer(11)]],
+    const device int32_t* idx [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    device float* sums [[buffer(3)]],
+    device float* maxs [[buffer(4)]],
+    const device int32_t* ends [[buffer(5)]],
+    const constant KQSdpaFaIndexedMeta& meta [[buffer(6)]],
+    const device int32_t* table [[buffer(7)]],
+    const device int32_t* params [[buffer(8)]],
+    const constant KQPoolSDPAMeta& pm [[buffer(9)]],
+    const device uint8_t* s0 [[buffer(10)]],
+    const device uint8_t* s1 [[buffer(11)]],
+    const device uint8_t* s2 [[buffer(12)]],
+    const device uint8_t* s3 [[buffer(13)]],
+    const device uint8_t* s4 [[buffer(14)]],
+    const device uint8_t* s5 [[buffer(15)]],
+    const device uint8_t* s6 [[buffer(16)]],
+    const device uint8_t* s7 [[buffer(17)]],
+    const device uint8_t* s8 [[buffer(18)]],
+    const device uint8_t* s9 [[buffer(19)]],
+    const device uint8_t* s10 [[buffer(20)]],
+    const device uint8_t* s11 [[buffer(21)]],
+    const device uint8_t* s12 [[buffer(22)]],
+    const device uint8_t* s13 [[buffer(23)]],
+    const device uint8_t* s14 [[buffer(24)]],
+    const device uint8_t* s15 [[buffer(25)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]]) {
@@ -120,6 +134,29 @@ kq_sdpa_fa_indexed_nax_2pass_1(
   threadgroup float slots[(NSG + 2) * SLOT];
   threadgroup float* results = slots + NSG * SLOT;
 
+  const int N = meta.N;
+  const int n_heads = meta.n_heads;
+  const int n_queries = meta.n_queries;
+  const float scale = meta.scale;
+  const size_t kv_seq_stride = size_t(meta.kv_seq_stride);
+  const device T* kv = reinterpret_cast<const device T*>(s0);
+
+  int kv_len = meta.kv_len;
+  int32_t trow = 0;
+  int32_t max_pages = 0;
+  bool saw_bad_page = false;
+  if (pool_mode) {
+    trow = params[pm.row_slot];
+    const int32_t raw_end = meta.has_ends ? ends[0] : params[pm.len_slot];
+    const int64_t max_tok = metal::min(
+        int64_t(meta.kv_len), int64_t(pm.table_cols) * pm.pool_page_rows);
+    const bool row_len_oob = trow < 0 || trow >= pm.table_rows ||
+        int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    saw_bad_page = row_len_oob;
+    kv_len = row_len_oob ? 0 : int(raw_end);
+    max_pages = kv_len > 0 ? ((kv_len - 1) / pm.pool_page_rows + 1) : 0;
+  }
+
   const short eighth = simd_group_id;
   const int h0 = int(tid.x) * BQ;
   const int query_idx = tid.y;
@@ -134,7 +171,8 @@ kq_sdpa_fa_indexed_nax_2pass_1(
   const short2 sc = BaseNAXFrag::get_coord();
   const short sm = sc.y;
   const short sn = sc.x;
-  const device T* kvcol = kv + eighth * DE + sn;
+  const size_t col0 = size_t(eighth) * DE + sn;
+  const device T* kvcol = kv + col0;
 
   // Q fragments of this strip over this simdgroup's columns, resident for
   // the whole walk (natural [1, Hq, Q, D] layout; heads past n_heads zero).
@@ -162,20 +200,62 @@ kq_sdpa_fa_indexed_nax_2pass_1(
 
   // A tile in registers: this lane's two fragment rows (keys sm and
   // sm + 8 of the tile) over the four column fragments, plus the validity
-  // of its four S columns (keys sn + jj). A padded, out-of-range or
-  // past-the-split slot reads row 0 and selects zero, so every lane issues
-  // the same loads and the compiler can batch them.
+  // of its four S columns (keys sn + jj). In contiguous mode a padded,
+  // out-of-range or past-the-split slot reads row 0 and selects zero; in
+  // pool mode unmapped or dead slots never dereference slab pointers.
   struct Tile {
     kfrag_t kf[TDE];
     bool cv[4];
   };
   auto load_tile = [&](int kt, thread Tile& t) {
     int g[2];
+    const device T* row_ptr[2] = {nullptr, nullptr};
+    bool row_ok[2] = {false, false};
+    bool local_bad = false;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < 2; i++) {
       const int slot = kt + sm + i * 8;
       const int gi = slot < k1 ? int(idx_row[slot]) : -1;
       g[i] = (gi >= 0 && gi < kv_len) ? gi : -1;
+      if (pool_mode && g[i] >= 0) {
+        const int32_t p_phys = g[i] / pm.pool_page_rows;
+        const int32_t r_in_p = g[i] - p_phys * pm.pool_page_rows;
+        const device T* kb_p = nullptr;
+        const device T* vb_p = nullptr;
+        if (kq_pool_page_ptrs<T, D>(
+                table,
+                pm,
+                trow,
+                p_phys,
+                max_pages,
+                0,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                s8,
+                s9,
+                s10,
+                s11,
+                s12,
+                s13,
+                s14,
+                s15,
+                kb_p,
+                vb_p)) {
+          row_ptr[i] = kb_p + uint64_t(r_in_p) * uint64_t(D) + col0;
+          row_ok[i] = true;
+        } else {
+          local_bad = true;
+        }
+      }
+    }
+    if (pool_mode && simd_any(local_bad)) {
+      saw_bad_page = true;
     }
     STEEL_PRAGMA_UNROLL
     for (short jj = 0; jj < 4; jj++) {
@@ -187,13 +267,20 @@ kq_sdpa_fa_indexed_nax_2pass_1(
     for (short dd = 0; dd < TDE; dd++) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < 2; i++) {
-        const T4 v =
-            *((const device T4*)(kvcol +
-                                 (size_t)metal::max(g[i], 0) * kv_seq_stride +
-                                 dd * kU));
+        T4 v = T4(T(0));
+        if (pool_mode) {
+          if (row_ok[i]) {
+            v = *((const device T4*)(row_ptr[i] + dd * kU));
+          }
+        } else {
+          v = *((const device T4*)(kvcol +
+                                   (size_t)metal::max(g[i], 0) * kv_seq_stride +
+                                   dd * kU));
+        }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++) {
-          t.kf[dd][i * 4 + j] = g[i] >= 0 ? v[j] : T(0);
+          t.kf[dd][i * 4 + j] =
+              (pool_mode ? row_ok[i] : g[i] >= 0) ? v[j] : T(0);
         }
       }
     }
@@ -318,6 +405,20 @@ kq_sdpa_fa_indexed_nax_2pass_1(
   // the sn == 0 lanes of simdgroup 0 write the row stats with the max in
   // natural log for the shared merge.
   if (rows_valid > 0) {
+    const float nanf = as_type<float>(0x7fc00000u);
+    const bool bad = pool_mode && saw_bad_page;
+    if (bad) {
+      STEEL_PRAGMA_UNROLL
+      for (short ir = 0; ir < 2; ir++) {
+        STEEL_PRAGMA_UNROLL
+        for (short dd = 0; dd < TDE; dd++) {
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 8; e++) {
+            Otile.frag_at(ir, dd)[e] = nanf;
+          }
+        }
+      }
+    }
     const int ld = n_queries * gqa_splits * D;
     device float* dst = out +
         (((size_t)h0 * n_queries + query_idx) * gqa_splits + split_idx) * D +
@@ -331,10 +432,11 @@ kq_sdpa_fa_indexed_nax_2pass_1(
           const size_t po =
               ((size_t)(h0 + row) * n_queries + query_idx) * gqa_splits +
               split_idx;
-          sums[po] = sum_score[r];
-          maxs[po] = max_score[r] == Limits<float>::finite_min
-              ? Limits<float>::finite_min
-              : max_score[r] * M_LN2_F;
+          sums[po] = bad ? nanf : sum_score[r];
+          maxs[po] = bad ? nanf
+                         : (max_score[r] == Limits<float>::finite_min
+                                ? Limits<float>::finite_min
+                                : max_score[r] * M_LN2_F);
         }
       }
     }
@@ -438,25 +540,28 @@ template <typename T>
   const bool row_lead = (simd_lane_id & 9) == 0; // fn == 0
 
   // Whole tiles per split: a partial tile costs as long as a full one.
-  const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
-  const int k0 = split_idx * chunk;
+  const int64_t chunk = ((int64_t(N) + int64_t(gqa_splits) * int64_t(BK) - 1) /
+                         (int64_t(gqa_splits) * int64_t(BK))) *
+      int64_t(BK);
+  const int64_t k0 = int64_t(split_idx) * chunk;
   int Ne = N;
+  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
   bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         gqa_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    row_len_oob = pool_trow < 0 || pool_trow >= pm.table_rows ||
+        int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
     Ne = row_len_oob ? 0 : int(raw_end);
   } else if (gqa_has_ends) {
     Ne = clamp(ends[batch_idx], 0, N);
   }
-  const int k1 = min(k0 + chunk, Ne);
+  const int64_t k1 = metal::min(k0 + chunk, int64_t(Ne));
   // First key of this batch row, and the first tile that holds one.
   const int row_start = gqa_has_starts ? max(0, starts[tid.y]) : 0;
-  const int kt0 = max(k0, (row_start / BK) * BK);
-  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
+  const int64_t kt0 = metal::max(k0, int64_t((row_start / BK) * BK));
   const int32_t pool_max_pages = pool_mode
       ? int32_t((int64_t(Ne) + pm.pool_page_rows - 1) / pm.pool_page_rows)
       : 0;
@@ -465,7 +570,7 @@ template <typename T>
   const size_t po = (hb * gqa + fm) * gqa_splits + split_idx;
   device float* dst = out + po * D + sg * DC + goff;
 
-  if (max(k0, row_start) >= k1) {
+  if (metal::max(k0, int64_t(row_start)) >= k1) {
     // Empty split: pass 2 folds it at zero weight (or NaN if pool row length
     // exceeded max_kv_len / table capacity).
     if (fm < gqa) {
@@ -518,20 +623,20 @@ template <typename T>
 
   // The first tile holds a key at or above row_start, so the running max is
   // finite from the first tile on.
-  for (int kt = kt0; kt < k1; kt += BK) {
+  for (int64_t kt = kt0; kt < k1; kt += BK) {
     // S (heads x 32 keys) for this simdgroup's keys. Lane rows are keys
     // kb + fm, + 8, + 16, + 24; rows past Ne read row Ne - 1, rows below
     // row_start read row row_start, and both mask.
-    const int kb = kt + sg * KS;
+    const int64_t kb = kt + sg * KS;
     ffrag_t S0 = ffrag_t(0);
     ffrag_t S1 = ffrag_t(0);
-    if (kb < k1 && kb + KS > row_start) {
+    if (kb < k1 && kb + KS > int64_t(row_start)) {
       bool load_k = true;
       const device T* k_tile_base = kbase;
       size_t k_stride_eff = k_seq_stride;
-      int k_row_off = 0;
+      int64_t k_row_off = 0;
       if (pool_mode) {
-        const int32_t kp = kb / pm.pool_page_rows;
+        const int32_t kp = int32_t(kb / pm.pool_page_rows);
         if (kp != cur_kp) {
           cur_kp = kp;
           kp_ok = kq_pool_page_ptrs<T, D>(
@@ -564,7 +669,7 @@ template <typename T>
         if (kp_ok) {
           k_tile_base = kp_kbase + goff;
           k_stride_eff = D;
-          k_row_off = kp * pm.pool_page_rows;
+          k_row_off = int64_t(kp) * pm.pool_page_rows;
         } else {
           saw_bad_page = true;
         }
@@ -573,7 +678,8 @@ template <typename T>
         const device T* kr[4];
         STEEL_PRAGMA_UNROLL
         for (short r = 0; r < 4; r++) {
-          const int krow = min(max(kb + fm + 8 * r, row_start), Ne - 1);
+          const int64_t krow = metal::min(
+              metal::max(kb + fm + 8 * r, int64_t(row_start)), int64_t(Ne - 1));
           kr[r] = k_tile_base + size_t(krow - k_row_off) * k_stride_eff;
         }
         STEEL_PRAGMA_UNROLL
@@ -613,12 +719,13 @@ template <typename T>
     float tmax = Limits<float>::finite_min;
     STEEL_PRAGMA_UNROLL
     for (short j = 0; j < 4; j++) {
-      const int ka = kb + fn + j;
-      const int kc = ka + 16;
-      sv[j] = ka < k1 && ka >= row_start ? S0[j] * scale2
-                                         : Limits<float>::finite_min;
-      sv[4 + j] = kc < k1 && kc >= row_start ? S1[j] * scale2
-                                             : Limits<float>::finite_min;
+      const int64_t ka = kb + fn + j;
+      const int64_t kc = ka + 16;
+      sv[j] = ka < k1 && ka >= int64_t(row_start) ? S0[j] * scale2
+                                                  : Limits<float>::finite_min;
+      sv[4 + j] = kc < k1 && kc >= int64_t(row_start)
+          ? S1[j] * scale2
+          : Limits<float>::finite_min;
       tmax = max(tmax, max(sv[j], sv[4 + j]));
     }
     tmax = max(tmax, simd_shuffle_xor(tmax, ushort(1)));
@@ -657,14 +764,14 @@ template <typename T>
     // rows are keys kt + 16 kc + fm and + 8; masked keys carry P = 0.
     STEEL_PRAGMA_UNROLL
     for (short kc = 0; kc < BK / 16; kc++) {
-      const int kbase_c = kt + kc * 16;
-      if (kbase_c < k1 && kbase_c + 16 > row_start) {
+      const int64_t kbase_c = kt + kc * 16;
+      if (kbase_c < k1 && kbase_c + 16 > int64_t(row_start)) {
         bool load_v = true;
         const device T* v_tile_base = vbase;
         size_t v_stride_eff = v_seq_stride;
-        int v_row_off = 0;
+        int64_t v_row_off = 0;
         if (pool_mode) {
-          const int32_t vp = kbase_c / pm.pool_page_rows;
+          const int32_t vp = int32_t(kbase_c / pm.pool_page_rows);
           if (vp != cur_vp) {
             cur_vp = vp;
             vp_ok = kq_pool_page_ptrs<T, D>(
@@ -697,15 +804,17 @@ template <typename T>
           if (vp_ok) {
             v_tile_base = vp_vbase + sg * DC + goff;
             v_stride_eff = D;
-            v_row_off = vp * pm.pool_page_rows;
+            v_row_off = int64_t(vp) * pm.pool_page_rows;
           } else {
             saw_bad_page = true;
           }
         }
         if (load_v) {
-          const int r0 = kbase_c + fm;
-          const int c0 = min(max(r0, row_start), Ne - 1);
-          const int c1 = min(max(r0 + 8, row_start), Ne - 1);
+          const int64_t r0 = kbase_c + fm;
+          const int64_t c0 =
+              metal::min(metal::max(r0, int64_t(row_start)), int64_t(Ne - 1));
+          const int64_t c1 = metal::min(
+              metal::max(r0 + 8, int64_t(row_start)), int64_t(Ne - 1));
           const device T* vr0 =
               v_tile_base + size_t(c0 - v_row_off) * v_stride_eff;
           const device T* vr1 =
@@ -869,26 +978,30 @@ kq_sdpa_fa_verify_2pass_1_nax(
   const size_t qbh = (size_t)tid.y * n_q_groups + tid.x;
   const int tm = kU * row_group;
 
-  const int chunk = ((N + gqa_splits * BK - 1) / (gqa_splits * BK)) * BK;
+  const int64_t chunk = ((int64_t(N) + int64_t(gqa_splits) * int64_t(BK) - 1) /
+                         (int64_t(gqa_splits) * int64_t(BK))) *
+      int64_t(BK);
   int Ne = N;
+  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
   bool row_len_oob = false;
   if (pool_mode) {
     const int32_t raw_end =
         verify_has_ends ? ends[batch_idx] : params[pm.len_slot + batch_idx];
     const int64_t max_tok =
         metal::min(int64_t(N), int64_t(pm.table_cols) * pm.pool_page_rows);
-    row_len_oob = int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
+    row_len_oob = pool_trow < 0 || pool_trow >= pm.table_rows ||
+        int64_t(raw_end) < 0 || int64_t(raw_end) > max_tok;
     Ne = row_len_oob ? 0 : int(raw_end);
   } else if (verify_has_ends) {
     Ne = clamp(ends[batch_idx], 0, N);
   }
-  const int k1 = min(split_idx * chunk + chunk, Ne);
+  const int64_t k1 =
+      metal::min(int64_t(split_idx) * chunk + chunk, int64_t(Ne));
   const int k_lo_base = gqa_has_starts ? max(0, starts[tid.y]) : 0;
   const int k_win_min = verify_has_window
       ? int(metal::max(int64_t(k_lo_base), int64_t(Ne) - q_len - window + 1))
       : k_lo_base;
-  const int k0 = max(split_idx * chunk, k_win_min);
-  const int32_t pool_trow = pool_mode ? params[pm.row_slot + batch_idx] : 0;
+  const int64_t k0 = metal::max(int64_t(split_idx) * chunk, int64_t(k_win_min));
   const int32_t pool_max_pages = pool_mode
       ? int32_t((int64_t(Ne) + pm.pool_page_rows - 1) / pm.pool_page_rows)
       : 0;
@@ -943,15 +1056,15 @@ kq_sdpa_fa_verify_2pass_1_nax(
   const device T* k_page_base = nullptr;
   const device T* v_page_base = nullptr;
 
-  for (int kt = k0; kt < k1;) {
+  for (int64_t kt = k0; kt < k1;) {
     const int page_step =
-        pool_mode ? (pm.pool_page_rows - (kt % pm.pool_page_rows)) : BK;
+        pool_mode ? (pm.pool_page_rows - int(kt % pm.pool_page_rows)) : BK;
     const int step = min(BK, page_step);
-    const int krem = min(k1 - kt, step);
+    const int krem = int(metal::min(k1 - kt, int64_t(step)));
     const bool full = krem == BK;
     if (pool_mode) {
-      const int32_t p = kt / pm.pool_page_rows;
-      const int r_in_page = kt - p * pm.pool_page_rows;
+      const int32_t p = int32_t(kt / pm.pool_page_rows);
+      const int r_in_page = int(kt - int64_t(p) * pm.pool_page_rows);
       if (p != cur_pool_page) {
         cur_pool_page = p;
         pool_page_ok = kq_pool_page_ptrs<T, D>(
@@ -983,8 +1096,8 @@ kq_sdpa_fa_verify_2pass_1_nax(
       if (!pool_page_ok) {
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < kRowsPT; ++i) {
-          const int tile_lo = max(kt, lim_lo[i]);
-          const int tile_hi = min(kt + krem - 1, lim[i]);
+          const int64_t tile_lo = metal::max(kt, int64_t(lim_lo[i]));
+          const int64_t tile_hi = metal::min(kt + krem - 1, int64_t(lim[i]));
           if (tile_lo <= tile_hi) {
             saw_bad_page[i] = true;
           }
@@ -1055,7 +1168,8 @@ kq_sdpa_fa_verify_2pass_1_nax(
       Stile.elems()[ii] *= scale2;
     }
     // Only the split tail, a causal tail tile, or a window leading tile masks.
-    if (!full || kt + BK - 1 > lim_min || (verify_has_window && kt < lo_max)) {
+    if (!full || kt + BK - 1 > int64_t(lim_min) ||
+        (verify_has_window && kt < int64_t(lo_max))) {
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ik++) {
         thread auto& fg = Stile.frag_at(0, ik);
@@ -1063,10 +1177,10 @@ kq_sdpa_fa_verify_2pass_1_nax(
         for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
           STEEL_PRAGMA_UNROLL
           for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
-            const int c = kt + ik * kU + sn + jj;
+            const int64_t c = kt + ik * kU + sn + jj;
             const short loc = ii * stile_t::kFragThrCols + jj;
-            if (c >= kt + krem || c > lim[ii] ||
-                (verify_has_window && c < lim_lo[ii])) {
+            if (c >= kt + krem || c > int64_t(lim[ii]) ||
+                (verify_has_window && c < int64_t(lim_lo[ii]))) {
               fg[loc] = Limits<float>::finite_min;
             }
           }
@@ -1217,16 +1331,31 @@ template <typename T, int D, int PR, int WN>
 [[kernel, max_total_threads_per_threadgroup(512)]] void
 kq_sdpa_paged_rows_u_nax(
     const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    device float* sums [[buffer(4)]],
-    device float* maxs [[buffer(5)]],
-    const device int* pages [[buffer(6)]],
-    const device int* ends [[buffer(7)]],
-    const device T* keys_tail [[buffer(8)]],
-    const device T* values_tail [[buffer(9)]],
-    const constant KQPagedRowsMeta& pm [[buffer(10)]],
+    device float* out [[buffer(1)]],
+    device float* sums [[buffer(2)]],
+    device float* maxs [[buffer(3)]],
+    const device int* pages [[buffer(4)]],
+    const device int* ends [[buffer(5)]],
+    const constant KQPagedRowsMeta& pm [[buffer(6)]],
+    const device int32_t* table [[buffer(7)]],
+    const device int32_t* params [[buffer(8)]],
+    const constant KQPoolSDPAMeta& pool_meta [[buffer(9)]],
+    const device uint8_t* s0 [[buffer(10)]],
+    const device uint8_t* s1 [[buffer(11)]],
+    const device uint8_t* s2 [[buffer(12)]],
+    const device uint8_t* s3 [[buffer(13)]],
+    const device uint8_t* s4 [[buffer(14)]],
+    const device uint8_t* s5 [[buffer(15)]],
+    const device uint8_t* s6 [[buffer(16)]],
+    const device uint8_t* s7 [[buffer(17)]],
+    const device uint8_t* s8 [[buffer(18)]],
+    const device uint8_t* s9 [[buffer(19)]],
+    const device uint8_t* s10 [[buffer(20)]],
+    const device uint8_t* s11 [[buffer(21)]],
+    const device uint8_t* s12 [[buffer(22)]],
+    const device uint8_t* s13 [[buffer(23)]],
+    const device uint8_t* s14 [[buffer(24)]],
+    const device uint8_t* s15 [[buffer(25)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tptg [[threads_per_threadgroup]],
@@ -1285,23 +1414,45 @@ kq_sdpa_paged_rows_u_nax(
   const int tm = kU * row_group;
   const int n_rows = G * wl;
 
-  // This split's pages, as kq_sdpa_paged_rows_u takes them.
-  const int NP = (N + PR - 1) / PR;
-  const int n_gran = (NP + PPT - 1) / PPT;
-  const int nr = ((n_gran + gqa_splits - 1) / gqa_splits) * PPT;
-  const int stride = PPT * gqa_splits;
-
   const device int* plist = pages +
       ((size_t)(batch_idx * pm.page_heads +
                 (pm.page_heads > 1 ? kv_head_idx : 0)) *
        nq) *
           n_pages;
   const device int* wends = ends + batch_idx * nq;
+  const int32_t trow = pool_mode ? params[pool_meta.row_slot + batch_idx] : 0;
+  const int64_t max_tok = pool_mode
+      ? metal::min(
+            int64_t(N),
+            int64_t(pool_meta.table_cols) * pool_meta.pool_page_rows)
+      : int64_t(N);
+  auto q_end_at = [&](int l_idx, thread bool& oob) -> int {
+    if (pool_mode) {
+      const int32_t raw_e =
+          pm.has_ends ? wends[l_idx] : params[pool_meta.len_slot + batch_idx];
+      oob = trow < 0 || trow >= pool_meta.table_rows || int64_t(raw_e) < 0 ||
+          int64_t(raw_e) > max_tok;
+      return oob ? 0 : int(raw_e);
+    }
+    oob = false;
+    return wends[l_idx];
+  };
   int wend = 0;
   for (int j = 0; j < wl; j++) {
-    wend = max(wend, wends[l0 + j]);
+    bool tmp_oob = false;
+    wend = max(wend, q_end_at(l0 + j, tmp_oob));
   }
   const int row_end = min(wend, N);
+  const int32_t win_max_pages = (pool_mode && row_end > 0)
+      ? ((row_end - 1) / pool_meta.pool_page_rows + 1)
+      : 0;
+
+  // This split's pages, as kq_sdpa_paged_rows_u takes them.
+  const int np_tok = pool_mode ? row_end : N;
+  const int NP = np_tok > 0 ? ((np_tok - 1) / PR + 1) : 0;
+  const int n_gran = (NP + PPT - 1) / PPT;
+  const int nr = ((n_gran + gqa_splits - 1) / gqa_splits) * PPT;
+  const int stride = PPT * gqa_splits;
 
   const short2 sc = BaseNAXFrag::get_coord();
   const short sm = sc.y;
@@ -1312,6 +1463,7 @@ kq_sdpa_paged_rows_u_nax(
   uint qbit[kRowsPT];
   int lim[kRowsPT];
   size_t qrow[kRowsPT];
+  bool saw_bad_page[kRowsPT];
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; i++) {
     const int r = tm + sm + i * 8;
@@ -1320,7 +1472,10 @@ kq_sdpa_paged_rows_u_nax(
     const int g = rr / wl;
     const int lq = rr - g * wl;
     qbit[i] = live[i] ? 1u << lq : 0u;
-    lim[i] = min(wends[l0 + lq], N) - 1;
+    bool roob = false;
+    const int qe = q_end_at(l0 + lq, roob);
+    saw_bad_page[i] = pool_mode && live[i] && roob;
+    lim[i] = min(qe, N) - 1;
     qrow[i] =
         (size_t)(batch_idx * num_q_heads + kv_head_idx * G + g) * nq + l0 + lq;
   }
@@ -1351,6 +1506,10 @@ kq_sdpa_paged_rows_u_nax(
   const float scale2 = pm.scale * M_LOG2E_F;
 
   const size_t col0 = d_group * BDh + sn;
+  const device T* keys = reinterpret_cast<const device T*>(s0);
+  const device T* values = reinterpret_cast<const device T*>(s1);
+  const device T* keys_tail = reinterpret_cast<const device T*>(s2);
+  const device T* values_tail = reinterpret_cast<const device T*>(s3);
   const device T* kbase =
       keys + batch_idx * pm.k_batch + (size_t)kv_head_idx * pm.k_head + col0;
   const device T* vbase =
@@ -1421,7 +1580,8 @@ kq_sdpa_paged_rows_u_nax(
         }
         if (pm.tail_page) {
           for (int mq = 0; mq < wl; ++mq) {
-            const int pg = wends[l0 + mq] / PR;
+            bool tmp_oob = false;
+            const int pg = q_end_at(l0 + mq, tmp_oob) / PR;
             if (pg >= 0 && pg < NP && (pg / PPT) % gqa_splits == split_idx) {
               const uint bit = 1u << mq;
               int lo = 0;
@@ -1461,8 +1621,9 @@ kq_sdpa_paged_rows_u_nax(
         const int mq = i / n_all;
         const int pi = i - mq * n_all;
         const int ml = l0 + mq;
-        const int pg =
-            pi < n_pages ? plist[(size_t)ml * n_pages + pi] : wends[ml] / PR;
+        bool tmp_oob = false;
+        const int pg = pi < n_pages ? plist[(size_t)ml * n_pages + pi]
+                                    : q_end_at(ml, tmp_oob) / PR;
         if (pg >= 0 && pg < NP && (pg / PPT) % gqa_splits == split_idx) {
           const int slot = (pg / stride) * PPT + pg % PPT - r0;
           if (slot >= 0 && slot < rn) {
@@ -1498,9 +1659,40 @@ kq_sdpa_paged_rows_u_nax(
     const int cnt = ucount[0];
 
     for (int t0 = 0; t0 < cnt; t0 += PPT) {
-      // This lane's K / V rows of the tile, keys kf * 16 + sm + 8 i. A row
-      // past the compacted list or the window's last end reads row 0 and
-      // selects zero, so every lane issues the same loads.
+      if (pool_mode) {
+        const uint my_bits = qbit[0] | qbit[1];
+        for (short sl = 0; sl < PPT; sl++) {
+          const int pi = t0 + sl;
+          if (pi < cnt) {
+            const int pg = use_bitonic ? int(ubuf[pi] >> 4) : int(ubuf[pi]);
+            const uint msk =
+                use_bitonic ? (ubuf[pi] & 0xFu) : ubuf[KQ_PR_UNION_MAX + pi];
+            if (pg >= 0 && pg * PR < row_end && (msk & my_bits) != 0u) {
+              const int32_t p_phys = (pg * PR) / pool_meta.pool_page_rows;
+              int32_t ext = 0;
+              int32_t pslot = 0;
+              if (!kq_pool_resolve_page(
+                      table,
+                      pool_meta,
+                      trow,
+                      p_phys,
+                      win_max_pages,
+                      ext,
+                      pslot)) {
+                STEEL_PRAGMA_UNROLL
+                for (short ii = 0; ii < kRowsPT; ii++) {
+                  if ((msk & qbit[ii]) != 0u && pg * PR <= lim[ii]) {
+                    saw_bad_page[ii] = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // This lane's K / V rows of the tile, keys kf * 16 + sm + 8 i. In
+      // contiguous mode a dead row reads row 0 and selects zero; in pool
+      // mode dead or unmapped rows never dereference slab pointers.
       const device T* kp[TK][2];
       const device T* vp[TK][2];
       bool kok[TK][2];
@@ -1515,12 +1707,54 @@ kq_sdpa_paged_rows_u_nax(
               : -1;
           const int kg = pg * PR + j % PR;
           kok[kf][i] = pg >= 0 && kg < row_end;
-          const int kc = kok[kf][i] ? kg : 0;
-          const bool in_base = kc < base_len;
-          kp[kf][i] = in_base ? kbase + (size_t)kc * pm.k_seq
-                              : ktail + (size_t)(kc - base_len) * pm.kt_seq;
-          vp[kf][i] = in_base ? vbase + (size_t)kc * pm.v_seq
-                              : vtail + (size_t)(kc - base_len) * pm.vt_seq;
+          if (pool_mode) {
+            kp[kf][i] = nullptr;
+            vp[kf][i] = nullptr;
+            if (kok[kf][i]) {
+              const int32_t p_phys = kg / pool_meta.pool_page_rows;
+              const int32_t r_in_p = kg - p_phys * pool_meta.pool_page_rows;
+              const device T* kb_p = nullptr;
+              const device T* vb_p = nullptr;
+              if (kq_pool_page_ptrs<T, D>(
+                      table,
+                      pool_meta,
+                      trow,
+                      p_phys,
+                      win_max_pages,
+                      kv_head_idx,
+                      s0,
+                      s1,
+                      s2,
+                      s3,
+                      s4,
+                      s5,
+                      s6,
+                      s7,
+                      s8,
+                      s9,
+                      s10,
+                      s11,
+                      s12,
+                      s13,
+                      s14,
+                      s15,
+                      kb_p,
+                      vb_p)) {
+                const uint64_t roff = uint64_t(r_in_p) * uint64_t(D) + col0;
+                kp[kf][i] = kb_p + roff;
+                vp[kf][i] = vb_p + roff;
+              } else {
+                kok[kf][i] = false;
+              }
+            }
+          } else {
+            const int kc = kok[kf][i] ? kg : 0;
+            const bool in_base = kc < base_len;
+            kp[kf][i] = in_base ? kbase + (size_t)kc * pm.k_seq
+                                : ktail + (size_t)(kc - base_len) * pm.kt_seq;
+            vp[kf][i] = in_base ? vbase + (size_t)kc * pm.v_seq
+                                : vtail + (size_t)(kc - base_len) * pm.vt_seq;
+          }
         }
       }
       // This lane's score columns kf * 16 + sn + jj, all on one page: the
@@ -1549,7 +1783,9 @@ kq_sdpa_paged_rows_u_nax(
         for (short kf = 0; kf < TK; kf++) {
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 2; i++) {
-            const T4 v = *((const device T4*)(kp[kf][i] + id * kU));
+            const T4 v = (!pool_mode || kok[kf][i])
+                ? *((const device T4*)(kp[kf][i] + id * kU))
+                : T4(T(0));
             STEEL_PRAGMA_UNROLL
             for (short j = 0; j < 4; j++) {
               kfr[kf][i * 4 + j] = kok[kf][i] ? v[j] : T(0);
@@ -1656,8 +1892,12 @@ kq_sdpa_paged_rows_u_nax(
           kfrag_t v0, v1;
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 2; i++) {
-            const T4 a = *((const device T4*)(vp[kf][i] + id * kU));
-            const T4 b = *((const device T4*)(vp[kf][i] + (id + 1) * kU));
+            const T4 a = (!pool_mode || kok[kf][i])
+                ? *((const device T4*)(vp[kf][i] + id * kU))
+                : T4(T(0));
+            const T4 b = (!pool_mode || kok[kf][i])
+                ? *((const device T4*)(vp[kf][i] + (id + 1) * kU))
+                : T4(T(0));
             STEEL_PRAGMA_UNROLL
             for (short j = 0; j < 4; j++) {
               v0[i * 4 + j] = kok[kf][i] ? a[j] : T(0);
@@ -1682,24 +1922,28 @@ kq_sdpa_paged_rows_u_nax(
 
   // Unnormalized partials [B, Hq, q_len, gqa_splits, D]; d group 0 writes
   // the row stats, with the max in natural log for the shared merge.
+  const float nanf = as_type<float>(0x7fc00000u);
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; i++) {
     if (!live[i]) {
       continue;
     }
+    const bool bad = pool_mode && saw_bad_page[i];
     const size_t po = qrow[i] * gqa_splits + split_idx;
     device float* orow = out + po * D + col0;
     STEEL_PRAGMA_UNROLL
     for (short id = 0; id < TDh; id++) {
       const thread auto& fg = Otile.frag_at(0, id);
-      *((device float4*)(orow + id * kU)) =
-          float4(fg[i * 4], fg[i * 4 + 1], fg[i * 4 + 2], fg[i * 4 + 3]);
+      *((device float4*)(orow + id * kU)) = bad
+          ? float4(nanf)
+          : float4(fg[i * 4], fg[i * 4 + 1], fg[i * 4 + 2], fg[i * 4 + 3]);
     }
     if (d_group == 0 && sn == 0) {
-      sums[po] = sum_score[i];
-      maxs[po] = max_score[i] == Limits<float>::finite_min
-          ? Limits<float>::finite_min
-          : max_score[i] * M_LN2_F;
+      sums[po] = bad ? nanf : sum_score[i];
+      maxs[po] = bad ? nanf
+                     : (max_score[i] == Limits<float>::finite_min
+                            ? Limits<float>::finite_min
+                            : max_score[i] * M_LN2_F);
     }
   }
 }
@@ -1712,14 +1956,29 @@ template <typename T, int D, int PR>
 [[kernel, max_total_threads_per_threadgroup(64)]] void
 kq_sdpa_paged_rows_1pass_nax(
     const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    const device int* pages [[buffer(4)]],
-    const device int* ends [[buffer(5)]],
-    const device T* keys_tail [[buffer(6)]],
-    const device T* values_tail [[buffer(7)]],
-    const constant KQPagedRowsMeta& pm [[buffer(8)]],
+    device T* out [[buffer(1)]],
+    const device int* pages [[buffer(2)]],
+    const device int* ends [[buffer(3)]],
+    const constant KQPagedRowsMeta& pm [[buffer(4)]],
+    const device int32_t* table [[buffer(5)]],
+    const device int32_t* params [[buffer(6)]],
+    const constant KQPoolSDPAMeta& pool_meta [[buffer(7)]],
+    const device uint8_t* s0 [[buffer(8)]],
+    const device uint8_t* s1 [[buffer(9)]],
+    const device uint8_t* s2 [[buffer(10)]],
+    const device uint8_t* s3 [[buffer(11)]],
+    const device uint8_t* s4 [[buffer(12)]],
+    const device uint8_t* s5 [[buffer(13)]],
+    const device uint8_t* s6 [[buffer(14)]],
+    const device uint8_t* s7 [[buffer(15)]],
+    const device uint8_t* s8 [[buffer(16)]],
+    const device uint8_t* s9 [[buffer(17)]],
+    const device uint8_t* s10 [[buffer(18)]],
+    const device uint8_t* s11 [[buffer(19)]],
+    const device uint8_t* s12 [[buffer(20)]],
+    const device uint8_t* s13 [[buffer(21)]],
+    const device uint8_t* s14 [[buffer(22)]],
+    const device uint8_t* s15 [[buffer(23)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -1768,7 +2027,6 @@ kq_sdpa_paged_rows_1pass_nax(
   const int d_group = int(simd_group_id);
   const int flat = d_group * 32 + lane;
   const int n_rows = G * wl;
-  const int NP = (N + PR - 1) / PR;
 
   const device int* plist = pages +
       ((size_t)(batch_idx * pm.page_heads +
@@ -1776,11 +2034,34 @@ kq_sdpa_paged_rows_1pass_nax(
        nq) *
           n_pages;
   const device int* wends = ends + batch_idx * nq;
+  const int32_t trow = pool_mode ? params[pool_meta.row_slot + batch_idx] : 0;
+  const int64_t max_tok = pool_mode
+      ? metal::min(
+            int64_t(N),
+            int64_t(pool_meta.table_cols) * pool_meta.pool_page_rows)
+      : int64_t(N);
+  auto q_end_at = [&](int l_idx, thread bool& oob) -> int {
+    if (pool_mode) {
+      const int32_t raw_e =
+          pm.has_ends ? wends[l_idx] : params[pool_meta.len_slot + batch_idx];
+      oob = trow < 0 || trow >= pool_meta.table_rows || int64_t(raw_e) < 0 ||
+          int64_t(raw_e) > max_tok;
+      return oob ? 0 : int(raw_e);
+    }
+    oob = false;
+    return wends[l_idx];
+  };
   int wend = 0;
   for (int j = 0; j < wl; j++) {
-    wend = max(wend, wends[l0 + j]);
+    bool tmp_oob = false;
+    wend = max(wend, q_end_at(l0 + j, tmp_oob));
   }
   const int row_end = min(wend, N);
+  const int32_t win_max_pages = (pool_mode && row_end > 0)
+      ? ((row_end - 1) / pool_meta.pool_page_rows + 1)
+      : 0;
+  const int np_tok = pool_mode ? row_end : N;
+  const int NP = np_tok > 0 ? ((np_tok - 1) / PR + 1) : 0;
 
   const short2 sc = BaseNAXFrag::get_coord();
   const short sm = sc.y;
@@ -1791,6 +2072,7 @@ kq_sdpa_paged_rows_1pass_nax(
   uint qbit[kRowsPT];
   int lim[kRowsPT];
   size_t qrow[kRowsPT];
+  bool saw_bad_page[kRowsPT];
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; i++) {
     const int r = sm + i * 8;
@@ -1799,7 +2081,10 @@ kq_sdpa_paged_rows_1pass_nax(
     const int g = rr / wl;
     const int lq = rr - g * wl;
     qbit[i] = live[i] ? (1u << lq) : 0u;
-    lim[i] = min(wends[l0 + lq], N) - 1;
+    bool roob = false;
+    const int qe = q_end_at(l0 + lq, roob);
+    saw_bad_page[i] = pool_mode && live[i] && roob;
+    lim[i] = min(qe, N) - 1;
     qrow[i] =
         (size_t)(batch_idx * num_q_heads + kv_head_idx * G + g) * nq + l0 + lq;
   }
@@ -1832,8 +2117,10 @@ kq_sdpa_paged_rows_1pass_nax(
       const int mq = i / n_all;
       const int pi = i - mq * n_all;
       const int ml = l0 + mq;
+      bool tmp_oob = false;
+      const int qe = pi < n_pages ? 0 : q_end_at(ml, tmp_oob);
       const int pg = pi < n_pages ? plist[(size_t)ml * n_pages + pi]
-                                  : (wends[ml] > 0 ? wends[ml] / PR : -1);
+                                  : (qe > 0 ? qe / PR : -1);
       if (pg >= 0 && pg < NP) {
         const uint shift = uint(pg & 7) * 4u;
         atomic_fetch_or_explicit(
@@ -1922,7 +2209,8 @@ kq_sdpa_paged_rows_1pass_nax(
       }
       if (pm.tail_page) {
         for (int mq = 0; mq < wl; ++mq) {
-          const int we = wends[l0 + mq];
+          bool tmp_oob = false;
+          const int we = q_end_at(l0 + mq, tmp_oob);
           const int pg = we > 0 ? we / PR : -1;
           if (pg >= 0 && pg < NP) {
             const uint bit = 1u << mq;
@@ -1964,6 +2252,10 @@ kq_sdpa_paged_rows_1pass_nax(
   }
   const float scale2 = pm.scale * M_LOG2E_F;
 
+  const device T* keys = reinterpret_cast<const device T*>(s0);
+  const device T* values = reinterpret_cast<const device T*>(s1);
+  const device T* keys_tail = reinterpret_cast<const device T*>(s2);
+  const device T* values_tail = reinterpret_cast<const device T*>(s3);
   const device T* kbase =
       keys + batch_idx * pm.k_batch + (size_t)kv_head_idx * pm.k_head + col0;
   const device T* vbase =
@@ -1974,9 +2266,41 @@ kq_sdpa_paged_rows_1pass_nax(
       (size_t)kv_head_idx * pm.vt_head + col0;
 
   for (int t0 = 0; t0 < cnt; t0 += PPT) {
+    if (pool_mode) {
+      const uint my_bits = qbit[0] | qbit[1];
+      for (short sl = 0; sl < PPT; sl++) {
+        const int pi = t0 + sl;
+        if (pi < cnt) {
+          const uint entry = ubuf[pi];
+          const int pg = int(entry >> 4);
+          const uint msk = entry & 0xFu;
+          if (pg >= 0 && pg * PR < row_end && (msk & my_bits) != 0u) {
+            const int32_t p_phys = (pg * PR) / pool_meta.pool_page_rows;
+            int32_t ext = 0;
+            int32_t pslot = 0;
+            if (!kq_pool_resolve_page(
+                    table,
+                    pool_meta,
+                    trow,
+                    p_phys,
+                    win_max_pages,
+                    ext,
+                    pslot)) {
+              STEEL_PRAGMA_UNROLL
+              for (short ii = 0; ii < kRowsPT; ii++) {
+                if ((msk & qbit[ii]) != 0u && pg * PR <= lim[ii]) {
+                  saw_bad_page[ii] = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     int krow[TK][2];
     bool kok[TK][2];
     const device T* kp[TK][2];
+    const device T* vp_pool[TK][2];
     STEEL_PRAGMA_UNROLL
     for (short kf = 0; kf < TK; kf++) {
       STEEL_PRAGMA_UNROLL
@@ -1986,10 +2310,55 @@ kq_sdpa_paged_rows_1pass_nax(
         const int pg = pi < cnt ? int(ubuf[pi] >> 4) : -1;
         const int kg = pg * PR + j % PR;
         kok[kf][i] = pg >= 0 && kg < row_end;
-        const int kc = kok[kf][i] ? kg : 0;
-        krow[kf][i] = kc;
-        kp[kf][i] = kc < base_len ? kbase + (size_t)kc * pm.k_seq
-                                  : ktail + (size_t)(kc - base_len) * pm.kt_seq;
+        if (pool_mode) {
+          krow[kf][i] = 0;
+          kp[kf][i] = nullptr;
+          vp_pool[kf][i] = nullptr;
+          if (kok[kf][i]) {
+            const int32_t p_phys = kg / pool_meta.pool_page_rows;
+            const int32_t r_in_p = kg - p_phys * pool_meta.pool_page_rows;
+            const device T* kb_p = nullptr;
+            const device T* vb_p = nullptr;
+            if (kq_pool_page_ptrs<T, D>(
+                    table,
+                    pool_meta,
+                    trow,
+                    p_phys,
+                    win_max_pages,
+                    kv_head_idx,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    s5,
+                    s6,
+                    s7,
+                    s8,
+                    s9,
+                    s10,
+                    s11,
+                    s12,
+                    s13,
+                    s14,
+                    s15,
+                    kb_p,
+                    vb_p)) {
+              const uint64_t roff = uint64_t(r_in_p) * uint64_t(D) + col0;
+              kp[kf][i] = kb_p + roff;
+              vp_pool[kf][i] = vb_p + roff;
+            } else {
+              kok[kf][i] = false;
+            }
+          }
+        } else {
+          const int kc = kok[kf][i] ? kg : 0;
+          krow[kf][i] = kc;
+          kp[kf][i] = kc < base_len
+              ? kbase + (size_t)kc * pm.k_seq
+              : ktail + (size_t)(kc - base_len) * pm.kt_seq;
+          vp_pool[kf][i] = nullptr;
+        }
       }
     }
 
@@ -2012,8 +2381,12 @@ kq_sdpa_paged_rows_1pass_nax(
       kfrag_t k0, k1;
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < 2; i++) {
-        const T4 a0 = *((const device T4*)(kp[0][i] + id * kU));
-        const T4 a1 = *((const device T4*)(kp[1][i] + id * kU));
+        const T4 a0 = (!pool_mode || kok[0][i])
+            ? *((const device T4*)(kp[0][i] + id * kU))
+            : T4(T(0));
+        const T4 a1 = (!pool_mode || kok[1][i])
+            ? *((const device T4*)(kp[1][i] + id * kU))
+            : T4(T(0));
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++) {
           k0[i * 4 + j] = kok[0][i] ? a0[j] : T(0);
@@ -2113,9 +2486,14 @@ kq_sdpa_paged_rows_1pass_nax(
     for (short kf = 0; kf < TK; kf++) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < 2; i++) {
-        const int kc = krow[kf][i];
-        vp[kf][i] = kc < base_len ? vbase + (size_t)kc * pm.v_seq
-                                  : vtail + (size_t)(kc - base_len) * pm.vt_seq;
+        if (pool_mode) {
+          vp[kf][i] = vp_pool[kf][i];
+        } else {
+          const int kc = krow[kf][i];
+          vp[kf][i] = kc < base_len
+              ? vbase + (size_t)kc * pm.v_seq
+              : vtail + (size_t)(kc - base_len) * pm.vt_seq;
+        }
       }
     }
     STEEL_PRAGMA_UNROLL
@@ -2125,8 +2503,12 @@ kq_sdpa_paged_rows_1pass_nax(
         kfrag_t v0, v1;
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < 2; i++) {
-          const T4 a = *((const device T4*)(vp[kf][i] + id * kU));
-          const T4 b = *((const device T4*)(vp[kf][i] + (id + 1) * kU));
+          const T4 a = (!pool_mode || kok[kf][i])
+              ? *((const device T4*)(vp[kf][i] + id * kU))
+              : T4(T(0));
+          const T4 b = (!pool_mode || kok[kf][i])
+              ? *((const device T4*)(vp[kf][i] + (id + 1) * kU))
+              : T4(T(0));
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < 4; j++) {
             v0[i * 4 + j] = kok[kf][i] ? a[j] : T(0);
@@ -2146,21 +2528,23 @@ kq_sdpa_paged_rows_1pass_nax(
   }
 
   // Normalize and write final outputs directly to `out`.
+  const T nan_t = T(as_type<float>(0x7fc00000u));
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; i++) {
     if (!live[i]) {
       continue;
     }
+    const bool bad = pool_mode && saw_bad_page[i];
     const float inv = sum_score[i] > 0.0f ? (1.0f / sum_score[i]) : 0.0f;
     device T* orow = out + qrow[i] * D + col0;
     STEEL_PRAGMA_UNROLL
     for (short id = 0; id < TDh; id++) {
       const thread auto& fg = Otile.frag_at(0, id);
-      *((device T4*)(orow + id * kU)) =
-          T4(T(fg[i * 4] * inv),
-             T(fg[i * 4 + 1] * inv),
-             T(fg[i * 4 + 2] * inv),
-             T(fg[i * 4 + 3] * inv));
+      *((device T4*)(orow + id * kU)) = bad ? T4(nan_t)
+                                            : T4(T(fg[i * 4] * inv),
+                                                 T(fg[i * 4 + 1] * inv),
+                                                 T(fg[i * 4 + 2] * inv),
+                                                 T(fg[i * 4 + 3] * inv));
     }
   }
 }
@@ -2259,13 +2643,30 @@ kq_sdpa_paged_rows_1pass_nax(
 template <typename T, int D>
 [[kernel, max_total_threads_per_threadgroup(64)]] void kq_sdpa_qsa_bmask_nax(
     const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    const device uchar* tile_mask [[buffer(4)]],
-    const device ushort* sg_meta [[buffer(5)]],
-    const device int* ends [[buffer(6)]],
-    const constant KQPagedRowsMeta& pm [[buffer(7)]],
+    device T* out [[buffer(1)]],
+    const device uchar* tile_mask [[buffer(2)]],
+    const device ushort* sg_meta [[buffer(3)]],
+    const device int* ends [[buffer(4)]],
+    const constant KQPagedRowsMeta& pm [[buffer(5)]],
+    const device int32_t* table [[buffer(6)]],
+    const device int32_t* params [[buffer(7)]],
+    const constant KQPoolSDPAMeta& pool_meta [[buffer(8)]],
+    const device uint8_t* s0 [[buffer(9)]],
+    const device uint8_t* s1 [[buffer(10)]],
+    const device uint8_t* s2 [[buffer(11)]],
+    const device uint8_t* s3 [[buffer(12)]],
+    const device uint8_t* s4 [[buffer(13)]],
+    const device uint8_t* s5 [[buffer(14)]],
+    const device uint8_t* s6 [[buffer(15)]],
+    const device uint8_t* s7 [[buffer(16)]],
+    const device uint8_t* s8 [[buffer(17)]],
+    const device uint8_t* s9 [[buffer(18)]],
+    const device uint8_t* s10 [[buffer(19)]],
+    const device uint8_t* s11 [[buffer(20)]],
+    const device uint8_t* s12 [[buffer(21)]],
+    const device uint8_t* s13 [[buffer(22)]],
+    const device uint8_t* s14 [[buffer(23)]],
+    const device uint8_t* s15 [[buffer(24)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -2311,29 +2712,52 @@ template <typename T, int D>
   const short sn = sc.x;
 
   const device int* wends = ends + size_t(batch_idx) * qL;
+  const int32_t trow = pool_mode ? params[pool_meta.row_slot + batch_idx] : 0;
+  const int64_t max_tok = pool_mode
+      ? metal::min(
+            int64_t(N),
+            int64_t(pool_meta.table_cols) * pool_meta.pool_page_rows)
+      : int64_t(N);
+  const bool trow_oob = pool_mode && (trow < 0 || trow >= pool_meta.table_rows);
   int max_end = 0;
   for (int r = 0; r < int(q_rem); ++r) {
-    max_end = max(max_end, min(wends[q_base + r], N));
+    const int32_t re = wends[q_base + r];
+    if (!pool_mode ||
+        (!trow_oob && int64_t(re) >= 0 && int64_t(re) <= max_tok)) {
+      max_end = max(max_end, min(int(re), N));
+    }
   }
   const int kb_lim = min(n_tiles, (max_end + BK - 1) / BK);
+  const int32_t win_max_pages = (pool_mode && max_end > 0)
+      ? ((max_end - 1) / pool_meta.pool_page_rows + 1)
+      : 0;
 
   int lim[kRowsPT];
+  bool saw_bad[kRowsPT];
   const int q_row0 = q_base + sm;
   const int q_row1 = q_base + sm + 8;
-  lim[0] = q_row0 < qL ? (min(wends[q_row0], N) - 1) : -1;
-  lim[1] = q_row1 < qL ? (min(wends[q_row1], N) - 1) : -1;
+  const int32_t re0 = q_row0 < qL ? wends[q_row0] : 0;
+  const int32_t re1 = q_row1 < qL ? wends[q_row1] : 0;
+  saw_bad[0] = pool_mode && q_row0 < qL &&
+      (trow_oob || int64_t(re0) < 0 || int64_t(re0) > max_tok);
+  saw_bad[1] = pool_mode && q_row1 < qL &&
+      (trow_oob || int64_t(re1) < 0 || int64_t(re1) > max_tok);
+  lim[0] = (q_row0 < qL && !saw_bad[0]) ? (min(int(re0), N) - 1) : -1;
+  lim[1] = (q_row1 < qL && !saw_bad[1]) ? (min(int(re1), N) - 1) : -1;
 
   const size_t q_off =
       ((size_t(batch_idx) * num_q_heads + q_head) * qL + q_base) * D +
       size_t(d_group) * BDh;
   const device T* Q = queries + q_off;
   device T* O = out + q_off;
+  const device T* keys = reinterpret_cast<const device T*>(s0);
+  const device T* values = reinterpret_cast<const device T*>(s1);
   const device T* K_base = keys + batch_idx * pm.k_batch +
       size_t(kv_head) * pm.k_head + size_t(d_group) * BDh;
   const device T* V_base = values + batch_idx * pm.v_batch +
       size_t(kv_head) * pm.v_head + size_t(d_group) * BDh;
-  const size_t k_seq = pm.k_seq;
-  const size_t v_seq = pm.v_seq;
+  const size_t k_seq = pool_mode ? size_t(D) : pm.k_seq;
+  const size_t v_seq = pool_mode ? size_t(D) : pm.v_seq;
 
   const device ushort* sm_ptr = sg_meta + (size_t(bh) * n_qsg + q_sg) * n_tiles;
   const device uchar* tm_row0 =
@@ -2382,8 +2806,65 @@ template <typename T, int D>
     const bool is_full = (meta & 0x100u) != 0u;
     const uchar pmask = uchar(meta & 0xFFu);
     const bool dense_tile = (k_rem == BK) && (pmask == 0xFFu);
-    const device T* K = K_base + size_t(k0) * k_seq;
-    const device T* V = V_base + size_t(k0) * v_seq;
+    const device T* K = nullptr;
+    const device T* V = nullptr;
+    if (pool_mode) {
+      const int32_t p_phys = k0 / pool_meta.pool_page_rows;
+      const int32_t r0_phys = k0 - p_phys * pool_meta.pool_page_rows;
+      const device T* kb_p = nullptr;
+      const device T* vb_p = nullptr;
+      if (!kq_pool_page_ptrs<T, D>(
+              table,
+              pool_meta,
+              trow,
+              p_phys,
+              win_max_pages,
+              kv_head,
+              s0,
+              s1,
+              s2,
+              s3,
+              s4,
+              s5,
+              s6,
+              s7,
+              s8,
+              s9,
+              s10,
+              s11,
+              s12,
+              s13,
+              s14,
+              s15,
+              kb_p,
+              vb_p)) {
+        const uchar mm[2] = {
+            q_row0 < qL ? tm_row0[kb] : uchar(0),
+            q_row1 < qL ? tm_row1[kb] : uchar(0)};
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < kRowsPT; ++ii) {
+          if (is_full) {
+            if (k0 <= lim[ii]) {
+              saw_bad[ii] = true;
+            }
+          } else if (mm[ii] != 0u) {
+            for (short b = 0; b < 8; ++b) {
+              if (((mm[ii] >> b) & 1u) != 0u && k0 + b * 4 <= lim[ii]) {
+                saw_bad[ii] = true;
+              }
+            }
+          }
+        }
+        continue;
+      }
+      const uint64_t roff =
+          uint64_t(r0_phys) * uint64_t(D) + size_t(d_group) * BDh;
+      K = kb_p + roff;
+      V = vb_p + roff;
+    } else {
+      K = K_base + size_t(k0) * k_seq;
+      V = V_base + size_t(k0) * v_seq;
+    }
 
     bool kok[TK][2];
     if (!dense_tile) {
@@ -2455,15 +2936,15 @@ template <typename T, int D>
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const threadgroup float* s0 = s_xchg[parity][0];
-    const threadgroup float* s1 = s_xchg[parity][1];
+    const threadgroup float* sx0 = s_xchg[parity][0];
+    const threadgroup float* sx1 = s_xchg[parity][1];
     STEEL_PRAGMA_UNROLL
     for (short kf = 0; kf < TK; ++kf) {
       thread auto& s = Stile.frag_at(0, kf);
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kEPF; ++i) {
         const short idx = sbase + kf * kEPF + i;
-        s[i] = s0[idx] + s1[idx];
+        s[i] = sx0[idx] + sx1[idx];
       }
     }
     parity ^= 1;
@@ -2582,6 +3063,21 @@ template <typename T, int D>
     inv_sum[i] = sum_score[i] > 0.0f ? (1.0f / sum_score[i]) : 0.0f;
   }
   Otile.template row_bin_op<MulOp>(inv_sum);
+  if (pool_mode && (saw_bad[0] || saw_bad[1])) {
+    const float nanf = as_type<float>(0x7fc00000u);
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TDh; ++id) {
+      STEEL_PRAGMA_UNROLL
+      for (short ii = 0; ii < kRowsPT; ++ii) {
+        if (saw_bad[ii]) {
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 4; ++j) {
+            Otile.frag_at(0, id)[ii * 4 + j] = nanf;
+          }
+        }
+      }
+    }
+  }
   if (q_rem < 16) {
     Otile.store_rows(O, D, q_rem);
   } else {
