@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.3]
+
 ### Added
 - Paged KV pool primitives (`KVStream`, `KVPoolRef`, `kv_append_strided`, `kv_pool_view`, `kv_pool_gather`, `kv_pool_gather_rows`, `kv_pool_scatter`, `kv_pool_append`, `kv_pool_copy_rows`, and `kv_pool_fill`) with 64-bit offsets, CPU eval paths, and host input guards (`kv_append_strided`, `kv_pool_append`, and `kv_pool_gather_rows` support direct graph replay, while `kv_pool_view`, `kv_pool_gather`, `kv_pool_scatter`, `kv_pool_copy_rows`, and `kv_pool_fill` are excluded from direct replay). `kv_pool_append` treats batch rows with negative table row indices or negative start offsets as no-op rows.
 - Direct host-to-slab POSIX disk I/O ops for paged KV pools and sidecars (`KVPageIOItem`, `KVPageIOResult`, `KVSidecarTensorDesc`, `kv_pool_pwrite_pages`, `kv_pool_pread_pages`, `kv_sidecar_pwrite`, `array_pread_new`, and `crc32c`) with 16 KiB-aligned 4 MiB strip and bounce buffers, Castagnoli CRC32C checks, GIL release, and full CPU and Linux support.
