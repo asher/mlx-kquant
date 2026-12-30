@@ -6,6 +6,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.4]
+
+### Changed
+- Replaces unpublished 0.7.3 GitHub release tag.
+
 ## [0.7.3]
 
 ### Added
