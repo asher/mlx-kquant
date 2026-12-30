@@ -43,8 +43,10 @@ void KQDsaSparseAttention::eval_gpu(
       kq_strides_aligned_gpu(inputs[1], s, "dsa_sparse_attention local_kv");
   const mx::array pooled =
       kq_strides_aligned_gpu(inputs[2], s, "dsa_sparse_attention pooled");
-  const auto& topk = inputs[3];
-  const auto& sinks = inputs[4];
+  const mx::array topk =
+      kq_x_aligned_gpu(inputs[3], s, "dsa_sparse_attention topk_indices", 4);
+  const mx::array sinks =
+      kq_x_aligned_gpu(inputs[4], s, "dsa_sparse_attention sinks", 2);
   auto& o = outputs[0];
 
   const int B = q.shape(0);
@@ -281,18 +283,15 @@ mx::array dsa_sparse_attention(
     throw std::invalid_argument(msg.str());
   }
 
-  // The kernel reads through explicit strides but requires unit stride on
-  // the last (feature) axis of every tensor. strides()/flags() on lazy
-  // graph arrays are unreliable before eval, so force contiguity instead
-  // of checking -- Contiguous no-op-donates at eval when the input already
-  // is (eval_gpu still reads the real strides for the param block).
-  auto q_cast = mx::contiguous(mx::astype(q, final_type, s), false, s);
-  auto local_cast =
-      mx::contiguous(mx::astype(local_kv, final_type, s), false, s);
-  auto pooled_cast =
-      mx::contiguous(mx::astype(pooled, final_type, s), false, s);
-  auto sinks_cast = mx::contiguous(mx::astype(sinks, final_type, s), false, s);
-  topk_indices = mx::contiguous(topk_indices, false, s);
+  // The kernel reads through explicit strides with unit stride on the last
+  // axis. kq_row_major passes row-contiguous views (including single-run
+  // kv_pool_view slices) through without copying the backing slab, while
+  // non-row-major inputs copy once into row-major order.
+  auto q_cast = kq_row_major(mx::astype(q, final_type, s), s);
+  auto local_cast = kq_row_major(mx::astype(local_kv, final_type, s), s);
+  auto pooled_cast = kq_row_major(mx::astype(pooled, final_type, s), s);
+  auto sinks_cast = kq_row_major(mx::astype(sinks, final_type, s), s);
+  topk_indices = kq_row_major(topk_indices, s);
 
   mx::Shape out_shape{
       q_cast.shape(0), q_cast.shape(1), q_cast.shape(2), q_cast.shape(3)};

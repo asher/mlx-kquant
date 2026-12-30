@@ -731,6 +731,7 @@ struct KqLoraDensifyArgs {
   int shape[8];
   int64_t strides[8];
   int ndim;
+  int _pad;
   int64_t size;
 };
 

@@ -17,7 +17,7 @@ import pytest
 
 import mlx_kquant as kq
 
-_HAS_METAL = mx.metal.is_available() and os.environ.get("KQUANT_FORCE_CPU") != "1"
+_HAS_METAL = mx.metal.is_available() and not os.environ.get("KQUANT_FORCE_CPU")
 _REQUIRES_METAL = pytest.mark.skipif(
     not _HAS_METAL,
     reason="Metal GPU path disabled (KQUANT_FORCE_CPU or no Metal device).",
@@ -489,14 +489,17 @@ def test_kv_pool_append_guards():
             [xk, xv],
         )
 
-    # negative start_tok
-    p_neg = mx.array([0, 1, -1, 0], dtype=mx.int32)
-    mx.eval(p_neg)
-    with pytest.raises(ValueError, match="exceeds table capacity"):
-        kq.kv_pool_append(
-            kq.KVPoolRef(slabs, [2], roffs, table_ok, P, streams, p_neg, 0, 2),
-            [xk, xv],
-        )
+    # negative trow or start_tok is a no-op row (does not raise or write)
+    p_neg = mx.array([0, -1, -1, 0], dtype=mx.int32)
+    xk_ones = mx.ones((2, 2, 4, 16), dtype=mx.float16)
+    xv_ones = mx.ones((2, 2, 4, 16), dtype=mx.float16)
+    mx.eval(p_neg, xk_ones, xv_ones)
+    out_neg = kq.kv_pool_append(
+        kq.KVPoolRef(slabs, [2], roffs, table_ok, P, streams, p_neg, 0, 2),
+        [xk_ones, xv_ones],
+    )
+    mx.eval(*out_neg)
+    assert mx.all(out_neg[0] == 0).item()
 
     # start_tok not divisible by tokens_per_row
     st_tpr = [kq.KVStream(2, 16, 4, mx.float16)]
@@ -652,7 +655,11 @@ def test_sdpa_decode_gqa_pool_bit_exact_gpu(n_extents, head_dim, dtype):
         return_lse=True,
     )
     mx.eval(out_pool, lse_pool, out_ref, lse_ref)
-    if head_dim == 128 and kq.nax_available():
+    if (
+        head_dim == 128
+        and kq.nax_available()
+        and os.environ.get("KQ_DISABLE_NAX") != "1"
+    ):
         # At D=128 on NAX GPUs, sdpa_decode_gqa_pool takes the faster NAX
         # kernel (which supports per-row ends) while contiguous sdpa_decode_gqa
         # with ends takes the ALU kernel (1 ULP rounding diff in P @ V).
@@ -1739,14 +1746,18 @@ def test_sdpa_pool_host_guards():
     pool_ok = kq.KVPoolRef(slabs, [2], roffs, table, P, streams, params, 0, 2)
     scale = 1.0 / math.sqrt(D)
 
-    # 1. Wrong stream count (not 2 or 6 for decode, not 2 for verify)
-    with pytest.raises(ValueError, match="2 streams.*6 streams"):
+    # 1. Out-of-range default v_stream_idx=1 on a 1-stream pool
+    with pytest.raises(
+        ValueError, match="k_stream_idx and v_stream_idx must index into pool.streams"
+    ):
         kq.sdpa_decode_gqa_pool(
             q_gqa,
             kq.KVPoolRef(slabs, [2], [roffs[0]], table, P, [streams[0]], params, 0, 2),
             scale,
         )
-    with pytest.raises(ValueError, match="exactly 2 streams"):
+    with pytest.raises(
+        ValueError, match="k_stream_idx and v_stream_idx must index into pool.streams"
+    ):
         kq.sdpa_fa_verify_pool(
             q_ver,
             kq.KVPoolRef(slabs, [2], [roffs[0]], table, P, [streams[0]], params, 0, 2),
@@ -2851,8 +2862,8 @@ def test_sdpa_decode_gqa_pool_kv8_guards():
     mx.eval(table, params, q)
     scale = 1.0 / math.sqrt(D)
 
-    # Wrong stream count (4 streams rejected by sdpa_decode_gqa_pool)
-    with pytest.raises(ValueError, match="2 streams.*6 streams"):
+    # Wrong stream count (4 kv8 streams fall back to dense check and fail dtype/width)
+    with pytest.raises(ValueError, match="K and V streams must"):
         kq.sdpa_decode_gqa_pool(
             q,
             kq.KVPoolRef(slabs, [2], roffs[:4], table, P, streams[:4], params, 0, 1),
@@ -5313,3 +5324,467 @@ def test_sdpa_m5_edge_cases_and_extra_guards():
             6,
             4,
         )
+
+
+def test_sdpa_pool_zero_q_heads_guard():
+    """n_q_heads == 0 must raise ValueError on sdpa_decode_gqa_pool and
+    sdpa_decode_gqa_kvarn_pool instead of dividing by zero or dispatching empty."""
+    dtype = mx.float16
+    D = 128
+    P = 64
+    slabs, roffs, streams, table = _make_dense_pool(
+        extent_pages=[2],
+        pool_page_rows=P,
+        n_kv_heads=2,
+        head_dim=D,
+        dtype=dtype,
+        table_rows=1,
+        table_cols=2,
+    )
+    table = mx.array([[0, 1]], dtype=mx.int32)
+    params = mx.array([0, 32], dtype=mx.int32)
+    q0 = mx.zeros((1, 0, 1, D), dtype=dtype)
+    mx.eval(table, params, q0)
+    pool = kq.KVPoolRef(slabs, [2], roffs, table, P, streams, params, 0, 1)
+    with pytest.raises(ValueError, match="n_q_heads"):
+        kq.sdpa_decode_gqa_pool(q0, pool, 1.0 / math.sqrt(D))
+
+    # KVarN decode pool n_q_heads == 0 guard (valid D=128 k4/v4 stream widths).
+    Pk = 128
+    st_k = [
+        kq.KVStream(2, 512 * 4, 128, mx.uint32),
+        kq.KVStream(2, 384, 128, mx.float16),
+        kq.KVStream(2, 512 * 4, 128, mx.uint32),
+        kq.KVStream(2, 384, 128, mx.float16),
+    ]
+    rbytes = [2 * 2 * (Pk // s.tokens_per_row) * s.width * s.dtype.size for s in st_k]
+    off = 0
+    roffs_k = []
+    for rb in rbytes:
+        roffs_k.append(off)
+        off += ((rb + 15) // 16) * 16
+    slab_k = mx.zeros((off,), dtype=mx.uint8)
+    sk = mx.zeros((1, 2, 256, D), dtype=mx.float16)
+    sv = mx.zeros((1, 2, 256, D), dtype=mx.float16)
+    pk = mx.array([0, 128], dtype=mx.int32)
+    mx.eval(slab_k, sk, sv, pk)
+    pool_k = kq.KVPoolRef([slab_k], [2], roffs_k, table, Pk, st_k, pk, 0, 1)
+    with pytest.raises(ValueError, match="n_q_heads"):
+        kq.sdpa_decode_gqa_kvarn_pool(q0, pool_k, sk, sv, 1.0 / math.sqrt(D), 4, 4)
+
+
+def test_sdpa_decode_gqa_pool_6stream_dense_with_u32_stream3():
+    """A 6-stream dense pool whose stream 3 is uint32 (e.g. auxiliary metadata)
+    must NOT be misclassified as a 6-stream KvQ8 pool when streams 0 and 1
+    already match a valid dense (K, V) pair for (D, dt)."""
+    rng = np.random.default_rng(7412)
+    dtype = mx.float16
+    B, Hq, Hkv, D = 1, 4, 2, 128
+    P = 32
+    L_kv = 48
+    streams = [
+        kq.KVStream(Hkv, D, 1, dtype),  # 0: dense K
+        kq.KVStream(Hkv, D, 1, dtype),  # 1: dense V
+        kq.KVStream(1, 32, 1, dtype),  # 2: extra float16 stream
+        kq.KVStream(1, 16, 1, mx.uint32),  # 3: uint32 aux stream
+        kq.KVStream(1, 32, 1, dtype),  # 4: extra float16 stream
+        kq.KVStream(1, 16, 1, mx.uint32),  # 5: uint32 aux stream
+    ]
+    ep = 2
+    off = 0
+    roffs = []
+    for st in streams:
+        roffs.append(off)
+        rb = st.heads * ep * (P // st.tokens_per_row) * st.width * st.dtype.size
+        off += ((rb + 15) // 16) * 16
+    slab = mx.zeros((off,), dtype=mx.uint8)
+    table = mx.array([[0, 1]], dtype=mx.int32)
+    k_src = mx.array(
+        rng.standard_normal((1, Hkv, L_kv, D)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    v_src = mx.array(
+        rng.standard_normal((1, Hkv, L_kv, D)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    p0 = mx.array([0], dtype=mx.int32)
+    mx.eval(slab, table, k_src, v_src, p0)
+    # Scatter K and V into streams 0 and 1.
+    slabs = kq.kv_pool_scatter(
+        kq.KVPoolRef([slab], [ep], roffs[:2], table, P, streams[:2], p0, 0),
+        [k_src, v_src],
+        0,
+    )
+    params = mx.array([0, L_kv], dtype=mx.int32)
+    q = mx.array(rng.standard_normal((B, Hq, 1, D)).astype(np.float32) * 0.25).astype(
+        dtype
+    )
+    mx.eval(*slabs, params, q)
+    pool6 = kq.KVPoolRef(slabs, [ep], roffs, table, P, streams, params, 0, 1)
+    pool2 = kq.KVPoolRef(slabs, [ep], roffs[:2], table, P, streams[:2], params, 0, 1)
+    scale = 1.0 / math.sqrt(D)
+    out6 = kq.sdpa_decode_gqa_pool(q, pool6, scale, max_kv_len=64)
+    out2 = kq.sdpa_decode_gqa_pool(q, pool2, scale, max_kv_len=64)
+    mx.eval(out6, out2)
+    assert mx.array_equal(out6, out2).item()
+
+    # A malformed 6-stream dense fp16 pool (wrong K width) must report the
+    # dense K/V stream error rather than misclassifying as kv8.
+    bad_streams = [kq.KVStream(Hkv, D // 2, 1, dtype), *streams[1:]]
+    bad_pool6 = kq.KVPoolRef(slabs, [ep], roffs, table, P, bad_streams, params, 0, 1)
+    with pytest.raises(ValueError, match="K and V streams must"):
+        kq.sdpa_decode_gqa_pool(q, bad_pool6, scale, max_kv_len=64)
+
+
+@pytest.mark.parametrize("bad_trow", [-1, 2], ids=["trow_neg", "trow_oob"])
+def test_sdpa_pool_cross_op_invalid_trow_zero_len_nan_parity(bad_trow):
+    """All pooled attention ops must consistently return NaN (and NaN LSE where
+    returned) when trow is out of range (< 0 or >= table_rows) even when len == 0."""
+    dtype = mx.float16
+    D = 128
+    P = 32
+    Hkv = 2
+    Hq = 4
+    scale = 1.0 / math.sqrt(D)
+    slabs, roffs, streams, _ = _make_dense_pool(
+        extent_pages=[2],
+        pool_page_rows=P,
+        n_kv_heads=Hkv,
+        head_dim=D,
+        dtype=dtype,
+        table_rows=2,
+        table_cols=2,
+    )
+    table = mx.array([[0, 1], [0, 1]], dtype=mx.int32)
+
+    # Fresh lazy params per eval group so host validation defers to runtime NaN.
+    def make_lazy_p():
+        return mx.array([bad_trow, 0], dtype=mx.int32) + mx.zeros((2,), dtype=mx.int32)
+
+    q1 = mx.ones((1, Hq, 1, D), dtype=dtype) * 0.1
+    qf = mx.ones((1, Hkv, 2, D), dtype=dtype) * 0.1
+    pages_pr = mx.zeros((1, 1, 2), dtype=mx.int32)
+    mx.eval(table, q1, qf, pages_pr)
+    pool = kq.KVPoolRef(slabs, [2], roffs, table, P, streams, make_lazy_p(), 0, 1)
+
+    o_gqa, lse_gqa = kq.sdpa_decode_gqa_pool(
+        q1, pool, scale, max_kv_len=64, return_lse=True
+    )
+    o_fav, lse_fav = kq.sdpa_fa_verify_pool(
+        qf, pool, scale, 1, max_kv_len=64, return_lse=True
+    )
+    o_pr = kq.sdpa_paged_rows_pool(q1, pool, scale, pages_pr, max_kv_len=64)
+    o_qd = kq.qsa_batch_dense_attend_pool(q1, pool, scale, max_kv_len=64)
+    o_qs = kq.qsa_batch_sparse_attend_pool(
+        q1, pool, pages_pr, scale, page_rows=4, max_kv_len=64
+    )
+    mx.eval(o_gqa, lse_gqa, o_fav, lse_fav, o_pr, o_qd, o_qs)
+    for name, arr in [
+        ("sdpa_decode_gqa_pool.out", o_gqa),
+        ("sdpa_decode_gqa_pool.lse", lse_gqa),
+        ("sdpa_fa_verify_pool.out", o_fav),
+        ("sdpa_fa_verify_pool.lse", lse_fav),
+        ("sdpa_paged_rows_pool", o_pr),
+        ("qsa_batch_dense_attend_pool", o_qd),
+        ("qsa_batch_sparse_attend_pool", o_qs),
+    ]:
+        assert np.all(np.isnan(np.array(arr.astype(mx.float32)))), name
+
+    # 1-head D=512 sdpa_fa_indexed_pool.
+    slabs512, roffs512, st512, _ = _make_dense_pool(
+        extent_pages=[2],
+        pool_page_rows=P,
+        n_kv_heads=1,
+        head_dim=512,
+        dtype=dtype,
+        table_rows=2,
+        table_cols=2,
+    )
+    q512 = mx.ones((1, 8, 1, 512), dtype=dtype) * 0.1
+    idx512 = mx.zeros((1, 4), dtype=mx.int32)
+    mx.eval(q512, idx512)
+    pool512 = kq.KVPoolRef(
+        slabs512, [2], roffs512, table, P, st512, make_lazy_p(), 0, 1
+    )
+    o_idx = kq.sdpa_fa_indexed_pool(
+        q512, pool512, idx512, 512**-0.5, kv_stream_idx=0, max_kv_len=64
+    )
+    mx.eval(o_idx)
+    assert np.all(np.isnan(np.array(o_idx.astype(mx.float32))))
+
+    # D=128 NAX-sized shape (B=1, Hkv=2, max_kv_len=4096) on sdpa_decode_gqa_pool
+    # and sdpa_fa_verify_pool with trow invalid and len == 0.
+    slabs_big, roffs_big, st_big, _ = _make_dense_pool(
+        extent_pages=[1],
+        pool_page_rows=P,
+        n_kv_heads=Hkv,
+        head_dim=D,
+        dtype=dtype,
+        table_rows=2,
+        table_cols=128,
+    )
+    tab_big = mx.zeros((2, 128), dtype=mx.int32)
+    mx.eval(tab_big)
+    pool_big = kq.KVPoolRef(
+        slabs_big, [1], roffs_big, tab_big, P, st_big, make_lazy_p(), 0, 1
+    )
+    o_gqa_nax, lse_gqa_nax = kq.sdpa_decode_gqa_pool(
+        q1, pool_big, scale, max_kv_len=4096, return_lse=True
+    )
+    o_fav_nax, lse_fav_nax = kq.sdpa_fa_verify_pool(
+        qf, pool_big, scale, 1, max_kv_len=4096, return_lse=True
+    )
+    mx.eval(o_gqa_nax, lse_gqa_nax, o_fav_nax, lse_fav_nax)
+    for name, arr in [
+        ("sdpa_decode_gqa_pool_nax.out", o_gqa_nax),
+        ("sdpa_decode_gqa_pool_nax.lse", lse_gqa_nax),
+        ("sdpa_fa_verify_pool_nax.out", o_fav_nax),
+        ("sdpa_fa_verify_pool_nax.lse", lse_fav_nax),
+    ]:
+        assert np.all(np.isnan(np.array(arr.astype(mx.float32)))), name
+
+
+def test_sdpa_pool_max_kv_len_int32_max_no_overflow(monkeypatch):
+    """max_kv_len = INT32_MAX with a small live length in lazy params must not
+    overflow 32-bit NP or chunk/k0/k1/t1/kt on GPU (NAX and ALU) or CPU."""
+    rng = np.random.default_rng(7719)
+    int32_max = (1 << 31) - 1
+    P = 65536
+    table_cols = 32768  # 32768 * 65536 = 2^31 > INT32_MAX
+    live_len = 48
+    dtype = mx.float16
+
+    table_np = np.full((1, table_cols), -1, dtype=np.int32)
+    table_np[0, 0] = 0
+    table = mx.array(table_np)
+    # Single 64 MB slab (1 page x 65536 rows x D=512 x 2B) reused across D=128/256/512.
+    slab = mx.zeros((P * 512 * dtype.size,), dtype=mx.uint8)
+    mx.eval(table, slab)
+
+    def make_lazy_p():
+        return mx.array([0, live_len], dtype=mx.int32) + mx.zeros((2,), dtype=mx.int32)
+
+    modes = ["0", "1"] if _HAS_METAL else [None]
+
+    # 1. D=128: sdpa_decode_gqa_pool (NAX fa_verify_nax & ALU gqa_2pass_1),
+    #    sdpa_fa_verify_pool (NAX & ALU), and sdpa_paged_rows_pool (qL=1).
+    D128 = 128
+    st128 = [kq.KVStream(1, D128, 1, dtype)]
+    kv128 = mx.array(
+        rng.standard_normal((1, 1, live_len, D128)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    p_sc = mx.array([0], dtype=mx.int32)
+    mx.eval(kv128, p_sc)
+    slabs128 = kq.kv_pool_scatter(
+        kq.KVPoolRef([slab], [1], [0], table, P, st128, p_sc, 0), [kv128], 0
+    )
+    q_gqa128 = mx.array(
+        rng.standard_normal((1, 4, 1, D128)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    q_fav128 = mx.array(
+        rng.standard_normal((1, 1, 8, D128)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    pages_pr1 = mx.array([[[0, 1, 2, 3, 4]]], dtype=mx.int32)
+    mx.eval(*slabs128, q_gqa128, q_fav128, pages_pr1)
+    s128 = 1.0 / math.sqrt(D128)
+
+    pool128_cpu = kq.KVPoolRef(slabs128, [1], [0], table, P, st128, make_lazy_p(), 0, 1)
+    ref_gqa128 = kq.sdpa_decode_gqa_pool(
+        q_gqa128,
+        pool128_cpu,
+        s128,
+        k_stream_idx=0,
+        v_stream_idx=0,
+        max_kv_len=int32_max,
+        stream=mx.cpu,
+    )
+    ref_fav128 = kq.sdpa_fa_verify_pool(
+        q_fav128,
+        kq.KVPoolRef(slabs128, [1], [0], table, P, st128, make_lazy_p(), 0, 1),
+        s128,
+        4,
+        k_stream_idx=0,
+        v_stream_idx=0,
+        max_kv_len=int32_max,
+        stream=mx.cpu,
+    )
+    ref_pr1 = kq.sdpa_paged_rows_pool(
+        q_gqa128,
+        kq.KVPoolRef(slabs128, [1], [0], table, P, st128, make_lazy_p(), 0, 1),
+        s128,
+        pages_pr1,
+        page_rows=0,
+        tail_page=True,
+        k_stream_idx=0,
+        v_stream_idx=0,
+        max_kv_len=int32_max,
+        stream=mx.cpu,
+    )
+    mx.eval(ref_gqa128, ref_fav128, ref_pr1)
+    for r in (ref_gqa128, ref_fav128, ref_pr1):
+        assert np.all(np.isfinite(np.array(r.astype(mx.float32))))
+
+    for dis_nax in modes:
+        if dis_nax is not None:
+            monkeypatch.setenv("KQ_DISABLE_NAX", dis_nax)
+        got_gqa128 = kq.sdpa_decode_gqa_pool(
+            q_gqa128,
+            kq.KVPoolRef(slabs128, [1], [0], table, P, st128, make_lazy_p(), 0, 1),
+            s128,
+            k_stream_idx=0,
+            v_stream_idx=0,
+            max_kv_len=int32_max,
+        )
+        got_fav128 = kq.sdpa_fa_verify_pool(
+            q_fav128,
+            kq.KVPoolRef(slabs128, [1], [0], table, P, st128, make_lazy_p(), 0, 1),
+            s128,
+            4,
+            k_stream_idx=0,
+            v_stream_idx=0,
+            max_kv_len=int32_max,
+        )
+        got_pr1 = kq.sdpa_paged_rows_pool(
+            q_gqa128,
+            kq.KVPoolRef(slabs128, [1], [0], table, P, st128, make_lazy_p(), 0, 1),
+            s128,
+            pages_pr1,
+            page_rows=0,
+            tail_page=True,
+            k_stream_idx=0,
+            v_stream_idx=0,
+            max_kv_len=int32_max,
+        )
+        mx.eval(got_gqa128, got_fav128, got_pr1)
+        for got, ref in (
+            (got_gqa128, ref_gqa128),
+            (got_fav128, ref_fav128),
+            (got_pr1, ref_pr1),
+        ):
+            g_np = np.array(got.astype(mx.float32))
+            r_np = np.array(ref.astype(mx.float32))
+            assert np.all(np.isfinite(g_np))
+            np.testing.assert_allclose(g_np, r_np, atol=2e-2, rtol=2e-2)
+
+    # 2. D=256: sdpa_paged_rows_pool (qL=4, page_rows=4 -> hits host NP check,
+    #    NAX u_nax, and ALU paged_rows_u).
+    D256 = 256
+    st256 = [kq.KVStream(1, D256, 1, dtype)]
+    kv256 = mx.array(
+        rng.standard_normal((1, 1, live_len, D256)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    q_pr4 = mx.array(
+        rng.standard_normal((1, 4, 4, D256)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    pages_pr4 = mx.array(
+        [[[0, 2, 5, 9], [1, 3, 6, 10], [0, 4, 7, 11], [2, 5, 8, 10]]], dtype=mx.int32
+    )
+    mx.eval(kv256, q_pr4, pages_pr4)
+    slabs256 = kq.kv_pool_scatter(
+        kq.KVPoolRef([slab], [1], [0], table, P, st256, p_sc, 0), [kv256], 0
+    )
+    mx.eval(*slabs256)
+    s256 = 1.0 / math.sqrt(D256)
+
+    ref_pr4 = kq.sdpa_paged_rows_pool(
+        q_pr4,
+        kq.KVPoolRef(slabs256, [1], [0], table, P, st256, make_lazy_p(), 0, 1),
+        s256,
+        pages_pr4,
+        page_rows=4,
+        tail_page=True,
+        k_stream_idx=0,
+        v_stream_idx=0,
+        max_kv_len=int32_max,
+        stream=mx.cpu,
+    )
+    mx.eval(ref_pr4)
+    assert np.all(np.isfinite(np.array(ref_pr4.astype(mx.float32))))
+
+    for dis_nax in modes:
+        if dis_nax is not None:
+            monkeypatch.setenv("KQ_DISABLE_NAX", dis_nax)
+        got_pr4 = kq.sdpa_paged_rows_pool(
+            q_pr4,
+            kq.KVPoolRef(slabs256, [1], [0], table, P, st256, make_lazy_p(), 0, 1),
+            s256,
+            pages_pr4,
+            page_rows=4,
+            tail_page=True,
+            k_stream_idx=0,
+            v_stream_idx=0,
+            max_kv_len=int32_max,
+        )
+        mx.eval(got_pr4)
+        g_np = np.array(got_pr4.astype(mx.float32))
+        r_np = np.array(ref_pr4.astype(mx.float32))
+        assert np.all(np.isfinite(g_np))
+        np.testing.assert_allclose(g_np, r_np, atol=2e-2, rtol=2e-2)
+
+    # 3. D=512: sdpa_decode_gqa_pool (NAX kq_sdpa_gqa_nax_2pass_1 & ALU)
+    #    and sdpa_fa_verify_pool (kq_sdpa_fa_verify_512_2pass_1).
+    D512 = 512
+    st512 = [kq.KVStream(1, D512, 1, dtype)]
+    kv512 = mx.array(
+        rng.standard_normal((1, 1, live_len, D512)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    q_gqa512 = mx.array(
+        rng.standard_normal((1, 4, 1, D512)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    q_fav512 = mx.array(
+        rng.standard_normal((1, 1, 8, D512)).astype(np.float32) * 0.25
+    ).astype(dtype)
+    mx.eval(kv512, q_gqa512, q_fav512)
+    slabs512 = kq.kv_pool_scatter(
+        kq.KVPoolRef([slab], [1], [0], table, P, st512, p_sc, 0), [kv512], 0
+    )
+    mx.eval(*slabs512)
+    s512 = 1.0 / math.sqrt(D512)
+
+    ref_gqa512 = kq.sdpa_decode_gqa_pool(
+        q_gqa512,
+        kq.KVPoolRef(slabs512, [1], [0], table, P, st512, make_lazy_p(), 0, 1),
+        s512,
+        k_stream_idx=0,
+        v_stream_idx=0,
+        max_kv_len=int32_max,
+        stream=mx.cpu,
+    )
+    ref_fav512 = kq.sdpa_fa_verify_pool(
+        q_fav512,
+        kq.KVPoolRef(slabs512, [1], [0], table, P, st512, make_lazy_p(), 0, 1),
+        s512,
+        4,
+        k_stream_idx=0,
+        v_stream_idx=0,
+        max_kv_len=int32_max,
+        stream=mx.cpu,
+    )
+    mx.eval(ref_gqa512, ref_fav512)
+    for r in (ref_gqa512, ref_fav512):
+        assert np.all(np.isfinite(np.array(r.astype(mx.float32))))
+
+    for dis_nax in modes:
+        if dis_nax is not None:
+            monkeypatch.setenv("KQ_DISABLE_NAX", dis_nax)
+        got_gqa512 = kq.sdpa_decode_gqa_pool(
+            q_gqa512,
+            kq.KVPoolRef(slabs512, [1], [0], table, P, st512, make_lazy_p(), 0, 1),
+            s512,
+            k_stream_idx=0,
+            v_stream_idx=0,
+            max_kv_len=int32_max,
+        )
+        got_fav512 = kq.sdpa_fa_verify_pool(
+            q_fav512,
+            kq.KVPoolRef(slabs512, [1], [0], table, P, st512, make_lazy_p(), 0, 1),
+            s512,
+            4,
+            k_stream_idx=0,
+            v_stream_idx=0,
+            max_kv_len=int32_max,
+        )
+        mx.eval(got_gqa512, got_fav512)
+        for got, ref in ((got_gqa512, ref_gqa512), (got_fav512, ref_fav512)):
+            g_np = np.array(got.astype(mx.float32))
+            r_np = np.array(ref.astype(mx.float32))
+            assert np.all(np.isfinite(g_np))
+            np.testing.assert_allclose(g_np, r_np, atol=2e-2, rtol=2e-2)

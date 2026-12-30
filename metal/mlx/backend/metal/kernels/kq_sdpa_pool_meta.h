@@ -67,6 +67,16 @@ struct KQSdpaGqaNaxMeta {
   uint64_t v_batch_stride;
 };
 
+struct KQSdpaFaIndexedMeta {
+  int32_t N;
+  int32_t kv_len;
+  float scale;
+  int32_t n_heads;
+  int32_t n_queries;
+  int32_t has_ends;
+  uint64_t kv_seq_stride;
+};
+
 struct KQPoolSDPAMeta {
   uint64_t k_region_offsets[16];
   uint64_t v_region_offsets[16];
@@ -258,6 +268,82 @@ inline bool kq_pool_page_ptrs(
       reinterpret_cast<const device T*>(slab + pm.k_region_offsets[ei]) +
       elem_base;
   v_page_base =
+      reinterpret_cast<const device T*>(slab + pm.v_region_offsets[ei]) +
+      elem_base;
+  return true;
+}
+
+template <typename T>
+inline bool kq_pool_row_ptrs_dyn(
+    const device int32_t* table,
+    const constant KQPoolSDPAMeta& pm,
+    int32_t trow,
+    int64_t logical_row,
+    int32_t max_pages,
+    int kv_head_idx,
+    int D,
+    const device uint8_t* s0,
+    const device uint8_t* s1,
+    const device uint8_t* s2,
+    const device uint8_t* s3,
+    const device uint8_t* s4,
+    const device uint8_t* s5,
+    const device uint8_t* s6,
+    const device uint8_t* s7,
+    const device uint8_t* s8,
+    const device uint8_t* s9,
+    const device uint8_t* s10,
+    const device uint8_t* s11,
+    const device uint8_t* s12,
+    const device uint8_t* s13,
+    const device uint8_t* s14,
+    const device uint8_t* s15,
+    thread const device T*& k_row_ptr,
+    thread const device T*& v_row_ptr) {
+  if (logical_row < 0) {
+    k_row_ptr = nullptr;
+    v_row_ptr = nullptr;
+    return false;
+  }
+  const int32_t p = int32_t(logical_row / pm.pool_page_rows);
+  const int32_t r_in_p = int32_t(logical_row - int64_t(p) * pm.pool_page_rows);
+  int32_t ext = 0;
+  int32_t slot = 0;
+  if (!kq_pool_resolve_page(table, pm, trow, p, max_pages, ext, slot)) {
+    k_row_ptr = nullptr;
+    v_row_ptr = nullptr;
+    return false;
+  }
+  const int32_t ei = (pool_ext_class == 1) ? 0
+      : (pool_ext_class == 4)              ? (ext & 3)
+                                           : (ext & 15);
+  const uint64_t ext_rows = pm.extent_rows[ei];
+  const uint64_t phys_row =
+      uint64_t(slot) * uint64_t(pm.pool_page_rows) + uint64_t(r_in_p);
+  const uint64_t elem_base =
+      (uint64_t(kv_head_idx) * ext_rows + phys_row) * uint64_t(D);
+  const device uint8_t* slab = kq_pool_select_slab(
+      ext,
+      s0,
+      s1,
+      s2,
+      s3,
+      s4,
+      s5,
+      s6,
+      s7,
+      s8,
+      s9,
+      s10,
+      s11,
+      s12,
+      s13,
+      s14,
+      s15);
+  k_row_ptr =
+      reinterpret_cast<const device T*>(slab + pm.k_region_offsets[ei]) +
+      elem_base;
+  v_row_ptr =
       reinterpret_cast<const device T*>(slab + pm.v_region_offsets[ei]) +
       elem_base;
   return true;

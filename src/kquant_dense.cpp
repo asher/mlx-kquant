@@ -17,6 +17,7 @@
 // reads and a row-major copy otherwise. An op uses them for an operand that
 // is unevaluated on most calls, such as an activation, which then costs no
 // node when it is dense.
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -51,7 +52,15 @@ bool dense_copy_ok(const mx::array& a) {
 
 mx::array kq_matrix_dense(const mx::array& x, const mx::Stream& s) {
   if (x.status() != mx::array::Status::unscheduled) {
-    return kq_matrix_rows_dense(x) ? x : mx::contiguous(x, false, s);
+    if (kq_matrix_rows_dense(x)) {
+      return x;
+    }
+    if (x.offset() % x.itemsize() != 0 &&
+        (dense_copy_ok(x) || (x.itemsize() == 8 && x.ndim() <= 8))) {
+      return mx::array(
+          x.shape(), x.dtype(), std::make_shared<KQuantMatrixDense>(s), {x});
+    }
+    return mx::contiguous(x, false, s);
   }
   // One element or none has no layout to get wrong.
   if (x.size() <= 1) {
@@ -66,7 +75,18 @@ mx::array kq_matrix_dense(const mx::array& x, const mx::Stream& s) {
 
 mx::array kq_row_major(const mx::array& x, const mx::Stream& s) {
   if (x.status() != mx::array::Status::unscheduled) {
-    return x.flags().row_contiguous ? x : mx::contiguous(x, false, s);
+    if (x.flags().row_contiguous) {
+      return x;
+    }
+    if (x.offset() % x.itemsize() != 0 &&
+        (dense_copy_ok(x) || (x.itemsize() == 8 && x.ndim() <= 8))) {
+      return mx::array(
+          x.shape(),
+          x.dtype(),
+          std::make_shared<KQuantMatrixDense>(s, true),
+          {x});
+    }
+    return mx::contiguous(x, false, s);
   }
   if (x.size() <= 1) {
     return x;
@@ -96,20 +116,17 @@ bool KQuantMatrixDense::passes(const mx::array& in) const {
 
 namespace {
 
-// Copies a (any strides) into out (row-major, allocated) with one thread
-// per element.
+// Copies a (any strides or byte offset) into out (row-major, allocated).
 void dense_copy_gpu(const mx::array& a, mx::array& out, const mx::Stream& s) {
-  if (!dense_copy_ok(a)) {
-    throw std::invalid_argument(
-        "[mlx_kquant] a strided view must have a 1-, 2- or 4-byte dtype "
-        "and at most 8 dims.");
+  if (a.size() == 0) {
+    return;
   }
-  // The copy kernel indexes its threads with 32 bits.
-  if (a.size() > UINT32_MAX) {
+  const size_t isz = a.itemsize();
+  const bool byte_mode = (a.offset() % isz != 0) || (isz == 8);
+  if (!(isz == 1 || isz == 2 || isz == 4 || isz == 8) || a.ndim() > 8) {
     throw std::invalid_argument(
-        "[mlx_kquant] a strided view of more than 4294967295 elements "
-        "cannot be copied at eval. Evaluate a contiguous copy of it first, "
-        "for example with mx.contiguous(w).");
+        "[mlx_kquant] a strided view must have a 1-, 2-, 4- or 8-byte dtype "
+        "and at most 8 dims.");
   }
   auto& d = mx::metal::device(s.device);
   auto& ce = mx::metal::get_command_encoder(s);
@@ -118,22 +135,101 @@ void dense_copy_gpu(const mx::array& a, mx::array& out, const mx::Stream& s) {
     int shape[8];
     int64_t strides[8];
     int ndim;
+    int _pad;
     int64_t size;
   } args{};
-  for (int i = 0; i < static_cast<int>(a.ndim()); i++) {
-    args.shape[i] = a.shape(i);
-    args.strides[i] = a.strides()[i];
+  size_t total_threads = 0;
+  std::string kname;
+  if (byte_mode) {
+    // Byte-wise copy through kq_lora_densify_1 avoids misaligned 16-/32-bit
+    // Metal buffer bindings when a.offset() % itemsize != 0 (and handles
+    // 8-byte dtypes without extra kernel instantiations).
+    if (a.nbytes() > UINT32_MAX) {
+      throw std::invalid_argument(
+          "[mlx_kquant] a byte-misaligned or 8-byte view of more than "
+          "4294967295 bytes cannot be copied at eval. Evaluate a contiguous "
+          "copy of it first, for example with mx.contiguous(w).");
+    }
+    const int64_t isz64 = static_cast<int64_t>(isz);
+    if (a.flags().row_contiguous) {
+      if (a.nbytes() <= static_cast<size_t>(INT32_MAX)) {
+        args.ndim = 1;
+        args.shape[0] = static_cast<int>(a.nbytes());
+        args.strides[0] = 1;
+      } else {
+        // isz >= 2 so a.size() == a.nbytes() / isz <= INT32_MAX.
+        args.ndim = 2;
+        args.shape[0] = static_cast<int>(a.size());
+        args.strides[0] = isz64;
+        args.shape[1] = static_cast<int>(isz);
+        args.strides[1] = 1;
+      }
+    } else {
+      // Collapse size-1 and adjacent contiguous dims so an inner byte dim
+      // (shape=isz, stride=1) fits within the 8-dim KqLoraDensifyArgs limit.
+      int c_shape[8];
+      int64_t c_stride[8];
+      int nc = 0;
+      for (int i = 0; i < static_cast<int>(a.ndim()); i++) {
+        const int dim = a.shape(i);
+        const int64_t st = a.strides()[i];
+        if (dim == 1) {
+          continue;
+        }
+        if (nc > 0 && c_stride[nc - 1] == st * dim &&
+            static_cast<int64_t>(c_shape[nc - 1]) * dim <= INT32_MAX) {
+          c_shape[nc - 1] *= dim;
+          c_stride[nc - 1] = st;
+        } else {
+          c_shape[nc] = dim;
+          c_stride[nc] = st;
+          nc++;
+        }
+      }
+      if (nc > 7) {
+        throw std::invalid_argument(
+            "[mlx_kquant] a byte-misaligned strided view with more than 7 "
+            "non-contiguous dims cannot be copied at eval. Evaluate a "
+            "contiguous copy of it first, for example with mx.contiguous(w).");
+      }
+      for (int i = 0; i < nc; i++) {
+        args.shape[i] = c_shape[i];
+        args.strides[i] = c_stride[i] * isz64;
+      }
+      args.shape[nc] = static_cast<int>(isz);
+      args.strides[nc] = 1;
+      args.ndim = nc + 1;
+    }
+    args.size = static_cast<int64_t>(a.nbytes());
+    total_threads = a.nbytes();
+    kname = "kq_lora_densify_1";
+  } else {
+    // The copy kernel indexes its threads with 32 bits.
+    if (a.size() > UINT32_MAX) {
+      throw std::invalid_argument(
+          "[mlx_kquant] a strided view of more than 4294967295 elements "
+          "cannot be copied at eval. Evaluate a contiguous copy of it first, "
+          "for example with mx.contiguous(w).");
+    }
+    for (int i = 0; i < static_cast<int>(a.ndim()); i++) {
+      args.shape[i] = a.shape(i);
+      args.strides[i] = a.strides()[i];
+    }
+    args.ndim = static_cast<int>(a.ndim());
+    args.size = static_cast<int64_t>(a.size());
+    total_threads = a.size();
+    kname = "kq_lora_densify_" + std::to_string(isz);
   }
-  args.ndim = static_cast<int>(a.ndim());
-  args.size = static_cast<int64_t>(a.size());
-  auto kernel =
-      kq_get_kernel(d, "kq_lora_densify_" + std::to_string(a.itemsize()));
+  auto kernel = kq_get_kernel(d, kname);
   ce.set_compute_pipeline_state(kernel);
   ce.set_input_array(a, 0);
   ce.set_output_array(out, 1);
   ce.set_bytes(args, 2);
-  const size_t tg = a.size() < 1024 ? a.size() : 1024;
-  ce.dispatch_threads(MTL::Size(a.size(), 1, 1), MTL::Size(tg, 1, 1));
+  const size_t tg = std::min<size_t>(
+      total_threads,
+      std::min<size_t>(
+          256, std::max<size_t>(1, kernel->maxTotalThreadsPerThreadgroup())));
+  ce.dispatch_threads(MTL::Size(total_threads, 1, 1), MTL::Size(tg, 1, 1));
 }
 
 } // namespace

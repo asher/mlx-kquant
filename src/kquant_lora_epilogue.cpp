@@ -8,6 +8,7 @@
 #include "kquant_lora_epilogue.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 #ifdef _METAL_
@@ -20,9 +21,11 @@ namespace {
 
 mx::array kq_lora_contig(const mx::array& a, mx::StreamOrDevice s) {
   // Flags are meaningful only on an evaluated array (an unscheduled one
-  // reports the default contiguous layout); lazy operands are densified at
-  // eval by kq_lora_view_gpu / kq_lora_view_cpu instead.
-  if (!a.is_available() || a.flags().row_contiguous) {
+  // reports the default contiguous layout). Lazy operands and byte-misaligned
+  // views are densified at eval by kq_lora_view_gpu / kq_lora_view_cpu so
+  // MLX's typed copy kernel is never bound at an unaligned byte offset.
+  if (!a.is_available() || a.flags().row_contiguous ||
+      a.offset() % a.itemsize() != 0) {
     return a;
   }
   return mx::contiguous(a, false, s);
@@ -76,7 +79,7 @@ int kq_lora_prep(
       << ").";
     throw std::invalid_argument(m.str());
   }
-  const int nd = n_experts > 0 ? 3 : 2;
+  const size_t nd = n_experts > 0 ? 3 : 2;
   if (a->ndim() != nd || b->ndim() != nd) {
     std::ostringstream m;
     m << o << " lora_a must be " << (nd == 3 ? "[E, K, r]" : "[K, r]")
@@ -171,10 +174,11 @@ KqLoraView kq_lora_view_cpu(
     size_t base,
     int flags,
     mx::cpu::CommandEncoder& encoder,
-    const mx::Stream& s) {
+    const mx::Stream&) {
   KqLoraView v = kq_lora_view(inputs, base, flags);
   auto dense = [&](std::optional<mx::array>& o) {
-    if (!o || o->flags().row_contiguous) {
+    if (!o || o->size() == 0 ||
+        (o->flags().row_contiguous && o->offset() % o->itemsize() == 0)) {
       return;
     }
     mx::array t(o->shape(), o->dtype(), nullptr, {});
@@ -184,6 +188,7 @@ KqLoraView kq_lora_view_cpu(
     encoder.dispatch([src = mx::array::unsafe_weak_copy(*o),
                       dst = mx::array::unsafe_weak_copy(t)]() mutable {
       const size_t isz = src.itemsize();
+      const int64_t isz64 = static_cast<int64_t>(isz);
       const char* in = src.data<char>();
       char* out = dst.data<char>();
       const auto& shape = src.shape();
@@ -197,7 +202,7 @@ KqLoraView kq_lora_view_cpu(
           loc += static_cast<int64_t>(rem - q * shape[d]) * strides[d];
           rem = q;
         }
-        std::memcpy(out + i * isz, in + loc * isz, isz);
+        std::memcpy(out + i * isz, in + loc * isz64, isz);
       }
     });
     encoder.add_temporary(t);
@@ -268,42 +273,12 @@ KqLoraView kq_lora_view_gpu(
     int flags,
     const mx::Stream& s) {
   KqLoraView v = kq_lora_view(inputs, base, flags);
-  auto& d = mx::metal::device(s.device);
-  auto& ce = mx::metal::get_command_encoder(s);
   auto dense = [&](std::optional<mx::array>& o) {
-    if (!o || o->flags().row_contiguous) {
+    if (!o || o->size() == 0 ||
+        (o->flags().row_contiguous && o->offset() % o->itemsize() == 0)) {
       return;
     }
-    if (o->ndim() > 8) {
-      throw std::runtime_error("kq LoRA operand has more than 8 dims.");
-    }
-    mx::array t(o->shape(), o->dtype(), nullptr, {});
-    t.set_data(mx::allocator::malloc(t.nbytes()));
-    struct {
-      int shape[8];
-      int64_t strides[8];
-      int ndim;
-      int64_t size;
-    } args{};
-    for (int i = 0; i < o->ndim(); i++) {
-      args.shape[i] = o->shape(i);
-      args.strides[i] = o->strides()[i];
-    }
-    args.ndim = o->ndim();
-    args.size = static_cast<int64_t>(o->size());
-    const std::string kname =
-        std::string("kq_lora_densify_") + (o->itemsize() == 2 ? "2" : "4");
-    auto kernel = kq_get_kernel(d, kname);
-    ce.set_compute_pipeline_state(kernel);
-    ce.set_input_array(*o, 0);
-    ce.set_output_array(t, 1);
-    ce.set_bytes(args, 2);
-    const size_t tg = std::min<size_t>(
-        std::min<size_t>(1024, kernel->maxTotalThreadsPerThreadgroup()),
-        o->size());
-    ce.dispatch_threads(MTL::Size(o->size(), 1, 1), MTL::Size(tg, 1, 1));
-    ce.add_temporary(t);
-    o = t;
+    o = kq_dense_copy_gpu(*o, s);
   };
   dense(v.a);
   dense(v.b);

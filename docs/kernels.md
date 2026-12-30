@@ -2340,30 +2340,68 @@ the page height `pool_page_rows`, the stream specs, and the int32 `params` buffe
 table indices and lengths.
 
 - `kv_append_strided` - in-place append into a strided single-run pool view with shape
-  `[1, H, cap, width]` and strides `[H * head_stride, head_stride, width, 1]`. Takes an optional
+  `[B, H, cap, width]` and strides `[H * head_stride, head_stride, width, 1]`. Takes an optional
   evaluated `params` array and `offset_slot` for direct replay.
 - `kv_pool_view` - zero-copy strided 4-D view of a contiguous page run for one stream in one slab.
 - `kv_pool_gather` and `kv_pool_scatter` - multi-stream gather from and scatter into paged slabs
   for one row across `[start, start + count)`. Gather returns `0xFF` bytes for unmapped pages.
+- `kv_pool_gather_rows` - multi-stream gather of arbitrary logical stream rows named by 1-D `[N]`
+  or 2-D `[B, N]` `int32`/`uint32` indices into `[B, heads, N, width]` arrays (`B=1` for 1-D).
+  Negative `int32` indices write zeros, while rows past `len_slot` or on unmapped pages write
+  `0xFF` bytes without reading page table entries past `ceil(row_end / stream_page_rows)`.
 - `kv_pool_append` - multi-stream batched in-place append into paged slabs using `params` row
-  indices and lengths.
+  indices and lengths. Negative table row indices or negative start offsets in `params` are no-op
+  rows.
 - `kv_pool_copy_rows` and `kv_pool_fill` - copy pages across extents (`moves` `[M, 3]`) or fill
   token ranges with `0xFF` (`ranges` `[R, 3]`, used for audit poison). `kv_pool_fill` requires
   evaluated ranges to align to each stream's `tokens_per_row` and rounds lazy unaligned ranges
   inward to whole records.
-- `sdpa_decode_gqa_pool` - decode GQA attention over dense 2-stream (`K`, `V`, float16/bfloat16)
-  or affine 6-stream kv8 (`K_w`, `K_s`, `K_b`, `V_w`, `V_s`, `V_b`, bits 8, group 64) paged pools.
-  Supports `sinks`, `starts`, `ends`, sparse `pages` (`tile_c`), `return_lse`, and CPU fallback.
-  Requires `max_kv_len` when lengths are unevaluated. An eager length past `max_kv_len` raises
-  `ValueError` and a lazy length past `max_kv_len` or an unmapped page returns `NaN` for that row.
-  Rebuild any direct-replayed graph before a row grows past its `max_kv_len`.
-- `sdpa_fa_verify_pool` - matrix-unit speculative-verify attention over dense 2-stream paged pools,
-  with `starts`, `ends`, `window`, `return_lse`, `max_kv_len`, and CPU fallback.
+- `sdpa_decode_gqa_pool` - decode GQA attention over dense (`K`, `V`, float16/bfloat16) or affine
+  6-stream kv8 (`K_w`, `K_s`, `K_b`, `V_w`, `V_s`, `V_b`, bits 8, group 64) paged pools. Dense
+  pools accept optional `k_stream_idx` and `v_stream_idx` (defaults `0` and `1`), covering
+  1-stream `K == V` MLA (`0, 0`) and arbitrary N-stream `KVPoolRef` layouts. Supports `sinks`,
+  `starts`, `ends`, sparse `pages` (`tile_c`), `return_lse`, and CPU fallback. Requires
+  `max_kv_len` when lengths are unevaluated. An eager length past `max_kv_len` raises `ValueError`
+  and a lazy length past `max_kv_len` or an unmapped page returns `NaN` for that row. Rebuild any
+  direct-replayed graph before a row grows past its `max_kv_len`.
+- `sdpa_fa_verify_pool` - matrix-unit speculative-verify attention over dense paged pools with
+  optional `k_stream_idx` and `v_stream_idx` (defaults `0` and `1`), `starts`, `ends`, `window`,
+  `return_lse`, `max_kv_len`, and CPU fallback.
 - `sdpa_decode_gqa_kvarn_pool` and `sdpa_fa_verify_kvarn_pool` - decode and verify attention over
   4-stream KVarN paged pools (`[codes_k, axes_k, codes_v, axes_v]`, `tokens_per_row=128`,
   `pool_page_rows` a multiple of 128) paired with per-row float16 `stage_k` and `stage_v`. Supports
   `sinks` (decode), `starts`, `ends`, `window` (verify), `tail_rows`, `full_visibility`,
   `return_lse`, `max_kv_len`, and CPU fallback.
+- `sdpa_paged_rows_pool` and `sdpa_fa_indexed_pool` - paged KV pool forms of `sdpa_paged_rows` and
+  `sdpa_fa_indexed` with extent classes 1, 4, and 16, bounds-checked table reads, NAX and
+  simdgroup paths, direct replay, and CPU fallback. `max_kv_len` is a hard token upper bound:
+  evaluated lengths outside `[0, min(max_kv_len, table_cols * pool_page_rows)]` raise `ValueError`,
+  while lazy or replayed overflow, invalid table rows, or unmapped active pages return `NaN`.
+- `qsa_batch_dense_attend_pool` and `qsa_batch_sparse_attend_pool` - paged KV pool forms of
+  `qsa_batch_dense_attend` and `qsa_batch_sparse_attend` preserving float32 queries and NAX MQA
+  (`G` multiple of 16, `D=256`), with extent classes 1, 4, and 16, direct replay, and CPU fallback.
+  `max_kv_len` enforces the same hard token upper bound (`ValueError` eagerly, runtime `NaN` on
+  lazy or replayed overflow, invalid table rows, or unmapped active pages).
+- `sdpa_sparse_decode_pool` and `sdpa_sparse_prefill_pool` - paged KV pool forms of
+  `sdpa_sparse_decode` and `sdpa_sparse_prefill` for unpacked `D=512` and `D=576` (`score_tail=64`)
+  and FP4-packed `D=512` (`pool_stream_idx`, `scales_stream_idx`), with NAX and ALU paths, extent
+  classes 1, 4, and 16, direct replay, and CPU fallback. `max_pool_rows` is a hard upper bound in
+  stream rows (`tokens // tokens_per_row`): evaluated overflow raises `ValueError`, and lazy or
+  replayed overflow, invalid table rows, or unmapped selected pages return `NaN`.
+- `dsa_indexer_score_decode_pool` and `qsa_batch_sparse_select_pool` - decode-width indexer
+  scoring (`qL` 1 to 8, `H` in `{4, 8, 16, 32, 64}`, optional `cand`, `stream_idx`, `q_offset_slot`,
+  `max_kv_len`) and fused batched sparse top-k selection (`topk` in `{511, 512, 2048}`) directly
+  over a paged KV pool key stream, with GPU and CPU paths. Pass `q_offsets=[]` on
+  `qsa_batch_sparse_select_pool` when `q_offset_slot >= 0`. Both treat `max_kv_len` as a hard
+  token upper bound (`ValueError` eagerly, and direct graph replay requires `max_kv_len > 0`
+  because tight per-row `max_kv_len=0` mode on `qsa_batch_sparse_select_pool` is excluded from
+  direct replay). At runtime or under replay, out-of-range lengths, invalid table rows, negative
+  `q_offset_slot`, or unmapped active pages return `NaN` from `dsa_indexer_score_decode_pool`, and
+  poison the entire `(b, j)` output row of `qsa_batch_sparse_select_pool` with `-1` (`0xFFFFFFFFu`,
+  skipped by `qsa_batch_sparse_attend_pool`).
+- `dsa_indexer_scores`, `dsa_indexer_topk`, and `dsa_sparse_attention` accept zero-copy
+  row-major views (such as single-run `kv_pool_view` slices) without forcing an unconditional
+  `mx::contiguous` copy.
 - `kv_pool_pwrite_pages` and `kv_pool_pread_pages` - pure host POSIX page I/O directly from and
   into evaluated paged KV slabs through 16 KiB-aligned 4 MiB strip buffers with `PG09` footers,
   Castagnoli CRC32C verification, GIL release, and multi-threaded workers (GCD on macOS, `std::thread`

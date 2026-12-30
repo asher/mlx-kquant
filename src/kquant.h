@@ -1944,9 +1944,9 @@ class KQuantSDPAGQA : public mx::Primitive {
         tile_c_(tile_c),
         has_sinks_(has_sinks),
         has_starts_(has_starts),
+        paged_(paged),
         has_kv_q8_(has_kv_q8),
         return_lse_(return_lse),
-        paged_(paged),
         has_kvarn_(has_kvarn),
         kvarn_k_bits_(kvarn_k_bits),
         kvarn_v_bits_(kvarn_v_bits),
@@ -4803,7 +4803,7 @@ class KQuantHcFrontReduce : public mx::Primitive {
   const char* name() const override {
     return "KQuantHcFrontReduce";
   }
-  bool is_equivalent(const mx::Primitive& other) const override {
+  bool is_equivalent(const mx::Primitive&) const override {
     return true;
   }
 };
@@ -4823,7 +4823,7 @@ class KQuantHcFrontExpandReduce : public mx::Primitive {
   const char* name() const override {
     return "KQuantHcFrontExpandReduce";
   }
-  bool is_equivalent(const mx::Primitive& other) const override {
+  bool is_equivalent(const mx::Primitive&) const override {
     return true;
   }
 };
@@ -4962,7 +4962,7 @@ class KQuantHcExpand : public mx::Primitive {
   const char* name() const override {
     return "KQuantHcExpand";
   }
-  bool is_equivalent(const mx::Primitive& other) const override {
+  bool is_equivalent(const mx::Primitive&) const override {
     return true;
   }
 };
@@ -5004,7 +5004,7 @@ class KQuantHcLowrankFront : public mx::Primitive {
   const char* name() const override {
     return "KQuantHcLowrankFront";
   }
-  bool is_equivalent(const mx::Primitive& other) const override {
+  bool is_equivalent(const mx::Primitive&) const override {
     return true;
   }
 };
@@ -5023,7 +5023,7 @@ class KQuantHcLowrankEpilogue : public mx::Primitive {
   const char* name() const override {
     return "KQuantHcLowrankEpilogue";
   }
-  bool is_equivalent(const mx::Primitive& other) const override {
+  bool is_equivalent(const mx::Primitive&) const override {
     return true;
   }
 };
@@ -5204,6 +5204,15 @@ std::vector<mx::array> kv_pool_gather(
     int64_t count,
     mx::StreamOrDevice s = {});
 
+// Multi-stream indexed gather of arbitrary logical stream rows named by 1-D [N]
+// or 2-D [B, N] int32/uint32 indices across a layer's slabs. Negative int32
+// indices write zeros. Rows past params[len_slot + b] // tokens_per_row or on
+// unmapped pages write 0xFF bytes.
+std::vector<mx::array> kv_pool_gather_rows(
+    const KVPoolRef& pool,
+    mx::array indices,
+    mx::StreamOrDevice s = {});
+
 // Multi-stream scatter into a layer's slabs at token offset start. Writes in
 // place and returns every slab sharing its buffer; the caller must ensure no
 // other holder reads or writes the destination rows. Validates target pages on
@@ -5215,7 +5224,8 @@ std::vector<mx::array> kv_pool_scatter(
     mx::StreamOrDevice s = {});
 
 // Batched multi-stream append into a layer's slabs at each batch row's live
-// length (params[len_slot + b] into table row params[row_slot + b]). Each x in
+// length (params[len_slot + b] into table row params[row_slot + b]). Rows with
+// a negative table row index or negative start length are no-op rows. Each x in
 // xs has shape [B, heads, n, width]. Writes in place and returns every slab
 // sharing its buffer; the caller must ensure no other holder reads or writes
 // the destination rows. Validates target pages and batch-row disjointness on
@@ -5339,8 +5349,10 @@ mx::array array_pread_new(
     uint32_t expected_crc = 0,
     bool verify_crc = true);
 
-// Decode/verify GQA attention over a dense 2-stream (K, V) or 6-stream
-// affine 8-bit group-64 (kw, ks, kb, vw, vs, vb) paged KV pool.
+// Decode/verify GQA attention over a dense (K, V) or 6-stream affine 8-bit
+// group-64 (kw, ks, kb, vw, vs, vb) paged KV pool. Optional k_stream_idx and
+// v_stream_idx select the K and V streams in dense pools (including 1-stream
+// K == V MLA pools with 0, 0 and N-stream pools).
 // Supports B >= 1, head_dim in {64, 128, 256, 512}, qL in [1, 4], optional
 // sinks, starts, ends (overriding params[len_slot + b]), and per-tile page
 // selection lists (pages). Table loads are bounds-checked against
@@ -5368,6 +5380,8 @@ mx::array sdpa_decode_gqa_pool(
     const std::optional<mx::array>& ends = std::nullopt,
     const std::optional<mx::array>& pages = std::nullopt,
     int max_kv_len = 0,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
     mx::StreamOrDevice s = {});
 
 // sdpa_decode_gqa_pool returning {out, lse}.
@@ -5382,12 +5396,16 @@ std::vector<mx::array> sdpa_decode_gqa_pool_lse(
     const std::optional<mx::array>& ends = std::nullopt,
     const std::optional<mx::array>& pages = std::nullopt,
     int max_kv_len = 0,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
     mx::StreamOrDevice s = {});
 
-// Batched speculative-verify attention over a dense 2-stream (K, V) paged KV
-// pool. Mirrors sdpa_fa_verify (B >= 1, q_len up to 64 / 32 at D = 512,
-// single-dispatch q_chunks, optional per-row starts/ends and sliding window)
-// with extent-class specialization (1, 4, 16) and bounds-checked table reads.
+// Batched speculative-verify attention over a dense (K, V) paged KV pool.
+// Optional k_stream_idx and v_stream_idx select the K and V streams (supporting
+// 1-stream K == V MLA and N-stream pools). Mirrors sdpa_fa_verify (B >= 1,
+// q_len up to 64 / 32 at D = 512, single-dispatch q_chunks, optional per-row
+// starts/ends and sliding window) with extent-class specialization (1, 4, 16)
+// and bounds-checked table reads.
 //
 // max_kv_len is a hard upper bound on every row's length (same ValueError,
 // runtime NaN, and direct-replay rebuild contract as sdpa_decode_gqa_pool).
@@ -5401,6 +5419,8 @@ mx::array sdpa_fa_verify_pool(
     const std::optional<mx::array>& ends = std::nullopt,
     int window = 0,
     int max_kv_len = 0,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
     mx::StreamOrDevice s = {});
 
 // sdpa_fa_verify_pool returning {out, lse}.
@@ -5414,6 +5434,8 @@ std::vector<mx::array> sdpa_fa_verify_pool_lse(
     const std::optional<mx::array>& ends = std::nullopt,
     int window = 0,
     int max_kv_len = 0,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
     mx::StreamOrDevice s = {});
 
 // Decode/verify GQA attention over a 4-stream KVarN sealed-record paged KV
@@ -5615,6 +5637,50 @@ class KQuantKVPoolGather : public mx::Primitive {
   int row_slot_;
   int64_t start_;
   int64_t count_;
+};
+
+class KQuantKVPoolGatherRows : public mx::Primitive {
+ public:
+  KQuantKVPoolGatherRows(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      std::vector<KVStream> streams,
+      int pool_page_rows,
+      int row_slot,
+      int len_slot)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        streams_(std::move(streams)),
+        pool_page_rows_(pool_page_rows),
+        row_slot_(row_slot),
+        len_slot_(len_slot) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQuantKVPoolGatherRows";
+  }
+  bool is_equivalent(const mx::Primitive&) const override {
+    return false;
+  }
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  std::vector<KVStream> streams_;
+  int pool_page_rows_;
+  int row_slot_;
+  int len_slot_;
 };
 
 class KQuantKVPoolScatter : public mx::Primitive {
@@ -5946,6 +6012,550 @@ class KQuantSDPAFAVerifyPool : public mx::Primitive {
   bool kvarn_full_vis_;
 };
 
+mx::array sdpa_paged_rows_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    float scale,
+    mx::array pages,
+    const std::optional<mx::array>& ends = std::nullopt,
+    int splits = 0,
+    int page_rows = 0,
+    bool tail_page = false,
+    int window = -1,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+mx::array sdpa_fa_indexed_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array idx,
+    float scale,
+    int splits = 0,
+    const std::optional<mx::array>& ends = std::nullopt,
+    int kv_stream_idx = 0,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+class KQuantSDPAPagedRowsPool : public mx::Primitive {
+ public:
+  KQuantSDPAPagedRowsPool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int n_kv_heads,
+      int row_slot,
+      int len_slot,
+      int max_kv_len,
+      float scale,
+      int splits,
+      int page_rows,
+      bool tail_page,
+      int window,
+      bool has_ends)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        n_kv_heads_(n_kv_heads),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        max_kv_len_(max_kv_len),
+        scale_(scale),
+        splits_(splits),
+        page_rows_(page_rows),
+        tail_page_(tail_page),
+        window_(window),
+        has_ends_(has_ends) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+  const char* name() const override {
+    return "KQuantSDPAPagedRowsPool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int n_kv_heads_;
+  int row_slot_;
+  int len_slot_;
+  int max_kv_len_;
+  float scale_;
+  int splits_;
+  int page_rows_;
+  bool tail_page_;
+  int window_;
+  bool has_ends_;
+};
+
+class KQuantSDPAFAIndexedPool : public mx::Primitive {
+ public:
+  KQuantSDPAFAIndexedPool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int row_slot,
+      int len_slot,
+      int max_kv_len,
+      float scale,
+      int splits,
+      bool has_ends)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        max_kv_len_(max_kv_len),
+        scale_(scale),
+        splits_(splits),
+        has_ends_(has_ends) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+  const char* name() const override {
+    return "KQuantSDPAFAIndexedPool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int row_slot_;
+  int len_slot_;
+  int max_kv_len_;
+  float scale_;
+  int splits_;
+  bool has_ends_;
+};
+
+mx::array qsa_batch_dense_attend_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    float scale,
+    bool causal = false,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+mx::array qsa_batch_sparse_attend_pool(
+    mx::array q,
+    const KVPoolRef& pool,
+    mx::array pages,
+    float scale,
+    int page_rows = 4,
+    bool tail_page = true,
+    bool causal = false,
+    int k_stream_idx = 0,
+    int v_stream_idx = 1,
+    int max_kv_len = 0,
+    mx::StreamOrDevice s = {});
+
+class KQuantQSABatchDenseAttendPool : public mx::Primitive {
+ public:
+  KQuantQSABatchDenseAttendPool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int n_kv_heads,
+      int row_slot,
+      int len_slot,
+      int max_kv_len,
+      mx::Dtype kv_dtype,
+      float scale,
+      bool causal)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        n_kv_heads_(n_kv_heads),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        max_kv_len_(max_kv_len),
+        kv_dtype_(kv_dtype),
+        scale_(scale),
+        causal_(causal) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+  const char* name() const override {
+    return "KQuantQSABatchDenseAttendPool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int n_kv_heads_;
+  int row_slot_;
+  int len_slot_;
+  int max_kv_len_;
+  mx::Dtype kv_dtype_;
+  float scale_;
+  bool causal_;
+};
+
+class KQuantQSABatchSparseAttendPool : public mx::Primitive {
+ public:
+  KQuantQSABatchSparseAttendPool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int n_kv_heads,
+      int row_slot,
+      int len_slot,
+      int max_kv_len,
+      mx::Dtype kv_dtype,
+      float scale,
+      int page_rows,
+      bool tail_page,
+      bool causal)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        n_kv_heads_(n_kv_heads),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        max_kv_len_(max_kv_len),
+        kv_dtype_(kv_dtype),
+        scale_(scale),
+        page_rows_(page_rows),
+        tail_page_(tail_page),
+        causal_(causal) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+  const char* name() const override {
+    return "KQuantQSABatchSparseAttendPool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int n_kv_heads_;
+  int row_slot_;
+  int len_slot_;
+  int max_kv_len_;
+  mx::Dtype kv_dtype_;
+  float scale_;
+  int page_rows_;
+  bool tail_page_;
+  bool causal_;
+};
+
+class KQDsaIndexerScoreDecodePool : public mx::Primitive {
+ public:
+  KQDsaIndexerScoreDecodePool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int tokens_per_row,
+      int row_slot,
+      int len_slot,
+      int q_offset_slot,
+      int q_offset,
+      int ratio,
+      int max_kv_len,
+      bool has_cand)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        tokens_per_row_(tokens_per_row),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        q_offset_slot_(q_offset_slot),
+        q_offset_(q_offset),
+        ratio_(ratio),
+        max_kv_len_(max_kv_len),
+        has_cand_(has_cand) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQDsaIndexerScoreDecodePool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int tokens_per_row_;
+  int row_slot_;
+  int len_slot_;
+  int q_offset_slot_;
+  int q_offset_;
+  int ratio_;
+  int max_kv_len_;
+  bool has_cand_;
+};
+
+mx::array dsa_indexer_score_decode_pool(
+    mx::array queries,
+    const KVPoolRef& pool,
+    mx::array weights,
+    int q_offset,
+    int ratio,
+    int stream_idx = 0,
+    const std::optional<mx::array>& cand = std::nullopt,
+    int max_kv_len = 0,
+    int q_offset_slot = -1,
+    mx::StreamOrDevice s = {});
+
+class KQQsaBatchSparseSelectPool : public mx::Primitive {
+ public:
+  KQQsaBatchSparseSelectPool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int tokens_per_row,
+      int row_slot,
+      int len_slot,
+      int q_offset_slot,
+      std::vector<int> q_offsets,
+      int ratio,
+      int topk,
+      int max_kv_len,
+      std::vector<int> per_row_max_tok,
+      std::vector<int> per_row_blocks)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        tokens_per_row_(tokens_per_row),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        q_offset_slot_(q_offset_slot),
+        q_offsets_(std::move(q_offsets)),
+        ratio_(ratio),
+        topk_(topk),
+        max_kv_len_(max_kv_len),
+        per_row_max_tok_(std::move(per_row_max_tok)),
+        per_row_blocks_(std::move(per_row_blocks)) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+
+  const char* name() const override {
+    return "KQQsaBatchSparseSelectPool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+  bool is_tight_per_row() const {
+    return !per_row_blocks_.empty();
+  }
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int tokens_per_row_;
+  int row_slot_;
+  int len_slot_;
+  int q_offset_slot_;
+  std::vector<int> q_offsets_;
+  int ratio_;
+  int topk_;
+  int max_kv_len_;
+  std::vector<int> per_row_max_tok_;
+  std::vector<int> per_row_blocks_;
+};
+
+// Fused batched indexer scoring and radix top-k over a paged KV pool key
+// stream, returning int32 [B, L, topk]. Pass q_offsets={} when q_offset_slot
+// >= 0. max_kv_len is a hard token upper bound, required > 0 when params is
+// unevaluated or for direct graph replay. Tight max_kv_len == 0 per-row mode is
+// excluded from direct replay. Evaluated row lengths outside [0,
+// min(max_kv_len, capacity)] raise ValueError. At runtime or under replay, any
+// (b, j) row encountering a NaN score (length out of bounds, invalid table row,
+// negative q_offset_slot, or unmapped active page) fills that entire (b, j)
+// output row with -1 (0xFFFFFFFFu), which qsa_batch_sparse_attend_pool skips.
+mx::array qsa_batch_sparse_select_pool(
+    mx::array queries,
+    const KVPoolRef& pool,
+    mx::array weights,
+    std::vector<int> q_offsets,
+    int ratio,
+    int topk,
+    int stream_idx = 0,
+    int max_kv_len = 0,
+    int q_offset_slot = -1,
+    mx::StreamOrDevice s = {});
+
+mx::array sdpa_sparse_decode_pool(
+    mx::array q,
+    mx::array window,
+    const KVPoolRef& pool,
+    mx::array idx,
+    float scale,
+    const std::optional<mx::array>& sinks = std::nullopt,
+    const std::optional<mx::array>& win_mask = std::nullopt,
+    const std::optional<mx::array>& sel_mask = std::nullopt,
+    int splits = 0,
+    int score_tail = 0,
+    const std::optional<mx::array>& rope_freqs = std::nullopt,
+    const std::optional<mx::array>& rope_offsets = std::nullopt,
+    bool rope_o_inv = false,
+    int o_groups = 0,
+    bool o_group_first = false,
+    int pool_stream_idx = 0,
+    int scales_stream_idx = -1,
+    int max_pool_rows = 0,
+    mx::StreamOrDevice s = {});
+
+mx::array sdpa_sparse_prefill_pool(
+    mx::array q,
+    mx::array window,
+    const KVPoolRef& pool,
+    mx::array idx,
+    float scale,
+    int band,
+    const std::optional<mx::array>& sinks = std::nullopt,
+    const std::optional<mx::array>& sel_mask = std::nullopt,
+    int score_tail = 0,
+    const std::optional<mx::array>& left_padding = std::nullopt,
+    int pool_stream_idx = 0,
+    int scales_stream_idx = -1,
+    int max_pool_rows = 0,
+    mx::StreamOrDevice s = {});
+
+class KQSdpaSparseDecodePool : public mx::Primitive {
+ public:
+  KQSdpaSparseDecodePool(
+      mx::Stream stream,
+      std::vector<int64_t> extent_pages,
+      std::vector<int64_t> region_offsets,
+      int pool_page_rows,
+      int tokens_per_row,
+      int row_slot,
+      int len_slot,
+      int max_pool_rows,
+      float scale,
+      int splits,
+      bool has_sinks,
+      bool has_win_mask,
+      bool has_sel_mask,
+      bool packed,
+      int score_tail,
+      int band,
+      bool has_left_pad,
+      bool has_q_rope,
+      bool has_o_inv_rope,
+      int o_groups,
+      bool o_group_first)
+      : mx::Primitive(stream),
+        extent_pages_(std::move(extent_pages)),
+        region_offsets_(std::move(region_offsets)),
+        pool_page_rows_(pool_page_rows),
+        tokens_per_row_(tokens_per_row),
+        row_slot_(row_slot),
+        len_slot_(len_slot),
+        max_pool_rows_(max_pool_rows),
+        scale_(scale),
+        splits_(splits),
+        has_sinks_(has_sinks),
+        has_win_mask_(has_win_mask),
+        has_sel_mask_(has_sel_mask),
+        packed_(packed),
+        score_tail_(score_tail),
+        band_(band),
+        has_left_pad_(has_left_pad),
+        has_q_rope_(has_q_rope),
+        has_o_inv_rope_(has_o_inv_rope),
+        o_groups_(o_groups),
+        o_group_first_(o_group_first) {}
+
+  void eval_cpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override;
+  std::vector<mx::Shape> output_shapes(
+      const std::vector<mx::array>& inputs) override;
+  const char* name() const override {
+    return "KQSdpaSparseDecodePool";
+  }
+  bool is_equivalent(const mx::Primitive& other) const override;
+
+ private:
+  std::vector<int64_t> extent_pages_;
+  std::vector<int64_t> region_offsets_;
+  int pool_page_rows_;
+  int tokens_per_row_;
+  int row_slot_;
+  int len_slot_;
+  int max_pool_rows_;
+  float scale_;
+  int splits_;
+  bool has_sinks_;
+  bool has_win_mask_;
+  bool has_sel_mask_;
+  bool packed_;
+  int score_tail_;
+  int band_;
+  bool has_left_pad_;
+  bool has_q_rope_;
+  bool has_o_inv_rope_;
+  int o_groups_;
+  bool o_group_first_;
+};
+
 // In-place slot scatter write: copies row m of x [M, ...] into row slots[m]
 // of row-contiguous pool buf [Cap, ...] and returns a shared-buffer view.
 mx::array slot_write(
@@ -6126,7 +6736,7 @@ class KQuantRouteShed : public mx::Primitive {
   const char* name() const override {
     return "KQuantRouteShed";
   }
-  bool is_equivalent(const mx::Primitive& other) const override {
+  bool is_equivalent(const mx::Primitive&) const override {
     return true;
   }
 };

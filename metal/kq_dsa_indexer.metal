@@ -125,4 +125,23 @@ instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 16, "h16_");
 instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 8, "h8_");
 instantiate_kq_dsa_indexer_score_decode_all(bfloat16_t, bfloat16_t, 4, "h4_");
 
+// Paged KV pool decode scorer: 10 runtime-QL functions (f16/bf16 x H in
+// {4, 8, 16, 32, 64}). Extent class (303), cand (304) and fp32 weights (305)
+// specialize via function constants without touching the 348 legacy kernels.
+#define instantiate_kq_dsa_indexer_score_decode_pool(tname, dtype, h, sgs) \
+  instantiate_kernel(                                                      \
+      "kq_dsa_indexer_score_decode_pool_h" #h "_" #tname,                  \
+      kq_dsa_indexer_score_decode_pool, dtype, h, 128, sgs)
+
+instantiate_kq_dsa_indexer_score_decode_pool(float16_t, half, 4, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(float16_t, half, 8, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(float16_t, half, 16, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(float16_t, half, 32, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(float16_t, half, 64, 4);
+instantiate_kq_dsa_indexer_score_decode_pool(bfloat16_t, bfloat16_t, 4, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(bfloat16_t, bfloat16_t, 8, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(bfloat16_t, bfloat16_t, 16, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(bfloat16_t, bfloat16_t, 32, 8);
+instantiate_kq_dsa_indexer_score_decode_pool(bfloat16_t, bfloat16_t, 64, 4);
+
 // clang-format on
